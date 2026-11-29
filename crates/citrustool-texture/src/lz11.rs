@@ -1,27 +1,32 @@
-//! LZ10, LZ11, Yaz0 and CX LH, shared with the other tools in `citrustool-archive`; this module keeps
-//! texture's names and its error type. A file the classifiers judged packed (its unpacked start
-//! holds a known magic) is unpacked with the codec its type byte names, and packed again with it.
+//! LZ10, LZ11, Yaz0, CX LH and BLZ, shared with the other tools in `citrustool-archive`; this
+//! module keeps texture's names and its error type. A file the classifiers judged packed (its
+//! unpacked start holds a known magic) is unpacked with the codec [`wrap::codec_of`] gives (the
+//! strict [`wrap::detect`] first: BLZ has no type byte), and packed again with it.
 
-use citrustool_archive::{lh, lz10, wrap, yaz0};
+use citrustool_archive::{blz, lh, lz10, wrap, yaz0};
 
 use crate::TextureError;
 
 pub use citrustool_archive::lz11::{Lz11Error, again, compress, is_lz11, packed_name};
 
-/// The decompressed bytes: LZ10 for a type byte of 0x10, CX LH for 0x40, Yaz0 for its magic,
-/// LZ11 otherwise.
+/// The decompressed bytes: the codec [`wrap::codec_of`] gives, LZ11 when it gives none.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
-    Ok(match wrap::by_type(b) {
+    Ok(match wrap::codec_of(b) {
         Some(wrap::Wrap::Lz10) => lz10::decompress(b)?,
         Some(wrap::Wrap::Yaz0) => yaz0::decompress(b)?,
         Some(wrap::Wrap::Lh) => lh::decompress(b)?,
-        _ => citrustool_archive::lz11::decompress(b)?,
+        Some(wrap::Wrap::Blz) => blz::decompress(b)?,
+        Some(wrap::Wrap::Lz11) | None => citrustool_archive::lz11::decompress(b)?,
     })
 }
 
 /// The first `limit` decompressed bytes (all of them when there are fewer); `b` may be cut off
-/// after the data that makes them.
+/// after the data that makes them, except for BLZ, which is read from the end and only seen in a
+/// whole file.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError> {
+    if let Some((wrap::Wrap::Blz, plain)) = wrap::head(b, b.len(), limit) {
+        return Ok(plain);
+    }
     Ok(match wrap::by_type(b) {
         Some(wrap::Wrap::Lz10) => lz10::decompress_prefix(b, limit)?,
         Some(wrap::Wrap::Yaz0) => yaz0::decompress_prefix(b, limit)?,
@@ -30,11 +35,11 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError
     })
 }
 
-/// `plain` packed with the codec of `original`, a packed file: `original` itself when `plain` is
-/// what it unpacks to.
+/// `plain` packed with the codec of `original`, a packed file ([`wrap::codec_of`], LZ11 when it
+/// gives none): `original` itself when `plain` is what it unpacks to.
 pub fn repack(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
     wrap::rewrap(
-        Some(wrap::by_type(original).unwrap_or(wrap::Wrap::Lz11)),
+        Some(wrap::codec_of(original).unwrap_or(wrap::Wrap::Lz11)),
         original,
         plain,
     )

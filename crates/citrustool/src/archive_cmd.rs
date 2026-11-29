@@ -484,9 +484,21 @@ fn replace_inner(
     let destination = target.destination(output, in_place)?;
     let full = target.address(address)?;
     let bytes = std::fs::read(new).with_context(|| new.display().to_string())?;
+    let before = members::wraps(&target.root, &full).unwrap_or_default();
     let changed = members::write_keeping(&target.root, &full, &bytes, target.keep())?;
+    // BLZ has no form for data it cannot shrink: such a level is stored plain now
+    let after = members::wraps(&target.root, &full).unwrap_or_default();
+    let unpacked = before
+        .iter()
+        .zip(&after)
+        .any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none());
     target.finish(destination.clone(), changed)?;
-    Ok(match (changed, destination) {
+    let note = if unpacked {
+        format!("note: BLZ cannot shrink the new data, so {address} is stored unpacked\n")
+    } else {
+        String::new()
+    };
+    let text = match (changed, destination) {
         (true, Some(to)) => format!("Replaced {address}, wrote {}\n", to.display()),
         (true, None) => format!("Replaced {address} in {}\n", target.path),
         (false, Some(_)) if in_place => {
@@ -497,7 +509,8 @@ fn replace_inner(
             to.display()
         ),
         (false, None) => format!("{address} holds these bytes already, nothing changed\n"),
-    })
+    };
+    Ok(text + &note)
 }
 
 pub fn run_replace(
@@ -634,6 +647,34 @@ mod tests {
         assert_eq!(packing(&mut r, &g, 0, 0).unwrap(), None);
         assert!(r.1 <= 16, "{} bytes read", r.1);
         assert_eq!(packing(&mut r, &g, 1, 0).unwrap(), Some(Wrap::Lz11));
+    }
+
+    #[test]
+    fn a_blz_member_that_cannot_shrink_is_reported_stored_unpacked() {
+        use citrustool_archive::{blz, testing::sarc_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let member = blz::compress(&b"a member, a member, a member ".repeat(20)).unwrap();
+        let file = dir.path().join("a.sarc");
+        std::fs::write(&file, sarc_bytes(false, 4, &[("a.bin", &member)])).unwrap();
+        let new = dir.path().join("new.bin");
+        let mut x = 7u32;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        std::fs::write(&new, &noise).unwrap();
+        let target = Target::open(&file, None, None).unwrap();
+        let text = replace_member(&target, "a.bin", &new, None, true).unwrap();
+        assert!(text.contains("stored unpacked"), "{text}");
+        // a member that shrinks is no news
+        std::fs::write(&new, b"again again again again again again again").unwrap();
+        let target = Target::open(&file, None, None).unwrap();
+        let text = replace_member(&target, "a.bin", &new, None, true).unwrap();
+        assert!(!text.contains("unpacked"), "{text}");
     }
 
     fn loose() -> (tempfile::TempDir, PathBuf) {

@@ -148,6 +148,44 @@ fn a_chain_of_packed_text_streams_is_not_saved_as_text() {
 }
 
 #[test]
+fn a_blz_packed_text_file_loads_and_saves_as_blz() {
+    use citrustool_archive::{blz, wrap};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs/msg")).unwrap();
+    let file = "0000/romfs/msg/a.msbt";
+    let plain = msbt_bytes(&[
+        ("001", "Hello hello hello hello"),
+        ("002", "Hello hello again"),
+    ]);
+    let packed = blz::compress(&plain).unwrap();
+    assert!(
+        packed.starts_with(b"MsgStdBn"),
+        "the test needs the magic to show"
+    );
+    assert!(packed_text(&packed));
+    std::fs::write(dir.path().join(file), &packed).unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let mut text = p.load(file).unwrap();
+    assert_eq!(
+        text.parts[0].messages[0].plain_text(),
+        "Hello hello hello hello"
+    );
+    text.parts[0].messages[0].set_tokens(vec![Token::Text("Bye bye bye bye bye".into())]);
+    p.save(file, &text).unwrap();
+    let now = std::fs::read(dir.path().join(file)).unwrap();
+    assert_eq!(wrap::detect(&now), Some(wrap::Wrap::Blz), "still BLZ");
+    assert_eq!(
+        p.load(file).unwrap().parts[0].messages[0].plain_text(),
+        "Bye bye bye bye bye"
+    );
+}
+
+#[test]
 fn restore_message_takes_one_message_from_the_original() {
     let (_dir, project) = project();
     let mut file = edited(&project, 0, 0, "One");

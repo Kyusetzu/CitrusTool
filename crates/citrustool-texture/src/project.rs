@@ -133,14 +133,19 @@ impl Holder {
         if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
             return Some(Holder::RawImage);
         }
-        if let Some(holder) = by_magic(head) {
+        // 16 unpacked bytes hold a DARC's byte-order mark and header size and a CGFX's or CFNT's
+        // file size
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        let probe = wrap::head(head, size, 16);
+        // BLZ leaves the start raw: its magic shows, but the file is packed
+        let blz = matches!(probe, Some((wrap::Wrap::Blz, _))) && !wrap::plain_sound(head, len);
+        if !blz && let Some(holder) = by_magic(head) {
             return Some(holder);
         }
-        // packed first: a packed file's last bytes may look like a footer; 8 bytes hold a DARC's
-        // byte-order mark and header size
-        let size = usize::try_from(len).unwrap_or(usize::MAX);
-        if let Some((_, inner)) = wrap::head(head, size, 8) {
-            let packed = match by_magic(&inner) {
+        // packed first: a packed file's last bytes may look like a footer
+        if let Some((w, inner)) = probe {
+            let sound = wrap::unpacked_len(w, head).is_some_and(|n| wrap::inner_sound(&inner, n));
+            let packed = match by_magic(&inner).filter(|_| sound) {
                 Some(Holder::Icon) => Some(Holder::PackedIcon),
                 Some(Holder::Cgfx) => Some(Holder::PackedCgfx),
                 Some(Holder::Darc) => Some(Holder::PackedDarc),
@@ -163,6 +168,10 @@ impl Holder {
                 // one whole stream, as for the kinds above
                 return (head.len() as u64 != len || wrap::detect(head).is_some())
                     .then_some(Holder::PackedRawImage);
+            }
+            // a BLZ file whose content is no texture holder
+            if blz {
+                return None;
             }
         }
         match layout_footer(&tail(), len)? {
@@ -337,9 +346,8 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
     match holder {
         Holder::Cgfx => cgfx_has(&head_of(path, 0x40)),
         // enough packed bytes for the first of the unpacked ones
-        Holder::PackedCgfx => {
-            lz11::decompress_prefix(&head_of(path, 0x100), 0x40).is_ok_and(|head| cgfx_has(&head))
-        }
+        Holder::PackedCgfx => lz11::decompress_prefix(&packed_head(path, 0x100), 0x40)
+            .is_ok_and(|head| cgfx_has(&head)),
         Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
         Holder::Clim | Holder::Flim => read_bounded(path).is_ok_and(|b| layout_image(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
@@ -407,6 +415,17 @@ fn member_holder(name: &str, mut bytes: Vec<u8>) -> Option<(Holder, Vec<u8>)> {
         bytes.truncate(end);
     }
     Some((Holder::of(name, &bytes)?, bytes))
+}
+
+/// The first `len` bytes of a packed file at `path`, its whole bytes when it is BLZ (read from the
+/// end: [`wrap::read_head`]).
+fn packed_head(path: &Path, len: usize) -> Vec<u8> {
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            let size = f.metadata()?.len();
+            wrap::read_head(&mut f, len, usize::try_from(size).unwrap_or(usize::MAX))
+        })
+        .unwrap_or_default()
 }
 
 fn head_of(path: &Path, len: u64) -> Vec<u8> {
@@ -1573,6 +1592,9 @@ pub(crate) mod tests {
             .collect();
         let mut cgfx = b"CGFX".to_vec();
         cgfx.extend(&noise);
+        // the header's file size, as real ones state it
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
         let mut stored = lz11::compress(&cgfx);
         assert!(stored.len() as u64 > wrap::CHAIN_PROBE + 0x10000);
         // what lies past the head is never read while listing: spoiling it changes nothing
@@ -1799,6 +1821,38 @@ pub(crate) mod tests {
         assert_eq!(p.images(file).unwrap()[0].1.pixels[0], [1, 2, 3, 4]);
         assert!(p.restore(file).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+    }
+
+    #[test]
+    fn a_blz_packed_model_opens_and_saves_as_blz() {
+        use citrustool_archive::{blz, wrap};
+        // a `.bctez`: BLZ leaves its start raw, so the CGFX magic shows
+        let raw = crate::testing::cgfx_bytes(&[("skin", 32, 32, Format::Rgba8, 1)], &[]);
+        let packed = blz::compress(&raw).unwrap();
+        assert!(
+            packed.starts_with(b"CGFX"),
+            "the test needs the magic to show"
+        );
+        let file = "0000/romfs/model/thing.bctez";
+        let dir = crate::testing::project_with(&[(file, packed.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::PackedCgfx);
+        assert_eq!(Holder::of("thing.bctez", &packed), Some(Holder::PackedCgfx));
+        let entries = p.entries(file).unwrap();
+        assert_eq!(entries[0].name, "skin");
+        let mut image = Rgba::new(32, 32);
+        image.pixels[0] = [1, 2, 3, 4];
+        p.replace(file, &[(entries[0].clone(), image)]).unwrap();
+        let on_disk = std::fs::read(dir.path().join(file)).unwrap();
+        assert_eq!(wrap::detect(&on_disk), Some(wrap::Wrap::Blz), "still BLZ");
+        assert_eq!(p.images(file).unwrap()[0].1.pixels[0], [1, 2, 3, 4]);
+        assert!(p.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+        // a BLZ stream whose start only looks like a CGFX (its size is not the plain length)
+        let mut fake = raw.clone();
+        fake[12..16].copy_from_slice(&7u32.to_le_bytes());
+        let fake = blz::compress(&fake).unwrap();
+        assert_eq!(Holder::of("fake.bin", &fake), None);
     }
 
     #[test]

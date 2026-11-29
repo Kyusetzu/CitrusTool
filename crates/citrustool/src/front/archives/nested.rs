@@ -19,7 +19,7 @@ use super::{
     member_kind, member_line, pack_file_kind, sub_kind,
 };
 use crate::front::kinds::{
-    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled,
+    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled, sound_inside,
 };
 
 /// A member of a container other than a top GARC's own sub-files: its segment, its stored size
@@ -335,6 +335,8 @@ pub(super) fn stored_kind(holder: Kind, padding: usize, stored: Vec<u8>, held: u
     let kind = if holder == Kind::Pack && wrap.is_none() {
         let last = &plain[len.saturating_sub(padding + TAIL)..];
         member_kind(head, last, len, padding)
+    } else if wrap.is_some() {
+        sound_inside(detect_bytes("", head, tail, len as u64), head, len as u64)
     } else {
         detect_bytes("", head, tail, len as u64)
     };

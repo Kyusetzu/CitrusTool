@@ -131,7 +131,15 @@ pub fn detect(path: &Path) -> Option<FileKind> {
     let mut tail = Vec::new();
     if len >= TAIL {
         file.seek(SeekFrom::Start(len - TAIL)).ok()?;
-        file.take(TAIL).read_to_end(&mut tail).ok()?;
+        (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
+    }
+    // BLZ is read from the end: a file whose footer says so is read whole, as an open does
+    if (head.len() as u64) < len
+        && len <= citrustool_archive::members::MAX_MEMBER
+        && citrustool_archive::wrap::by_footer(&tail, len).is_some()
+    {
+        file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
+        file.read_to_end(&mut head).ok()?;
     }
     let name = path.file_name()?.to_str()?;
     let packed = loose_packed(&head, len).and_then(|kind| {
@@ -194,15 +202,36 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
     } else {
         (head.len() * 8 / 9).saturating_sub(16)
     };
-    let (wrap, plain) = citrustool_archive::wrap::head(head, len, limit)?;
-    let size = u32::try_from(citrustool_archive::wrap::plain_len(head)?).ok()?;
+    use citrustool_archive::wrap::{self, Wrap};
+    let (wrap, plain) = wrap::head(head, len, limit)?;
+    // a header that states the file's own length is a plain file, whatever its last bytes are
+    if wrap == Wrap::Blz && wrap::plain_sound(head, len as u64) {
+        return None;
+    }
+    let size = u32::try_from(wrap::unpacked_len(wrap, head)?).ok()?;
     // the tail only when the head unpacked to the whole file
     let tail = if plain.len() == size as usize {
         &plain[plain.len().saturating_sub(TAIL as usize)..]
     } else {
         &[]
     };
-    detect_bytes("", &plain, tail, u64::from(size)).map(|kind| packed(kind, wrap))
+    match sound_inside(
+        detect_bytes("", &plain, tail, u64::from(size)),
+        &plain,
+        size.into(),
+    ) {
+        Some(kind) => Some(packed(kind, wrap)),
+        // BLZ shows its raw start: its magic must not tag the file
+        None if wrap == Wrap::Blz => Some(FileKind::new(Category::Compressed, wrap.name())),
+        None => None,
+    }
+}
+
+/// `kind`, what the first plain bytes `plain` of a packed file of `len` plain bytes are, only when
+/// a CGFX or CFNT header states that length ([`citrustool_archive::wrap::inner_sound`]): BLZ
+/// leaves a start raw, so a magic alone shows through data of any kind.
+pub(crate) fn sound_inside(kind: Option<FileKind>, plain: &[u8], len: u64) -> Option<FileKind> {
+    kind.filter(|_| citrustool_archive::wrap::inner_sound(plain, len))
 }
 
 /// `kind` marked as stored packed with `wrap`.
@@ -625,7 +654,9 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             detect(&path).map(|k| k.describe())
         };
-        let font = b"CFNT\xff\xfe\x14\x00 and a font goes on".to_vec();
+        let mut font = b"CFNT\xff\xfe\x14\x00 and a font goes on".to_vec();
+        let n = font.len() as u32;
+        font[12..16].copy_from_slice(&n.to_le_bytes());
         let darc = darc_bytes(&[("timg", true), ("a.bclim", false)]);
         let mut big = b"MsgStdBn".to_vec();
         big.extend((0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
@@ -648,6 +679,44 @@ mod tests {
         );
         assert_eq!(at("e.bin", lz11::compress(&[7; 300])), None);
         assert_eq!(at("f.bin", vec![0x10; 64]), None);
+    }
+
+    #[test]
+    fn a_blz_file_is_tagged_by_its_inner_kind_when_its_header_is_sound() {
+        use citrustool_archive::blz;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path).map(|k| k.describe())
+        };
+        let mut cgfx = b"CGFX\xff\xfe\x14\x00".to_vec();
+        cgfx.extend(b"a model, a model, a model and its data ".repeat(40));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let packed = blz::compress(&cgfx).unwrap();
+        assert!(packed.starts_with(b"CGFX"));
+        assert_eq!(at("a.bcrez", packed).as_deref(), Some("CGFX, BLZ"));
+        // a CGFX-like start whose size is not the plain length: no CGFX
+        cgfx[12..16].copy_from_slice(&7u32.to_le_bytes());
+        let fake = blz::compress(&cgfx).unwrap();
+        let tag = at("b.bin", fake);
+        assert!(!tag.as_deref().unwrap_or("").contains("CGFX"), "{tag:?}");
+        // larger than the head a listing reads
+        let mut big = b"CFNT\xff\xfe\x14\x00".to_vec();
+        let mut x = 0x2545_f491u32;
+        big.extend((0..100_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        big.extend(b"and a long tail of glyphs ".repeat(4000));
+        let n = big.len() as u32;
+        big[12..16].copy_from_slice(&n.to_le_bytes());
+        let packed = blz::compress(&big).unwrap();
+        assert!(packed.len() as u64 > HEAD);
+        assert_eq!(at("c.bcfnz", packed).as_deref(), Some("BCFNT, BLZ"));
     }
 
     #[test]

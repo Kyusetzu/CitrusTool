@@ -36,17 +36,54 @@ impl Wrap {
 }
 
 /// How the whole of `b` is packed, if it is. The codecs with a start come first; BLZ, whose start
-/// is the plain file's own, only when `b` does not start as a container: a container that ends in
-/// a BLZ member is itself a sound BLZ file with a long raw prefix.
+/// is the plain file's own, only when [`may_be_blz`] and its stream is sound.
 pub fn detect(b: &[u8]) -> Option<Wrap> {
+    by_start(b).or_else(|| (may_be_blz(b) && blz::is_blz(b)).then_some(Wrap::Blz))
+}
+
+/// The codecs with a start of their own that take the whole of `b`.
+fn by_start(b: &[u8]) -> Option<Wrap> {
     match b.first() {
         Some(0x11) if lz11::is_lz11(b) => Some(Wrap::Lz11),
         Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
         Some(b'Y') if yaz0::is_yaz0(b) => Some(Wrap::Yaz0),
         Some(0x40) if lh::is_lh(b) => Some(Wrap::Lh),
-        _ if blz::is_blz(b) && container::detect(b, b.len() as u64).is_none() => Some(Wrap::Blz),
         _ => None,
     }
+}
+
+/// Whether the whole of `b` may be BLZ before its stream is walked: a sound footer, and no start
+/// as a container. A container that ends in a BLZ member is itself a sound BLZ file with a long
+/// raw prefix; the check counts every OBT as hinted (a one-member raw one too, which alone is an
+/// OBT only under an `.obt` name or an OBT parent), so such data stays a file wherever it is.
+fn may_be_blz(b: &[u8]) -> bool {
+    blz::footer_of(b).is_some()
+        && container::detect_at(b, b.len() as u64, None, Some(container::Kind::Obt)).is_none()
+}
+
+/// Whether `plain`, the first unpacked bytes (at least 16) of a packed file of `len` plain bytes,
+/// may be the kind its magic names: a CGFX or CFNT header must state `len` as its file size (at
+/// 0x0C). BLZ leaves the start of a file raw, so a magic alone shows through data of any kind.
+/// Other magics are not checked here.
+pub fn inner_sound(plain: &[u8], len: u64) -> bool {
+    match plain.get(..4) {
+        Some(b"CGFX" | b"CFNT" | b"CFNU") => plain
+            .get(12..16)
+            .is_some_and(|s| u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])) == len),
+        _ => true,
+    }
+}
+
+/// Whether `b`, a file of `len` bytes, is a plain CGFX or CFNT by its own header: its magic and
+/// `len` as its file size. Such a file is no BLZ, whatever its last bytes look like.
+pub fn plain_sound(b: &[u8], len: u64) -> bool {
+    matches!(b.get(..4), Some(b"CGFX" | b"CFNT" | b"CFNU")) && inner_sound(b, len)
+}
+
+/// The codec of `b`, a whole file already judged packed (by its unpacked start): what [`detect`]
+/// says, else what its type byte names ([`by_type`], for a stream with bytes after it).
+pub fn codec_of(b: &[u8]) -> Option<Wrap> {
+    detect(b).or_else(|| by_type(b))
 }
 
 /// Whether the file of `len` bytes whose last bytes are `tail` (at least [`blz::TAIL`]) may be
@@ -57,8 +94,8 @@ pub fn by_footer(tail: &[u8], len: u64) -> Option<Wrap> {
 }
 
 /// The most bytes a probe ([`read_head`]) reads of a file whose footer says BLZ: BLZ is read from
-/// the end, so its first plain bytes need the whole file (the largest in the samples is 1.3 MB).
-pub const BLZ_HEAD_MAX: u64 = 2 << 20;
+/// the end, so its first plain bytes need the whole file. As much as an open reads (64 MiB).
+pub const BLZ_HEAD_MAX: u64 = blz::MAX as u64;
 
 /// The most streams [`chain_len`] follows.
 const MAX_CHAIN: usize = 256;
@@ -165,10 +202,13 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
 /// BLZ is read from the end: only a `head` that is the whole file ([`read_head`] reads one whose
 /// footer says BLZ whole, up to [`BLZ_HEAD_MAX`]) and that [`detect`] calls BLZ gives a prefix.
 pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
-    if head.len() == len && detect(head) == Some(Wrap::Blz) {
-        return blz::decompress_prefix(head, limit)
-            .ok()
-            .map(|p| (Wrap::Blz, p));
+    // one walk: the prefix decode checks the stream
+    if head.len() == len
+        && may_be_blz(head)
+        && by_start(head).is_none()
+        && let Ok(p) = blz::decompress_prefix(head, limit)
+    {
+        return Some((Wrap::Blz, p));
     }
     match head.first() {
         Some(0x11) => lz11::decompress_prefix(head, limit)
@@ -317,7 +357,9 @@ pub fn unpacked_len(wrap: Wrap, b: &[u8]) -> Option<u64> {
 
 /// `plain` packed the way `original` was (`wrap` is what [`detect`] said of it): `original`
 /// itself when `plain` is what it unpacks to, so untouched packed data keeps its bytes. A Yaz0
-/// file packed anew keeps the 8 header bytes after its size.
+/// file packed anew keeps the 8 header bytes after its size. BLZ data that BLZ cannot shrink is
+/// stored as it is ([`pack`]): the result then reads back as not packed, which a caller should
+/// tell the user ([`stored_unpacked`]).
 pub fn rewrap(wrap: Option<Wrap>, original: &[u8], plain: Vec<u8>) -> Vec<u8> {
     match rewrap_with(wrap, original, plain, &no_progress) {
         Ok(b) => b,
@@ -406,6 +448,12 @@ pub fn rewrap_with(
         Some(w) if unchanged(unpack(w, original).ok()) => Ok(original.to_vec()),
         Some(w) => Ok(keep_header(w, original, pack_with(w, plain, progress)?)),
     }
+}
+
+/// Whether `stored`, what [`rewrap`] made of a file packed with `wrap`, came out not packed: BLZ
+/// that could not shrink the new data stores it plain.
+pub fn stored_unpacked(wrap: Option<Wrap>, stored: &[u8]) -> bool {
+    wrap == Some(Wrap::Blz) && !stored.is_empty() && detect(stored) != Some(Wrap::Blz)
 }
 
 /// [`rewrap`] with the codec [`detect`] sees in `original`.

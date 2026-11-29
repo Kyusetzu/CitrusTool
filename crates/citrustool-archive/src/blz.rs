@@ -57,13 +57,14 @@ pub struct Footer {
 }
 
 /// The footer of a file of `len` bytes whose last bytes are `tail` (at least [`TAIL`] of them, or
-/// the whole file when it is shorter), when it is one BLZ can have: a header of 8 to 11 bytes
-/// padded with 0xFF, a stream region inside the file, a plain length above `len`, at most
+/// the whole file when it is shorter), when it is one BLZ can have: a length that is a multiple
+/// of 4 (the header pads to it; every BLZ file and member in the samples is), a header of 8 to 11
+/// bytes padded with 0xFF, a stream region inside the file, a plain length above `len`, at most
 /// [`MAX`] and at most [`MAX_RATIO`] bytes per stream byte. Nothing is decoded.
 pub fn footer(tail: &[u8], len: u64) -> Option<Footer> {
     let n = usize::try_from(len).ok()?;
     let t = tail.len();
-    if n < FOOTER || t < n.min(TAIL) || t > n {
+    if n < FOOTER || n % 4 != 0 || t < n.min(TAIL) || t > n {
         return None;
     }
     let w0 = u32::from_le_bytes(tail[t - 8..t - 4].try_into().ok()?);
@@ -104,22 +105,23 @@ pub fn validate(b: &[u8]) -> Result<usize, BlzError> {
     Ok(f.plain_len)
 }
 
-/// The plain bytes of `b`, a whole BLZ file (checked first, so a broken one allocates nothing).
+/// The plain bytes of `b`, a whole BLZ file, in one walk: what it allocates is bounded by its
+/// sound [`footer`] (at most [`MAX_RATIO`] bytes per stream byte), before the stream is checked.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, BlzError> {
     let f = footer_of(b).ok_or(BlzError("no BLZ footer"))?;
-    run(b, f, None)?;
     let mut out = vec![0u8; f.plain_len];
     out[..f.prefix].copy_from_slice(&b[..f.prefix]);
     run(b, f, Some(&mut out))?;
     Ok(out)
 }
 
-/// The first `limit` plain bytes of `b` (all of them when there are fewer). BLZ is read from the
-/// end, so `b` must be the whole file; only a prefix within the raw part is had without decoding.
+/// The first `limit` plain bytes of `b` (all of them when there are fewer), the stream checked in
+/// one walk. BLZ is read from the end, so `b` must be the whole file; a prefix within the raw part
+/// is had without writing the rest.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, BlzError> {
     let f = footer_of(b).ok_or(BlzError("no BLZ footer"))?;
-    run(b, f, None)?;
     if limit <= f.prefix {
+        run(b, f, None)?;
         return Ok(b[..limit].to_vec());
     }
     let mut out = decompress(b)?;
@@ -183,13 +185,12 @@ fn run(b: &[u8], f: Footer, mut out: Option<&mut [u8]>) -> Result<(), BlzError> 
     Ok(())
 }
 
-/// `data` packed as BLZ, or None when BLZ cannot make it smaller (its delta is unsigned) or the
-/// stream would not fit the footer's 24 bits. See [`compress_with`].
+/// `data` packed as BLZ, or None when BLZ cannot make it smaller (its delta is unsigned), the
+/// stream would not fit the footer's 24 bits or `data` is larger than [`MAX`]. See
+/// [`compress_with`].
 pub fn compress(data: &[u8]) -> Option<Vec<u8>> {
-    match compress_with(data, &no_progress) {
-        Ok(b) => b,
-        Err(_) => unreachable!("never cancelled"),
-    }
+    // never cancelled: the only error is the size
+    compress_with(data, &no_progress).ok().flatten()
 }
 
 /// [`compress`] reporting the input bytes done to `progress` at least every MiB; false from it
@@ -391,10 +392,12 @@ mod tests {
                 }
             }
         }
-        let n = dec.len() + 8;
+        let header = 8 + (4 - (dec.len() + 8) % 4) % 4;
+        let n = dec.len() + header;
         let delta = made.checked_sub(n).filter(|&d| d > 0)?;
         let mut b: Vec<u8> = dec.into_iter().rev().collect();
-        b.extend((n as u32 | 8 << 24).to_le_bytes());
+        b.resize(n - 8, 0xFF);
+        b.extend((n as u32 | (header as u32) << 24).to_le_bytes());
         b.extend((delta as u32).to_le_bytes());
         Some(b)
     }
@@ -482,6 +485,8 @@ mod tests {
         for raw in [noise(4096, 5), b"ab".to_vec(), b"abcabcabc".to_vec()] {
             assert_eq!(compress(&raw), None);
             assert_eq!(wrap::pack(Wrap::Blz, raw.clone()), raw);
+            assert!(wrap::stored_unpacked(Some(Wrap::Blz), &raw));
+            assert!(!wrap::stored_unpacked(Some(Wrap::Lz11), &raw));
         }
         assert!(wrap::pack(Wrap::Blz, Vec::new()).is_empty());
         assert_eq!(Wrap::Blz.name(), "BLZ");
@@ -554,12 +559,12 @@ mod tests {
             ("delta 0", foot(&VECTOR[..8], 14, 8, 0)),
             (
                 "padding not 0xFF",
-                foot(&[0, 0, 0, 0, 0, 0, 0, 0x10, 1], 13, 9, 4),
+                foot(&[0, 0, 0, 0, 0, 0, 0x10, 1], 12, 9, 4),
             ),
-            ("a copy first", foot(&[0x00, 0x00, 0x80], 11, 8, 3)),
+            ("a copy first", foot(&[0x00, 0x00, 0x80, 0xFF], 12, 9, 3)),
             (
                 "a flag ends the stream",
-                foot(&[b'a', 0x00, 0x00], 11, 8, 1),
+                foot(&[b'a', 0x00, 0xFF, 0xFF, 0xFF], 12, 11, 1),
             ),
             ("one byte too many", {
                 let mut v = VECTOR;
@@ -572,6 +577,10 @@ mod tests {
                 v.to_vec()
             }),
             ("short", VECTOR[..7].to_vec()),
+            (
+                "length not a multiple of 4",
+                [b"Z".as_slice(), &VECTOR].concat(),
+            ),
         ];
         for (why, b) in broken {
             assert!(validate(&b).is_err(), "{why}");
@@ -635,12 +644,41 @@ mod tests {
                 assert_eq!(Ok(out.len()), validate(&b));
             }
         }
+        // a one-member raw OBT (weak: an OBT only with a hint) ending in a BLZ member stays a file
+        let member = compress(&b"inner inner inner inner inner".repeat(8)).unwrap();
+        let obt = testing::obt_bytes(&[(0, &member)]);
+        assert!(is_blz(&obt), "the test needs an OBT that ends in BLZ");
+        assert!(container::detect(&obt, obt.len() as u64).is_none(), "weak");
+        assert_eq!(wrap::detect(&obt), None);
         // a container whose last member is a BLZ stream ending the file is the container
         let member = compress(&b"inner inner inner inner inner".repeat(8)).unwrap();
         let darc = testing::darc_bytes(&[("a.bin", b"first".to_vec()), ("b.bin", member)]);
         assert!(is_blz(&darc), "the test needs a file that ends in BLZ");
         assert!(container::detect(&darc, darc.len() as u64).is_some());
         assert_eq!(wrap::detect(&darc), None);
+    }
+
+    #[test]
+    fn blz_large_file_is_probed_whole() {
+        let mut big = noise(2_600_000, 11);
+        big.extend(b"tail tail tail tail ".repeat(20_000));
+        let darc = testing::darc_bytes(&[("big.bin", big)]);
+        let arz = compress(&darc).unwrap();
+        assert!(arz.len() > 2 << 20, "the test needs more than 2 MiB");
+        let (dir, file) = project("big.arz", &arz);
+        let path = dir.path().join(&file);
+        let mut f = std::fs::File::open(&path).unwrap();
+        let head = wrap::read_head(&mut f, 0x40, arz.len()).unwrap();
+        assert_eq!(head.len(), arz.len(), "read whole");
+        assert!(members::may_walk(&path));
+    }
+
+    #[test]
+    fn blz_too_large_to_pack_is_stored_plain() {
+        let huge = vec![0u8; MAX + 1];
+        assert_eq!(compress(&huge), None);
+        assert!(compress_with(&huge, &no_progress).is_err());
+        assert_eq!(wrap::pack(Wrap::Blz, huge.clone()), huge);
     }
 
     fn project(name: &str, bytes: &[u8]) -> (tempfile::TempDir, String) {

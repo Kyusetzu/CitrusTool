@@ -112,6 +112,8 @@ fn in_place(b: &[u8]) -> Option<Vec<u8>> {
 #[derive(Default, Debug)]
 struct Counts {
     found: usize,
+    /// a length that is a multiple of 4 (the footer asks for it)
+    aligned: usize,
     detected: usize,
     unpacked: usize,
     core_same: usize,
@@ -133,6 +135,7 @@ impl Counts {
     /// Checks one BLZ file or member `b`; its plain bytes when it unpacked.
     fn check(&mut self, b: &[u8]) -> Option<Vec<u8>> {
         self.found += 1;
+        self.aligned += usize::from(b.len() % 4 == 0);
         let mut fail = |why: &str| *self.errors.entry(why.into()).or_default() += 1;
         if wrap::detect(b) != Some(Wrap::Blz) {
             fail("not detected as BLZ");
@@ -379,6 +382,7 @@ fn every_blz_file_and_member_unpacks_and_packs_again() {
     println!("seconds: {:.1}", started.elapsed().as_secs_f64());
     for c in [&arz, &whole_bg4, &bg4_members, &others] {
         assert!(c.errors.is_empty(), "{:?}", c.errors);
+        assert_eq!(c.aligned, c.found);
         assert_eq!(c.kept, c.found);
         assert_eq!(c.core_same, c.found);
         assert_eq!(c.repacked + c.repacked_raw, c.found);

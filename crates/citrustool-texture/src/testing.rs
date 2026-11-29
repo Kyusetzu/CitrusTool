@@ -623,6 +623,9 @@ pub fn font_bytes_of(first: u16, count: u16) -> Vec<u8> {
     b.extend(0u16.to_le_bytes());
     b.extend(0u32.to_le_bytes());
     b.extend(0u16.to_le_bytes());
+    // the header's file size, as real fonts state it
+    let n = b.len() as u32;
+    b[12..16].copy_from_slice(&n.to_le_bytes());
     b
 }
 

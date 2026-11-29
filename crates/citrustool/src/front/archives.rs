@@ -23,7 +23,7 @@ use crate::front::files::{FileNode, FileState};
 
 mod nested;
 use crate::front::kinds::{
-    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled,
+    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled, sound_inside,
 };
 use nested::{
     CachedContainer, NestedRead, decode_nested, garc_nested, missing_nested, records, repack_kinds,
@@ -825,7 +825,11 @@ fn lz_kind(
     } else {
         &[]
     };
-    let kind = match detect_bytes("", &plain, tail, size as u64) {
+    let kind = match sound_inside(
+        detect_bytes("", &plain, tail, size as u64),
+        &plain,
+        size as u64,
+    ) {
         Some(kind) => packed(kind, wrap),
         // only its head was looked at: a false LZ10 stays unknown, never a wrong kind
         None if wrap == Wrap::Lz10 && !whole => return Ok(None),
@@ -851,11 +855,17 @@ fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
         let size = m.len();
         let found = (|| -> std::io::Result<Option<FileKind>> {
             let head = r.read(at + m.start as u64, size.min(PROBE))?;
-            // a small member, or one that may be packed, is read whole and judged as the
-            // members walk judges it
-            if size <= HEAD
-                || (wrap::by_type(&head).is_some() && size as u64 <= members::MAX_MEMBER)
-            {
+            // a small member, or one that may be packed (its type byte, or a BLZ footer at its
+            // end), is read whole and judged as the members walk judges it
+            let fits = size as u64 <= members::MAX_MEMBER;
+            let may_be_blz = if size > HEAD && fits && wrap::by_type(&head).is_none() {
+                let n = size.min(citrustool_archive::blz::TAIL);
+                let last = r.read(at + (m.end - n) as u64, n)?;
+                wrap::by_footer(&last, size as u64).is_some()
+            } else {
+                false
+            };
+            if size <= HEAD || (fits && (wrap::by_type(&head).is_some() || may_be_blz)) {
                 let whole = if size <= head.len() {
                     head
                 } else {

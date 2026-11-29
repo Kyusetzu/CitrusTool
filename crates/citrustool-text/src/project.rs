@@ -57,17 +57,26 @@ fn listed_ext(name: &str) -> bool {
 fn sniff_ext(path: &Path) -> Option<&'static str> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().map_or(0, |m| m.len());
-    let head = wrap::read_head(&mut f, 0x40, usize::try_from(len).unwrap_or(usize::MAX)).ok()?;
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    let head = wrap::read_head(&mut f, 0x40, size).ok()?;
+    // BLZ (read whole) leaves the start raw: its magic shows, but what counts is inside
+    if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&head, size, 8) {
+        return content_ext(&inner);
+    }
     content_ext(&head).or_else(|| {
-        let (_, inner) = wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 8)?;
+        let (_, inner) = wrap::head(&head, size, 8)?;
         content_ext(&inner)
     })
 }
 
-/// Whether `bytes` (a whole loose file) are an LZ10- or LZ11-packed text file.
+/// Whether `bytes` (a whole loose file) are a packed text file (LZ10, LZ11, CX LH, Yaz0 or BLZ,
+/// which leaves the start raw so the magic shows).
 fn packed_text(bytes: &[u8]) -> bool {
-    content_ext(bytes).is_none()
-        && wrap::head(bytes, bytes.len(), 8).is_some_and(|(_, inner)| content_ext(&inner).is_some())
+    match wrap::head(bytes, bytes.len(), 8) {
+        Some((wrap::Wrap::Blz, inner)) => content_ext(&inner).is_some(),
+        Some((_, inner)) => content_ext(bytes).is_none() && content_ext(&inner).is_some(),
+        None => false,
+    }
 }
 
 /// `rel` named by its content: `ext` added when the content gave one.
@@ -785,9 +794,12 @@ impl TextProject {
 
     fn packed_xml(&self, path: &str) -> bool {
         std::fs::File::open(self.root.join(path))
-            .and_then(|mut f| wrap::read_head(&mut f, 64, usize::MAX))
+            .and_then(|mut f| {
+                let len = f.metadata()?.len();
+                wrap::read_head(&mut f, 64, usize::try_from(len).unwrap_or(usize::MAX))
+            })
             .is_ok_and(|head| {
-                wrap::by_type(&head).is_some()
+                wrap::codec_of(&head).is_some()
                     && citrustool_texture::lz11::decompress_prefix(&head, 5)
                         .is_ok_and(|b| b == b"<?xml")
             })
@@ -810,7 +822,7 @@ impl TextProject {
         }
         let raw = self.read(path)?;
         // a member of an archive comes unpacked already
-        let packed = wrap::by_type(&raw).is_some()
+        let packed = wrap::codec_of(&raw).is_some()
             && !path.contains(IN_ARCHIVE)
             && path.to_ascii_lowercase().ends_with("_lz.bin");
         let bytes = if packed {

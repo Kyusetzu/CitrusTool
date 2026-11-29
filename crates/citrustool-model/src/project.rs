@@ -224,6 +224,20 @@ const BANNER_HEAD: usize = 0x88;
 /// A CGFX file's bytes: as it is, unpacked from LZ10 or LZ11 (Tomodachi Life's `_LZ.bin`) under
 /// any name, or the first part of a banner.
 pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    // BLZ leaves the start raw: a CGFX magic shows through it. A header that states the file's
+    // own length is a plain CGFX; else BLZ is asked, and only a sound CGFX inside counts
+    if wrap::plain_sound(&bytes, bytes.len() as u64) {
+        return Some(bytes);
+    }
+    if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&bytes, bytes.len(), 16) {
+        let n = wrap::unpacked_len(wrap::Wrap::Blz, &bytes);
+        let sound = inner.starts_with(b"CGFX") && n.is_some_and(|n| wrap::inner_sound(&inner, n));
+        return if sound {
+            lz11::decompress(&bytes).ok()
+        } else {
+            None
+        };
+    }
     if bytes.starts_with(b"CGFX") {
         return Some(bytes);
     }
@@ -1007,17 +1021,22 @@ impl ModelProject {
 
 /// The first bytes of a CGFX file, unpacked if need be; `None` for any other file.
 fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
     if !path_may_hold(path, name) {
         return None;
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(HEAD)
-        .read_to_end(&mut bytes)
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    // a BLZ file comes whole: it is read from the end
+    let mut bytes = std::fs::File::open(path)
+        .and_then(|mut f| wrap::read_head(&mut f, HEAD as usize, size))
         .ok()?;
+    if !wrap::plain_sound(&bytes, len)
+        && let Some((wrap::Wrap::Blz, out)) = wrap::head(&bytes, size, 4096)
+    {
+        return out.starts_with(b"CGFX").then_some(out);
+    }
     if bytes.starts_with(b"CGFX") {
+        bytes.truncate(HEAD as usize);
         return Some(bytes);
     }
     if is_banner(name, &bytes) {
@@ -1026,8 +1045,7 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
         let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
-    let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    let (_, out) = wrap::head(&bytes, usize::try_from(len).unwrap_or(usize::MAX), 4096)?;
+    let (_, out) = wrap::head(&bytes, size, 4096)?;
     out.starts_with(b"CGFX").then_some(out)
 }
 
@@ -1161,6 +1179,14 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     if !may_hold_cgfx(name, &head) {
         return false;
     }
+    // a BLZ file (read whole by `read_head`) shows its raw start: only a sound CGFX inside
+    if !wrap::plain_sound(&head, len)
+        && let Some((wrap::Wrap::Blz, inner)) = wrap::head(&head, size, 16)
+    {
+        return inner.starts_with(b"CGFX")
+            && wrap::unpacked_len(wrap::Wrap::Blz, &head)
+                .is_some_and(|n| wrap::inner_sound(&inner, n));
+    }
     if is_banner(name, &head) || head.starts_with(b"CGFX") {
         return true;
     }
@@ -1205,6 +1231,9 @@ mod tests {
             .collect();
         let mut cgfx = b"CGFX".to_vec();
         cgfx.extend(&noise);
+        // the header's file size, as real ones state it
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
         let mut stored = lz11::compress(&cgfx);
         assert!(stored.len() as u64 > wrap::CHAIN_PROBE + 0x10000);
         // what lies past the head is never read while listing: spoiling it changes nothing
@@ -1215,6 +1244,30 @@ mod tests {
         assert!(path_may_hold(&path, "a_LZ.bin"));
         // opening reads it whole, and the stream does not hold
         assert_eq!(cgfx_bytes("a_LZ.bin", stored), None);
+    }
+
+    #[test]
+    fn a_blz_packed_model_is_a_model_file() {
+        use citrustool_archive::blz;
+        let packed = blz::compress(&cgfx_model()).unwrap();
+        assert!(
+            packed.starts_with(b"CGFX"),
+            "the test needs the magic to show"
+        );
+        assert_eq!(
+            cgfx_bytes("thing.bcrez", packed.clone()),
+            Some(cgfx_model())
+        );
+        let file = "0000/romfs/a/thing.bcrez";
+        let dir = project(&BTreeMap::from([(file, packed.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.files(), [file]);
+        assert_eq!(p.model_names(file).unwrap(), ["thing"]);
+        // the start alone looks like a CGFX: its size is not the plain length
+        let mut fake = cgfx_model();
+        fake[12..16].copy_from_slice(&7u32.to_le_bytes());
+        let fake = blz::compress(&fake).unwrap();
+        assert_eq!(cgfx_bytes("fake.bin", fake), None);
     }
 
     #[test]
