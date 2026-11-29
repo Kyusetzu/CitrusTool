@@ -93,6 +93,28 @@ pub fn by_footer(tail: &[u8], len: u64) -> Option<Wrap> {
     blz::footer(tail, len).map(|_| Wrap::Blz)
 }
 
+/// Whether a probe that has read `head`, the first bytes of a file of `len` bytes (named `name`,
+/// if known), may read the whole file when its last bytes look like a BLZ footer: at most
+/// [`BLZ_HEAD_MAX`] bytes, and not when `head` already tells what the file is (a container, a
+/// stream of a codec with a start of its own, a plain CGFX or CFNT by its header). A container
+/// whose last member is BLZ ends as a sound BLZ file, so the footer alone must not decide.
+///
+/// This is BLZ's one exception to "listing reads headers and tables only": BLZ is read from the
+/// end, so its first plain bytes need the whole file.
+pub fn may_read_whole(head: &[u8], len: u64, name: Option<&str>) -> bool {
+    let starts_as_codec = match by_type(head) {
+        Some(Wrap::Lz10) => lz10::looks_lz10(head, usize::try_from(len).unwrap_or(usize::MAX)),
+        Some(Wrap::Lz11) => lz11::decompress_prefix(head, 16).is_ok(),
+        Some(Wrap::Yaz0) => yaz0::is_yaz0(head),
+        Some(Wrap::Lh) => lh::looks_lh(head, usize::try_from(len).unwrap_or(usize::MAX)),
+        Some(Wrap::Blz) | None => false,
+    };
+    len <= BLZ_HEAD_MAX
+        && !starts_as_codec
+        && !plain_sound(head, len)
+        && container::detect_at(head, len, name, None).is_none()
+}
+
 /// The most bytes a probe ([`read_head`]) reads of a file whose footer says BLZ: BLZ is read from
 /// the end, so its first plain bytes need the whole file. As much as an open reads (64 MiB).
 pub const BLZ_HEAD_MAX: u64 = blz::MAX as u64;
@@ -236,7 +258,7 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
 pub fn read_head(r: &mut (impl Read + Seek), base: usize, len: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
     r.take(base as u64).read_to_end(&mut head)?;
-    if head.len() < len && len as u64 <= BLZ_HEAD_MAX {
+    if head.len() < len && may_read_whole(&head, len as u64, None) {
         let mut tail = Vec::new();
         r.seek(SeekFrom::Start(len.saturating_sub(blz::TAIL) as u64))?;
         r.take(blz::TAIL as u64).read_to_end(&mut tail)?;

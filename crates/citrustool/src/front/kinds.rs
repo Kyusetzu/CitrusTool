@@ -133,15 +133,16 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         file.seek(SeekFrom::Start(len - TAIL)).ok()?;
         (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
     }
-    // BLZ is read from the end: a file whose footer says so is read whole, as an open does
+    let name = path.file_name()?.to_str()?;
+    // BLZ is read from the end: a file whose footer says so is read whole, as an open does,
+    // unless its head tells what it is already (listing's one exception to reading heads only)
     if (head.len() as u64) < len
-        && len <= citrustool_archive::members::MAX_MEMBER
         && citrustool_archive::wrap::by_footer(&tail, len).is_some()
+        && citrustool_archive::wrap::may_read_whole(&head, len, Some(name))
     {
         file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
         file.read_to_end(&mut head).ok()?;
     }
-    let name = path.file_name()?.to_str()?;
     let packed = loose_packed(&head, len).and_then(|kind| {
         // the head unpacked to something known: the file must be that one stream. A head that
         // is the whole file tells it in full; else only a first stream ending inside the first

@@ -105,10 +105,11 @@ pub fn validate(b: &[u8]) -> Result<usize, BlzError> {
     Ok(f.plain_len)
 }
 
-/// The plain bytes of `b`, a whole BLZ file, in one walk: what it allocates is bounded by its
-/// sound [`footer`] (at most [`MAX_RATIO`] bytes per stream byte), before the stream is checked.
+/// The plain bytes of `b`, a whole BLZ file: the stream is walked first (positions only), so a
+/// broken one allocates nothing for the size its footer claims.
 pub fn decompress(b: &[u8]) -> Result<Vec<u8>, BlzError> {
     let f = footer_of(b).ok_or(BlzError("no BLZ footer"))?;
+    run(b, f, None)?;
     let mut out = vec![0u8; f.plain_len];
     out[..f.prefix].copy_from_slice(&b[..f.prefix]);
     run(b, f, Some(&mut out))?;
@@ -660,8 +661,9 @@ mod tests {
 
     #[test]
     fn blz_large_file_is_probed_whole() {
-        let mut big = noise(2_600_000, 11);
-        big.extend(b"tail tail tail tail ".repeat(20_000));
+        // compressible first, so the DARC header goes into the stream (as in real `.arz` files)
+        let mut big = b"head head head head ".repeat(20_000);
+        big.extend(noise(2_600_000, 11));
         let darc = testing::darc_bytes(&[("big.bin", big)]);
         let arz = compress(&darc).unwrap();
         assert!(arz.len() > 2 << 20, "the test needs more than 2 MiB");
@@ -671,6 +673,51 @@ mod tests {
         let head = wrap::read_head(&mut f, 0x40, arz.len()).unwrap();
         assert_eq!(head.len(), arz.len(), "read whole");
         assert!(members::may_walk(&path));
+    }
+
+    /// A reader that counts the bytes read from it.
+    struct Counted<'a>(std::io::Cursor<&'a [u8]>, u64);
+
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn blz_probe_skips_a_container_that_ends_in_blz() {
+        let member = compress(&b"inner inner inner inner inner".repeat(40)).unwrap();
+        let darc = testing::darc_bytes(&[("a.bin", noise(70_000, 5)), ("b.bin", member)]);
+        assert!(is_blz(&darc), "the test needs a file that ends in BLZ");
+        assert!(darc.len() > 64 << 10);
+        let mut r = Counted(std::io::Cursor::new(&darc), 0);
+        let head = wrap::read_head(&mut r, 0x40, darc.len()).unwrap();
+        assert_eq!(head.len(), 0x40, "the base head alone");
+        assert_eq!(r.1, 0x40, "nothing more read");
+        let len = darc.len() as u64;
+        assert!(!wrap::may_read_whole(&darc[..0x10000], len, Some("a.arc")));
+        // a start codec and a plain CGFX by its header are no BLZ either
+        let lz = crate::lz11::compress(&b"lz lz lz lz".repeat(30));
+        assert!(!wrap::may_read_whole(&lz, 1 << 20, None));
+        let mut cgfx = b"CGFX\xff\xfe\x14\x00".to_vec();
+        cgfx.extend([0; 8]);
+        cgfx[12..16].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        assert!(!wrap::may_read_whole(&cgfx, 1 << 20, None));
+        // a BLZ-packed DARC (its header size is not 0x1C) is read whole
+        let arz = compress(&testing::darc_bytes(&[("x.bin", b"xx".repeat(3000))])).unwrap();
+        assert!(wrap::may_read_whole(
+            &arz[..0x40],
+            arz.len() as u64,
+            Some("x.arz")
+        ));
     }
 
     #[test]
