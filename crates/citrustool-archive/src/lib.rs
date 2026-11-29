@@ -24,6 +24,7 @@ pub mod pack;
 pub mod sarc;
 #[cfg(feature = "test-support")]
 pub mod testing;
+mod walk_cache;
 pub mod wrap;
 pub mod yaz0;
 

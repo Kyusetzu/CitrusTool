@@ -26,7 +26,7 @@ pub fn list_files(
     let mut tree = file_tree(&project);
     let mut notes = Notes::default();
     open_archives(dir, &mut tree, archives, &mut notes);
-    let classes = text_classes(dir);
+    let classes = text_classes(dir, archives);
     let mut out = String::new();
     let (mut files, mut entries, mut empty) = (0, 0, 0);
     for (node, inside) in flatten_all(&tree) {

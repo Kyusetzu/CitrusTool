@@ -12,7 +12,7 @@
 //! caller's originals folder; a restore takes the member from there and drops the kept file once
 //! the file equals it again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ const WHAT: &str = "archive member";
 pub const ORIGINALS: &str = ".citrus/archive/original";
 /// Where the kind cache of archives lives, project-relative (kept by the front end).
 pub const KINDS: &str = ".citrus/archive-kinds";
+pub use crate::walk_cache::WALKS;
+use crate::walk_cache::{SHORT, Unpacked, WalkCache};
 
 /// The archive state a kind cache text was made for: its `size`, `modified` (seconds) and
 /// `nanos` lines, as the front end writes them.
@@ -50,7 +52,7 @@ pub fn cache_key(text: &str) -> Option<(u64, u64, u32)> {
 }
 
 /// The size and modified time of `path`, as a kind cache keys an archive.
-fn file_key(path: &Path) -> Option<(u64, u64, u32)> {
+pub(crate) fn file_key(path: &Path) -> Option<(u64, u64, u32)> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta
         .modified()
@@ -151,7 +153,7 @@ fn kept(root: &Path, file: &str) -> Result<PathBuf, ArchiveError> {
 
 /// `root/base/file`, refused unless it stays inside the project: no link on the way that leads
 /// out of it or nowhere (a dangling one), the nearest part that exists deciding where it leads.
-fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf, ArchiveError> {
+pub(crate) fn safe_under(root: &Path, base: &str, file: &str) -> Result<PathBuf, ArchiveError> {
     let path = plain_path(&root.join(base), file)?;
     let outside = || {
         refuse(format!(
@@ -407,8 +409,9 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 /// NARC or BG4; a GARC's come from the file tree), plain or packed: a look at its magic in its
 /// first bytes only, cheap enough for every file of a project; an OBT, which has no magic, by its
 /// table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its first bytes say
-/// how long it is). Whether it is one is for [`top_plain`] to tell. A walk unpacks a BG4's
-/// packed members whole: BLZ gives a member's first bytes last.
+/// how long it is). Whether it is one is for [`top_plain`] to tell. A walk unpacks a packed
+/// member (a BG4's BLZ ones: BLZ gives a member's first bytes last) once, then shows it from the
+/// walk cache ([`WALKS`]) until the file changes.
 pub fn may_walk(path: &Path) -> bool {
     let magic = |b: &[u8]| {
         [&b"darc"[..], b"SARC", b"NARC", bg4::MAGIC]
@@ -460,6 +463,10 @@ pub struct Seen<'a> {
     pub tail: &'a [u8],
     /// Whether `head` is the whole member.
     pub whole: bool,
+    /// Whether it is shown from the walk cache ([`WALKS`]), nothing read or unpacked for it:
+    /// `head` and `tail` are its plain bytes' first and last ones, cut to a few dozen. A visitor
+    /// that needs more than a magic and the header fields next to it asks for [`Step::More`].
+    pub short: bool,
 }
 
 /// What a walk does next with the member it showed.
@@ -467,19 +474,39 @@ pub struct Seen<'a> {
 pub enum Step {
     /// On to the next member.
     Skip,
-    /// Into the member when it holds a container (read whole for that).
+    /// Into the member when it holds a container (read whole for that; a packed member shown
+    /// from the walk cache only when it holds one).
     Enter,
     /// Show the member again, whole (once; asked again, it is skipped).
     Whole,
+    /// For a member shown [`Seen::short`]: show it again as a walk without the cache would show
+    /// it (a packed member whole, a large plain one by its head and tail), so a visitor judges it
+    /// as it would without the cache. Any other member is shown whole, as for [`Step::Whole`].
+    More,
+}
+
+impl Step {
+    /// The step for a member not shown [`Seen::short`]: [`Step::More`] is [`Step::Whole`].
+    fn full(self) -> Step {
+        match self {
+            Step::More => Step::Whole,
+            step => step,
+        }
+    }
 }
 
 /// Every addressable member with bytes, at any depth, of the top file `file` under `root`, in
 /// order, as `visit` asks (see [`Step`]). A plain top file is read in place: its tables, and of
-/// each plain member its first [`PEEK`] and last [`TAIL`] bytes until `visit` asks for more; a
-/// packed member is unpacked whole. A packed top file is unpacked whole (at most
-/// [`MAX_MEMBER`]). Containers are told as [`container::detect`] tells them, packs among them, as
-/// the file tree does. A member that cannot be read or unpacked within [`MAX_MEMBER`] is left
-/// out, the levels on the way hold at most [`HELD`] bytes together and the walk stops at
+/// each plain member its first [`PEEK`] and last [`TAIL`] bytes until `visit` asks for more. A
+/// packed member is unpacked whole and shown whole the first time; what that gave (its plain
+/// length, its first and last bytes, whether it holds a container, and, once a walk went into
+/// it, the members inside, at any depth) is kept in the walk cache ([`WALKS`]). Later walks of
+/// the same state of the file show those members from there ([`Seen::packed`]) and unpack only
+/// for [`Step::Whole`], or for [`Step::Enter`] into a container whose members are not kept yet.
+/// A packed top file is unpacked whole (at most [`MAX_MEMBER`]), and kept the same way.
+/// Containers are told as [`container::detect`] tells them, packs among them, as the file tree
+/// does. A member that cannot be read or unpacked within [`MAX_MEMBER`] is left out, the levels
+/// on the way hold at most [`HELD`] bytes together and the walk stops at
 /// [`container::MAX_DEPTH`].
 pub fn walk(
     root: &Path,
@@ -487,16 +514,164 @@ pub fn walk(
     visit: &mut dyn FnMut(&Seen) -> Step,
 ) -> Result<(), ArchiveError> {
     let full = checked(root, file)?;
+    let key = file_key(&full);
+    let mut cache = WalkCache::open(root, file, key);
+    let stored = key.map_or(0, |k| k.0);
+    // a packed top file's members, as a walk before found them: nothing opened
+    let mut done = HashSet::new();
+    let need = match cache.get(file, stored).and_then(|u| u.children.clone()) {
+        Some(kids) => match replay(&kids, 1, 0, &cache, visit, &mut done) {
+            Ok(()) => return Ok(()),
+            Err(need) => Some(need),
+        },
+        None => None,
+    };
     let mut top = open_top(&full, file)?;
-    walk_level(top.kind, &mut top.src, top.len, file, 1, 0, visit);
+    let packed = top.packed.is_some();
+    let kids = match need {
+        Some(need) => {
+            let mut resumed = resume(&done, need, visit);
+            walk_level(
+                top.kind,
+                &mut top.src,
+                top.len,
+                file,
+                1,
+                0,
+                packed,
+                &mut cache,
+                &mut resumed,
+            )
+        }
+        None => walk_level(
+            top.kind,
+            &mut top.src,
+            top.len,
+            file,
+            1,
+            0,
+            packed,
+            &mut cache,
+            visit,
+        ),
+    };
+    if packed {
+        cache.put(file, record(stored, &[], top.len, true));
+        cache.set_children(file, kids);
+    }
+    // a file changed while it was walked keeps no records
+    if file_key(&full) == key {
+        cache.save();
+    }
     Ok(())
 }
 
-/// [`walk`] over a top file `file` whose plain bytes `top` are at hand ([`top_plain`]).
+/// [`walk`] over a top file `file` whose plain bytes `top` are at hand ([`top_plain`]), with no
+/// walk cache.
 pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
     let len = top.len() as u64;
     if let Some(kind) = container::detect_at(top, len, Some(file), None) {
-        walk_level(kind, &mut Cursor::new(top), len, file, 1, len, visit);
+        let cache = &mut WalkCache::none();
+        walk_level(
+            kind,
+            &mut Cursor::new(top),
+            len,
+            file,
+            1,
+            len,
+            false,
+            cache,
+            visit,
+        );
+    }
+}
+
+/// A member a replay ([`replay`]) needs the bytes of: its address, and what the visitor asked
+/// of it (`None`: it was not shown yet).
+type Need = (String, Option<Step>);
+
+/// Shows the members `kids` (by address, in walk order, inside a container at level `depth`
+/// whose levels above hold `held` bytes) from the walk cache, as [`walk_level`] would show them,
+/// and goes on into those that hold containers whose members are kept too. Every member shown is
+/// added to `done`. Stops with the member whose bytes are needed: one the cache does not know,
+/// or one the visitor asked for whole or into whose members are not kept.
+fn replay(
+    kids: &[String],
+    depth: usize,
+    held: u64,
+    cache: &WalkCache,
+    visit: &mut dyn FnMut(&Seen) -> Step,
+    done: &mut HashSet<String>,
+) -> Result<(), Need> {
+    for c in kids {
+        let Some(u) = cache.get_any(c) else {
+            return Err((c.clone(), None));
+        };
+        if u.failed {
+            continue;
+        }
+        let seen = Seen {
+            address: c,
+            len: u.len,
+            head: &u.head,
+            tail: &u.tail,
+            whole: u.whole(),
+            short: true,
+        };
+        let step = visit(&seen);
+        done.insert(c.clone());
+        let goes_in = depth < container::MAX_DEPTH && held + u.len <= HELD;
+        match step {
+            Step::Skip => {}
+            Step::Enter if !u.holds || !goes_in => {}
+            Step::Whole | Step::More if seen.whole => {}
+            Step::Enter => match &u.children {
+                Some(inner) => replay(inner, depth + 1, held + u.len, cache, visit, done)?,
+                None => return Err((c.clone(), Some(step))),
+            },
+            // a large plain member is shown again as a walk shows it: by its head and tail
+            Step::More if u.peeked => return Err((c.clone(), None)),
+            Step::Whole | Step::More => return Err((c.clone(), Some(Step::Whole))),
+        }
+    }
+    Ok(())
+}
+
+/// `visit` for a walk that takes up where a replay stopped (`need`): the members it showed
+/// (`done`) are skipped but for the containers on the way to the needed one, which are gone
+/// into; the needed member is given the visitor's answer (or shown, when it was not), and every
+/// member after it is shown as usual.
+fn resume<'a>(
+    done: &'a HashSet<String>,
+    need: Need,
+    visit: &'a mut dyn FnMut(&Seen) -> Step,
+) -> impl FnMut(&Seen) -> Step + 'a {
+    let (at, mut answer) = need;
+    move |s: &Seen| {
+        if s.address == at {
+            return match answer {
+                // shown whole now, as it asked
+                Some(Step::Whole) if s.whole => {
+                    answer = None;
+                    visit(s)
+                }
+                Some(step) => {
+                    answer = None;
+                    step
+                }
+                None => visit(s),
+            };
+        }
+        let on_the_way = at
+            .strip_prefix(s.address)
+            .is_some_and(|rest| rest.starts_with(address::JOIN));
+        if on_the_way {
+            Step::Enter
+        } else if done.contains(s.address) {
+            Step::Skip
+        } else {
+            visit(s)
+        }
     }
 }
 
@@ -517,7 +692,11 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
 }
 
 /// The members of the container `kind` read from `src` (`len` bytes, at `at`), `depth` levels
-/// down, the levels above holding `held` bytes.
+/// down, the levels above holding `held` bytes; packed members shown from `cache` where it has
+/// them (and the members inside replayed from it), and kept in it where they are unpacked. With
+/// `keep` (the container's bytes were unpacked, here or above), every member is kept, so a later
+/// walk need not unpack the container to show them. Gives the members' addresses, in order.
+#[allow(clippy::too_many_arguments)]
 fn walk_level(
     kind: Kind,
     src: &mut (impl Read + Seek),
@@ -525,10 +704,13 @@ fn walk_level(
     at: &str,
     depth: usize,
     held: u64,
+    keep: bool,
+    cache: &mut WalkCache,
     visit: &mut dyn FnMut(&Seen) -> Step,
-) {
+) -> Vec<String> {
+    let mut kids = Vec::new();
     let Ok(list) = container::list(kind, src, len) else {
-        return;
+        return kids;
     };
     let padding = container::padding(kind, &list);
     for m in list
@@ -536,11 +718,18 @@ fn walk_level(
         .filter(|m| m.is_addressable() && !m.is_empty() && m.len() <= MAX_MEMBER)
     {
         let here = format!("{at}{}{}", address::JOIN, m.segment);
-        let whole = |src: &mut (dyn ReadSeek + '_)| -> Option<Vec<u8>> {
+        if keep {
+            kids.push(here.clone());
+        }
+        // the member's plain bytes, and whether they had to be unpacked; `None` when it cannot
+        // be read, `Some(Err(()))` when it is packed and cannot be unpacked
+        let whole = |src: &mut (dyn ReadSeek + '_)| -> Option<Result<(bool, Vec<u8>), ()>> {
             let stored = read_range(src, m.range.clone()).ok()?;
-            container::plain_member(padding, m.stated, stored, MAX_MEMBER)
-                .ok()
-                .map(|(_, p)| p)
+            Some(
+                container::plain_member(padding, m.stated, stored, MAX_MEMBER)
+                    .map(|(w, p)| (w.is_some(), p))
+                    .map_err(drop),
+            )
         };
         let peek = m.len() as usize > PEEK + TAIL;
         let head = if peek {
@@ -560,27 +749,123 @@ fn walk_level(
             Some(_) => match read_range(src, m.range.end - TAIL as u64..m.range.end) {
                 Ok(tail) => Some(tail)
                     .filter(|t| m.stated == Stated::Plain || wrap::by_footer(t, m.len()).is_none()),
-                Err(_) => continue,
+                Err(_) => {
+                    if keep {
+                        cache.put(&here, failed(m.len()));
+                    }
+                    continue;
+                }
             },
             None => None,
         };
+        // whether the member's own bytes were unpacked: the members inside are kept then
+        let mut unpacked = false;
         let (plain, step) = match head.zip(tail) {
             Some((head, tail)) => {
+                let kept = keep.then(|| holds_container(src, m, &head, kind));
+                if let Some(holds) = kept {
+                    let r = record(m.len(), &head, m.len(), holds).with_tail(&tail);
+                    cache.put(&here, Unpacked { peeked: true, ..r });
+                }
                 let seen = Seen {
                     address: &here,
                     len: m.len(),
                     head: &head,
                     tail: &tail,
                     whole: false,
+                    short: false,
                 };
-                match visit(&seen) {
+                match visit(&seen).full() {
                     Step::Skip => continue,
                     // only a container is gone into: its head tells
-                    Step::Enter if !holds_container(src, m, &head, kind) => continue,
-                    step => (whole(src), step),
+                    Step::Enter
+                        if !kept.unwrap_or_else(|| holds_container(src, m, &head, kind)) =>
+                    {
+                        continue;
+                    }
+                    step => (whole(src).and_then(Result::ok).map(|(_, p)| p), step),
                 }
             }
-            None => (whole(src), Step::Whole),
+            None => match cache.get(&here, m.len()).cloned() {
+                Some(u) if u.failed => continue,
+                // what a walk before found: shown from the cache, unpacked only on demand
+                Some(u) => {
+                    let seen = Seen {
+                        address: &here,
+                        len: u.len,
+                        head: &u.head,
+                        tail: &u.tail,
+                        whole: u.whole(),
+                        short: true,
+                    };
+                    // a packed member (or a small one) shown as a walk without the cache would: whole
+                    let step = visit(&seen).full();
+                    let goes_in = depth < container::MAX_DEPTH && held + u.len <= HELD;
+                    let mut done = HashSet::new();
+                    let need = match (step, &u.children) {
+                        (Step::Skip, _) => continue,
+                        (Step::Enter, _) if !u.holds || !goes_in => continue,
+                        // shown whole already
+                        (Step::Whole, _) if seen.whole => continue,
+                        (Step::Enter, Some(inner)) => {
+                            match replay(inner, depth + 1, held + u.len, cache, visit, &mut done) {
+                                Ok(()) => continue,
+                                Err(need) => Some(need),
+                            }
+                        }
+                        _ => None,
+                    };
+                    let got = whole(src).and_then(Result::ok);
+                    unpacked = got.as_ref().is_some_and(|(u, _)| *u);
+                    let plain = got.map(|(_, p)| p);
+                    if let (Some(need), Some(plain)) = (need, &plain) {
+                        // the replay stopped inside: the members inside walked from here on
+                        let size = plain.len() as u64;
+                        if let Some(inner) = container::detect_at(plain, size, None, Some(kind)) {
+                            let mut resumed = resume(&done, need, visit);
+                            let inside = walk_level(
+                                inner,
+                                &mut Cursor::new(plain),
+                                size,
+                                &here,
+                                depth + 1,
+                                held + size,
+                                keep || unpacked,
+                                cache,
+                                &mut resumed,
+                            );
+                            if keep || unpacked {
+                                cache.set_children(&here, inside);
+                            }
+                        }
+                        continue;
+                    }
+                    (plain, step)
+                }
+                None => match whole(src) {
+                    None => {
+                        if keep {
+                            cache.put(&here, failed(m.len()));
+                        }
+                        continue;
+                    }
+                    Some(Err(())) => {
+                        cache.put(&here, failed(m.len()));
+                        continue;
+                    }
+                    Some(Ok((was_packed, plain))) => {
+                        unpacked = was_packed;
+                        if keep || unpacked {
+                            let size = plain.len() as u64;
+                            let holds =
+                                container::detect_at(&plain, size, None, Some(kind)).is_some();
+                            let tail = &plain[plain.len().saturating_sub(SHORT)..];
+                            cache.put(&here, record(m.len(), &plain, size, holds).with_tail(tail));
+                        }
+                        (Some(plain), Step::Whole)
+                    }
+                },
+            },
         };
         let Some(plain) = plain else {
             continue;
@@ -592,9 +877,10 @@ fn walk_level(
             head: &plain,
             tail,
             whole: true,
+            short: false,
         };
         let step = if step == Step::Whole {
-            visit(&seen)
+            visit(&seen).full()
         } else {
             step
         };
@@ -604,16 +890,58 @@ fn walk_level(
             && depth < container::MAX_DEPTH
             && held + size <= HELD
         {
-            walk_level(
+            let inside = walk_level(
                 inner,
                 &mut Cursor::new(&plain),
                 size,
                 &here,
                 depth + 1,
                 held + size,
+                keep || unpacked,
+                cache,
                 visit,
             );
+            if keep || unpacked {
+                cache.set_children(&here, inside);
+            }
         }
+    }
+    kids
+}
+
+/// What the walk cache keeps of a member stored as `stored` bytes whose plain bytes (`len` of
+/// them) start as `head` and that holds a container or not: its first [`SHORT`] bytes (all of
+/// them when it is no longer), its last bytes added by [`Unpacked::with_tail`].
+fn record(stored: u64, head: &[u8], len: u64, holds: bool) -> Unpacked {
+    let short = if len as usize <= SHORT {
+        len as usize
+    } else {
+        SHORT
+    };
+    Unpacked {
+        stored,
+        len,
+        holds,
+        failed: false,
+        peeked: false,
+        head: head[..short.min(head.len())].to_vec(),
+        tail: Vec::new(),
+        children: None,
+    }
+}
+
+/// What the walk cache keeps of a packed member stored as `stored` bytes that cannot be
+/// unpacked.
+fn failed(stored: u64) -> Unpacked {
+    Unpacked {
+        stored,
+        len: 0,
+        holds: false,
+        failed: true,
+        peeked: false,
+        head: Vec::new(),
+        tail: Vec::new(),
+        children: None,
     }
 }
 
@@ -2933,6 +3261,147 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [(format!("{file}::a.msbt"), true)]);
+    }
+
+    #[test]
+    fn a_second_walk_shows_packed_members_from_the_walk_cache() {
+        use crate::testing::{bg4_bytes, blz_bytes, sarc_bytes};
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text, some more text ".repeat(400));
+        let sarc = sarc_bytes(false, 4, &[("in.msbt", &text)]);
+        let bg4 = bg4_bytes(
+            &[
+                ("a.msbt", true, &blz_bytes(&text)),
+                ("s.sarc", true, &blz_bytes(&sarc)),
+                ("p.bin", false, b"plain"),
+            ],
+            0,
+            &[],
+        );
+        let (dir, file) = loose("t.dat", &bg4);
+        let root = dir.path();
+        // what a visitor that goes into everything sees, and how many unpacks it took
+        let seen_with = |step: Step| {
+            let mut seen = Vec::new();
+            let (before, _) = wrap::unpacked_so_far();
+            walk(root, &file, &mut |m| {
+                seen.push((
+                    m.address.to_string(),
+                    m.len,
+                    m.head[..m.head.len().min(8)].to_vec(),
+                ));
+                step
+            })
+            .unwrap();
+            (seen, wrap::unpacked_so_far().0 - before)
+        };
+        let (first, unpacks) = seen_with(Step::Enter);
+        assert_eq!(unpacks, 2, "both packed members, once");
+        assert_eq!(first.len(), 4, "{first:?}");
+        let (again, unpacks) = seen_with(Step::Enter);
+        assert_eq!(again, first, "the same members, lengths and heads");
+        assert_eq!(unpacks, 0, "the SARC's members replayed from the cache too");
+        let (_, unpacks) = seen_with(Step::Skip);
+        assert_eq!(unpacks, 0);
+        // asked for whole, a cached member is unpacked and shown whole
+        let mut whole = None;
+        walk(root, &file, &mut |m| {
+            if m.address.ends_with("::a.msbt") {
+                if m.whole {
+                    whole = Some(m.head.to_vec());
+                    return Step::Skip;
+                }
+                assert!(m.short && m.head.len() == SHORT && m.len == text.len() as u64);
+                return Step::Whole;
+            }
+            Step::Skip
+        })
+        .unwrap();
+        assert_eq!(whole.as_deref(), Some(&text[..]));
+        // a member deep inside asked for whole: the walk takes up from the cache's members
+        let mut shown = Vec::new();
+        let (before, _) = wrap::unpacked_so_far();
+        walk(root, &file, &mut |m| {
+            let name = m.address.rsplit("::").next().unwrap().to_string();
+            shown.push((name.clone(), m.whole));
+            if m.whole && name == "in.msbt" {
+                assert_eq!(m.head, &text[..]);
+            }
+            match name.as_str() {
+                "in.msbt" if !m.whole => Step::Whole,
+                _ => Step::Enter,
+            }
+        })
+        .unwrap();
+        let shown: Vec<(&str, bool)> = shown.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("a.msbt", false),
+                ("s.sarc", false),
+                ("in.msbt", false),
+                ("in.msbt", true),
+                ("p.bin", true)
+            ]
+        );
+        assert_eq!(
+            wrap::unpacked_so_far().0 - before,
+            1,
+            "the SARC, for its member"
+        );
+        // a changed file is walked anew
+        assert!(write(root, &format!("{file}::p.bin"), b"PLAIN").unwrap());
+        let (_, unpacks) = seen_with(Step::Enter);
+        assert_eq!(unpacks, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_cache_is_never_written_out_of_the_project() {
+        use crate::testing::{bg4_bytes, blz_bytes};
+        let text = b"MsgStdBn and some text, some more text ".repeat(100);
+        let bg4 = bg4_bytes(&[("b.msbt", true, &blz_bytes(&text))], 0, &[]);
+        let (dir, file) = loose("t.dat", &bg4);
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".citrus")).unwrap();
+        std::os::unix::fs::symlink(out.path(), dir.path().join(WALKS)).unwrap();
+        let mut n = 0;
+        walk(dir.path(), &file, &mut |_| {
+            n += 1;
+            Step::Enter
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_packed_top_is_walked_again_from_the_walk_cache() {
+        use crate::testing::{bg4_bytes, blz_bytes};
+        let text = b"MsgStdBn and some text, some more text ".repeat(100);
+        let bg4 = bg4_bytes(
+            &[
+                ("a.msbt", false, &text),
+                ("b.msbt", true, &blz_bytes(&text)),
+            ],
+            0,
+            &[],
+        );
+        let (dir, file) = loose("t.dat", &blz_bytes(&bg4));
+        let walked = || {
+            let mut seen = Vec::new();
+            let (before, _) = wrap::unpacked_so_far();
+            walk(dir.path(), &file, &mut |m| {
+                seen.push((m.address.to_string(), m.len, m.head[..8].to_vec()));
+                Step::Enter
+            })
+            .unwrap();
+            (seen, wrap::unpacked_so_far().0 - before)
+        };
+        let (first, unpacks) = walked();
+        assert_eq!((first.len(), unpacks), (2, 2), "{first:?}");
+        let (again, unpacks) = walked();
+        assert_eq!((again, unpacks), (first, 0));
     }
 
     #[test]

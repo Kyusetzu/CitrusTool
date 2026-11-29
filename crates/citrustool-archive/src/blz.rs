@@ -133,6 +133,7 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, BlzError> {
 /// The stream of `b` from its end to the raw prefix, as `f` places it; into `out` (the plain
 /// length, its prefix filled) when given, else only walked.
 fn run(b: &[u8], f: Footer, mut out: Option<&mut [u8]>) -> Result<(), BlzError> {
+    crate::wrap::note_decode(b.len(), b.len());
     let p = f.prefix;
     let mut index = f.stream_end;
     let mut o = f.plain_len;

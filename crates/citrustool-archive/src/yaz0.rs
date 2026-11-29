@@ -55,6 +55,7 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, Yaz0Error> {
 /// Decodes up to `limit` bytes into `out`. Nothing is reserved past what the input can make: the
 /// output grows with the stream, so a header claiming more than the data holds fails early.
 fn run(b: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<(), Yaz0Error> {
+    crate::wrap::note_decode(b.len(), limit.saturating_mul(9) / 8 + 32);
     let bad = Yaz0Error;
     let size = size(b).ok_or(bad("no Yaz0 header"))? as usize;
     if b.len() < HEADER {

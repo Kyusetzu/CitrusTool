@@ -468,10 +468,13 @@ pub fn rewrite(
             None => (follow(e.start()), u64::from(e.size)),
         };
         let packed = match (new.get(&i), how.get(&i)) {
-            // zero bytes are no stream: bit 31 never sits over them
-            (Some([]), _) => false,
+            // what the caller states decides: a member write states an empty member plain
+            // ([`container::stored_as`]); a restore states the original's bit, byte for byte
             (Some(_), Some(Stated::Packed(_))) => true,
             (Some(_), Some(Stated::Plain)) => false,
+            // zero bytes are no stream: unstated, bit 31 is not set over them anew (an entry
+            // that was empty already keeps its bit)
+            (Some([]), _) => e.packed() && e.size == 0,
             (Some(bytes), _) if e.packed() && !blz::is_blz(bytes) => {
                 if e.size as usize > blz::MAX {
                     // too large for a stream: the old bytes were none either
@@ -480,7 +483,8 @@ pub fn rewrite(
                     let mut old = vec![0u8; e.size as usize];
                     src.seek(SeekFrom::Start(e.start()))?;
                     src.read_exact(&mut old)?;
-                    !blz::is_blz(&old)
+                    // raw bytes under bit 31 keep it; an empty entry says nothing of the bit
+                    !old.is_empty() && !blz::is_blz(&old)
                 }
             }
             _ => e.packed(),
@@ -885,6 +889,32 @@ mod tests {
         assert_eq!(crate::members::read(root, "o.dat::in::p").unwrap(), text);
         let in_now = crate::members::read(root, "o.dat::in").unwrap();
         bit_31_matches_bytes(&in_now, &[0], "nested");
+    }
+
+    #[test]
+    fn bg4_unstated_rebuild_never_leaves_bit_31_over_raw_bytes_after_an_empty_entry() {
+        let top = bg4_bytes(&[("e", true, b""), ("q", false, b"k")], 0, &[]);
+        let len = top.len() as u64;
+        let replace = nested::Written {
+            bytes: [("e".to_string(), b"raw raw raw".to_vec())].into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        replace
+            .rebuild(Kind::Bg4, &mut Cursor::new(&top), &mut out, len + 64)
+            .unwrap();
+        bit_31_matches_bytes(&out, &[0], "refilled unstated");
+        // an empty entry with bit 31 untouched keeps it
+        let replace = nested::Written {
+            bytes: [("q".to_string(), b"K".to_vec())].into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        replace
+            .rebuild(Kind::Bg4, &mut Cursor::new(&top), &mut out, len + 64)
+            .unwrap();
+        let g = read_head(&out, out.len() as u64).unwrap();
+        assert!(g.entries[0].packed() && g.entries[0].size == 0);
     }
 
     #[test]

@@ -166,6 +166,12 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         if head.len() as u64 >= len {
             return whole_stream(&head, kind);
         }
+        // CX LH comes in no chains (chain_len knows LZ10 and LZ11): its head and the inner
+        // header's own size tell (sound_inside), as for a file past the probe; walking its whole
+        // stream would cost as much as unpacking it, and opening the file checks it anyway
+        if head.first() == Some(&0x40) {
+            return Some(kind);
+        }
         let mut probe = Vec::new();
         let mut f = std::fs::File::open(path).ok()?;
         (&mut f)
@@ -1357,6 +1363,37 @@ mod tests {
         for format in ["CX LH", "BLZ", "OBT", "BG4", "BG4 index"] {
             assert_eq!(known_format(format), Some(format));
         }
+    }
+
+    #[test]
+    fn a_cx_file_is_tagged_from_its_head_without_walking_its_stream() {
+        use citrustool_archive::{lh, wrap};
+        // past the head (64 KiB stored), within the first MiB: hard to pack
+        let mut cgfx = cgfx_bytes([0; 16]);
+        let mut x = 0x2545_f491u32;
+        cgfx.extend((0..300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let stored = lh::compress(&cgfx);
+        assert!(stored.len() as u64 > HEAD && (stored.len() as u64) < wrap::CHAIN_PROBE);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.cx");
+        std::fs::write(&path, &stored).unwrap();
+        let (_, before) = wrap::decoded_so_far();
+        let k = detect(&path).unwrap();
+        let (_, after) = wrap::decoded_so_far();
+        assert_eq!(k.format, "CGFX", "{}", k.describe());
+        assert!(
+            after - before < stored.len() as u64 / 2,
+            "{} of {} stored bytes walked",
+            after - before,
+            stored.len()
+        );
     }
 
     /// A BG4 of a text, a BLZ-packed text and an empty slot.

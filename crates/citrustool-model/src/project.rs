@@ -454,18 +454,67 @@ impl ModelProject {
     }
 
     /// The CGFX files that hold no model, only what models use: animations, light tables, lights,
-    /// cameras, shaders. This reads each file that may hold one.
+    /// cameras, shaders. A file's first (plain) bytes tell where its models' dictionary lies in
+    /// them ([`cgfx::names_models`]); only a file whose head cannot tell is read whole.
     pub fn support_files(&self) -> Vec<String> {
         self.paths()
             .into_iter()
             .filter(|p| {
                 let name = p.rsplit('/').next().unwrap_or(p);
-                path_may_hold(&self.root.join(p), name)
-                    && self
-                        .read(p)
-                        .is_ok_and(|b| cgfx::model_names(&b).is_ok_and(|n| n.is_empty()))
+                let full = self.root.join(p);
+                let Some(head) = head_of(&full, name) else {
+                    return false;
+                };
+                self.support_by_prefix(&full, name, head)
+                    .unwrap_or_else(|| {
+                        self.read(p)
+                            .is_ok_and(|b| cgfx::model_names(&b).is_ok_and(|n| n.is_empty()))
+                    })
             })
             .collect()
+    }
+
+    /// Whether the CGFX file at `full` (whose first plain bytes are `head`) is a support file,
+    /// told from as few of its plain bytes as its dictionary and model records need
+    /// ([`cgfx::support_within`]): a packed one unpacked only that far. `None` when only the
+    /// whole file tells (a banner, a stream that ends early).
+    fn support_by_prefix(&self, full: &Path, name: &str, head: Vec<u8>) -> Option<bool> {
+        let stored_len = std::fs::metadata(full).ok()?.len();
+        let plain_cgfx = head.starts_with(b"CGFX") && wrap::plain_sound(&head, stored_len);
+        let mut stored: Option<Vec<u8>> = None;
+        let len = if plain_cgfx {
+            usize::try_from(stored_len).ok()?
+        } else {
+            // a packed file's plain length, from the header its first stored bytes hold
+            let mut f = std::fs::File::open(full).ok()?;
+            let size = usize::try_from(stored_len).ok()?;
+            let first = wrap::read_head(&mut f, 0x40, size, Some(name)).ok()?;
+            let w = wrap::codec_of(&first).filter(|_| !is_banner(name, &first))?;
+            usize::try_from(wrap::unpacked_len(w, &first)?).ok()?
+        };
+        let mut have = head;
+        for _ in 0..4 {
+            let need = match cgfx::support_within(&have, len) {
+                Ok(support) => return Some(support),
+                Err(n) if n > have.len() && n <= len => n,
+                Err(_) => return None,
+            };
+            let bytes = match &stored {
+                Some(b) => b,
+                None => stored.insert(read_bounded(full).ok()?),
+            };
+            have = if plain_cgfx {
+                bytes[..need.min(bytes.len())].to_vec()
+            } else {
+                let size = bytes.len();
+                let (_, prefix) = wrap::head(bytes, size, need)?;
+                prefix
+            };
+            if have.len() < need {
+                return None;
+            }
+        }
+        None
     }
 
     /// What a CGFX file holds for models besides models, by name.
@@ -607,6 +656,11 @@ impl ModelProject {
             let _ = members::walk(&self.root, &path, &mut |m| {
                 if !m.head.starts_with(b"CGFX") {
                     return members::Step::Enter;
+                }
+                // shown from the walk cache, cut short: judged as without the cache, unless its
+                // first bytes settle it
+                if m.short && !m.whole && cgfx::models_known(m.head).is_none() {
+                    return members::Step::More;
                 }
                 // the head settles it: a dictionary past it counts as models
                 if cgfx::may_hold_models(m.head) {
@@ -1021,6 +1075,7 @@ impl ModelProject {
 
 /// The first bytes of a CGFX file, unpacked if need be; `None` for any other file.
 fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let limit = 4096;
     if !path_may_hold(path, name) {
         return None;
     }
@@ -1030,9 +1085,13 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     let mut bytes = std::fs::File::open(path)
         .and_then(|mut f| wrap::read_head(&mut f, HEAD as usize, size, Some(name)))
         .ok()?;
-    if !wrap::plain_sound(&bytes, len)
-        && let Some((wrap::Wrap::Blz, out)) = wrap::head(&bytes, size, 4096)
-    {
+    // unpacked once: a BLZ file's raw start may read as a CGFX of its own
+    let packed = if wrap::plain_sound(&bytes, len) {
+        None
+    } else {
+        wrap::head(&bytes, size, limit)
+    };
+    if let Some((wrap::Wrap::Blz, out)) = packed {
         return out.starts_with(b"CGFX").then_some(out);
     }
     if bytes.starts_with(b"CGFX") {
@@ -1042,10 +1101,10 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     if is_banner(name, &bytes) {
         // the first part starts right behind the banner's head
         bytes.drain(..BANNER_HEAD.min(bytes.len()));
-        let out = lz11::decompress_prefix(&bytes, 4096).ok()?;
+        let out = lz11::decompress_prefix(&bytes, limit).ok()?;
         return out.starts_with(b"CGFX").then_some(out);
     }
-    let (_, out) = wrap::head(&bytes, size, 4096)?;
+    let (_, out) = packed?;
     out.starts_with(b"CGFX").then_some(out)
 }
 
@@ -1196,6 +1255,11 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     }
     if head.len() as u64 >= len {
         return wrap::detect(&head).is_some();
+    }
+    // CX LH comes in no chains ([`wrap::chain_len`] knows LZ10 and LZ11): its head unpacked to
+    // a CGFX tells, as for a file past the probe; opening checks the whole stream
+    if head.first() == Some(&0x40) {
+        return true;
     }
     // one whole stream: a chain of streams opens in hex only. While listing only a first stream
     // that ends inside the first MiB tells otherwise; opening ([`cgfx_bytes`]) checks the whole
@@ -1771,6 +1835,40 @@ mod tests {
         ]));
         let p = ModelProject::open(dir.path()).unwrap();
         assert_eq!(p.files(), ["0000/romfs/a.cx::m.bcres", "0000/romfs/m.cx"]);
+    }
+
+    #[test]
+    fn a_cx_model_is_listed_and_judged_from_its_head_alone() {
+        use citrustool_archive::{lh, wrap};
+        // a model past the head (stored), within the first MiB: hard to pack
+        let mut cgfx = cgfx_model();
+        let mut x = 0x2545_f491u32;
+        cgfx.extend((0..300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        let stored = lh::compress(&cgfx);
+        assert!((stored.len() as u64) < wrap::CHAIN_PROBE);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/m.cx", stored.clone()),
+            ("0000/romfs/s.cx", lh::compress(&cgfx_textures_only())),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let (_, before) = wrap::decoded_so_far();
+        assert_eq!(p.loose_files(), ["0000/romfs/m.cx"]);
+        let support = p.support_files();
+        let (_, after) = wrap::decoded_so_far();
+        assert_eq!(support, ["0000/romfs/s.cx"]);
+        assert!(
+            after - before < stored.len() as u64 / 2,
+            "{} of {} stored bytes walked",
+            after - before,
+            stored.len()
+        );
     }
 
     #[test]

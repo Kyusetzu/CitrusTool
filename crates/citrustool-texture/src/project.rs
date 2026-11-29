@@ -708,6 +708,14 @@ impl TextureProject {
                         | Holder::PackedRawImage
                 ),
             };
+            // shown from the walk cache, cut short: one that may hold images (or whose start is
+            // packed again) is shown as without the cache, and judged as then
+            if m.short
+                && !m.whole
+                && (unsure || holder.is_some() || wrap::by_type(m.head).is_some())
+            {
+                return members::Step::More;
+            }
             if unsure && !m.whole {
                 return members::Step::Whole;
             }

@@ -149,6 +149,106 @@ fn holds_meshes(r: &Reader, at: usize) -> bool {
     matches!(r.u32(at), Some(SKELETAL | PLAIN))
 }
 
+/// Whether a CGFX file of `len` plain bytes holds what models use but no model, as
+/// [`model_names`] counts them (it reads and names no model with meshes), told from its first
+/// bytes `head`: `Err(n)` when its first `n` bytes would tell (its dictionary or a model's record
+/// lies past `head`). Only the dictionary's entries and each model record's type are read, not
+/// the names, so a file whose names are broken may count here where [`model_names`] refuses it.
+pub fn support_within(head: &[u8], len: usize) -> Result<bool, usize> {
+    let r = Reader::new(head);
+    let need = |at: usize, n: usize| -> Result<(), usize> {
+        let end = at.saturating_add(n);
+        if end > head.len() { Err(end) } else { Ok(()) }
+    };
+    need(0, 8)?;
+    if r.slice(0, 4) != Some(b"CGFX".as_slice()) {
+        return Ok(false);
+    }
+    let data = usize::from(r.u16(6).unwrap_or(0));
+    need(data, 16)?;
+    if r.slice(data, 4) != Some(b"DATA".as_slice()) {
+        return Ok(false);
+    }
+    // a pointer as [`Reader::pointer`] takes it, against the whole file's length
+    let pointer = |at: usize| -> Option<usize> {
+        let offset = r.i32(at)?;
+        if offset == 0 {
+            return None;
+        }
+        usize::try_from(at as i64 + i64::from(offset))
+            .ok()
+            .filter(|&p| p < len)
+    };
+    let count = r.u32(data + 8).unwrap_or(0) as usize;
+    if count == 0 {
+        return Ok(true);
+    }
+    let Some(dict) = pointer(data + 12) else {
+        return Ok(false);
+    };
+    need(dict, 12)?;
+    if r.slice(dict, 4) != Some(b"DICT".as_slice()) {
+        return Ok(false);
+    }
+    let entries = r.u32(dict + 8).unwrap_or(0) as usize;
+    if entries > len / 16 {
+        return Ok(false);
+    }
+    need(dict + 0x1C, 16 * entries)?;
+    let mut further = 0;
+    for i in 0..entries {
+        let node = dict + 0x1C + 16 * i;
+        let (Some(_), Some(at)) = (pointer(node + 8), pointer(node + 12)) else {
+            return Ok(false);
+        };
+        match r.u32(at) {
+            Some(SKELETAL | PLAIN) => return Ok(false),
+            Some(_) => {}
+            None => further = further.max(at + 4),
+        }
+    }
+    if further > 0 { Err(further) } else { Ok(true) }
+}
+
+/// What the first bytes `head` of a CGFX file say of its models as [`model_names`] counts them
+/// (models with meshes): `Some(true)` when its models' dictionary, read in full from `head`, names
+/// one, `Some(false)` when it names none, `None` when `head` cannot tell (no CGFX header in it,
+/// or the dictionary or a model's record lies beyond it): then the whole file settles it.
+pub fn names_models(head: &[u8]) -> Option<bool> {
+    let r = Reader::new(head);
+    let data = data_block(&r).ok()?;
+    let mut unsure = false;
+    for (_, at) in r.dict(data + 8)? {
+        match r.u32(at) {
+            Some(SKELETAL | PLAIN) => return Some(true),
+            Some(_) => {}
+            None => unsure = true,
+        }
+    }
+    (!unsure).then_some(false)
+}
+
+/// [`may_hold_models`] where `head` settles it: `None` when the dictionary, or a record it
+/// names, lies beyond `head`.
+pub fn models_known(head: &[u8]) -> Option<bool> {
+    let r = Reader::new(head);
+    let Ok(data) = data_block(&r) else {
+        return Some(false);
+    };
+    if r.u32(data + 8).unwrap_or(0) == 0 || r.i32(data + 12).unwrap_or(0) == 0 {
+        return Some(false);
+    }
+    let mut unsure = false;
+    for (_, at) in r.dict(data + 8)? {
+        match r.u32(at) {
+            Some(PARTICLES) => {}
+            Some(_) => return Some(true),
+            None => unsure = true,
+        }
+    }
+    (!unsure).then_some(false)
+}
+
 /// Whether the first bytes of a CGFX file say it holds models. When the dictionary lies beyond
 /// them the answer is yes, and reading the whole file settles it.
 pub fn may_hold_models(head: &[u8]) -> bool {

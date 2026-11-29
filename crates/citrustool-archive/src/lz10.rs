@@ -119,6 +119,7 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, LzError> {
 /// Decodes up to `limit` bytes into `out`, or only counts them when there is no `out`; how many
 /// input bytes the decoded part took.
 fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<usize, LzError> {
+    crate::wrap::note_decode(b.len(), limit.saturating_mul(9) / 8 + 32);
     let bad = LzError;
     let (size, mut at) = header(b).ok_or(bad("no LZ10 header"))?;
     if size > MAX {

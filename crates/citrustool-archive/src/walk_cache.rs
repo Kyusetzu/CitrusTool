@@ -1,0 +1,315 @@
+//! The walk cache: what a walk ([`crate::members::walk`]) had to unpack of a top file (a packed
+//! top file itself, a BG4's bit-31 members, an OBT's LZ11 ones, LZ, CX LH or BLZ members of any
+//! container, at any depth) and what it found inside, kept per top file under [`WALKS`] and keyed
+//! by the file's size and modified time. Per member: its plain length, its first and last bytes
+//! ([`SHORT`] each), whether it holds a container, and, once a walk went into it, the members
+//! inside in walk order (each with a record of its own). With it, the next walk shows such
+//! members without unpacking anything, and unpacks only when the visitor asks for more
+//! ([`crate::members::Step`]). A cache made for another state of the file, or one that cannot be
+//! read, is no cache: the walk then unpacks as without one and writes a new one.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Where the walk cache lives, project-relative.
+pub const WALKS: &str = ".citrus/archive-walk";
+
+/// The first bytes of a cache file: its format and version.
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x03";
+
+/// How many first and last plain bytes a record keeps of a member: its magic and the header
+/// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
+pub(crate) const SHORT: usize = 0x40;
+
+/// The most a cache file may be: larger ones are not read.
+const MAX_FILE: u64 = 512 << 20;
+
+/// What a walk unpacked of one packed member: what it shows of it without unpacking it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unpacked {
+    /// The member's stored length: a record for other stored bytes is not taken.
+    pub stored: u64,
+    /// Its plain length.
+    pub len: u64,
+    /// Whether its plain bytes hold a container (as the walk tells one).
+    pub holds: bool,
+    /// Whether it could not be unpacked (then the walk leaves it out).
+    pub failed: bool,
+    /// Whether a walk without the cache shows it by its head and tail (a large plain member),
+    /// not whole.
+    pub peeked: bool,
+    /// Its first plain bytes ([`SHORT`]), or all of them when it is that small.
+    pub head: Vec<u8>,
+    /// Its last plain bytes ([`SHORT`]).
+    pub tail: Vec<u8>,
+    /// The members inside (by address, in walk order), once a walk went into it.
+    pub children: Option<Vec<String>>,
+}
+
+impl Unpacked {
+    /// Whether [`Unpacked::head`] is the whole member.
+    pub fn whole(&self) -> bool {
+        self.head.len() as u64 == self.len
+    }
+
+    /// The record with the last [`SHORT`] bytes of `tail` (the member's last bytes) as its tail.
+    pub fn with_tail(mut self, tail: &[u8]) -> Unpacked {
+        self.tail = tail[tail.len().saturating_sub(SHORT)..].to_vec();
+        self
+    }
+}
+
+/// The walk cache of one top file, as read at the start of a walk and grown by it.
+#[derive(Debug, Default)]
+pub(crate) struct WalkCache {
+    /// Where it is kept; `None` for a walk that keeps no cache.
+    path: Option<PathBuf>,
+    /// The top file's state the records are for.
+    key: Option<(u64, u64, u32)>,
+    known: HashMap<String, Unpacked>,
+    /// Whether the walk added records.
+    grown: bool,
+}
+
+impl WalkCache {
+    /// No cache: every packed member is unpacked.
+    pub fn none() -> WalkCache {
+        WalkCache::default()
+    }
+
+    /// The cache of the top file `file` under `root`, in the state `key`: its records when they
+    /// were made for that state, else none (to be written anew).
+    pub fn open(root: &Path, file: &str, key: Option<(u64, u64, u32)>) -> WalkCache {
+        let Some(key) = key else {
+            return WalkCache::none();
+        };
+        let Ok(path) = crate::members::safe_under(root, WALKS, &format!("{file}.walk")) else {
+            return WalkCache::none();
+        };
+        let known = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= MAX_FILE)
+            .and_then(|_| std::fs::read(&path).ok())
+            .and_then(|b| decode(&b, key))
+            .unwrap_or_default();
+        WalkCache {
+            path: Some(path),
+            key: Some(key),
+            known,
+            grown: false,
+        }
+    }
+
+    /// The record of the member at `address` stored as `stored` bytes, if there is one.
+    pub fn get(&self, address: &str, stored: u64) -> Option<&Unpacked> {
+        self.known.get(address).filter(|u| u.stored == stored)
+    }
+
+    /// The record of the member at `address`, whatever its stored length (a member inside
+    /// another, whose record a replay asks for).
+    pub fn get_any(&self, address: &str) -> Option<&Unpacked> {
+        self.known.get(address)
+    }
+
+    /// Keeps what a walk found of the member at `address`, unless a record for the same stored
+    /// bytes is kept already (which may know the members inside).
+    pub fn put(&mut self, address: &str, record: Unpacked) {
+        if self.path.is_some() && self.get(address, record.stored).is_none() {
+            self.known.insert(address.to_string(), record);
+            self.grown = true;
+        }
+    }
+
+    /// Keeps the members a walk found inside the member at `address` (whose record is kept).
+    pub fn set_children(&mut self, address: &str, children: Vec<String>) {
+        if let Some(u) = self.known.get_mut(address)
+            && u.children.as_ref() != Some(&children)
+        {
+            u.children = Some(children);
+            self.grown = true;
+        }
+    }
+
+    /// Writes the cache when the walk added to it (atomically: a cache another walk writes at
+    /// the same time is replaced whole, never mixed). A cache that cannot be written is none.
+    pub fn save(self) {
+        let (Some(path), Some(key), true) = (self.path, self.key, self.grown) else {
+            return;
+        };
+        let _ = store(&path, key, &self.known);
+    }
+}
+
+fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    b.extend(key.0.to_le_bytes());
+    b.extend(key.1.to_le_bytes());
+    b.extend(key.2.to_le_bytes());
+    b.extend((known.len() as u32).to_le_bytes());
+    let mut sorted: Vec<_> = known.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for (address, u) in sorted {
+        b.extend((address.len() as u32).to_le_bytes());
+        b.extend(address.as_bytes());
+        b.extend(u.stored.to_le_bytes());
+        b.extend(u.len.to_le_bytes());
+        b.push(
+            u8::from(u.holds)
+                | u8::from(u.failed) << 1
+                | u8::from(u.children.is_some()) << 2
+                | u8::from(u.peeked) << 3,
+        );
+        b.extend((u.head.len() as u32).to_le_bytes());
+        b.extend(&u.head);
+        b.extend((u.tail.len() as u32).to_le_bytes());
+        b.extend(&u.tail);
+        if let Some(children) = &u.children {
+            b.extend((children.len() as u32).to_le_bytes());
+            for c in children {
+                b.extend((c.len() as u32).to_le_bytes());
+                b.extend(c.as_bytes());
+            }
+        }
+    }
+    b
+}
+
+/// The records of a cache file `b` when it was made for the state `key`.
+fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, Unpacked>> {
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let s = b.get(at..at.checked_add(n)?)?;
+        at += n;
+        Some(s)
+    };
+    if take(MAGIC.len())? != MAGIC {
+        return None;
+    }
+    let u64_at = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap_or([0; 8]));
+    let u32_at = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap_or([0; 4]));
+    let made = (u64_at(take(8)?), u64_at(take(8)?), u32_at(take(4)?));
+    if made != key {
+        return None;
+    }
+    let n = u32_at(take(4)?) as usize;
+    let mut known = HashMap::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let a = u32_at(take(4)?) as usize;
+        let address = String::from_utf8(take(a)?.to_vec()).ok()?;
+        let stored = u64_at(take(8)?);
+        let len = u64_at(take(8)?);
+        let flags = take(1)?[0];
+        let h = u32_at(take(4)?) as usize;
+        let head = take(h)?.to_vec();
+        let t = u32_at(take(4)?) as usize;
+        let tail = take(t)?.to_vec();
+        let children = if flags & 4 != 0 {
+            let k = u32_at(take(4)?) as usize;
+            let mut children = Vec::with_capacity(k.min(1 << 16));
+            for _ in 0..k {
+                let c = u32_at(take(4)?) as usize;
+                children.push(String::from_utf8(take(c)?.to_vec()).ok()?);
+            }
+            Some(children)
+        } else {
+            None
+        };
+        known.insert(
+            address,
+            Unpacked {
+                stored,
+                len,
+                holds: flags & 1 != 0,
+                failed: flags & 2 != 0,
+                peeked: flags & 8 != 0,
+                head,
+                tail,
+                children,
+            },
+        );
+    }
+    (at == b.len()).then_some(known)
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Writes the records to `path` through a file of its own beside it, renamed into place.
+fn store(
+    path: &Path,
+    key: (u64, u64, u32),
+    known: &HashMap<String, Unpacked>,
+) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(dir)?;
+    if is_link(path) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let unique = format!(
+        ".{name}.{}-{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .replace(['(', ')'], "");
+    let tmp = dir.join(unique);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&encode(key, known))?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_go_out_and_back_for_their_state_only() {
+        let mut known = HashMap::new();
+        known.insert(
+            "t.dat::a".to_string(),
+            Unpacked {
+                stored: 9,
+                len: 300,
+                holds: true,
+                failed: false,
+                peeked: true,
+                head: b"head".to_vec(),
+                tail: b"tail".to_vec(),
+                children: Some(vec!["t.dat::a::x".to_string(), "t.dat::a::y".to_string()]),
+            },
+        );
+        known.insert(
+            "t.dat::b".to_string(),
+            Unpacked {
+                stored: 1,
+                len: 0,
+                holds: false,
+                failed: true,
+                peeked: false,
+                head: Vec::new(),
+                tail: Vec::new(),
+                children: None,
+            },
+        );
+        let b = encode((1, 2, 3), &known);
+        assert_eq!(decode(&b, (1, 2, 3)), Some(known));
+        assert_eq!(decode(&b, (1, 2, 4)), None);
+        for cut in 0..b.len() {
+            assert_eq!(decode(&b[..cut], (1, 2, 3)), None, "{cut}");
+        }
+    }
+}

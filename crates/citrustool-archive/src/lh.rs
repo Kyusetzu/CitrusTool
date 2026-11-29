@@ -259,6 +259,7 @@ fn symbol(table: &[u16], form: Form, bits: &mut Bits) -> Result<usize, LhError> 
 /// input bytes the decoded part took, and whether every bit left unused is zero (in the trees'
 /// blocks and after the last code).
 fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<(usize, bool), LhError> {
+    crate::wrap::note_decode(b.len(), limit.saturating_mul(21) / 8 + 0x600);
     let bad = LhError;
     let (size, at) = size_and_start(b).ok_or(bad("no CX LH header"))?;
     if size > MAX {

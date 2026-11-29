@@ -372,6 +372,26 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 
 thread_local! {
     static UNPACKED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static DECODED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Notes one walk of a codec's stream of `b` bytes that goes through at most `bound` of them
+/// ([`decoded_so_far`]): all of it for a whole decode or a check, a prefix decode about as many
+/// as its plain bytes take at most.
+pub(crate) fn note_decode(b: usize, bound: usize) {
+    let walked = b.min(bound);
+    DECODED.with(|d| {
+        let (n, bytes) = d.get();
+        d.set((n + 1, bytes + walked as u64));
+    });
+}
+
+/// How many walks of a codec's stream (a whole decode, a prefix decode or a soundness check of
+/// LZ10, LZ11, Yaz0, CX LH or BLZ) this thread has made so far, and about how many stored bytes
+/// they went through: the counting hook for listing costs that are no whole unpack (a check of a
+/// whole CX LH stream is one).
+pub fn decoded_so_far() -> (u64, u64) {
+    DECODED.with(std::cell::Cell::get)
 }
 
 /// How many whole unpacks [`unpack`] has made on this thread so far, and the plain bytes they

@@ -369,12 +369,21 @@ pub fn filter_tree(tree: &[FileNode], query: &str, category: Option<Category>) -
         .collect()
 }
 
-/// The text class of each text file the project's text profile names ("Dialogue"), by path.
-pub fn text_classes(project: &std::path::Path) -> std::collections::HashMap<String, String> {
+/// The text class of each text file the project's text profile names ("Dialogue"), by path;
+/// with `archives`, of those inside archives too (which walks them), else of the loose ones only.
+pub fn text_classes(
+    project: &std::path::Path,
+    archives: bool,
+) -> std::collections::HashMap<String, String> {
     let Ok(text) = crate::front::text::open(project) else {
         return Default::default();
     };
-    text.files()
+    let files = if archives {
+        text.files()
+    } else {
+        text.files_so_far()
+    };
+    files
         .into_iter()
         .filter_map(|entry| Some((entry.class.as_ref()?.label.clone(), entry.path)))
         .map(|(label, path)| (path, label))
