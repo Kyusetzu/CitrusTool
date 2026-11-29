@@ -4,7 +4,8 @@
 //! nothing is written back to a FARC: a name only shows what a hash stands for.
 //!
 //! The set is collected once per project and cached at [`CACHE`], keyed by the project's file
-//! list (paths, sizes, modification times; `.citrus` folders left out). The cache holds the names
+//! list (paths, sizes, modification and change times, inodes, devices; `.citrus` folders left
+//! out; see `Listed` for what a filesystem without reliable change times may miss). The cache holds the names
 //! only; their hashes are made again when it is read. A cache that is too large, cut off, made for
 //! another file list or not this format is dropped and made again.
 
@@ -14,7 +15,6 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use citrustool_archive::container::{self, Kind};
 use citrustool_archive::farc::{self, NameSet};
@@ -86,8 +86,51 @@ impl FarcNames {
     }
 }
 
-/// One file of a project: its path from the root, size and modification time.
-type Listed = (PathBuf, u64, u64, u32);
+/// One file of a project as the key sees it: its path from the root, size, modification and
+/// change times (seconds, nanoseconds), inode and device. The change time and inode see a
+/// rewrite that keeps size and modification time (as `cp -p` does) on the filesystems whose
+/// change time every write sets (see [`citrustool_archive::verdicts`]). Elsewhere (vfat, exFAT,
+/// some FUSE mounts) such a rewrite may go unseen until another change; the set then shows names
+/// of before. That only shows names: no address, change mark or write depends on them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Listed {
+    path: PathBuf,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    inode: u64,
+    device: u64,
+}
+
+impl Listed {
+    #[cfg(unix)]
+    fn of(path: PathBuf, m: &std::fs::Metadata) -> Listed {
+        use std::os::unix::fs::MetadataExt;
+        Listed {
+            path,
+            len: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+            inode: m.ino(),
+            device: m.dev(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(path: PathBuf, m: &std::fs::Metadata) -> Listed {
+        let at = (m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        Listed {
+            path,
+            len: m.len(),
+            modified: (at.as_secs() as i64, i64::from(at.subsec_nanos())),
+            changed: (0, 0),
+            inode: 0,
+            device: 0,
+        }
+    }
+}
 
 /// The files under `root`, sorted, without `.citrus` folders and links.
 fn file_list(root: &Path) -> Vec<Listed> {
@@ -107,11 +150,8 @@ fn file_list(root: &Path) -> Vec<Listed> {
             } else if t.is_file()
                 && let Ok(m) = e.metadata()
             {
-                let at = (m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .unwrap_or_default();
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
-                out.push((rel, m.len(), at.as_secs(), at.subsec_nanos()));
+                out.push(Listed::of(rel, &m));
             }
         }
     }
@@ -122,13 +162,21 @@ fn file_list(root: &Path) -> Vec<Listed> {
 /// The key of a file list.
 fn key_of(files: &[Listed]) -> [u8; 32] {
     let mut h = Sha256::new();
-    for (p, size, secs, nanos) in files {
-        let p = p.to_string_lossy();
+    for f in files {
+        let p = f.path.to_string_lossy();
         h.update((p.len() as u64).to_le_bytes());
         h.update(p.as_bytes());
-        h.update(size.to_le_bytes());
-        h.update(secs.to_le_bytes());
-        h.update(nanos.to_le_bytes());
+        for v in [
+            f.len,
+            f.modified.0 as u64,
+            f.modified.1 as u64,
+            f.changed.0 as u64,
+            f.changed.1 as u64,
+            f.inode,
+            f.device,
+        ] {
+            h.update(v.to_le_bytes());
+        }
     }
     h.finalize().into()
 }
@@ -184,15 +232,33 @@ thread_local! {
 
 /// The name set of the files `files` under `root`.
 fn names_of(root: &Path, files: &[Listed]) -> FarcNames {
+    names_within(root, files, MAX_NAMES)
+}
+
+/// [`names_of`] with at most `max` names, the bound kept while collecting: no more are held than
+/// one file's table adds past it.
+fn names_within(root: &Path, files: &[Listed], max: usize) -> FarcNames {
     COLLECTED.with(|c| c.set(c.get() + 1));
-    let mut out = Vec::new();
-    for (rel, len, _, _) in files {
-        if let Some(n) = rel.file_name().and_then(|n| n.to_str()) {
-            out.push(n.to_string());
+    let mut set = BTreeSet::new();
+    let mut here = Vec::new();
+    for f in files {
+        if let Some(n) = f.path.file_name().and_then(|n| n.to_str()) {
+            here.push(n.to_string());
         }
-        container_names(&root.join(rel), *len, &mut out);
+        container_names(&root.join(&f.path), f.len, &mut here);
+        for n in here.drain(..) {
+            if set.len() >= max {
+                break;
+            }
+            if !n.is_empty() && n.len() <= MAX_NAME {
+                set.insert(n);
+            }
+        }
+        if set.len() >= max {
+            break;
+        }
     }
-    FarcNames::from_names(out)
+    FarcNames::from_names(set)
 }
 
 /// The name set of the project `root`, collected from its files; nothing is written.
@@ -266,7 +332,9 @@ fn kept() -> &'static Mutex<Kept> {
 
 /// The name set of the project `root`, the same for the CLI and the GUI: kept in memory while
 /// its file list stays, else read from [`CACHE`] when it was made for this file list, else
-/// collected from the files and cached (a cache that cannot be written is only not cached).
+/// collected from the files and cached (a cache that cannot be written is only not cached). Each
+/// call lists the project's files (one `stat` per file, no file read) to check the key; files are
+/// read only when the set is collected.
 pub fn project_names(root: &Path) -> Arc<FarcNames> {
     let files = file_list(root);
     let key = key_of(&files);
@@ -281,6 +349,11 @@ pub fn project_names(root: &Path) -> Arc<FarcNames> {
         Some(names) => names,
         None => {
             let names = names_of(root, &files);
+            // a file that changed while it was read: the set is used, but kept nowhere, so the
+            // next call collects again
+            if key_of(&file_list(root)) != key {
+                return Arc::new(names);
+            }
             let _ = crate::front::archives::write_inside(
                 root,
                 &root.join(CACHE),
@@ -440,6 +513,36 @@ mod tests {
         assert_eq!(set.len(), 3);
         assert_eq!(set.name_of(hash(&a)), None);
         assert_eq!(set.name_of(hash("c")), Some("c"));
+    }
+
+    #[test]
+    fn farc_name_set_sees_a_change_that_keeps_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let p = b"bytes".to_vec();
+        let path = root.join("named.farc");
+        std::fs::write(&path, farc_bytes(4, false, &[("x1.bch", &p)])).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(project_names(root).name_of(hash("x1.bch")), Some("x1.bch"));
+        // the same length, the modified time put back (as cp -p does)
+        std::fs::write(&path, farc_bytes(4, false, &[("x2.bch", &p)])).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        assert_eq!(project_names(root).name_of(hash("x2.bch")), Some("x2.bch"));
+    }
+
+    #[test]
+    fn farc_name_set_capped_while_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("f{i:02}.bin")), b"x").unwrap();
+        }
+        let files = file_list(root);
+        let names = names_within(root, &files, 5);
+        assert_eq!(names.len(), 5);
+        assert_eq!(names_within(root, &files, 100).len(), 20);
     }
 
     #[cfg(unix)]

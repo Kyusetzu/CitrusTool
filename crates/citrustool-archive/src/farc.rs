@@ -53,6 +53,8 @@ pub const FAT_ALIGN: u64 = 0x80;
 pub const MAX_MEMBERS: usize = 1 << 18;
 /// The most bytes of header and table a FARC is read with (the samples' largest FAT has 398 KiB).
 pub const MAX_HEAD: usize = 16 << 20;
+/// The most bytes (UTF-16LE, without the NUL) a member's name has: 512 units.
+pub const MAX_NAME: usize = 1024;
 /// The SIR0 magic.
 const SIR0: &[u8; 4] = b"SIR0";
 
@@ -184,8 +186,9 @@ pub fn head_len(head: &[u8]) -> Option<usize> {
 }
 
 /// The UTF-16LE units of `b` up to the first NUL unit: their bytes, or none when no NUL ends them
-/// inside `b` (a field `whole` may be filled to its end).
+/// inside `b` (a field `whole` may be filled to its end) or within [`MAX_NAME`] bytes.
 fn until_nul(b: &[u8], whole: bool) -> Option<&[u8]> {
+    let b = &b[..b.len().min(MAX_NAME + 2)];
     match b.chunks_exact(2).position(|u| u == [0, 0]) {
         Some(n) => Some(&b[..2 * n]),
         None if whole => Some(&b[..b.len() & !1]),
@@ -193,18 +196,40 @@ fn until_nul(b: &[u8], whole: bool) -> Option<&[u8]> {
     }
 }
 
-/// The entries offset, count and table type of the SIR0 block `f`, when its header, sub-header
-/// and pointer list lie inside it: the list ends in a 0 byte and every pointer leaves room for
-/// the u32 it points at.
-fn sir0(f: &[u8]) -> Option<(usize, usize, u32)> {
+/// The SIR0 block's sub-header: where it is, and the entries offset, count and table type it
+/// gives.
+struct Sub {
+    at: usize,
+    list: usize,
+    entries: usize,
+    count: usize,
+    kind: u32,
+}
+
+/// The sub-header of the SIR0 block `f`, when its header and sub-header lie inside it.
+fn sir0(f: &[u8]) -> Option<Sub> {
     if !f.starts_with(SIR0) {
         return None;
     }
-    let sub = u32_at(f, 4)? as usize;
-    let list = u32_at(f, 8)? as usize;
-    let entries = u32_at(f, sub)? as usize;
-    let count = u32_at(f, sub.checked_add(4)?)? as usize;
-    let kind = u32_at(f, sub.checked_add(8)?)?;
+    let at = u32_at(f, 4)? as usize;
+    Some(Sub {
+        at,
+        list: u32_at(f, 8)? as usize,
+        entries: u32_at(f, at)? as usize,
+        count: u32_at(f, at.checked_add(4)?)? as usize,
+        kind: u32_at(f, at.checked_add(8)?)?,
+    })
+}
+
+/// Whether the SIR0 pointer list at `list` in `f` is exactly `want` (ascending) and ends inside
+/// `f` with its 0 byte: each step as 7-bit groups, most significant first.
+fn pointers_are(f: &[u8], list: usize, mut want: impl Iterator<Item = usize>) -> bool {
+    walk_pointers(f, list, &mut |p| want.next() == Some(p)).is_some() && want.next().is_none()
+}
+
+/// Walks the SIR0 pointer list at `list` in `f`, giving each pointer to `each` (false stops):
+/// some when it ended with its 0 byte inside `f`, every pointer leaving room for a u32.
+fn walk_pointers(f: &[u8], list: usize, each: &mut dyn FnMut(usize) -> bool) -> Option<()> {
     let mut at = list;
     let mut to = 0u64;
     loop {
@@ -221,10 +246,10 @@ fn sir0(f: &[u8]) -> Option<(usize, usize, u32)> {
             }
         }
         if step == 0 {
-            return Some((entries, count, kind));
+            return Some(());
         }
         to += step;
-        if to + 4 > f.len() as u64 {
+        if to + 4 > f.len() as u64 || !each(to as usize) {
             return None;
         }
     }
@@ -264,7 +289,14 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Farc, ArchiveError> {
             return bad("0x30 is not the length after the FAT");
         }
         let f = &head[fo..fo + fl];
-        let Some((entries, count, kind)) = sir0(f) else {
+        let Some(Sub {
+            at: sub,
+            list,
+            entries,
+            count,
+            kind,
+        }) = sir0(f)
+        else {
             return bad("no SIR0 FAT");
         };
         let (table, size) = match (version, kind) {
@@ -276,16 +308,41 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Farc, ArchiveError> {
         if count > MAX_MEMBERS || entries + count * size > fl {
             return bad("the entries run past the FAT");
         }
+        // the pointers: the SIR0 header's two, each name offset, the sub-header's
+        let names = (table == Table::Named)
+            .then_some(0..count)
+            .into_iter()
+            .flatten();
+        let want = [4, 8]
+            .into_iter()
+            .chain(names.map(|i| entries + i * size))
+            .chain([sub]);
+        if !pointers_are(f, list, want) {
+            return bad("the SIR0 pointer list does not point at the table");
+        }
+        let mut name_bytes = 0usize;
+        let mut last_hash: Option<u32> = None;
         for i in 0..count {
             let at = entries + i * size;
             let first = u32_at(f, at).unwrap_or_default();
             let row = match table {
-                Table::Hashed => (&[][..], Some(first), fo + at + 4),
+                Table::Hashed => {
+                    if last_hash.is_some_and(|h| h >= first) {
+                        return bad("the hashes are not ascending");
+                    }
+                    last_hash = Some(first);
+                    (&[][..], Some(first), fo + at + 4)
+                }
                 _ => {
                     let name = f.get(first as usize..).and_then(|r| until_nul(r, false));
                     let Some(name) = name else {
-                        return bad("a name runs past the FAT");
+                        return bad("a name runs past the FAT or is longer than 1 KiB");
                     };
+                    // names may be shared, but not past what the FAT holds
+                    name_bytes += name.len();
+                    if name_bytes > fl {
+                        return bad("more name bytes than the FAT holds");
+                    }
                     (name, None, fo + at + 4)
                 }
             };
@@ -303,11 +360,17 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Farc, ArchiveError> {
         if to > len {
             return bad("a member runs past the end");
         }
-        let units: Vec<u16> = (raw.chunks_exact(2))
-            .map(|u| u16::from_le_bytes([u[0], u[1]]))
+        let units = (raw.chunks_exact(2)).map(|u| u16::from_le_bytes([u[0], u[1]]));
+        let mut valid = true;
+        let shown: String = char::decode_utf16(units)
+            .map(|c| {
+                c.unwrap_or_else(|_| {
+                    valid = false;
+                    char::REPLACEMENT_CHARACTER
+                })
+            })
             .collect();
-        let valid = String::from_utf16(&units).is_ok();
-        let name = (hash.is_none() && !raw.is_empty()).then(|| String::from_utf16_lossy(&units));
+        let name = (hash.is_none() && !raw.is_empty()).then_some(shown);
         entries.push(Entry {
             name,
             raw_name: raw.to_vec(),
@@ -1251,7 +1314,23 @@ mod tests {
                 if !hashed {
                     cases.push(set(f.entries[0].field - 4, fl)); // name past the FAT
                     cases.push(set(f.entries[0].field - 4, fl - 1)); // a name without its NUL
+                } else {
+                    // hashes out of order, or one twice
+                    let h0 = at(&good, f.entries[0].field - 4);
+                    let h1 = at(&good, f.entries[1].field - 4);
+                    cases.push(set(f.entries[0].field - 4, h1));
+                    let mut swapped = set(f.entries[0].field - 4, h1);
+                    swapped[f.entries[1].field - 4..f.entries[1].field]
+                        .copy_from_slice(&h0.to_le_bytes());
+                    cases.push(swapped);
                 }
+                // a pointer list that does not point at the table's pointers
+                let mut moved = good.clone();
+                moved[fo + list + 1] ^= 0x02; // 8 becomes 10 (or 6)
+                cases.push(moved);
+                let mut short = good.clone();
+                short[fo + list + 2] = 0; // ends after 4 and 8
+                cases.push(short);
             }
             for (k, b) in cases.iter().enumerate() {
                 let len = b.len() as u64;
@@ -1294,6 +1373,33 @@ mod tests {
         fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
             self.inner.seek(pos)
         }
+    }
+
+    #[test]
+    fn farc_many_entries_one_long_name_bounded() {
+        let p = [7u8; 4];
+        // one name of more than 1 KiB is refused, one of 1 KiB reads
+        for (units, ok) in [(MAX_NAME / 2, true), (MAX_NAME / 2 + 1, false)] {
+            let long = "n".repeat(units);
+            let b = farc_bytes(4, false, &[(&long, &p), ("b", &p)]);
+            assert_eq!(detect(&b).is_some(), ok, "{units}");
+        }
+        // many entries sharing one long name: more name bytes than the FAT holds
+        let names: Vec<String> = (0..2000).map(|i| format!("a{i}")).collect();
+        let long = "n".repeat(500);
+        let mut spec: Vec<(&str, &[u8])> = vec![(&long, &p)];
+        spec.extend(names.iter().map(|n| (n.as_str(), &p[..])));
+        let mut b = farc_bytes(4, false, &spec);
+        assert_eq!(detect(&b), Some(Kind::Farc));
+        let f = head(&b);
+        let first = at(&b, f.entries[0].field - 4);
+        for e in &f.entries {
+            b[e.field - 4..e.field].copy_from_slice(&first.to_le_bytes());
+        }
+        assert!(2001 * 1000 > at(&b, 0x28) as usize);
+        assert_eq!(detect(&b), None);
+        let err = read_head(&b, b.len() as u64).unwrap_err();
+        assert!(err.to_string().contains("name bytes"), "{err}");
     }
 
     #[test]
