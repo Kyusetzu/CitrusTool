@@ -64,6 +64,9 @@ pub struct FolderImport {
     pub refresh_failed: Vec<(String, String)>,
     /// How many of the container's own members were written (0 for a dry run).
     pub written: usize,
+    /// The written members (as in `changes`) a level of which BLZ stored packed and now stores
+    /// plain, as BLZ cannot shrink the new data.
+    pub stored_unpacked: Vec<String>,
 }
 
 fn cancelled() -> anyhow::Error {
@@ -368,7 +371,12 @@ impl Writer<'_> {
                 self.done.members += 1;
                 self.done.in_packs += usize::from(level.kind == Kind::Pack);
             }
-            let inner = container::detect(&bytes, bytes.len() as u64);
+            let inner = container::detect_at(
+                &bytes,
+                bytes.len() as u64,
+                Some(&m.segment),
+                Some(level.kind),
+            );
             let Some(kind) = inner.filter(|_| self.nested && depth + 1 < MAX_DEPTH) else {
                 continue;
             };
@@ -577,7 +585,25 @@ fn import_within(
         }
         // a Cancel while it packs (Yaz0 can take a while) leaves the file as it was
         let go_on = |done: u64, total: u64| (how.progress)(done, total) && !cancel.is_cancelled();
+        // BLZ has no form for data it cannot shrink: such a level is stored plain after
+        let blz = |at: &str| members::wraps(root, at).unwrap_or_default();
+        let before: Vec<(String, Vec<Option<Wrap>>)> = (bytes.keys())
+            .map(|at| (at.clone(), blz(at)))
+            .filter(|(_, w)| w.contains(&Some(Wrap::Blz)))
+            .collect();
         report.written = members::write_all(root, &bytes, how.keep, &go_on)?;
+        let prefix = format!("{address}{}", citrustool_archive::address::JOIN);
+        for (at, was) in before {
+            let now = blz(&at);
+            if was
+                .iter()
+                .zip(&now)
+                .any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none())
+            {
+                let shown = at.strip_prefix(&prefix).unwrap_or(&at);
+                report.stored_unpacked.push(shown.to_string());
+            }
+        }
         // the container is written: the member files whose containers changed through their
         // members follow it, so the folder still matches (never through a link)
         for (name, file, at) in refresh {
@@ -669,7 +695,7 @@ fn import(
     held: u64,
 ) -> Result<Option<i64>> {
     let top = rel.is_empty();
-    let named = matches!(level.kind, Kind::Sarc | Kind::Narc | Kind::Darc);
+    let named = matches!(level.kind, Kind::Sarc | Kind::Narc | Kind::Darc | Kind::Bg4);
     let here = found(dir, named)?;
     let members: BTreeMap<String, Member> = level
         .shown()
@@ -701,7 +727,7 @@ fn import(
             ));
             continue;
         }
-        let inner = container::detect(&now, now.len() as u64);
+        let inner = container::detect_at(&now, now.len() as u64, Some(name), Some(level.kind));
         let Some((kind, mut below_level)) =
             inner.and_then(|k| Level::of(k, &now).ok().map(|l| (k, l)))
         else {
@@ -834,7 +860,8 @@ fn import(
                 && !g.report.refused.iter().any(|(n, _)| *n == file_name)
             {
                 let inner =
-                    container::detect(&now, now.len() as u64).map_or("container", |k| k.name());
+                    container::detect_at(&now, now.len() as u64, Some(name), Some(level.kind))
+                        .map_or("container", |k| k.name());
                 g.report.refused.push((file_name, differs(name, inner)));
             }
         } else if new == now {
@@ -918,6 +945,62 @@ mod tests {
         assert_eq!(std::fs::read(root.join("s.szs")).unwrap(), szs);
         let done = from_folder_with(root, "s.szs", &folder, true, &Cancel::default(), &go).unwrap();
         assert_eq!(done.written, 1);
+    }
+
+    /// Bytes BLZ cannot shrink.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491u32;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bg4_goes_out_and_back_and_says_what_is_stored_unpacked() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, obt_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text = b"some text, some more text ".repeat(20);
+        let weak = obt_bytes(&[(0, b"in an obt")]);
+        let bg4 = bg4_bytes(
+            &[
+                ("d/a.msbt", false, b"plain"),
+                ("b.msbt", true, &blz_bytes(&text)),
+                ("w.obt", false, &weak),
+            ],
+            1,
+            &[],
+        );
+        std::fs::write(root.join("t.dat"), &bg4).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        let done = to_folder(root, "t.dat", &folder, true, &cancel).unwrap();
+        assert_eq!((done.files, done.members), (3, 1));
+        assert_eq!(std::fs::read(folder.join("d/a.msbt")).unwrap(), b"plain");
+        assert_eq!(std::fs::read(folder.join("b.msbt")).unwrap(), text);
+        // the one-member raw OBT counts by its name
+        let inner = folder.join(format!("w.obt{MEMBERS}/0"));
+        assert_eq!(std::fs::read(inner).unwrap(), b"in an obt");
+        let same = from_folder(root, "t.dat", &folder, false, &cancel).unwrap();
+        assert!(
+            same.changes.is_empty() && same.refused.is_empty(),
+            "{same:?}"
+        );
+        // data BLZ cannot shrink goes in stored plain, and the report says so
+        std::fs::write(folder.join("b.msbt"), noise(400)).unwrap();
+        std::fs::write(folder.join("d/a.msbt"), b"PLAIN").unwrap();
+        let done = from_folder(root, "t.dat", &folder, true, &cancel).unwrap();
+        assert_eq!(done.changes, ["b.msbt", "d/a.msbt"]);
+        assert_eq!(done.stored_unpacked, ["b.msbt"]);
+        let read = |m: &str| members::read(root, &format!("t.dat::{m}")).unwrap();
+        assert_eq!(read("b.msbt"), noise(400));
+        assert_eq!(read("d/a.msbt"), b"PLAIN");
     }
 
     #[test]

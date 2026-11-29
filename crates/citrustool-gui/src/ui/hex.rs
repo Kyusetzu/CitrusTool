@@ -149,11 +149,12 @@ pub(super) fn pane(
         return;
     }
     if write {
-        let result = hex::parse_bytes(&open.input)
-            .and_then(|new| hex::save(&open.project, &open.path, open.offset, &new));
+        let result = hex::parse_bytes(&open.input).and_then(|new| {
+            let none = &citrustool_archive::wrap::no_progress;
+            hex::save_noting(&open.project, &open.path, open.offset, &new, none)
+        });
         open.status = Some(match result {
-            Ok(true) => Status::Info("Written; Restore original brings the file back".into()),
-            Ok(false) => Status::Info("Nothing changes: the file holds these bytes".into()),
+            Ok(saved) => saved_status(saved),
             Err(err) => Status::Error(format!("Not written: {err}")),
         });
     }
@@ -220,7 +221,7 @@ impl GuiState {
         let shown = progress.clone();
         // the member the line of the save goes to, whatever the pane shows by then
         if let Ok(mut slot) = self.hex_slot.lock() {
-            *slot = Some((project.clone(), path.clone(), false));
+            *slot = Some((project.clone(), path.clone(), hex::Saved::default()));
         }
         let slot = self.hex_slot.clone();
         #[cfg(test)]
@@ -240,14 +241,14 @@ impl GuiState {
                     }
                     !cancel.is_cancelled()
                 };
-                let wrote = hex::save_with(&project, &path, offset, &new, &report)?;
+                let saved = hex::save_noting(&project, &path, offset, &new, &report)?;
                 if let Ok(mut slot) = slot.lock()
                     && let Some(done) = slot.as_mut()
                 {
-                    done.2 = wrote;
+                    done.2 = saved;
                 }
                 Ok(citrustool::ops::Outcome {
-                    text: if wrote {
+                    text: if saved.changed {
                         format!("{file} written")
                     } else {
                         format!("{file} holds these bytes")
@@ -262,17 +263,18 @@ impl GuiState {
     /// when it was cancelled, else why it failed.
     pub(crate) fn hex_done(&mut self, failed: Option<Option<String>>) {
         let done = self.hex_slot.lock().ok().and_then(|mut s| s.take());
-        let wrote = done.as_ref().is_some_and(|(_, _, wrote)| *wrote);
+        let saved = done
+            .as_ref()
+            .map(|(_, _, saved)| *saved)
+            .unwrap_or_default();
+        let wrote = saved.changed;
         // the line goes to the pane while it still shows that member
         if let Some(open) = self.hex.as_mut().filter(|o| {
             done.as_ref()
                 .is_some_and(|(project, path, _)| o.project == *project && o.path == *path)
         }) {
             open.status = Some(match &failed {
-                None if wrote => {
-                    Status::Info("Written; Restore original brings the file back".into())
-                }
-                None => Status::Info("Nothing changes: the file holds these bytes".into()),
+                None => saved_status(saved),
                 Some(None) => {
                     Status::Info("Cancelled: nothing was written, the file is as it was".into())
                 }
@@ -283,10 +285,28 @@ impl GuiState {
             }
         }
         // the files are read again whichever file the pane shows now
-        if let Some((_, path, true)) = done {
+        if let Some((_, path, hex::Saved { changed: true, .. })) = done {
             self.files_wrote = true;
             self.wrote_member(&path);
         }
+    }
+}
+
+/// The line of a hex save that ended: written (and stored unpacked, when BLZ could not shrink
+/// the bytes) or nothing changed.
+fn saved_status(saved: hex::Saved) -> Status {
+    match saved {
+        hex::Saved {
+            changed: true,
+            stored_unpacked: true,
+        } => Status::Info(format!(
+            "Written; {}; Restore original brings the file back",
+            hex::STORED_UNPACKED
+        )),
+        hex::Saved { changed: true, .. } => {
+            Status::Info("Written; Restore original brings the file back".into())
+        }
+        _ => Status::Info("Nothing changes: the file holds these bytes".into()),
     }
 }
 

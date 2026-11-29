@@ -112,6 +112,14 @@ mod tests {
     }
 
     #[test]
+    fn decompress_cx_lh() {
+        let plain = b"a model, a model, a model and its data ".repeat(40);
+        let (text, out) = run(&citrustool_archive::lh::compress(&plain));
+        assert!(text.contains("CX LH"), "{text}");
+        assert_eq!(out, plain);
+    }
+
+    #[test]
     fn anything_else_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.bin");

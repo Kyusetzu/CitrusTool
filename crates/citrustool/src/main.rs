@@ -141,7 +141,7 @@ enum Command {
         no_archives: bool,
     },
     /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code, or a
-    /// loose LZ10- or LZ11-packed file into its plain bytes
+    /// loose LZ10-, LZ11-, Yaz0-, CX LH- or BLZ-packed file into its plain bytes
     Decompress {
         /// The compressed code or packed file
         #[arg(value_name = "INPUT")]
@@ -223,7 +223,8 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
-    /// Files inside a container (GARC, pack, SARC, NARC, DARC): list, extract, replace, build back
+    /// Files inside a container (GARC, pack, SARC, NARC, DARC, OBT, BG4): list, extract, replace,
+    /// build back
     #[command(subcommand)]
     Archive(ArchiveCommand),
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
@@ -270,7 +271,8 @@ enum ArchiveCommand {
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
     },
-    /// Write every file of a container to a new folder as plain bytes (LZ10, LZ11, Yaz0 unpacked)
+    /// Write every file of a container to a new folder as plain bytes (LZ10, LZ11, Yaz0, CX LH and
+    /// BLZ unpacked)
     Extract {
         /// The container: a loose file, or with --project a path inside the project; a member as FILE::0012
         #[arg(value_name = "FILE")]

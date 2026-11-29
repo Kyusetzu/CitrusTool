@@ -175,14 +175,16 @@ pub fn is_garc(node: &FileNode) -> bool {
     !node.dir && node.kind.as_ref().is_some_and(|k| k.format == "GARC")
 }
 
-/// Whether `node` is a container whose members are its children: a GARC, a pack, a SARC, a NARC
-/// or a DARC, plain or packed.
+/// Whether `node` is a container whose members are its children: a GARC, a pack, a SARC, a NARC,
+/// a DARC, an OBT or a BG4, plain or packed (a BG4 index has its data elsewhere: no members).
 pub fn is_container(node: &FileNode) -> bool {
     !node.dir
-        && node
-            .kind
-            .as_ref()
-            .is_some_and(|k| matches!(k.format, "GARC" | "Pack" | "SARC" | "NARC" | "DARC"))
+        && node.kind.as_ref().is_some_and(|k| {
+            matches!(
+                k.format,
+                "GARC" | "Pack" | "SARC" | "NARC" | "DARC" | "OBT" | "BG4"
+            )
+        })
 }
 
 /// A file of the tree before it is one: path, state, size, kind.

@@ -699,8 +699,9 @@ pub struct GuiState {
     pub(crate) hex_job: bool,
     /// The project and member a running hex save writes (set when it starts) and whether it
     /// changed them.
-    pub(crate) hex_slot:
-        std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, String, bool)>>>,
+    pub(crate) hex_slot: std::sync::Arc<
+        std::sync::Mutex<Option<(std::path::PathBuf, String, citrustool::front::hex::Saved)>>,
+    >,
     /// Where a running Archives card job puts its result.
     pub(crate) archive_slot: std::sync::Arc<std::sync::Mutex<Option<crate::archive::ArchiveDone>>>,
     /// The Audio card's fields and results.

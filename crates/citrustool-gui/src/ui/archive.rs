@@ -609,6 +609,14 @@ fn changes(ui: &mut Ui, t: &Tokens, report: &FolderImport, garc: bool) {
                     for (name, why) in &report.refused {
                         ui.label(RichText::new(format!("Refused: {name}: {why}")).color(r.warning));
                     }
+                    for name in &report.stored_unpacked {
+                        ui.label(
+                            RichText::new(format!(
+                                "Stored unpacked: {name}: BLZ cannot shrink the new data"
+                            ))
+                            .color(r.on_surface_variant),
+                        );
+                    }
                 });
         });
 }
@@ -2055,6 +2063,147 @@ mod tests {
         h.get_by_label("Unfold in.sarc").click();
         h.run();
         h.run();
+    }
+
+    /// An OBT holding an LZ11-packed image, beside the GARC.
+    fn obt_picture() -> Vec<u8> {
+        use citrustool_archive::testing::{obt_bytes, obt_lz11};
+        let image =
+            citrustool_texture::testing::clim_bytes(8, 8, citrustool_texture::pica::Format::Rgba4);
+        obt_bytes(&[(0, b"abcd"), (1, &obt_lz11(&image))])
+    }
+
+    /// A BG4 of a text, a BLZ-packed text and a member whose name hash differs from its name's.
+    fn bg4_with_a_hash_note() -> Vec<u8> {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend(b"some text, some more text ".repeat(20));
+        let mut b = bg4_bytes(
+            &[
+                ("a.msbt", false, &msbt),
+                ("b.msbt", true, &blz_bytes(&msbt)),
+                ("c.bin", false, b"cccc"),
+            ],
+            0,
+            &[],
+        );
+        b[0x10 + 2 * 14 + 8] ^= 1;
+        b
+    }
+
+    /// [`bg4_with_a_hash_note`] cut to its header, as an index whose data is in another file.
+    fn bg4_index() -> Vec<u8> {
+        let mut b = bg4_with_a_hash_note();
+        b[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
+        let h = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        b.truncate(h);
+        b
+    }
+
+    /// The fixture with an OBT, a BG4, a BG4 index and a CX LH model beside the GARC.
+    fn new_containers() -> Fixture {
+        let model = citrustool_archive::lh::compress(&citrustool_model::testing::cgfx_model());
+        fixture_with(
+            &sample_garc(),
+            &[
+                ("pic.obt", obt_picture()),
+                ("msg.dat", bg4_with_a_hash_note()),
+                ("idx.dat", bg4_index()),
+                ("m.cx", model),
+            ],
+        )
+    }
+
+    #[test]
+    fn obt_member_image_opens_in_texture() {
+        for light in [false, true] {
+            let f = new_containers();
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            settle(&mut h);
+            assert!(beside(&h, "pic.obt", "Archive"), "the OBT's tag");
+            press(&mut h, "pic.obt", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "0");
+            let address = "0000/romfs/pic.obt::1".to_string();
+            let view = h.state().files.as_ref().unwrap();
+            assert!(
+                view.texture_files.contains(&address),
+                "{:?}",
+                view.texture_files
+            );
+            press(&mut h, "1", egui::Key::Enter);
+            settle(&mut h);
+            let open = h.state().open.clone().unwrap();
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, &address);
+            assert_eq!(view, citrustool::front::path::View::Texture);
+            assert!(h.state().hex.is_none(), "not the hex editor");
+            let failed = h
+                .state()
+                .texture_panes
+                .iter()
+                .any(|t| t.load_error.is_some());
+            assert!(!failed, "Texture reads it");
+            if light {
+                assert_reads_in_light(&h, &["pic.obt", "1"]);
+            }
+        }
+    }
+
+    #[test]
+    fn cx_cgfx_opens_in_model() {
+        for light in [false, true] {
+            let f = new_containers();
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            settle(&mut h);
+            assert!(beside(&h, "m.cx", "Model"), "tagged by what it holds");
+            press(&mut h, "m.cx", egui::Key::Enter);
+            settle(&mut h);
+            let path = "0000/romfs/m.cx";
+            let model = h.state().model_panes.first().and_then(|m| m.open.as_ref());
+            assert_eq!(model.map(|o| o.path.as_str()), Some(path));
+            assert!(h.state().hex.is_none(), "not the hex editor");
+            h.get_by_label("Save for Blender (glTF)");
+            if light {
+                assert_reads_in_light(&h, &["m.cx"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bg4_says_its_hash_note_and_an_index_opens_in_hex() {
+        for light in [false, true] {
+            let f = new_containers();
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            settle(&mut h);
+            get(&h, "msg.dat").click();
+            settle(&mut h);
+            h.get_by_label_contains("1 member's name hash differs from the hash of its name");
+            press(&mut h, "msg.dat", egui::Key::ArrowRight);
+            settle(&mut h);
+            // its packed text opens in Text
+            let view = h.state().files.as_ref().unwrap();
+            assert!(
+                view.text_members.contains_key("0000/romfs/msg.dat::b.msbt"),
+                "{:?}",
+                view.text_members
+            );
+            get(&h, "idx.dat").click();
+            settle(&mut h);
+            assert!(h.state().hex.is_some(), "an index opens in hex");
+            h.get_by_label("A BG4 index: its members' data is in another file; it opens in hex.");
+            if light {
+                assert_reads_in_light(&h, &["msg.dat", "idx.dat"]);
+            }
+        }
     }
 
     #[test]

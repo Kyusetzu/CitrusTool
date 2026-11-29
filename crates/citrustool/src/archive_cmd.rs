@@ -361,10 +361,61 @@ fn list_inner(target: &Target) -> Result<String> {
         .map(|(_, c)| c.hidden)
         .sum();
     out.push_str(&left_out(hidden));
+    if kind == Kind::Bg4 {
+        out.push_str(&bg4_note(target, &at));
+    }
     if let Some(problem) = read.problem(&at) {
         out.push_str(&format!("{problem}\n"));
     }
     Ok(out)
+}
+
+/// The note on a BG4's name hashes (the container `at` of `target`) that do not match their
+/// names: they are kept as they are, as every rebuild keeps names and hashes; for a BG4 index,
+/// that its data is in another file. Only the header is
+/// read of a plain top file; a member or a packed top file is read whole (at most 64 MiB).
+fn bg4_note(target: &Target, at: &str) -> String {
+    use citrustool_archive::bg4;
+    let header = if target.segments.is_empty() {
+        let file = target.root.join(&target.path);
+        std::fs::File::open(&file)
+            .ok()
+            .and_then(|mut f| bg4::read(&mut f).ok())
+            .or_else(|| {
+                let bytes = std::fs::read(&file).ok()?;
+                let plain = members::top_plain(&target.path, bytes).ok()?;
+                bg4::read(&mut io::Cursor::new(plain)).ok()
+            })
+    } else {
+        members::read(&target.root, at)
+            .ok()
+            .and_then(|b| bg4::read(&mut io::Cursor::new(b)).ok())
+    };
+    let Some(b) = header else {
+        return String::new();
+    };
+    if b.index_only {
+        return format!(
+            "note: a BG4 index: the data of its {} is in another file\n",
+            count(b.entries.len(), "entry", "entries")
+        );
+    }
+    let names: Vec<&str> = b
+        .members()
+        .filter(|(_, e, n)| e.hash != bg4::name_hash(n.as_bytes()))
+        .map(|(_, _, n)| n)
+        .collect();
+    match names.len() {
+        0 => String::new(),
+        1 => format!(
+            "note: 1 name hash does not match its name ({}): kept as it is\n",
+            names[0]
+        ),
+        n => format!(
+            "note: {n} name hashes do not match their names ({}): kept as they are\n",
+            names.join(", ")
+        ),
+    }
 }
 
 /// The lines of a nested container's members (below the node `up`), `depth` levels in: the
@@ -574,6 +625,11 @@ fn build_inner(
     }
     for name in &report.changes {
         out.push_str(&format!("  {name}\n"));
+    }
+    for name in &report.stored_unpacked {
+        out.push_str(&format!(
+            "note: BLZ cannot shrink the new data, so {name} is stored unpacked\n"
+        ));
     }
     if report.refreshed > 0 {
         out.push_str(&format!(

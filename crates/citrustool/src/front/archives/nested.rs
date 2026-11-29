@@ -19,7 +19,8 @@ use super::{
     member_kind, member_line, pack_file_kind, sub_kind,
 };
 use crate::front::kinds::{
-    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled, sound_inside,
+    Category, FileKind, container_kind, count_empty, detect_bytes, known_format, packed, settled,
+    sound_inside,
 };
 
 /// A member of a container other than a top GARC's own sub-files: its segment, its stored size
@@ -81,7 +82,10 @@ pub(super) fn repack_kinds(
 
 /// The formats of the containers the kind pass goes into.
 fn is_container_kind(kind: &FileKind) -> bool {
-    matches!(kind.format, "GARC" | "SARC" | "NARC" | "DARC" | "Pack")
+    matches!(
+        kind.format,
+        "GARC" | "SARC" | "NARC" | "DARC" | "OBT" | "BG4" | "Pack"
+    )
 }
 
 /// The addresses below the GARC `path` (with `kinds`) whose nested record `nested` lacks, by the
@@ -250,10 +254,22 @@ pub(super) fn top_pass(
         limited: 0,
     };
     ctx.members(kind, padding, &list, address, level, 0, &mut |m, r| {
+        // a member its table states plain (a BG4's) is told by its head and tail, as a GARC's
+        // sub-files are, and read whole only when its head holds a container
+        if m.stated == Stated::Plain && m.len() > (HEAD + TAIL) as u64 {
+            let head = c.stored_part(m, 0, HEAD).ok()?;
+            let tail = c.stored_part(m, m.len() - TAIL as u64, TAIL).ok()?;
+            if !r.spend((HEAD + TAIL) as u64) {
+                return None;
+            }
+            if !holds_container(&head, m.len(), kind) {
+                return Some(Got::Told(detect_bytes("", &head, &tail, m.len())));
+            }
+        }
         if !r.spend(m.len()) {
             return None;
         }
-        c.stored(m).ok()
+        c.stored(m).ok().map(Got::Stored)
     })?;
     let limited = ctx.limited;
     // the container asked for always has its record, if only to say how much was left unknown
@@ -324,9 +340,10 @@ pub(super) fn stored_kind(
         }),
         (k, None) => k,
     };
-    if let Some(inner) = container::detect(&plain, len as u64) {
+    if let Some(inner) = container::detect_at(&plain, len as u64, None, Some(holder)) {
         let kind = match inner {
             Kind::Pack => pack_head(&plain, len).map(|p| pack_file_kind(&p)),
+            Kind::Obt | Kind::Bg4 => container_kind(inner, &plain, len as u64),
             _ => detect_bytes("", head, tail, len as u64),
         }
         .unwrap_or(FileKind {
@@ -351,6 +368,23 @@ pub(super) fn stored_kind(
         kind: mark(kind),
         inner: None,
     }
+}
+
+/// What the kind pass read of a member: its stored bytes, or its kind told from its head and
+/// tail alone.
+enum Got {
+    Stored(Vec<u8>),
+    Told(Option<FileKind>),
+}
+
+/// Whether a member of `len` bytes in a `holder` container, whose first stored bytes are `head`,
+/// may hold a container: its head says so, or starts a BG4 or OBT whose table runs past it.
+fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
+    use citrustool_archive::{bg4, obt};
+    let past = |t: usize| t > head.len() && t as u64 <= len;
+    container::detect_at(head, len, None, Some(holder)).is_some()
+        || bg4::head_len(head).is_some_and(past)
+        || obt::head_len(head).is_some_and(past)
 }
 
 /// A walk of the kind pass into containers held in memory.
@@ -388,6 +422,7 @@ impl Pass<'_> {
             plain
                 .get(m.range.start as usize..m.range.end as usize)
                 .map(<[u8]>::to_vec)
+                .map(Got::Stored)
         })
     }
 
@@ -402,7 +437,7 @@ impl Pass<'_> {
         at: &str,
         level: usize,
         held: u64,
-        read: &mut dyn FnMut(&Member, &mut Reader) -> Option<Vec<u8>>,
+        read: &mut dyn FnMut(&Member, &mut Reader) -> Option<Got>,
     ) -> Result<usize> {
         let shown: Vec<&Member> = list.iter().filter(|m| m.is_addressable()).collect();
         if shown.len() > self.r.members {
@@ -431,7 +466,8 @@ impl Pass<'_> {
                         limited += usize::from(self.r.hit);
                         None
                     }
-                    Some(stored) => {
+                    Some(Got::Told(kind)) => kind,
+                    Some(Got::Stored(stored)) => {
                         let inside = stored_kind(kind, padding, m.stated, stored, held);
                         match inside.inner {
                             Some((inner, plain)) if level + 1 < MAX_DEPTH => {

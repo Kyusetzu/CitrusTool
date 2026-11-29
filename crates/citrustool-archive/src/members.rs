@@ -403,13 +403,15 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     Ok(level.into_plain())
 }
 
-/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC or
-/// NARC; a GARC's come from the file tree), plain or packed: a look at its magic in its first
-/// bytes only, cheap enough for every file of a project. Whether it is one is for
-/// [`top_plain`] to tell.
+/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
+/// NARC or BG4; a GARC's come from the file tree), plain or packed: a look at its magic in its
+/// first bytes only, cheap enough for every file of a project; an OBT, which has no magic, by its
+/// table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its first bytes say
+/// how long it is). Whether it is one is for [`top_plain`] to tell. A walk unpacks a BG4's
+/// packed members whole: BLZ gives a member's first bytes last.
 pub fn may_walk(path: &Path) -> bool {
     let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC"]
+        [&b"darc"[..], b"SARC", b"NARC", bg4::MAGIC]
             .iter()
             .any(|m| b.starts_with(m))
     };
@@ -418,12 +420,27 @@ pub fn may_walk(path: &Path) -> bool {
     };
     let len = f.metadata().map_or(0, |m| m.len());
     let size = usize::try_from(len).unwrap_or(usize::MAX);
-    let Ok(head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
+    let Ok(mut head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
         return false;
     };
-    magic(&head)
+    if magic(&head)
         || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
             .is_some_and(|(_, b)| magic(&b))
+    {
+        return true;
+    }
+    let Some(t) = obt::head_len(&head).filter(|&t| t as u64 <= len) else {
+        return false;
+    };
+    if t > head.len() {
+        let more = (t - head.len()) as u64;
+        if f.seek(SeekFrom::Start(head.len() as u64)).is_err()
+            || (&mut f).take(more).read_to_end(&mut head).is_err()
+        {
+            return false;
+        }
+    }
+    container::detect_at(&head, len, path.to_str(), None) == Some(Kind::Obt)
 }
 
 /// How many first bytes of a member a walk shows before it is asked for the whole member.
@@ -1233,6 +1250,19 @@ impl Opened {
             return Err(refuse(format!("{} is larger than 64 MiB", m.segment)));
         }
         container::read(self.kind, &mut self.src, m)
+    }
+
+    /// The stored bytes of `m` from `from` on, at most `n` of them (fewer where `m` ends): a
+    /// member's head or tail without the rest.
+    pub fn stored_part(
+        &mut self,
+        m: &Member,
+        from: u64,
+        n: usize,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let start = m.range.start.saturating_add(from).min(m.range.end);
+        let end = start.saturating_add(n as u64).min(m.range.end);
+        Ok(read_range(&mut self.src, start..end)?)
     }
 
     /// The plain bytes of `m` and how they were packed: unpacked by
@@ -2808,6 +2838,36 @@ mod tests {
                 f.1
             );
         }
+    }
+
+    #[test]
+    fn obt_and_bg4_tops_may_be_walked() {
+        use crate::testing::{bg4_bytes, blz_bytes, obt_bytes, obt_lz11};
+        let text = b"some text, some more text ".repeat(20);
+        let bg4 = bg4_bytes(&[("a.msbt", true, &blz_bytes(&text))], 0, &[]);
+        let strong = obt_bytes(&[(0, b"abcd"), (1, &obt_lz11(&text))]);
+        let weak = obt_bytes(&[(0, b"abcdefgh")]);
+        for (name, bytes, walks) in [
+            ("a.dat", bg4.clone(), true),
+            ("b.bin", strong, true),
+            ("c.obt", weak.clone(), true),
+            // the one-member raw form only by its name
+            ("d.bin", weak, false),
+            ("e.dat", blz_bytes(&bg4), true),
+        ] {
+            let (dir, file) = loose(name, &bytes);
+            let path = dir.path().join(&file);
+            assert_eq!(may_walk(&path), walks, "{name}");
+        }
+        // a walk shows the packed member unpacked
+        let (dir, file) = loose("a.dat", &bg4);
+        let mut seen = Vec::new();
+        walk(dir.path(), &file, &mut |m| {
+            seen.push((m.address.to_string(), m.head.starts_with(b"some text")));
+            Step::Enter
+        })
+        .unwrap();
+        assert_eq!(seen, [(format!("{file}::a.msbt"), true)]);
     }
 
     #[test]

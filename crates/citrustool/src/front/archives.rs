@@ -34,12 +34,12 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
 /// packed files by their inner kind, details with commas. 4: NARC by its chunk chain. 5: the
-/// note on a BFLIM CitrusTool-Texture cannot read.
-const RULES: u32 = 5;
+/// note on a BFLIM CitrusTool-Texture cannot read. 6: CX LH, OBT, BLZ and BG4.
+const RULES: u32 = 6;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
-/// header size 0x1C.
-const NESTED_RULES: u32 = 3;
+/// header size 0x1C. 4: CX LH, OBT, BLZ and BG4.
+const NESTED_RULES: u32 = 4;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -74,6 +74,17 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The limits for the container `file` that is no GARC: 256 MiB or twice its length,
+    /// whichever is more, as for a GARC ([`Limits::of`]); a BG4 reaches 276 MB.
+    pub fn for_file(file: &Path) -> Limits {
+        let len = std::fs::metadata(file).map_or(0, |m| m.len());
+        let l = Limits::default();
+        Limits {
+            read: l.read.max(len.saturating_mul(2)),
+            ..l
+        }
+    }
+
     /// The limits for `g`: 256 MiB or twice its data, whichever is more (a pack's members are
     /// told by unpacking it, so an archive of packs is read about once over).
     pub fn of(g: &Garc) -> Limits {
@@ -462,7 +473,7 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
                     not_cached: None,
                 });
             }
-            let (kinds, nested) = top_pass(root, path, cancel, Limits::default())?;
+            let (kinds, nested) = top_pass(root, path, cancel, Limits::for_file(&file))?;
             (None, kinds, nested, 0)
         }
     };
@@ -666,15 +677,17 @@ fn detect_with(r: &mut Reader, g: &Garc, cancel: &Cancel, limits: Limits) -> Res
     Ok(kinds)
 }
 
-/// How an entry starting with `b` of `len` stored bytes seems packed, and the unpacked size its
-/// header claims, when the stored length can be a stream of it: a stream stores at most 9 bytes
-/// per 8 it makes, plus its header and a slot's padding. LZ10 also has to pass
-/// [`lz10::looks_lz10`]: no trial decode beyond the head.
-// Task 5: CX LH entries (type 0x40, trees before any data) are not sized or probed here yet.
-fn lz_size(b: &[u8], len: usize) -> Option<(Wrap, usize)> {
+/// How an entry starting with `b` of `len` stored bytes seems packed, the unpacked size its
+/// header claims and how many stored bytes its first bytes may take, when the stored length can
+/// be a stream of it ([`wrap::stored_for`]): LZ10 and LZ11 store at most 9 bytes per 8 they
+/// make, plus their header and a slot's padding; CX LH its trees and up to 21 bits a byte. LZ10
+/// has to pass [`lz10::looks_lz10`] and CX LH [`citrustool_archive::lh::looks_lh`] (type 0x40
+/// alone never makes CX LH): no trial decode beyond the head.
+fn lz_size(b: &[u8], len: usize) -> Option<Claim> {
     let wrap = match b.first() {
         Some(0x11) => Wrap::Lz11,
         Some(0x10) if lz10::looks_lz10(b, len) => Wrap::Lz10,
+        Some(0x40) if citrustool_archive::lh::looks_lh(b, len) => Wrap::Lh,
         _ => return None,
     };
     let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
@@ -684,7 +697,22 @@ fn lz_size(b: &[u8], len: usize) -> Option<(Wrap, usize)> {
         short
     };
     let size = usize::try_from(size).ok().filter(|&s| s > 0)?;
-    (size.saturating_add(size / 8).saturating_add(16) >= len).then_some((wrap, size))
+    // what the first `want` plain bytes take stored, from this start
+    let head = b.to_vec();
+    let stored = move |want: usize| wrap::stored_for(&head, len, want);
+    (stored(size) >= len).then_some(Claim {
+        wrap,
+        size,
+        stored: Box::new(stored),
+    })
+}
+
+/// A packed entry's claim ([`lz_size`]): its codec, its unpacked size and how many stored bytes
+/// make its first so many plain ones.
+struct Claim {
+    wrap: Wrap,
+    size: usize,
+    stored: Box<dyn Fn(usize) -> usize>,
 }
 
 /// The first `limit` unpacked bytes of `b`, packed with `wrap`.
@@ -704,12 +732,12 @@ fn unpacked(
     r: &mut Reader,
     at: u64,
     len: usize,
-    (wrap, size): (Wrap, usize),
+    claim: &Claim,
     limit: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let want = limit.min(size);
-    let stored = r.read(at, len.min(want + want / 8 + 16))?;
-    Ok(prefix(wrap, &stored, want))
+    let want = limit.min(claim.size);
+    let stored = r.read(at, len.min((claim.stored)(want)))?;
+    Ok(prefix(claim.wrap, &stored, want))
 }
 
 fn known(kind: FileKind) -> SubKind {
@@ -773,13 +801,8 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
 
 /// The kind of a packed entry of `len` stored bytes with the claim of [`lz_size`], or none when
 /// it is no stream after all.
-fn lz_kind(
-    r: &mut Reader,
-    at: u64,
-    len: usize,
-    claim: (Wrap, usize),
-) -> std::io::Result<Option<SubKind>> {
-    let (wrap, size) = claim;
+fn lz_kind(r: &mut Reader, at: u64, len: usize, claim: Claim) -> std::io::Result<Option<SubKind>> {
+    let (wrap, size) = (claim.wrap, claim.size);
     let whole = len <= HEAD;
     let plain = if whole {
         // read whole, the stream must take every byte
@@ -790,9 +813,9 @@ fn lz_kind(
         prefix(wrap, &whole, size.min(HEAD))
     } else {
         // read in part, its start must unpack
-        match unpacked(r, at, len, claim, PROBE)? {
+        match unpacked(r, at, len, &claim, PROBE)? {
             Some(plain) if wanted(&plain).min(size) > plain.len() => {
-                unpacked(r, at, len, claim, wanted(&plain))?
+                unpacked(r, at, len, &claim, wanted(&plain))?
             }
             plain => plain,
         }
@@ -801,7 +824,7 @@ fn lz_kind(
         return Ok(None);
     };
     if let Some(p) = pack_head(&plain, size) {
-        let view = unpacked(r, at, len, claim, PACK_VIEW)?.unwrap_or(plain);
+        let view = unpacked(r, at, len, &claim, PACK_VIEW)?.unwrap_or(plain);
         let padding = container::padding_of(p.members.iter().map(|m| m.start as u64));
         let mut kind = pack_kind(r, &p, |m| {
             // a member unpacked whole is judged as the members walk judges it
@@ -1392,6 +1415,32 @@ mod tests {
         assert_eq!(k(1).as_deref(), Some("NARC"));
         assert_eq!(k(2).as_deref(), Some("NARC, LZ11"));
         assert_eq!(k(3), None, "magic and mark alone");
+    }
+
+    #[test]
+    fn kinds_from_content_after_cx_lh() {
+        use citrustool_archive::lh;
+        // a start larger than the probe, and "@" text that is no stream
+        let mut big = b"CSTM".to_vec();
+        big.extend(noise(200_000, 7));
+        let text = b"@echo off\r\nrem a script that is no stream at all\r\n".to_vec();
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(lh::compress(&msbt())),
+                one(lh::compress(&big)),
+                one(text),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        let kinds = archive_kinds(&project, GARC, &Cancel::default())
+            .unwrap()
+            .kinds;
+        let k = |e: usize| kinds.entries[e][0].kind.clone().map(|k| k.describe());
+        assert_eq!(k(0).as_deref(), Some("MSBT, CX LH"));
+        assert_eq!(k(1).as_deref(), Some("BCSTM, CX LH"));
+        assert_eq!(k(2), None);
     }
 
     #[test]
@@ -2306,6 +2355,71 @@ mod tests {
         assert_eq!(describe(&t, &s).unwrap(), "SARC, 1 file");
         assert_eq!(describe(&t, &format!("{s}::t.bcstm")).unwrap(), "BCSTM");
         assert_eq!(describe(&t, &format!("{n}::m.msbt")).unwrap(), "MSBT");
+    }
+
+    #[test]
+    fn obt_and_bg4_in_the_tree() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, obt_bytes, obt_lz11};
+        let (f, project) = project_with(&garc_bytes(0x0400, 4, &[one(cstm())]));
+        // an OBT holding a one-member raw OBT, which only its parent tells
+        let weak = obt_bytes(&[(0, &msbt())]);
+        let obt = obt_bytes(&[(0, &msbt()), (1, &obt_lz11(&cstm())), (0, &weak)]);
+        let o = "0000/romfs/a.obt";
+        std::fs::write(project.join(o), &obt).unwrap();
+        // a BG4 with a packed BG4 in it and a large plain member
+        let mut long = b"MsgStdBn".to_vec();
+        long.extend(b"some text, some more text ".repeat(20));
+        let inner = bg4_bytes(&[("x.bcstm", false, &cstm())], 0, &[]);
+        let large = vec![0x42; 20 << 20];
+        let bg4 = bg4_bytes(
+            &[
+                ("t.msbt", false, &msbt()),
+                ("p.msbt", true, &blz_bytes(&long)),
+                ("in.dat", true, &blz_bytes(&inner)),
+                ("large.bin", false, &large),
+            ],
+            1,
+            &[],
+        );
+        let b = "0000/romfs/b.dat";
+        std::fs::write(project.join(b), &bg4).unwrap();
+        let t = tree(&project);
+        assert_eq!(describe(&t, o).unwrap(), "OBT, 3 members");
+        assert_eq!(describe(&t, b).unwrap(), "BG4, 4 members");
+        let names: Vec<&str> = find(&t, b)
+            .unwrap()
+            .children
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, ["t.msbt", "p.msbt", "in.dat", "large.bin"]);
+        archive_kinds(&project, o, &Cancel::default()).unwrap();
+        // the kind pass reads the large plain member's head and tail, not its data
+        let before = thread_reads();
+        let read = archive_kinds(&project, b, &Cancel::default()).unwrap();
+        if let (Some(before), Some(after)) = (before, thread_reads()) {
+            assert!(after - before < 4 << 20, "{} bytes read", after - before);
+        }
+        assert!(read.not_cached.is_none());
+        assert_eq!(read.problem(b), None);
+        for _ in 0..2 {
+            // the second time from the cache alone
+            let t = tree(&project);
+            let at = |m: &str| describe(&t, &format!("{o}::{m}"));
+            assert_eq!(at("0").unwrap(), "MSBT");
+            assert_eq!(at("1").unwrap(), "BCSTM, LZ11");
+            assert_eq!(at("2").unwrap(), "OBT, 1 member");
+            assert_eq!(at("2::0").unwrap(), "MSBT");
+            let at = |m: &str| describe(&t, &format!("{b}::{m}"));
+            assert_eq!(at("t.msbt").unwrap(), "MSBT");
+            assert_eq!(at("p.msbt").unwrap(), "MSBT, BLZ");
+            assert_eq!(at("in.dat").unwrap(), "BG4, 1 member, BLZ");
+            assert_eq!(at("in.dat::x.bcstm").unwrap(), "BCSTM");
+            assert_eq!(at("large.bin"), None);
+        }
+        let cache = project.join(KINDS).join(format!("{b}.toml"));
+        assert!(std::fs::read_to_string(cache).unwrap().contains("BLZ"));
+        drop(f);
     }
 
     #[test]

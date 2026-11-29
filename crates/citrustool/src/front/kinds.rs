@@ -134,6 +134,22 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
+    // a BG4's names may run past the head: its header is read in full, never its data
+    if let Some(h) =
+        citrustool_archive::bg4::head_len(&head).filter(|&h| h as u64 <= len && h > head.len())
+    {
+        file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
+        (&mut file)
+            .take((h - head.len()) as u64)
+            .read_to_end(&mut head)
+            .ok()?;
+    }
+    use citrustool_archive::Kind;
+    if let Some(kind @ (Kind::Obt | Kind::Bg4)) =
+        citrustool_archive::container::detect_file(&head, len, Some(name), None, &tail)
+    {
+        return container_kind(kind, &head, len);
+    }
     // BLZ is read from the end: a file whose footer says so is read whole, as an open does,
     // unless its head tells what it is already (listing's one exception to reading heads only)
     if (head.len() as u64) < len
@@ -276,6 +292,9 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
         b"CRAG" => garc(head),
+        b"BG4\0" if citrustool_archive::bg4::is_bg4(head, len) => {
+            container_kind(citrustool_archive::Kind::Bg4, head, len)?
+        }
         _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
         _ => match (footer(tail, len), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
@@ -294,8 +313,8 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
     Some(kind)
 }
 
-/// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before an
-/// LZ11 mark ("AD, 3 members, 2 empty, LZ11"); none when none are. A count already there is
+/// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before a
+/// codec's mark ("AD, 3 members, 2 empty, LZ11"); none when none are. A count already there is
 /// replaced, so counting again never doubles it.
 pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     let is_count = |part: &str| {
@@ -312,7 +331,7 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     let count = format!("{empty} empty");
     kind.detail = Some(match kind.detail {
         None => count,
-        Some(detail) => match ["LZ10", "LZ11"]
+        Some(detail) => match ["LZ10", "LZ11", "Yaz0", "CX LH", "BLZ"]
             .into_iter()
             .find_map(|lz| Some((detail.strip_suffix(lz)?, lz)))
         {
@@ -331,6 +350,71 @@ pub fn settled(kind: Option<FileKind>, size: u64) -> Option<FileKind> {
         Some(FileKind::empty())
     } else {
         kind.map(with_notes)
+    }
+}
+
+/// What a front end says of a BG4 whose name hashes do not all match their names (none when
+/// they do, or `kind` is no BG4).
+pub fn bg4_hash_note(kind: &FileKind) -> Option<String> {
+    if kind.format != "BG4" {
+        return None;
+    }
+    let n = kind.detail.as_deref()?.split(", ").find_map(|part| {
+        part.strip_suffix(HASH_DIFFERS)
+            .or_else(|| part.strip_suffix(HASHES_DIFFER))
+    })?;
+    let n: usize = n.parse().ok()?;
+    Some(if n == 1 {
+        "1 member's name hash differs from the hash of its name: it is kept as it is, as every BG4 rebuild keeps names and hashes.".into()
+    } else {
+        format!(
+            "{n} members' name hashes differ from the hashes of their names: they are kept as they are, as every BG4 rebuild keeps names and hashes."
+        )
+    })
+}
+
+/// How a BG4's detail counts the name hashes that do not match ("1 name hash differs").
+const HASH_DIFFERS: &str = " name hash differs";
+const HASHES_DIFFER: &str = " name hashes differ";
+
+/// The kind of an OBT or a BG4 container (`kind`) whose first bytes are `head` (holding its
+/// table, a BG4's names too) and whose length is `len`: its member count, for a BG4 also how
+/// many name hashes do not match; a BG4 index (version 0x0004, its data in another file) is no
+/// container to open but a "BG4 index". None for any other kind, or a table that does not read.
+pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> Option<FileKind> {
+    use citrustool_archive::{Kind, bg4, obt};
+    match kind {
+        Kind::Obt => {
+            let n = obt::read_head(head, len).ok()?.len() as u32;
+            let mut k = FileKind::new(Category::Archive, "OBT");
+            k.detail = counts(&[(n, "member", "members")]);
+            Some(k)
+        }
+        Kind::Bg4 => {
+            let b = bg4::read_head(head, len).ok()?;
+            if b.index_only {
+                let mut k = FileKind::new(Category::Archive, "BG4 index");
+                let n = b.entries.len() as u32;
+                k.detail = Some(match counts(&[(n, "entry", "entries")]) {
+                    Some(n) => format!("{n}, data in another file"),
+                    None => "data in another file".into(),
+                });
+                return Some(k);
+            }
+            let n = b.members().count() as u32;
+            let mut k = FileKind::new(Category::Archive, "BG4");
+            let mut parts: Vec<String> = counts(&[(n, "member", "members")]).into_iter().collect();
+            match b.hash_mismatches() {
+                0 => {}
+                1 => parts.push(format!("1{HASH_DIFFERS}")),
+                m => parts.push(format!("{m}{HASHES_DIFFER}")),
+            }
+            k.detail = (!parts.is_empty())
+                .then(|| parts.join(", "))
+                .or(Some("empty".into()));
+            Some(k)
+        }
+        _ => None,
     }
 }
 
@@ -434,6 +518,11 @@ pub const FORMATS: &[&str] = &[
     "LZ11 chain",
     "unknown codec",
     "Pack",
+    "CX LH",
+    "BLZ",
+    "OBT",
+    "BG4",
+    "BG4 index",
 ];
 
 /// The format named `name` as [`FileKind::format`] holds it, if this knows it.
@@ -874,14 +963,24 @@ mod tests {
             chain.extend(codec(b"darc two"));
             kinds.push(whole_stream(&chain, FileKind::empty()).unwrap());
         }
+        let bg4 = bg4_file();
+        let obt = citrustool_archive::testing::obt_bytes(&[(0, b"ab"), (0, b"cd")]);
+        let mut index = bg4.clone();
+        index[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
+        index.truncate(u32::from_le_bytes(index[8..12].try_into().unwrap()) as usize);
+        use citrustool_archive::Kind;
+        for (k, b) in [(Kind::Bg4, &bg4), (Kind::Obt, &obt), (Kind::Bg4, &index)] {
+            kinds.push(container_kind(k, b, b.len() as u64).unwrap());
+        }
         for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
-        // every listed format is one detection or the archives (LZ10, LZ11, Pack) name
+        // every listed format is one detection or the archives (LZ10, LZ11, Pack) and the
+        // codecs (CX LH, BLZ) name
         let seen: std::collections::BTreeSet<&str> = kinds
             .iter()
             .map(|k| k.format)
-            .chain(["LZ10", "LZ11", "Pack"])
+            .chain(["LZ10", "LZ11", "Pack", "CX LH", "BLZ"])
             .collect();
         assert_eq!(seen, FORMATS.iter().copied().collect());
         assert_eq!(known_format("nope"), None);
@@ -1224,6 +1323,120 @@ mod tests {
             assert_eq!(Category::parse(&c.label().to_lowercase()), Some(c));
         }
         assert_eq!(Category::parse("nope"), None);
+    }
+
+    /// A CGFX whose header states its own length, as a packed file's inner kind must.
+    fn sound_cgfx() -> Vec<u8> {
+        let mut cgfx = cgfx_bytes([0; 16]);
+        cgfx.extend(b"a model, a model, a model and its data ".repeat(40));
+        let n = cgfx.len() as u32;
+        cgfx[12..16].copy_from_slice(&n.to_le_bytes());
+        cgfx
+    }
+
+    #[test]
+    fn cx_file_tagged_by_inner_kind() {
+        use citrustool_archive::lh;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path)
+        };
+        for name in ["a.cx", "b.z", "c.bin"] {
+            let k = at(name, lh::compress(&sound_cgfx())).unwrap();
+            assert_eq!(k.format, "CGFX", "{name}: {}", k.describe());
+            assert!(k.describe().ends_with(", CX LH"), "{}", k.describe());
+        }
+        let sarc = sarc_bytes(&["a.msbt"]);
+        let k = at("d.cx", lh::compress(&sarc)).unwrap();
+        assert_eq!((k.format, k.describe().ends_with("CX LH")), ("SARC", true));
+        // "@" text is no CX LH
+        assert_eq!(at("e.txt", b"@echo off\r\nrem a script\r\n".to_vec()), None);
+        // every tag a packed file can carry reads back from a cache
+        for format in ["CX LH", "BLZ", "OBT", "BG4", "BG4 index"] {
+            assert_eq!(known_format(format), Some(format));
+        }
+    }
+
+    /// A BG4 of a text, a BLZ-packed text and an empty slot.
+    fn bg4_file() -> Vec<u8> {
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend(b"some text, some more text ".repeat(20));
+        let packed = citrustool_archive::testing::blz_bytes(&msbt);
+        citrustool_archive::testing::bg4_bytes(
+            &[("a.msbt", false, &msbt), ("b.msbt", true, &packed)],
+            1,
+            &[],
+        )
+    }
+
+    #[test]
+    fn obt_and_bg4_are_archives() {
+        use citrustool_archive::testing::{obt_bytes, obt_lz11};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path)
+        };
+        let lz = obt_lz11(&[7; 300]);
+        let obt = obt_bytes(&[(0, b"abcd"), (1, &lz)]);
+        let k = at("a.obt", &obt).unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (Category::Archive, "OBT, 2 members".into())
+        );
+        // the one-member raw form only by its name
+        let weak = obt_bytes(&[(0, b"abcdefgh")]);
+        assert_eq!(at("w.obt", &weak).unwrap().describe(), "OBT, 1 member");
+        assert_eq!(at("w.bin", &weak), None);
+        let bg4 = bg4_file();
+        let k = at("b.dat", &bg4).unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (Category::Archive, "BG4, 2 members".into())
+        );
+        assert_eq!(bg4_hash_note(&k), None);
+        // a name hash that does not match its name is kept, and said
+        let mut bad = bg4.clone();
+        bad[0x10 + 8] ^= 1;
+        let k = at("c.dat", &bad).unwrap();
+        assert_eq!(k.describe(), "BG4, 2 members, 1 name hash differs");
+        assert!(bg4_hash_note(&k).unwrap().contains("kept as it is"));
+        // an index: its data is in another file
+        let mut index = bg4.clone();
+        index[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
+        let h = u32::from_le_bytes(index[8..12].try_into().unwrap()) as usize;
+        index.truncate(h);
+        let k = at("i.dat", &index).unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (
+                Category::Archive,
+                "BG4 index, 3 entries, data in another file".into()
+            )
+        );
+        // a header longer than the head a listing reads, the last member BLZ-packed
+        // (name offsets are 16 bits: many short names make the long header)
+        let names: Vec<String> = (0..2400).map(|i| format!("{i:0>12}.msbt")).collect();
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.extend(b"some text, some more text ".repeat(20));
+        let packed = citrustool_archive::testing::blz_bytes(&msbt);
+        let specs: Vec<citrustool_archive::testing::Bg4Spec> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    n.as_str(),
+                    i == 2399,
+                    if i == 2399 { &packed[..] } else { b"" },
+                )
+            })
+            .collect();
+        let long = citrustool_archive::testing::bg4_bytes(&specs, 0, &[]);
+        assert!(citrustool_archive::bg4::head_len(&long).unwrap() as u64 > HEAD);
+        assert_eq!(at("l.dat", &long).unwrap().describe(), "BG4, 2400 members");
     }
 
     #[test]

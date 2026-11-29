@@ -177,29 +177,59 @@ pub fn save_with(
     new: &[u8],
     progress: citrustool_archive::wrap::Progress,
 ) -> Result<bool> {
+    Ok(save_noting(root, path, offset, new, progress)?.changed)
+}
+
+/// What a hex save did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Saved {
+    /// The file or member held other bytes.
+    pub changed: bool,
+    /// A level on the way that BLZ stored packed is stored plain now: BLZ cannot shrink the new
+    /// bytes ([`STORED_UNPACKED`]).
+    pub stored_unpacked: bool,
+}
+
+/// What a front end says when a save stores a BLZ-packed level plain.
+pub const STORED_UNPACKED: &str = "BLZ cannot shrink the new bytes, so they are stored unpacked";
+
+/// [`save_with`], saying also whether a BLZ-packed level is stored plain after it.
+pub fn save_noting(
+    root: &Path,
+    path: &str,
+    offset: usize,
+    new: &[u8],
+    progress: citrustool_archive::wrap::Progress,
+) -> Result<Saved> {
+    use citrustool_archive::wrap::Wrap;
     if member(root, path)? {
         let bytes = members::read(root, path)?;
         let out = patched(&bytes, offset, new)?;
-        return Ok(members::write_with(
-            root,
-            path,
-            &out,
-            members::Keep::Original,
-            progress,
-        )?);
+        let before = members::wraps(root, path).unwrap_or_default();
+        let changed = members::write_with(root, path, &out, members::Keep::Original, progress)?;
+        let after = members::wraps(root, path).unwrap_or_default();
+        let stored_unpacked =
+            (before.iter().zip(&after)).any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none());
+        return Ok(Saved {
+            changed,
+            stored_unpacked,
+        });
     }
     let full = checked(root, path)?;
     let bytes = std::fs::read(&full)?;
     let out = patched(&bytes, offset, new)?;
     if out == bytes {
-        return Ok(false);
+        return Ok(Saved::default());
     }
     let backup = root.join(ORIGINALS).join(path);
     if members::first_original(root, path)?.is_none() {
         write(&backup, &bytes, false)?;
     }
     write(&full, &out, true)?;
-    Ok(true)
+    Ok(Saved {
+        changed: true,
+        stored_unpacked: false,
+    })
 }
 
 /// Puts the file back as it was before the hex editor's first change; false when it has none.
@@ -241,6 +271,7 @@ pub fn restore_said(root: &Path, path: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use citrustool_archive::wrap::no_progress;
 
     fn project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -394,6 +425,80 @@ mod tests {
         assert!(restore(dir.path(), &path).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), narc);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn hex_edit_three_levels_deep_in_bg4() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let dir = project();
+        let file = "0000/romfs/t.dat";
+        let text = b"some text, some more text ".repeat(20);
+        // what BLZ shrinks at every level
+        let fill = [0x20u8; 2000];
+        let deep = bg4_bytes(
+            &[
+                ("leaf.msbt", true, &blz_bytes(&text)),
+                ("b.bin", false, b"other"),
+                ("fill", false, &fill),
+            ],
+            0,
+            &[],
+        );
+        let middle = bg4_bytes(
+            &[
+                ("deep.dat", true, &blz_bytes(&deep)),
+                ("c.bin", false, b"next"),
+                ("fill", false, &fill),
+            ],
+            1,
+            &[],
+        );
+        let top = bg4_bytes(
+            &[
+                ("first", false, b"first"),
+                ("in.dat", true, &blz_bytes(&middle)),
+            ],
+            0,
+            &[1, 0],
+        );
+        std::fs::write(dir.path().join(file), &top).unwrap();
+        let path = format!("{file}::in.dat::deep.dat::leaf.msbt");
+        assert_eq!(read(dir.path(), &path).unwrap(), text);
+        let saved = save_noting(dir.path(), &path, 0, b"TEXT", &no_progress).unwrap();
+        assert_eq!(
+            saved,
+            Saved {
+                changed: true,
+                stored_unpacked: false
+            }
+        );
+        let now = read(dir.path(), &path).unwrap();
+        assert_eq!((&now[..4], now.len()), (&b"TEXT"[..], text.len()));
+        let at = |a: &str| members::read(dir.path(), &format!("{file}{a}")).unwrap();
+        assert_eq!(at("::first"), b"first");
+        assert_eq!(at("::in.dat::c.bin"), b"next");
+        assert_eq!(at("::in.dat::deep.dat::b.bin"), b"other");
+        // every level packed again
+        let wraps = members::wraps(dir.path(), &path).unwrap();
+        let blz = Some(citrustool_archive::wrap::Wrap::Blz);
+        assert_eq!(wraps, [None, blz, blz, blz]);
+        // bytes BLZ cannot shrink go in plain, bit 31 cleared, and the save says so
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..text.len())
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let saved = save_noting(dir.path(), &path, 0, &noise, &no_progress).unwrap();
+        assert!(saved.changed && saved.stored_unpacked, "{saved:?}");
+        assert_eq!(read(dir.path(), &path).unwrap(), noise);
+        let wraps = members::wraps(dir.path(), &path).unwrap();
+        assert_eq!(wraps, [None, blz, blz, None]);
+        assert!(restore(dir.path(), &path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), top);
     }
 
     #[test]

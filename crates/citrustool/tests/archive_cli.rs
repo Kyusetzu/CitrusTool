@@ -858,3 +858,151 @@ fn members_no_address_names_are_said_to_be_left_out() {
         .success()
         .stdout(predicate::str::contains(line));
 }
+
+/// Bytes BLZ cannot shrink.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491u32;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn archive_cli_takes_obt_and_bg4() {
+    use citrustool_archive::testing::{bg4_bytes, blz_bytes, obt_bytes, obt_lz11};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let text = b"some text, some more text ".repeat(20);
+    let mut msbt = b"MsgStdBn".to_vec();
+    msbt.extend(&text);
+    let obt = obt_bytes(&[(0, b"abcd"), (1, &obt_lz11(&msbt))]);
+    let bg4 = bg4_bytes(
+        &[
+            ("d/a.bin", false, b"plain"),
+            ("b.msbt", true, &blz_bytes(&msbt)),
+        ],
+        1,
+        &[],
+    );
+    for (name, bytes, container, members) in [
+        ("a.obt", &obt, "OBT", ["0", "1"]),
+        ("b.dat", &bg4, "BG4", ["d/a.bin", "b.msbt"]),
+    ] {
+        let file = root.join(name);
+        std::fs::write(&file, bytes).unwrap();
+        run(&[Path::new("list"), &file])
+            .assert()
+            .success()
+            .stdout(predicate::str::starts_with(format!(
+                "Container: {container}\n"
+            )))
+            .stdout(predicate::str::contains("MSBT"))
+            .stdout(predicate::str::ends_with("2 files\n"));
+        let out = root.join(format!("{name}.out"));
+        run(&[Path::new("extract"), &file, Path::new("-o"), &out])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read(out.join(members[1])).unwrap(), msbt);
+        // an unchanged folder builds the same bytes
+        let same = root.join(format!("same-{name}"));
+        run(&[Path::new("build"), &out, &file, Path::new("-o"), &same])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Changed 0 files"));
+        assert_eq!(std::fs::read(&same).unwrap(), *bytes);
+        // a replace packs the new bytes as the member was packed
+        let new = root.join("new.bin");
+        let mut grown = msbt.clone();
+        grown.extend(&text);
+        std::fs::write(&new, &grown).unwrap();
+        let replaced = root.join(format!("r-{name}"));
+        run(&[
+            Path::new("replace"),
+            &file,
+            Path::new(members[1]),
+            &new,
+            Path::new("-o"),
+            &replaced,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stored unpacked").not());
+        let at = |m: &str| member_of(root, &format!("r-{name}::{m}"));
+        assert_eq!(at(members[1]), grown);
+        assert_eq!(
+            at(members[0]),
+            member_of(root, &format!("{name}::{}", members[0]))
+        );
+    }
+    // into a BLZ-packed BG4 member, what BLZ cannot shrink goes in plain and is said; a BLZ
+    // stream given as the new bytes is taken as plain bytes, as any new member is
+    let file = root.join("b.dat");
+    for (new_bytes, unpacked) in [(noise(400), true), (blz_bytes(&text), false)] {
+        let new = root.join("new.bin");
+        std::fs::write(&new, &new_bytes).unwrap();
+        let out = root.join("u.dat");
+        let _ = std::fs::remove_file(&out);
+        let said = predicate::str::contains(
+            "note: BLZ cannot shrink the new data, so b.msbt is stored unpacked",
+        );
+        let assert = run(&[
+            Path::new("replace"),
+            &file,
+            Path::new("b.msbt"),
+            &new,
+            Path::new("-o"),
+            &out,
+        ])
+        .assert()
+        .success();
+        if unpacked {
+            assert.stdout(said);
+        } else {
+            assert.stdout(said.not());
+        }
+        assert_eq!(member_of(root, "u.dat::b.msbt"), new_bytes);
+    }
+}
+
+#[test]
+fn bg4_hash_note_shown() {
+    use citrustool_archive::testing::bg4_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("h.dat");
+    let mut bg4 = bg4_bytes(
+        &[("a.bin", false, b"aaaa"), ("b.bin", false, b"bbbb")],
+        0,
+        &[],
+    );
+    run(&[Path::new("list"), &file]).assert().failure();
+    std::fs::write(&file, &bg4).unwrap();
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hash").not());
+    // the hash of the second entry no longer matches its name
+    bg4[0x10 + 14 + 8] ^= 1;
+    std::fs::write(&file, &bg4).unwrap();
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "note: 1 name hash does not match its name (b.bin): kept as it is\n",
+        ));
+    // an index lists no members and says where they are
+    bg4[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
+    let h = u32::from_le_bytes(bg4[8..12].try_into().unwrap()) as usize;
+    bg4.truncate(h);
+    std::fs::write(&file, &bg4).unwrap();
+    run(&[Path::new("list"), &file])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "note: a BG4 index: the data of its 2 entries is in another file\n",
+        ));
+}

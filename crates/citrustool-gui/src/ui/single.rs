@@ -197,6 +197,15 @@ fn simple(
             wants_text = true;
         }
     }
+    // a BG4 whose name hashes do not all match says so, whatever pane shows it
+    if let Some(note) = node
+        .as_ref()
+        .and_then(|n| n.kind.as_ref())
+        .and_then(citrustool::front::kinds::bg4_hash_note)
+    {
+        widgets::info_card(ui, &t, &note);
+        ui.add_space(4.0);
+    }
     let shown = match &node {
         Some(node) if wants_text => super::text::archive_pane(ui, p, state, &node.path, &members),
         Some(node)
@@ -778,6 +787,8 @@ fn hex_note(node: &FileNode) -> Option<&'static str> {
     let kind = node.kind.as_ref()?;
     if kind.format == "BCH" {
         Some("Model cannot read BCH yet; it opens in hex.")
+    } else if kind.format == "BG4 index" {
+        Some("A BG4 index: its members' data is in another file; it opens in hex.")
     } else if !citrustool::front::kinds::texture_reads(kind) {
         Some("Texture cannot read this BFLIM; it opens in hex.")
     } else {
