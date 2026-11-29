@@ -765,9 +765,12 @@ mod tests {
         assert_eq!(r.1, 0x40, "nothing more read");
         let len = darc.len() as u64;
         assert!(!wrap::may_read_whole(&darc[..0x10000], len, Some("a.arc")));
-        // a start codec and a plain CGFX by its header are no BLZ either
+        // a Yaz0 header and a plain CGFX by its header are no BLZ either; an LZ11 start may be
+        // BLZ's raw start, so only the whole file tells (as detect reads it)
         let lz = crate::lz11::compress(&b"lz lz lz lz".repeat(30));
-        assert!(!wrap::may_read_whole(&lz, 1 << 20, None));
+        assert!(wrap::may_read_whole(&lz, 1 << 20, None));
+        let yaz = crate::yaz0::compress(&b"yz yz yz yz".repeat(30));
+        assert!(!wrap::may_read_whole(&yaz, 1 << 20, None));
         let mut cgfx = b"CGFX\xff\xfe\x14\x00".to_vec();
         cgfx.extend([0; 8]);
         cgfx[12..16].copy_from_slice(&(1u32 << 20).to_le_bytes());

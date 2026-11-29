@@ -201,18 +201,13 @@ pub fn save_noting(
     new: &[u8],
     progress: citrustool_archive::wrap::Progress,
 ) -> Result<Saved> {
-    use citrustool_archive::wrap::Wrap;
     if member(root, path)? {
         let bytes = members::read(root, path)?;
         let out = patched(&bytes, offset, new)?;
-        let before = members::wraps(root, path).unwrap_or_default();
-        let changed = members::write_with(root, path, &out, members::Keep::Original, progress)?;
-        let after = members::wraps(root, path).unwrap_or_default();
-        let stored_unpacked =
-            (before.iter().zip(&after)).any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none());
+        let done = members::write_noting(root, path, &out, members::Keep::Original, progress)?;
         return Ok(Saved {
-            changed,
-            stored_unpacked,
+            changed: done.changed > 0,
+            stored_unpacked: done.stored_raw_at(path),
         });
     }
     let full = checked(root, path)?;

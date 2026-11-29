@@ -97,22 +97,19 @@ pub fn by_footer(tail: &[u8], len: u64) -> Option<Wrap> {
 
 /// Whether a probe that has read `head`, the first bytes of a file of `len` bytes (named `name`,
 /// if known), may read the whole file when its last bytes look like a BLZ footer: at most
-/// [`BLZ_HEAD_MAX`] bytes, and not when `head` already tells what the file is (a container, a
-/// stream of a codec with a start of its own, a plain CGFX or CFNT by its header). A container
-/// whose last member is BLZ ends as a sound BLZ file, so the footer alone must not decide.
+/// [`BLZ_HEAD_MAX`] bytes, and not when `head` already tells what the file is as [`detect`]
+/// would (a container, a Yaz0 header, a plain CGFX or CFNT by its header). A container whose last
+/// member is BLZ ends as a sound BLZ file, so the footer alone must not decide.
+///
+/// An LZ10, LZ11 or CX LH start does not tell: BLZ leaves the plain file's start raw, and only
+/// the whole stream shows whether such a start takes the whole file ([`detect`] checks it before
+/// BLZ). A head that merely starts as one is read whole, so listing and opening agree.
 ///
 /// This is BLZ's one exception to "listing reads headers and tables only": BLZ is read from the
 /// end, so its first plain bytes need the whole file.
 pub fn may_read_whole(head: &[u8], len: u64, name: Option<&str>) -> bool {
-    let starts_as_codec = match by_type(head) {
-        Some(Wrap::Lz10) => lz10::looks_lz10(head, usize::try_from(len).unwrap_or(usize::MAX)),
-        Some(Wrap::Lz11) => lz11::decompress_prefix(head, 16).is_ok(),
-        Some(Wrap::Yaz0) => yaz0::is_yaz0(head),
-        Some(Wrap::Lh) => lh::looks_lh(head, usize::try_from(len).unwrap_or(usize::MAX)),
-        Some(Wrap::Blz) | None => false,
-    };
     len <= BLZ_HEAD_MAX
-        && !starts_as_codec
+        && !(head.first() == Some(&b'Y') && yaz0::is_yaz0(head))
         && !plain_sound(head, len)
         && !container::detect_at(head, len, name, None)
             .is_some_and(|k| container::states_len(k, head, len))
@@ -359,13 +356,29 @@ fn unpack_as(wrap: Option<Wrap>, b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), Ar
 /// `b` unpacked as `wrap` (what [`detect`] or [`detect_padded`] said of it).
 pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     let refuse = |e: String| ArchiveError::format("packed file", e);
-    match wrap {
+    let plain = match wrap {
         Wrap::Lz11 => lz11::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Lz10 => lz10::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Yaz0 => yaz0::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
-    }
+    }?;
+    UNPACKED.with(|u| {
+        let (n, bytes) = u.get();
+        u.set((n + 1, bytes + plain.len() as u64));
+    });
+    Ok(plain)
+}
+
+thread_local! {
+    static UNPACKED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many whole unpacks [`unpack`] has made on this thread so far, and the plain bytes they
+/// gave: the counting hook by which tests check that a listing, a walk or a write unpacks only
+/// what it must (a count, not a time).
+pub fn unpacked_so_far() -> (u64, u64) {
+    UNPACKED.with(std::cell::Cell::get)
 }
 
 /// The plain length the header of `b` states (LZ10, LZ11 and CX LH: a 24-bit size, or 32 bits
@@ -502,6 +515,38 @@ pub fn again(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A BLZ file whose raw start, the plain file's own, also starts as a stream of `lead`'s
+    /// codec: `lead` then 2000 noise bytes (left raw) and text BLZ shrinks.
+    fn blz_starting_as(lead: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut x = 7u32;
+        let mut plain = lead.to_vec();
+        plain.extend((0..2000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 24) as u8
+        }));
+        plain.extend(b"repeat me, repeat me. ".repeat(40));
+        let stored = blz::compress(&plain).unwrap();
+        assert!(stored.starts_with(&lead[..4]), "the raw start shows");
+        assert_eq!(detect(&stored), Some(Wrap::Blz));
+        (plain, stored)
+    }
+
+    #[test]
+    fn a_blz_file_starting_as_another_codec_is_probed_as_blz() {
+        let lz11 = [&[0x11, 0, 0x10, 0, 0][..], b"abcdefgh", &[0], b"ijklmnop"].concat();
+        let lz10 = [&[0x10, 0x10, 0, 0, 0][..], b"abcdefgh", &[0], b"ijklmnop"].concat();
+        for lead in [lz11, lz10] {
+            let (plain, stored) = blz_starting_as(&lead);
+            let len = stored.len();
+            let h = read_head(&mut std::io::Cursor::new(&stored), 0x40, len, None).unwrap();
+            assert_eq!(h.len(), len, "read whole, as detect reads it");
+            let (w, p) = head(&h, len, 16).unwrap();
+            assert_eq!((w, &p[..]), (Wrap::Blz, &plain[..16]));
+        }
+    }
 
     /// `streams` packed one after another, each on a 4-byte step (zeros between).
     pub(crate) fn chained(streams: &[Vec<u8>]) -> Vec<u8> {

@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek};
 
 use crate::container::{self, Kind, MAX_DEPTH, Member, Stated, mib};
@@ -133,7 +133,9 @@ pub fn held(levels: &[Level]) -> u64 {
 
 /// Unpacks `stored` (a member of a container whose members carry `padding` bytes, its table
 /// saying `stated` of it) when it is packed, its plain size checked against `b` from its header
-/// before anything is unpacked. The bytes taken stay taken.
+/// before anything is unpacked. The bytes taken stay taken. A member its table says is packed
+/// but that holds nothing is packed with that codec and empty: bytes written to it are packed
+/// again, and [`container::stored_as`] decides how they are stored.
 fn unpack_within(
     padding: usize,
     stated: Stated,
@@ -141,6 +143,9 @@ fn unpack_within(
     b: &Bounds,
     at: &str,
 ) -> Result<(Option<Wrap>, Option<Vec<u8>>), ArchiveError> {
+    if let (Stated::Packed(w), true) = (stated, stored.is_empty()) {
+        return Ok((Some(w), Some(Vec::new())));
+    }
     let Some(w) = container::member_wrap(padding, stated, stored) else {
         return Ok((None, None));
     };
@@ -304,11 +309,14 @@ impl Edit {
 /// What [`apply_members`] gives: the new stored bytes of the members that change, and for those
 /// whose table says how they are stored ([`Member::stated`], a BG4's bit 31), how the new bytes
 /// are: a BG4 member BLZ could not shrink is stored [`Stated::Plain`], whatever its bytes look
-/// like. A rebuild takes both ([`container::rebuild_stated`]).
+/// like. A rebuild takes both ([`container::rebuild_stated`]). `raw` names (by full address)
+/// every level, at this depth or below, that was BLZ-packed and is now stored as it is because
+/// BLZ could not shrink its new bytes: what a front end tells the user, found while writing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Written {
     pub bytes: BTreeMap<String, Vec<u8>>,
     pub stated: BTreeMap<String, Stated>,
+    pub raw: BTreeSet<String>,
 }
 
 impl Written {
@@ -381,7 +389,22 @@ pub fn apply_members(
         }
         let _stored_hold = b.budget.hold(m.len(), &here)?;
         let stored = container::read(kind, src, m)?;
-        if let Some((new, how)) = apply(kind, &stored, padding, m.stated, edit, depth, b, &here)? {
+        let made = apply(
+            kind,
+            &stored,
+            padding,
+            m.stated,
+            edit,
+            depth,
+            b,
+            &here,
+            &mut out.raw,
+        )?;
+        if let Some((new, how)) = made {
+            if how == Some(Stated::Plain) {
+                // only a packed level is given a how: Plain is BLZ that could not shrink
+                out.raw.insert(here.clone());
+            }
             out.bytes.insert(m.segment.clone(), new);
             if let Some(how) = how.filter(|_| m.stated != Stated::Unsaid) {
                 out.stated.insert(m.segment.clone(), how);
@@ -395,7 +418,8 @@ pub fn apply_members(
 /// `depth`, whose members carry up to `padding` bytes, its table saying `stated` of it) once
 /// `edit` is made, packed again as it
 /// was, and how they are stored (see [`store`]); `None` when its content stays (packing anew may
-/// give other bytes for the same content, so the content decides). `at` names it in errors.
+/// give other bytes for the same content, so the content decides). `at` names it in errors; the
+/// levels below it stored raw are added to `raw` ([`Written::raw`]).
 #[allow(clippy::too_many_arguments)]
 fn apply(
     parent: Kind,
@@ -406,6 +430,7 @@ fn apply(
     depth: usize,
     b: &Bounds,
     at: &str,
+    raw: &mut BTreeSet<String>,
 ) -> Result<Option<Stored>, ArchiveError> {
     let (wrap, unpacked) = unpack_within(padding, stated, stored, b, at)?;
     let _plain_hold = Hold {
@@ -428,7 +453,7 @@ fn apply(
         let len = new.len() as u64;
         let kind = container::detect_at(&new, len, None, Some(parent))
             .ok_or_else(|| container::none_found(at))?;
-        let replace = apply_members(
+        let mut replace = apply_members(
             kind,
             &mut Cursor::new(&new[..]),
             len,
@@ -437,6 +462,7 @@ fn apply(
             b,
             at,
         )?;
+        raw.append(&mut replace.raw);
         if !replace.is_empty() {
             // the new members and the rebuilt container: at most the old one and the new members
             let grown = len + replace.bytes.values().map(|v| v.len() as u64).sum::<u64>();

@@ -167,6 +167,20 @@ impl Target {
         }
     }
 
+    /// `name`, a name a report gives (a member's, or an address in the archive worked on), with
+    /// the stand-in's name (or the in-place file's own) as the user's file: the top file itself
+    /// and every address in it.
+    fn shown(&self, name: &str) -> String {
+        let Some((_, shown)) = &self.loose else {
+            return name.to_string();
+        };
+        match name.strip_prefix(self.path.as_str()) {
+            Some("") => shown.clone(),
+            Some(rest) if rest.starts_with(address::JOIN) => format!("{shown}{rest}"),
+            _ => name.to_string(),
+        }
+    }
+
     /// The error with the stand-in's name (or the canonical name of a file read in place)
     /// turned back into the user's file.
     fn explain(&self, err: anyhow::Error) -> anyhow::Error {
@@ -535,14 +549,16 @@ fn replace_inner(
     let destination = target.destination(output, in_place)?;
     let full = target.address(address)?;
     let bytes = std::fs::read(new).with_context(|| new.display().to_string())?;
-    let before = members::wraps(&target.root, &full).unwrap_or_default();
-    let changed = members::write_keeping(&target.root, &full, &bytes, target.keep())?;
+    let done = members::write_noting(
+        &target.root,
+        &full,
+        &bytes,
+        target.keep(),
+        &citrustool_archive::wrap::no_progress,
+    )?;
+    let changed = done.changed > 0;
     // BLZ has no form for data it cannot shrink: such a level is stored plain now
-    let after = members::wraps(&target.root, &full).unwrap_or_default();
-    let unpacked = before
-        .iter()
-        .zip(&after)
-        .any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none());
+    let unpacked = done.stored_raw_at(&full);
     target.finish(destination.clone(), changed)?;
     let note = if unpacked {
         format!("note: BLZ cannot shrink the new data, so {address} is stored unpacked\n")
@@ -611,7 +627,7 @@ fn build_inner(
     let refused = !report.refused.is_empty();
     let mut out = summary(&report, apply && !refused);
     for (name, why) in &report.refused {
-        out.push_str(&format!("refused: {name}, {why}\n"));
+        out.push_str(&format!("refused: {}, {why}\n", target.shown(name)));
     }
     if refused {
         out.push_str("Nothing was written.\n");
@@ -738,6 +754,34 @@ mod tests {
         let file = dir.path().join("a.garc");
         std::fs::write(&file, garc_bytes(0x0400, 4, &[vec![(0, b"x".to_vec(), 0)]])).unwrap();
         (dir, file)
+    }
+
+    #[test]
+    fn a_refusal_of_a_loose_top_names_the_users_file() {
+        use citrustool_archive::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.sarc");
+        std::fs::write(
+            &file,
+            sarc_bytes(false, 4, &[("a", b"aaaa"), ("b", b"bbbb")]),
+        )
+        .unwrap();
+        let folder = dir.path().join("ex");
+        let read = Target::read(&file, None).unwrap();
+        extract_archive(&read, &folder, false).unwrap();
+        let big = vec![1u8; 40 << 20];
+        std::fs::write(folder.join("a"), &big).unwrap();
+        std::fs::write(folder.join("b"), &big).unwrap();
+        let out = dir.path().join("big2.sarc");
+        let target = Target::open(&file, None, Some(&out)).unwrap();
+        let text = build_archive(&target, &folder, true, Some(&out), false).unwrap();
+        let shown = file.display().to_string();
+        assert!(
+            text.contains(&format!("refused: {shown}, the SARC")),
+            "{text}"
+        );
+        assert!(!text.contains(STAGED), "{text}");
+        assert!(!out.exists());
     }
 
     #[test]

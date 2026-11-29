@@ -642,7 +642,7 @@ fn write_top(
     replace: &Written,
     w: &mut impl Write,
     progress: wrap::Progress,
-) -> Result<(), ArchiveError> {
+) -> Result<bool, ArchiveError> {
     let Top {
         kind,
         mut src,
@@ -651,20 +651,23 @@ fn write_top(
     } = top;
     match packed {
         None => {
-            let max = if matches!(kind, Kind::Garc | Kind::Bg4) {
-                u64::MAX
-            } else {
-                MAX_MEMBER
-            };
-            replace.rebuild(kind, &mut src, w, max)
+            let max = if streams(kind) { u64::MAX } else { MAX_MEMBER };
+            replace.rebuild(kind, &mut src, w, max)?;
+            Ok(false)
         }
         Some((wrap, bytes)) => {
             let mut plain = Vec::new();
             replace.rebuild(kind, &mut src, &mut plain, MAX_MEMBER)?;
-            w.write_all(&wrap::rewrap_with(Some(wrap), &bytes, plain, progress)?)?;
-            Ok(())
+            let stored = wrap::rewrap_with(Some(wrap), &bytes, plain, progress)?;
+            w.write_all(&stored)?;
+            Ok(wrap::stored_unpacked(Some(wrap), &stored))
         }
     }
+}
+
+/// Whether an unpacked top file of `kind` is written back streamed, with no size limit.
+fn streams(kind: Kind) -> bool {
+    matches!(kind, Kind::Garc | Kind::Bg4)
 }
 
 /// What the levels of one walk may hold together in memory.
@@ -800,8 +803,12 @@ fn rewrite_kept(
     replace: &Written,
     keep: Keep,
     progress: wrap::Progress,
-) -> Result<(), ArchiveError> {
-    let temp = stage(full, |w| write_top(top, replace, w, progress))?;
+) -> Result<bool, ArchiveError> {
+    let raw = std::cell::Cell::new(false);
+    let temp = stage(full, |w| {
+        raw.set(write_top(top, replace, w, progress)?);
+        Ok(())
+    })?;
     let made = (|| -> Result<Option<PathBuf>, ArchiveError> {
         // one original per archive: a tool's whole-file backup made earlier is the true one
         if keep == Keep::Nothing || first_original(root, file)?.is_some() {
@@ -823,7 +830,8 @@ fn rewrite_kept(
             let _ = std::fs::remove_file(backup);
             prune(root, backup, file);
         }
-    })
+    })?;
+    Ok(raw.get())
 }
 
 /// Removes the folders `backup` (kept at `<base>/<file>` under `root`) leaves empty, up to its
@@ -925,40 +933,78 @@ pub fn write_with(
     keep: Keep,
     progress: wrap::Progress,
 ) -> Result<bool, ArchiveError> {
+    Ok(write_noting(root, address, bytes, keep, progress)?.changed > 0)
+}
+
+/// [`write_with`], saying also which levels BLZ could not shrink ([`WriteReport`]): found while
+/// writing, nothing opened again.
+pub fn write_noting(
+    root: &Path,
+    address: &str,
+    bytes: &[u8],
+    keep: Keep,
+    progress: wrap::Progress,
+) -> Result<WriteReport, ArchiveError> {
     let p = member_path(address)?;
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse("the member would be larger than 64 MiB"));
     }
     let mut edit = Edit::default();
     edit.set(&p.segments, bytes.to_vec());
-    Ok(write_edit(root, &p.file, &edit.members, keep, progress)? > 0)
+    write_edit(root, &p.file, &edit.members, keep, progress)
+}
+
+/// What a member write did: how many of the top file's own members changed, and the levels
+/// (by full address, the top file by its name) that were BLZ-packed and are now stored as they
+/// are because BLZ could not shrink their new bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    pub changed: usize,
+    pub stored_raw: BTreeSet<String>,
+}
+
+impl WriteReport {
+    /// Whether `address` (a member written) or a level above it is stored raw now.
+    pub fn stored_raw_at(&self, address: &str) -> bool {
+        self.stored_raw.iter().any(|l| {
+            address == l
+                || address
+                    .strip_prefix(l.as_str())
+                    .is_some_and(|rest| rest.starts_with(address::JOIN))
+        })
+    }
 }
 
 /// Makes `edits` (by segment of the top file `file`) in one rewrite of the file, keeping its
-/// original as `keep` says, reporting to `progress`; how many of the top file's own members
-/// changed.
+/// original as `keep` says, reporting to `progress`.
 fn write_edit(
     root: &Path,
     file: &str,
     edits: &BTreeMap<String, Edit>,
     keep: Keep,
     progress: wrap::Progress,
-) -> Result<usize, ArchiveError> {
+) -> Result<WriteReport, ArchiveError> {
     let full = checked(root, file)?;
     drop_stale_kinds(root, file);
     kept(root, file)?;
     if edits.is_empty() {
-        return Ok(0);
+        return Ok(WriteReport::default());
     }
     let mut top = open_top(&full, file)?;
     let budget = Budget::new(HELD);
     let b = bounds(&budget, progress);
-    let replace = nested::apply_members(top.kind, &mut top.src, top.len, edits, 1, &b, file)?;
+    let mut replace = nested::apply_members(top.kind, &mut top.src, top.len, edits, 1, &b, file)?;
     if replace.is_empty() {
-        return Ok(0);
+        return Ok(WriteReport::default());
     }
-    rewrite_kept(root, file, &full, top, &replace, keep, progress)?;
-    Ok(replace.bytes.len())
+    let mut stored_raw = std::mem::take(&mut replace.raw);
+    if rewrite_kept(root, file, &full, top, &replace, keep, progress)? {
+        stored_raw.insert(file.to_string());
+    }
+    Ok(WriteReport {
+        changed: replace.bytes.len(),
+        stored_raw,
+    })
 }
 
 /// Puts the member at `address` back from the top file's one original ([`original_of`]: kept
@@ -982,6 +1028,7 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let one = |segment: &str, bytes: Vec<u8>, how: Stated| Written {
         bytes: BTreeMap::from([(segment.to_string(), bytes)]),
         stated: BTreeMap::from([(segment.to_string(), how)]),
+        raw: Default::default(),
     };
     let mut new = then[n - 1].stored.clone();
     let mut how = then[n - 1].member.stated;
@@ -1046,7 +1093,9 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let changed = new != *now_stored || how != now[0].member.stated;
     if changed {
         let replace = one(&p.segments[0], new, how);
-        replace_file(&full, |w| write_top(top, &replace, w, &wrap::no_progress))?;
+        replace_file(&full, |w| {
+            write_top(top, &replace, w, &wrap::no_progress).map(drop)
+        })?;
     }
     Ok(changed)
 }
@@ -1208,9 +1257,10 @@ pub fn changes_until(
 pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError> {
     let p = address::split(address).ok_or_else(|| refuse(format!("{address} is no address")))?;
     let full = checked(root, &p.file)?;
-    let (kind, len, mut src) = if p.segments.is_empty() {
+    let (kind, len, mut src, streamed) = if p.segments.is_empty() {
         let top = open_top(&full, &p.file)?;
-        (top.kind, top.len, top.src)
+        let streamed = top.packed.is_none() && streams(top.kind);
+        (top.kind, top.len, top.src, streamed)
     } else {
         let p = member_path(address)?;
         let level = open_member(&full, &p)?;
@@ -1219,13 +1269,14 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
         let len = plain.len() as u64;
         let kind = container::detect_at(&plain, len, None, Some(parent))
             .ok_or_else(|| container::none_found(address))?;
-        (kind, len, Source::Bytes(Cursor::new(plain)))
+        (kind, len, Source::Bytes(Cursor::new(plain)), false)
     };
     let members = container::list(kind, &mut src, len)?;
     let padding = container::padding(kind, &members);
     Ok(Opened {
         kind,
         len,
+        streamed,
         members,
         padding,
         src,
@@ -1237,6 +1288,9 @@ pub struct Opened {
     pub kind: Kind,
     /// Its length (unpacked).
     pub len: u64,
+    /// Whether a write streams it back with no 64 MiB limit: an unpacked GARC or BG4 top file.
+    /// Any other container is rebuilt in memory, at most [`MAX_MEMBER`].
+    pub streamed: bool,
     pub members: Vec<Member>,
     /// The padding its members may carry ([`container::padding`]).
     pub padding: usize,
@@ -1627,7 +1681,7 @@ pub fn write_many_keeping(
             edit.set(&[m.to_string()], bytes.clone());
         }
     }
-    write_edit(root, file, &edits, keep, &wrap::no_progress)
+    Ok(write_edit(root, file, &edits, keep, &wrap::no_progress)?.changed)
 }
 
 /// Writes the plain bytes of several members of one top file at once, each keyed by its full
@@ -1641,6 +1695,17 @@ pub fn write_all(
     keep: Keep,
     progress: wrap::Progress,
 ) -> Result<usize, ArchiveError> {
+    Ok(write_all_noting(root, writes, keep, progress)?.changed)
+}
+
+/// [`write_all`], saying also which levels BLZ could not shrink ([`WriteReport`]): found while
+/// writing, nothing opened again.
+pub fn write_all_noting(
+    root: &Path,
+    writes: &BTreeMap<String, Vec<u8>>,
+    keep: Keep,
+    progress: wrap::Progress,
+) -> Result<WriteReport, ArchiveError> {
     let mut file: Option<String> = None;
     let mut edit = Edit::default();
     for (at, bytes) in writes {
@@ -1659,7 +1724,7 @@ pub fn write_all(
     }
     match file {
         Some(file) => write_edit(root, &file, &edit.members, keep, progress),
-        None => Ok(0),
+        None => Ok(WriteReport::default()),
     }
 }
 

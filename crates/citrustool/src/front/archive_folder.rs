@@ -105,6 +105,8 @@ type ReadMember<'a> = Box<dyn FnMut(&Member) -> Result<Vec<u8>> + 'a>;
 struct Level<'a> {
     kind: Kind,
     len: u64,
+    /// Written back streamed, with no 64 MiB limit ([`members::Opened::streamed`]).
+    streamed: bool,
     members: Vec<Member>,
     padding: usize,
     read: ReadMember<'a>,
@@ -115,11 +117,12 @@ impl Level<'_> {
     fn open(root: &Path, address: &str) -> Result<Level<'static>> {
         // the archive crate's errors name the address already
         let mut c = members::open_container(root, address)?;
-        let (kind, len, padding) = (c.kind, c.len, c.padding);
+        let (kind, len, padding, streamed) = (c.kind, c.len, c.padding, c.streamed);
         let members = std::mem::take(&mut c.members);
         Ok(Level {
             kind,
             len,
+            streamed,
             members,
             padding,
             read: Box::new(move |m| Ok(c.stored(m)?)),
@@ -134,6 +137,7 @@ impl Level<'_> {
         Ok(Level {
             kind,
             len,
+            streamed: false,
             members,
             padding,
             read: Box::new(move |m: &Member| {
@@ -554,9 +558,9 @@ fn import_within(
     };
     let depth = address::split(address).map_or(0, |p| p.segments.len());
     let grown = import(&mut level, address, "", "", dir, depth, &mut g, 0)?;
-    // a GARC top streams and may grow; any other top file is rebuilt in memory
+    // an unpacked GARC or BG4 top streams and may grow; any other container is rebuilt in memory
     if let Some(grown) = grown
-        && level.kind != Kind::Garc
+        && !level.streamed
         && level.len as i64 + grown > MAX_MEMBER as i64
     {
         g.report.refused.push((
@@ -585,24 +589,14 @@ fn import_within(
         }
         // a Cancel while it packs (Yaz0 can take a while) leaves the file as it was
         let go_on = |done: u64, total: u64| (how.progress)(done, total) && !cancel.is_cancelled();
-        // BLZ has no form for data it cannot shrink: such a level is stored plain after
-        let blz = |at: &str| members::wraps(root, at).unwrap_or_default();
-        let before: Vec<(String, Vec<Option<Wrap>>)> = (bytes.keys())
-            .map(|at| (at.clone(), blz(at)))
-            .filter(|(_, w)| w.contains(&Some(Wrap::Blz)))
-            .collect();
-        report.written = members::write_all(root, &bytes, how.keep, &go_on)?;
+        // BLZ has no form for data it cannot shrink: such a level is stored plain after, as
+        // the write itself says (nothing opened again)
+        let done = members::write_all_noting(root, &bytes, how.keep, &go_on)?;
+        report.written = done.changed;
         let prefix = format!("{address}{}", citrustool_archive::address::JOIN);
-        for (at, was) in before {
-            let now = blz(&at);
-            if was
-                .iter()
-                .zip(&now)
-                .any(|(b, a)| *b == Some(Wrap::Blz) && a.is_none())
-            {
-                let shown = at.strip_prefix(&prefix).unwrap_or(&at);
-                report.stored_unpacked.push(shown.to_string());
-            }
+        for at in bytes.keys().filter(|at| done.stored_raw_at(at)) {
+            let shown = at.strip_prefix(&prefix).unwrap_or(at);
+            report.stored_unpacked.push(shown.to_string());
         }
         // the container is written: the member files whose containers changed through their
         // members follow it, so the folder still matches (never through a link)
@@ -1004,6 +998,35 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_unpacked_note_opens_a_packed_top_no_more_per_member() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        use citrustool_archive::wrap;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..20).map(|i| format!("m{i}.msbt")).collect();
+        let body = b"text text text text ".repeat(50);
+        let specs: Vec<(&str, bool, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), false, &body[..]))
+            .collect();
+        // a whole-file BLZ BG4: every open of the top unpacks it whole
+        std::fs::write(root.join("t.dat"), blz_bytes(&bg4_bytes(&specs, 0, &[]))).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, "t.dat", &folder, true, &cancel).unwrap();
+        for n in &names {
+            std::fs::write(folder.join(n), b"new new new new new new new new").unwrap();
+        }
+        let (before, _) = wrap::unpacked_so_far();
+        let done = from_folder(root, "t.dat", &folder, true, &cancel).unwrap();
+        let (after, _) = wrap::unpacked_so_far();
+        assert_eq!(done.written, 20);
+        // the import's own open and the write's: none per member for the note
+        assert!(after - before <= 4, "{} unpacks", after - before);
+    }
+
+    #[test]
     fn a_folder_goes_out_and_back_with_a_dry_run() {
         let (dir, garc) = project();
         let root = dir.path();
@@ -1283,6 +1306,45 @@ mod tests {
         assert!(to_folder(root, "n.sarc", &to, true, &cancel).is_err());
         assert!(!out.path().join("up").exists());
         assert!(!to.exists(), "what the refused call wrote is gone again");
+    }
+
+    #[test]
+    fn a_plain_bg4_top_grows_past_64_mib_from_a_folder() {
+        use citrustool_archive::testing::bg4_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = vec![1u8; 40 << 20];
+        let top = bg4_bytes(
+            &[
+                ("a.msbt", false, b"text"),
+                ("b.bin", false, &big),
+                ("c.bin", false, &big),
+            ],
+            0,
+            &[],
+        );
+        drop(big);
+        std::fs::write(root.join("big.dat"), &top).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        to_folder(root, "big.dat", &folder, true, &cancel).unwrap();
+        std::fs::write(folder.join("a.msbt"), b"longer text").unwrap();
+        let done = from_folder(root, "big.dat", &folder, true, &cancel).unwrap();
+        assert!(done.refused.is_empty(), "{:?}", done.refused);
+        assert_eq!(done.written, 1);
+        assert_eq!(
+            members::read(root, "big.dat::a.msbt").unwrap(),
+            b"longer text"
+        );
+        // packed whole, the top is rebuilt in memory and keeps the limit
+        let small = bg4_bytes(&[("a.msbt", false, &[b'x'; 4000])], 0, &[]);
+        let packed = citrustool_archive::testing::blz_bytes(&small);
+        std::fs::write(root.join("p.dat"), packed).unwrap();
+        let level = Level::open(root, "p.dat").unwrap();
+        assert!(!level.streamed, "a packed top is rebuilt in memory");
+        let level = Level::open(root, "big.dat").unwrap();
+        assert!(level.streamed);
     }
 
     /// The GARC of `entries` at [`GARC`] in a new project.

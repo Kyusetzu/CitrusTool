@@ -468,6 +468,8 @@ pub fn rewrite(
             None => (follow(e.start()), u64::from(e.size)),
         };
         let packed = match (new.get(&i), how.get(&i)) {
+            // zero bytes are no stream: bit 31 never sits over them
+            (Some([]), _) => false,
             (Some(_), Some(Stated::Packed(_))) => true,
             (Some(_), Some(Stated::Plain)) => false,
             (Some(bytes), _) if e.packed() && !blz::is_blz(bytes) => {
@@ -828,6 +830,61 @@ mod tests {
             crate::members::read(dir.path(), "o.dat::in::p").unwrap(),
             content
         );
+    }
+
+    /// Bit 31 of the members `of` of the BG4 `b` against whether their stored bytes are a BLZ
+    /// stream.
+    fn bit_31_matches_bytes(b: &[u8], of: &[usize], what: &str) {
+        let g = read_head(b, b.len() as u64).unwrap();
+        for &i in of {
+            let e = g.entries[i];
+            let r = e.range();
+            let stored = &b[r.start as usize..r.end as usize];
+            assert_eq!(
+                e.packed(),
+                crate::blz::is_blz(stored),
+                "{what}: bit 31 of member {i} over {} bytes",
+                stored.len()
+            );
+        }
+    }
+
+    #[test]
+    fn bg4_empty_then_refill_keeps_bit_31_honest() {
+        let text = squeezable(b"MsgStdBn", 1440);
+        let packed = blz_bytes(&squeezable(b"BCH\0", 500));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // a packed member written empty, then refilled; and a member stored empty with bit 31
+        let top = bg4_bytes(
+            &[("p", true, &packed), ("e", true, b""), ("q", false, b"k")],
+            0,
+            &[],
+        );
+        std::fs::write(root.join("t.dat"), &top).unwrap();
+        assert!(crate::members::write(root, "t.dat::p", b"").unwrap());
+        bit_31_matches_bytes(&std::fs::read(root.join("t.dat")).unwrap(), &[0], "emptied");
+        assert!(crate::members::write(root, "t.dat::p", &text).unwrap());
+        assert!(crate::members::write(root, "t.dat::e", &text).unwrap());
+        let now = std::fs::read(root.join("t.dat")).unwrap();
+        bit_31_matches_bytes(&now, &[0, 1], "refilled");
+        let g = read_head(&now, now.len() as u64).unwrap();
+        assert!(
+            g.entries[1].packed(),
+            "a stated-packed empty member packs when refilled"
+        );
+        for a in ["t.dat::p", "t.dat::e"] {
+            assert_eq!(crate::members::read(root, a).unwrap(), text, "{a}");
+        }
+        // one level down
+        let inner = bg4_bytes(&[("p", true, &packed)], 0, &[]);
+        let outer = bg4_bytes(&[("in", true, &blz_bytes(&inner))], 0, &[]);
+        std::fs::write(root.join("o.dat"), &outer).unwrap();
+        assert!(crate::members::write(root, "o.dat::in::p", b"").unwrap());
+        assert!(crate::members::write(root, "o.dat::in::p", &text).unwrap());
+        assert_eq!(crate::members::read(root, "o.dat::in::p").unwrap(), text);
+        let in_now = crate::members::read(root, "o.dat::in").unwrap();
+        bit_31_matches_bytes(&in_now, &[0], "nested");
     }
 
     #[test]
