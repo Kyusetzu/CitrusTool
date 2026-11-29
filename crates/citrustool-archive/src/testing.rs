@@ -731,3 +731,61 @@ pub fn cpk_bytes(align: u16, members: &[(&[u8], u64)]) -> Vec<u8> {
         .collect();
     crate::cpk::build(align, 0, &specs)
 }
+
+/// One token of a hand-built Camelot 0x60 stream ([`camelot_bytes`]), in stream order.
+#[derive(Debug, Clone, Copy)]
+pub enum CamToken {
+    /// One plain byte.
+    Lit(u8),
+    /// `len` bytes (2 to 65807) copied from `dist` bytes back, in the shortest form that holds
+    /// `len` (2–15 in the code byte, 16–271 with one more byte, 272 on with a u16). A `dist` of 0
+    /// or past the output is written as asked, for tests of broken streams.
+    Match { dist: usize, len: usize },
+    /// The end: a match code of form `n` (0 or 1) with distance 0.
+    End(u8),
+}
+
+/// A Camelot 0x60 stream stating `size` whose items are `tokens`, written by hand in
+/// [`crate::camelot`]'s layout (flag bytes negated, most significant bit first): no encoder, the
+/// tokens must make the plain bytes themselves, and the end token is only there when asked.
+pub fn camelot_bytes(size: u32, tokens: &[CamToken]) -> Vec<u8> {
+    let mut out = vec![0x60];
+    out.extend(&size.to_le_bytes()[..3]);
+    let mut flag_at = 0;
+    let mut flags = 0u8;
+    for (i, t) in tokens.iter().enumerate() {
+        if i % 8 == 0 {
+            if i > 0 {
+                out[flag_at] = flags.wrapping_neg();
+            }
+            flag_at = out.len();
+            out.push(0);
+            flags = 0;
+        }
+        let bit = 0x80 >> (i % 8);
+        match *t {
+            CamToken::Lit(c) => out.push(c),
+            CamToken::Match { dist, len } => {
+                flags |= bit;
+                let low = ((dist & 0xF) << 4) as u8;
+                let high = (dist >> 4) as u8;
+                if len <= 15 {
+                    out.extend([low | len as u8, high]);
+                } else if len <= 271 {
+                    out.extend([low, high, (len - 16) as u8]);
+                } else {
+                    out.extend([low | 1, high]);
+                    out.extend(((len - 272) as u16).to_le_bytes());
+                }
+            }
+            CamToken::End(n) => {
+                flags |= bit;
+                out.extend([n, 0]);
+            }
+        }
+    }
+    if !tokens.is_empty() {
+        out[flag_at] = flags.wrapping_neg();
+    }
+    out
+}

@@ -10,6 +10,7 @@
 pub mod address;
 pub mod bg4;
 pub mod blz;
+pub mod camelot;
 pub mod container;
 pub mod cpk;
 pub mod crilayla;

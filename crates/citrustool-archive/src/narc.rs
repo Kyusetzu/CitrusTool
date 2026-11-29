@@ -11,8 +11,9 @@
 //!
 //! A rebuild keeps the members' order, gaps and padding; a member that grows past the next one
 //! moves everything after it by a multiple of 4, so every member stays on 4 bytes, and GMIF
-//! ends where it did modulo 4. Members with the Camelot 0x60 header ([`is_camelot`]) are never
-//! unpacked.
+//! ends where it did modulo 4. A member that is a whole Camelot 0x60 stream
+//! ([`crate::camelot::validate`]) is seen through like any packed member; [`is_camelot`] is only
+//! its header.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -168,8 +169,8 @@ pub fn head_len(head: &[u8], len: u64) -> Option<usize> {
 
 /// Whether a member's stored bytes start with the Camelot 0x60 header: the byte 0x60, then an
 /// unpacked size (24 bits, little-endian) above 0 and at least the stream's length (the stored
-/// bytes less the header's 4). 24 bits keep it under 16 MiB, so no upper bound is needed. Its
-/// codec is unknown: such a member is never unpacked.
+/// bytes less the header's 4). 24 bits keep it under 16 MiB, so no upper bound is needed. A header
+/// only: whether the member is a stream is for [`crate::camelot::validate`].
 pub fn is_camelot(stored: &[u8]) -> bool {
     is_camelot_head(stored, stored.len() as u64)
 }

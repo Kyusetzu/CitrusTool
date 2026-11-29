@@ -1,4 +1,4 @@
-//! LZ10, LZ11, Yaz0, CX LH, BLZ and NDCF, shared with the other tools in `citrustool-archive`; this
+//! LZ10, LZ11, Yaz0, CX LH, BLZ, NDCF and Camelot 0x60, shared with the other tools in `citrustool-archive`; this
 //! module keeps texture's names and its error type. A file the classifiers judged packed (its
 //! unpacked start holds a known magic) is unpacked with the codec [`wrap::codec_of`] gives (the
 //! strict [`wrap::detect`] first: BLZ has no type byte), and packed again with it.
@@ -22,6 +22,7 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
         Some(wrap::Wrap::Ndcf) => ndcf::decompress(b)?,
         // like zlib, only a CPK's table says CRILAYLA: `codec_of` never does
         Some(wrap::Wrap::Crilayla) => citrustool_archive::crilayla::decompress(b)?,
+        Some(wrap::Wrap::Camelot) => citrustool_archive::camelot::decompress(b)?,
         Some(wrap::Wrap::Lz11) | None => citrustool_archive::lz11::decompress(b)?,
     })
 }
@@ -38,6 +39,7 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError
         Some(wrap::Wrap::Yaz0) => yaz0::decompress_prefix(b, limit)?,
         Some(wrap::Wrap::Lh) => lh::decompress_prefix(b, limit)?,
         Some(wrap::Wrap::Ndcf) => ndcf::decompress_prefix(b, limit)?,
+        Some(wrap::Wrap::Camelot) => citrustool_archive::camelot::decompress_prefix(b, limit)?,
         _ => citrustool_archive::lz11::decompress_prefix(b, limit)?,
     })
 }

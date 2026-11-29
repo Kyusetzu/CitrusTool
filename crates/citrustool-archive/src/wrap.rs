@@ -5,12 +5,14 @@
 //! text), BLZ by [`blz::is_blz`] (its footer at the end and a stream that ends exactly; it has no
 //! start of its own), NDCF by its header ([`ndcf::is_ndcf`]). A bare zlib stream is never a
 //! wrapper: zlib is only what a container's table says ([`Wrap::Zlib`]), and so is CRILAYLA
-//! ([`Wrap::Crilayla`], a CPK member whose sizes differ). A changed file is packed again with the codec it had; an unchanged one keeps
-//! its bytes.
+//! ([`Wrap::Crilayla`], a CPK member whose sizes differ). Camelot 0x60 has one type byte and no
+//! magic: a whole file or member is one only by [`camelot::validate`] (its end token, exactly its
+//! stated size, nothing after it); a listing sees it by a bounded prefix decode ([`head`]). A
+//! changed file is packed again with the codec it had; an unchanged one keeps its bytes.
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::{ArchiveError, blz, container, crilayla, lh, lz10, lz11, ndcf, yaz0, zlib};
+use crate::{ArchiveError, blz, camelot, container, crilayla, lh, lz10, lz11, ndcf, yaz0, zlib};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +31,9 @@ pub enum Wrap {
     /// CRILAYLA: CRI's backward LZ inside CPK members, only ever what a CPK's table says
     /// ([`crate::crilayla`]); decoded only, a changed member goes back stored.
     Crilayla,
+    /// Camelot 0x60: Camelot's LZ77, type byte 0x60 and a 24-bit size ([`crate::camelot`]),
+    /// told only by its full check.
+    Camelot,
 }
 
 impl Wrap {
@@ -43,6 +48,7 @@ impl Wrap {
             Wrap::Zlib => "zlib",
             Wrap::Ndcf => "NDCF",
             Wrap::Crilayla => "CRILAYLA",
+            Wrap::Camelot => "Camelot 0x60",
         }
     }
 }
@@ -61,6 +67,7 @@ pub(crate) fn by_start(b: &[u8]) -> Option<Wrap> {
         Some(b'Y') if yaz0::is_yaz0(b) => Some(Wrap::Yaz0),
         Some(0x40) if lh::is_lh(b) => Some(Wrap::Lh),
         Some(b'N') if ndcf::is_ndcf(b, b.len() as u64) => Some(Wrap::Ndcf),
+        Some(&camelot::TYPE) if camelot::is_camelot(b) => Some(Wrap::Camelot),
         _ => None,
     }
 }
@@ -157,7 +164,8 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
         | Wrap::Blz
         | Wrap::Zlib
         | Wrap::Ndcf
-        | Wrap::Crilayla => None,
+        | Wrap::Crilayla
+        | Wrap::Camelot => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -220,8 +228,8 @@ pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
     (filled && head.get(next) == head.first()).then_some(wrap)
 }
 
-/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, the magics `Yaz0` and
-/// `NDCF`),
+/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, 0x60 Camelot, the
+/// magics `Yaz0` and `NDCF`),
 /// for content already judged packed (by [`head`] and the magic inside), or to ask whether it may
 /// be packed at all: no check of the stream. BLZ has no type byte: [`by_footer`] asks for it.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
@@ -229,6 +237,7 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
         Some(0x10) => Some(Wrap::Lz10),
         Some(0x11) => Some(Wrap::Lz11),
         Some(0x40) => Some(Wrap::Lh),
+        Some(&camelot::TYPE) => Some(Wrap::Camelot),
         _ if b.starts_with(b"Yaz0") => Some(Wrap::Yaz0),
         _ if b.starts_with(b"NDCF") => Some(Wrap::Ndcf),
         _ => None,
@@ -247,6 +256,10 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
 ///
 /// CX LH must first pass [`lh::looks_lh`]: its trees come before any data, so a head too short
 /// to hold them (about 1.2 KiB for a full length tree) tells nothing and gives `None`.
+///
+/// Camelot 0x60 has nothing to check before its items: its prefix decode fails at the first item
+/// that reaches before the start or past the stated size, and the inner magic does the rest. Its
+/// full check ([`camelot::validate`]) is for open and write.
 ///
 /// BLZ is read from the end: only a `head` that is the whole file ([`read_head`] reads one whose
 /// footer says BLZ whole, up to [`BLZ_HEAD_MAX`]) and that [`detect`] calls BLZ gives a prefix.
@@ -275,6 +288,9 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
         Some(b'N') if ndcf::is_ndcf(head, len as u64) => ndcf::decompress_prefix(head, limit)
             .ok()
             .map(|p| (Wrap::Ndcf, p)),
+        Some(&camelot::TYPE) => camelot::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Camelot, p)),
         _ => None,
     }
 }
@@ -470,6 +486,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Zlib => zlib::decompress_all(b),
         Wrap::Ndcf => ndcf::decompress(b),
         Wrap::Crilayla => crilayla::decompress(b),
+        Wrap::Camelot => camelot::decompress(b),
     }?;
     note_unpack(plain.len());
     Ok(plain)
@@ -507,9 +524,12 @@ pub fn unpacked_so_far() -> (u64, u64) {
 }
 
 /// The plain length the header of `b` states (LZ10, LZ11 and CX LH: a 24-bit size, or 32 bits
-/// after a zero one; Yaz0: 32 bits big-endian; NDCF: 32 bits at 0x08), read before anything is
-/// unpacked.
+/// after a zero one; Yaz0: 32 bits big-endian; NDCF: 32 bits at 0x08; Camelot 0x60: 24 bits, no
+/// longer form), read before anything is unpacked.
 pub fn plain_len(b: &[u8]) -> Option<u64> {
+    if b.first() == Some(&camelot::TYPE) {
+        return camelot::plain_len(b);
+    }
     if let Some(n) = yaz0::size(b) {
         return Some(u64::from(n));
     }
@@ -577,7 +597,8 @@ pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> 
 /// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes. BLZ
 /// that cannot make `plain` smaller has no form (its delta is unsigned), so `plain` is stored as
 /// it is, as the reference tools do; it then reads back as not packed.
-/// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back. CRILAYLA has
+/// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back, and Camelot
+/// 0x60 more than its 24-bit size states ([`camelot::compress`]). CRILAYLA has
 /// no encoder: `plain` comes back as it is, and its CPK stores it so (ExtractSize = FileSize).
 pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if plain.is_empty() {
@@ -593,6 +614,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Ndcf => ndcf::compress(&plain)?,
         // no encoder: the container stores the plain bytes ([`container::stored_as`])
         Wrap::Crilayla => plain,
+        Wrap::Camelot => camelot::compress(&plain)?,
     })
 }
 
@@ -605,8 +627,8 @@ pub fn no_progress(_done: u64, _total: u64) -> bool {
     true
 }
 
-/// [`pack`] reporting to `progress` before and after; Yaz0, CX LH, BLZ, zlib and NDCF also report
-/// as they go, at least every MiB of input.
+/// [`pack`] reporting to `progress` before and after; Yaz0, CX LH, BLZ, zlib, NDCF and Camelot 0x60
+/// also report as they go, at least every MiB of input.
 pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = plain.len() as u64;
     let packed = match wrap {
@@ -616,6 +638,7 @@ pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u
         Wrap::Blz if !plain.is_empty() => blz::compress_with(&plain, progress)?.unwrap_or(plain),
         Wrap::Zlib if !plain.is_empty() => zlib::compress_with(&plain, progress)?,
         Wrap::Ndcf if !plain.is_empty() => ndcf::compress_with(&plain, progress)?,
+        Wrap::Camelot if !plain.is_empty() => camelot::compress_with(&plain, progress)?,
         _ => {
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);
@@ -673,6 +696,7 @@ mod tests {
             lh::compress(&data),
             lz11::compress(&data),
             blz::compress(&data).unwrap(),
+            camelot::compress(&data).unwrap(),
         ];
         for b in &packed {
             let ns = [64, 700, 3000, 2000, 8000];
