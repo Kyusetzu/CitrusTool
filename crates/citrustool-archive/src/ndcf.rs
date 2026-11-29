@@ -72,9 +72,10 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     zlib::decompress(&b[HEADER..HEADER + packed as usize], plain as usize)
 }
 
-/// The first `limit` plain bytes (at most the stated size) of an NDCF whose first bytes are `b`,
-/// a file of `len` bytes; `b` may be cut off after the data that makes them.
-pub fn decompress_prefix(b: &[u8], len: u64, limit: usize) -> Result<Vec<u8>, ArchiveError> {
+/// The first `limit` plain bytes (at most the stated size) of an NDCF whose first bytes are `b`;
+/// `b` may be cut off after the data that makes them (the file's length follows from the header).
+pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, ArchiveError> {
+    let len = file_len(u32_at(b, 12).unwrap_or_default());
     let (plain, packed) =
         sizes(b, len).ok_or_else(|| ArchiveError::format(WHAT, "no NDCF header"))?;
     let end = (HEADER + packed as usize).min(b.len());
@@ -142,6 +143,9 @@ mod tests {
             assert_eq!(wrap::rewrap(Some(Wrap::Ndcf), &b, p.clone()), b);
             let (w, head) = wrap::head(&b[..b.len().min(64)], b.len(), 4).unwrap();
             assert_eq!((w, &head[..]), (Wrap::Ndcf, &p[..n.min(4)]));
+            // a cut-off head alone gives its prefix too
+            let cut = &b[..b.len().min(HEADER + 40)];
+            assert!(p.starts_with(&decompress_prefix(cut, 16).unwrap()));
             let mut other = p.clone();
             other[0] ^= 1;
             let again = wrap::rewrap(Some(Wrap::Ndcf), &b, other.clone());
@@ -226,6 +230,9 @@ mod tests {
             // a head of the whole file gives what it holds, never more
             if let Some((w, got)) = wrap::head(part, len, 64) {
                 assert_eq!(w, Wrap::Ndcf);
+                assert!(p.starts_with(&got), "{cut}");
+            }
+            if let Ok(got) = decompress_prefix(part, 64) {
                 assert!(p.starts_with(&got), "{cut}");
             }
         }

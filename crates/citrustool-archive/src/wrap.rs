@@ -261,11 +261,9 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
         Some(0x40) if lh::looks_lh(head, len) => lh::decompress_prefix(head, limit)
             .ok()
             .map(|p| (Wrap::Lh, p)),
-        Some(b'N') if ndcf::is_ndcf(head, len as u64) => {
-            ndcf::decompress_prefix(head, len as u64, limit)
-                .ok()
-                .map(|p| (Wrap::Ndcf, p))
-        }
+        Some(b'N') if ndcf::is_ndcf(head, len as u64) => ndcf::decompress_prefix(head, limit)
+            .ok()
+            .map(|p| (Wrap::Ndcf, p)),
         _ => None,
     }
 }

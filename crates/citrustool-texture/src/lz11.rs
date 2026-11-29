@@ -35,7 +35,7 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, TextureError
         Some(wrap::Wrap::Lz10) => lz10::decompress_prefix(b, limit)?,
         Some(wrap::Wrap::Yaz0) => yaz0::decompress_prefix(b, limit)?,
         Some(wrap::Wrap::Lh) => lh::decompress_prefix(b, limit)?,
-        Some(wrap::Wrap::Ndcf) => ndcf::decompress_prefix(b, b.len() as u64, limit)?,
+        Some(wrap::Wrap::Ndcf) => ndcf::decompress_prefix(b, limit)?,
         _ => citrustool_archive::lz11::decompress_prefix(b, limit)?,
     })
 }

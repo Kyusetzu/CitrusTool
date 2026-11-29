@@ -53,6 +53,9 @@ fn kind_of(plain: &[u8]) -> String {
         b"BTEX" => "BTEX",
         b"CFNT" | b"CFNU" => "CFNT",
         b"SMDH" => "SMDH",
+        b"XB S" => "XB S",
+        b"SeqB" => "SeqB",
+        b"POAT" => "POAT",
         _ if m.starts_with(b"<?xm") || m.starts_with(b"\xEF\xBB\xBF<") => "XML",
         _ => "",
     };
@@ -60,8 +63,8 @@ fn kind_of(plain: &[u8]) -> String {
         return known.into();
     }
     if m.len() == 4 && m.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
-        // a format's magic, not content
-        return format!("magic {}", String::from_utf8_lossy(m));
+        // another magic or the start of a text: counted, never shown
+        return "other printable start".into();
     }
     "headerless".into()
 }
