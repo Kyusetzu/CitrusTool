@@ -406,7 +406,7 @@ pub fn kinds_uncached(root: &Path, address: &str, cancel: &Cancel) -> Result<Kin
     if address::split(address).is_some_and(|p| p.segments.is_empty()) {
         return kinds_of(root, address, cancel, false);
     }
-    let (kinds, nested) = top_pass(root, address, cancel, Limits::default(), false)?;
+    let (kinds, nested, _) = top_pass(root, address, cancel, Limits::default(), false)?;
     Ok(KindsRead {
         garc: None,
         kinds,
@@ -426,6 +426,7 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
         .as_ref()
         .map(|n| n.containers.clone())
         .unwrap_or_default();
+    let mut walk_failed = None;
     let (garc, kinds, nested, nested_limited) = match tables(&file) {
         Ok(g) => {
             let cached = text.as_ref().and_then(|c| decode_cache(c, before, &g));
@@ -473,12 +474,17 @@ fn kinds_of(root: &Path, path: &str, cancel: &Cancel, cache: bool) -> Result<Kin
                     not_cached: None,
                 });
             }
-            let (kinds, nested) = top_pass(root, path, cancel, Limits::for_file(&file), cache)?;
+            let (kinds, nested, failed) =
+                top_pass(root, path, cancel, Limits::for_file(&file), cache)?;
+            walk_failed = failed;
             (None, kinds, nested, 0)
         }
     };
     let not_cached = if !cache {
         None
+    } else if let Some(failed) = walk_failed {
+        // kinds a failed walk left unknown are not kept: the next call reads them again
+        Some(failed)
     } else if key(&file)? == before {
         // an archive changed while it was read gets no cache: the next call reads it again
         store(root, path, before, &kinds, &nested)
@@ -2687,7 +2693,7 @@ mod tests {
             read: packed.len() as u64 + a.len() as u64 * 3 / 2,
             members: 1_000_000,
         };
-        let (kinds, nested) =
+        let (kinds, nested, _) =
             nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
         let mut out = format!("limited {}\n", kinds.limited);
         for (at, c) in &nested {
@@ -2743,6 +2749,89 @@ mod tests {
         assert_eq!(kinds, ["MSBT", "BCSTM"]);
     }
 
+    /// The kind pass of the top file `file`, the walk cache kept.
+    fn pass_of(project: &Path, file: &str, limits: Limits) -> (ArchiveKinds, Nested) {
+        let (kinds, nested, _) =
+            nested::top_pass(project, file, &Cancel::default(), limits, true).unwrap();
+        (kinds, nested)
+    }
+
+    /// The kinds of the members of `at` in `nested`, "-" for unknown.
+    fn kinds_in(nested: &Nested, at: &str) -> Vec<String> {
+        nested[at]
+            .members
+            .iter()
+            .map(|m| m.kind.as_ref().map_or("-".into(), FileKind::describe))
+            .collect()
+    }
+
+    fn read_limit_of(read: u64) -> Limits {
+        Limits {
+            read,
+            members: 1_000_000,
+        }
+    }
+
+    #[test]
+    fn a_resumed_walk_asks_before_it_unpacks_past_the_read_limit() {
+        use citrustool_archive::testing::sarc_bytes;
+        use citrustool_archive::{lz11, wrap, yaz0};
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text, some more text ".repeat(40));
+        let a = lz11::compress(&text);
+        let b = lz11::compress(&[text.clone(), b"more".to_vec()].concat());
+        let sarc = sarc_bytes(false, 4, &[("a.bin", &a), ("b.bin", &b)]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/p.szs";
+        std::fs::write(project.join(file), yaz0::compress(&sarc)).unwrap();
+        let (a, b) = (a.len() as u64, b.len() as u64);
+        // cold: room for the first member; the second past the limit, so the cache lacks it
+        pass_of(&project, file, read_limit_of(a + b - 1));
+        let (before, _) = wrap::unpacked_so_far();
+        let (kinds, _) = pass_of(&project, file, read_limit_of(a - 1));
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(kinds.limited, 2);
+        assert_eq!(
+            unpacks, 2,
+            "the top file twice (its table, the walk), no member"
+        );
+    }
+
+    #[test]
+    fn members_named_alike_in_a_packed_narc_are_told_each_warm() {
+        use citrustool_archive::testing::narc_bytes;
+        use citrustool_archive::yaz0;
+        let cstm = cstm();
+        let mut msbt = b"MsgStdBn".to_vec();
+        msbt.resize(cstm.len(), 0);
+        let narc = narc_bytes(false, true, 4, &[("a", &msbt), ("a", &cstm)]);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/p.narc";
+        std::fs::write(project.join(file), yaz0::compress(&narc)).unwrap();
+        let (_, cold) = pass_of(&project, file, Limits::default());
+        let (_, warm) = pass_of(&project, file, Limits::default());
+        assert_eq!(kinds_in(&cold, file), ["MSBT", "BCSTM"]);
+        assert_eq!(kinds_in(&warm, file), ["MSBT", "BCSTM"]);
+    }
+
+    #[test]
+    fn a_camelot_member_is_told_before_any_unpack() {
+        use citrustool_archive::testing::{blz_bytes, narc_bytes};
+        use citrustool_archive::{blz, narc, wrap};
+        // a Camelot header before a sound BLZ stream: the stored bytes are both
+        let mut camelot = vec![0x60, 0xFF, 0xFF, 0x00];
+        camelot.extend([0x33; 0x1C]);
+        camelot.extend(blz_bytes(&b"some text, some more text ".repeat(40)));
+        assert!(narc::is_camelot(&camelot) && blz::is_blz(&camelot));
+        let narc = narc_bytes(false, false, 4, &[("a", &camelot)]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.narc"), narc).unwrap();
+        let (before, _) = wrap::unpacked_so_far();
+        let read = kinds_uncached(dir.path(), "c.narc", &Cancel::default()).unwrap();
+        assert_eq!(wrap::unpacked_so_far().0 - before, 0);
+        assert_eq!(kinds_in(&read.nested, "c.narc"), ["unknown codec"]);
+    }
+
     #[test]
     fn members_read_from_memory_count_against_the_read_limit() {
         use citrustool_archive::testing::sarc_bytes;
@@ -2764,7 +2853,7 @@ mod tests {
             read: inner.len() as u64 + 1500,
             members: 1_000_000,
         };
-        let (_, nested) =
+        let (_, nested, _) =
             nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
         let below = &nested[&format!("{file}::in.sarc")];
         assert_eq!(below.limited, 2, "the members past the limit stay unknown");

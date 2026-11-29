@@ -489,8 +489,9 @@ pub enum Step {
     /// Show the member again, whole (once; asked again, it is skipped).
     Whole,
     /// For a member shown [`Seen::short`]: show it again as a walk without the cache would show
-    /// it (a packed member whole, a large plain one by its head and tail), so a visitor judges it
-    /// as it would without the cache. Any other member is shown whole, as for [`Step::Whole`].
+    /// it (a packed member whole, with its [`Seen::codec`], a small one whole even when the short
+    /// view held all of it, a large plain one by its head and tail), so a visitor judges it as it
+    /// would without the cache. Any other member is shown whole, as for [`Step::Whole`].
     /// A visitor asks for it before it takes anything from the short view: inside packed levels
     /// the same member may be shown short more than once before its full view.
     More,
@@ -524,17 +525,44 @@ pub fn walk(
     file: &str,
     visit: &mut dyn FnMut(&Seen) -> Step,
 ) -> Result<(), ArchiveError> {
-    walk_admitted(root, file, true, &mut |_, _| true, visit)
+    let hooks = &mut Hooks {
+        admit: &mut |_, _| true,
+        listed: &mut |_, _, _, _| {},
+        whole: false,
+    };
+    walk_admitted(root, file, true, hooks, visit)
 }
 
-/// [`walk`], with `admit` asked of each member (its address and stored length) before anything
-/// of it is read or unpacked: a member it refuses is not shown (nor kept in the walk cache, so a
-/// later walk reads it anew). Without `cached`, the walk cache is neither read nor written.
+/// What [`Hooks::listed`] is told: a container's address, kind and members, and whether the
+/// walk goes in.
+pub type Listed<'a> = dyn FnMut(&str, Kind, &[Member], bool) + 'a;
+
+/// What a walk asks and tells besides showing members ([`walk_admitted`]).
+pub struct Hooks<'a> {
+    /// Asked of each member (its address and stored length) before anything of it is read or
+    /// unpacked, and before each time it is shown; also of a member whose unpack failed before,
+    /// which the walk cache knows and the walk does not show. A member it refuses is not shown,
+    /// nor kept in the walk cache (a later walk reads it anew).
+    pub admit: &'a mut dyn FnMut(&str, u64) -> bool,
+    /// Told of each container the walk lists, before any of its members: its address, kind and
+    /// members, and whether the walk goes in (false: the levels above hold too much, and none of
+    /// its members will be shown). A container whose members a later walk replays from the walk
+    /// cache is not listed again.
+    pub listed: &'a mut Listed<'a>,
+    /// Every member is shown whole straight away, read once: no head-and-tail view first.
+    pub whole: bool,
+}
+
+/// [`walk`], with `hooks`. The members come in their tables' order, depth first; a member's
+/// address is its container's, [`address::JOIN`], and its segment (members of one container
+/// may share a segment). Members that are empty slots, have no address or are stored larger
+/// than [`MAX_MEMBER`] are neither asked of nor shown. Without `cached`, the walk cache is
+/// neither read nor written.
 pub fn walk_admitted(
     root: &Path,
     file: &str,
     cached: bool,
-    admit: &mut dyn FnMut(&str, u64) -> bool,
+    hooks: &mut Hooks,
     visit: &mut dyn FnMut(&Seen) -> Step,
 ) -> Result<(), ArchiveError> {
     let full = checked(root, file)?;
@@ -550,7 +578,7 @@ pub fn walk_admitted(
     // a packed top file's members, as a walk before found them: nothing opened
     let mut done = HashSet::new();
     let need = match cache.get(file, stored).and_then(|u| u.children.clone()) {
-        Some(kids) => match replay(&kids, 1, held, &cache, visit, &mut done) {
+        Some(kids) => match replay(&kids, 1, held, &cache, hooks.admit, visit, &mut done) {
             Ok(()) => return Ok(()),
             Err(need) => Some(need),
         },
@@ -560,9 +588,13 @@ pub fn walk_admitted(
     let packed = top.packed.is_some();
     let kids = match need {
         Some(need) => {
-            let at = need.0.clone();
-            let mut admits = admit_resumed(&done, &at, admit);
+            let mut admits = admit_resumed(&done, &mut *hooks.admit);
             let mut resumed = resume(&done, need, visit);
+            let hooks = &mut Hooks {
+                admit: &mut admits,
+                listed: &mut *hooks.listed,
+                whole: hooks.whole,
+            };
             walk_level(
                 top.kind,
                 &mut top.src,
@@ -572,7 +604,7 @@ pub fn walk_admitted(
                 held,
                 packed,
                 &mut cache,
-                &mut admits,
+                hooks,
                 &mut resumed,
             )
         }
@@ -585,7 +617,7 @@ pub fn walk_admitted(
             held,
             packed,
             &mut cache,
-            admit,
+            hooks,
             visit,
         ),
     };
@@ -615,7 +647,11 @@ pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
             len,
             false,
             cache,
-            &mut |_, _| true,
+            &mut Hooks {
+                admit: &mut |_, _| true,
+                listed: &mut |_, _, _, _| {},
+                whole: false,
+            },
             visit,
         );
     }
@@ -628,13 +664,16 @@ type Need = (String, Option<Step>);
 /// Shows the members `kids` (by address, in walk order, inside a container at level `depth`
 /// whose levels above hold `held` bytes) from the walk cache, as [`walk_level`] would show them,
 /// and goes on into those that hold containers whose members are kept too. Every member shown is
-/// added to `done`. Stops with the member whose bytes are needed: one the cache does not know,
-/// or one the visitor asked for whole or into whose members are not kept.
+/// added to `done`, and so is a member that failed to unpack before, which is not shown but
+/// asked of (`admit`) as a walk without the cache asks of it. Stops with the member whose bytes
+/// are needed: one the cache does not know, or one the visitor asked for whole, for more than
+/// the short view, or into whose members are not kept.
 fn replay(
     kids: &[String],
     depth: usize,
     held: u64,
     cache: &WalkCache,
+    admit: &mut dyn FnMut(&str, u64) -> bool,
     visit: &mut dyn FnMut(&Seen) -> Step,
     done: &mut HashSet<String>,
 ) -> Result<(), Need> {
@@ -643,6 +682,8 @@ fn replay(
             return Err((c.clone(), None));
         };
         if u.failed {
+            admit(c, u.stored);
+            done.insert(c.clone());
             continue;
         }
         let seen = Seen {
@@ -660,13 +701,14 @@ fn replay(
         match step {
             Step::Skip => {}
             Step::Enter if !u.holds || !goes_in => {}
-            Step::Whole | Step::More if seen.whole => {}
+            Step::Whole if seen.whole => {}
             Step::Enter => match &u.children {
                 Some(inner) => replay(
                     inner,
                     depth + 1,
                     held.saturating_add(u.len),
                     cache,
+                    admit,
                     visit,
                     done,
                 )?,
@@ -718,20 +760,14 @@ fn resume<'a>(
     }
 }
 
-/// `admit` for a walk that takes up where a replay stopped at `at`: the members the replay
-/// showed (`done`), the containers on the way to `at` and `at` itself were admitted when they
-/// were shown, so they are admitted again without asking.
+/// `admit` for a walk that takes up where a replay stopped: the members the replay showed or
+/// asked of (`done`, the containers on the way among them) were asked of then, so they are let
+/// through without asking again; any other member is asked of.
 fn admit_resumed<'a>(
     done: &'a HashSet<String>,
-    at: &'a str,
     admit: &'a mut dyn FnMut(&str, u64) -> bool,
 ) -> impl FnMut(&str, u64) -> bool + 'a {
-    move |here: &str, stored: u64| {
-        let on_the_way = at
-            .strip_prefix(here)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(address::JOIN));
-        on_the_way || done.contains(here) || admit(here, stored)
-    }
+    move |here: &str, stored: u64| done.contains(here) || admit(here, stored)
 }
 
 /// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
@@ -765,13 +801,14 @@ fn walk_level(
     held: u64,
     keep: bool,
     cache: &mut WalkCache,
-    admit: &mut dyn FnMut(&str, u64) -> bool,
+    hooks: &mut Hooks,
     visit: &mut dyn FnMut(&Seen) -> Step,
 ) -> Vec<String> {
     let mut kids = Vec::new();
     let Ok(list) = container::list(kind, src, len) else {
         return kids;
     };
+    (hooks.listed)(at, kind, &list, true);
     let padding = container::padding(kind, &list);
     for m in list
         .iter()
@@ -781,21 +818,19 @@ fn walk_level(
         if keep {
             kids.push(here.clone());
         }
-        if !admit(&here, m.len()) {
+        if !(hooks.admit)(&here, m.len()) {
             continue;
         }
-        // the member's plain bytes, and how they were packed; `None` when it cannot be read,
-        // `Some(Err(()))` when it is packed and cannot be unpacked
-        type Plain = Option<Result<(Option<Wrap>, Vec<u8>), ()>>;
-        let whole = |src: &mut (dyn ReadSeek + '_)| -> Plain {
-            let stored = read_range(src, m.range.clone()).ok()?;
-            Some(container::plain_member(padding, m.stated, stored, MAX_MEMBER).map_err(drop))
-        };
         let peek = m.len() as usize > PEEK + TAIL;
-        let head = if peek {
-            read_range(src, m.range.start..m.range.start + PEEK as u64).ok()
-        } else {
-            None
+        // shown whole straight away, a member that would be peeked is read once, its head and
+        // tail taken from there
+        let mut once = (hooks.whole && peek && !matches!(m.stated, Stated::Packed(_)))
+            .then(|| read_range(src, m.range.clone()).ok())
+            .flatten();
+        let head = match (&once, peek) {
+            (Some(b), _) => Some(b[..PEEK].to_vec()),
+            (None, true) => read_range(src, m.range.start..m.range.start + PEEK as u64).ok(),
+            (None, false) => None,
         };
         // a member that may be packed is unpacked whole: its head alone cannot tell, nor its
         // tail for BLZ. Where the table says (BG4), it decides: a plain member is peeked
@@ -806,7 +841,10 @@ fn walk_level(
             Stated::Unsaid => head.filter(|h| wrap::by_type(h).is_none()),
         };
         let tail = match head {
-            Some(_) => match read_range(src, m.range.end - TAIL as u64..m.range.end) {
+            Some(_) => match once.as_ref().map_or_else(
+                || read_range(src, m.range.end - TAIL as u64..m.range.end),
+                |b| Ok(b[b.len() - TAIL..].to_vec()),
+            ) {
                 Ok(tail) => Some(tail)
                     .filter(|t| m.stated == Stated::Plain || wrap::by_footer(t, m.len()).is_none()),
                 Err(_) => {
@@ -818,6 +856,16 @@ fn walk_level(
             },
             None => None,
         };
+        // the member's plain bytes, and how they were packed; `None` when it cannot be read,
+        // `Some(Err(()))` when it is packed and cannot be unpacked
+        type Plain = Option<Result<(Option<Wrap>, Vec<u8>), ()>>;
+        let mut whole = |src: &mut (dyn ReadSeek + '_)| -> Plain {
+            let stored = match once.take() {
+                Some(stored) => stored,
+                None => read_range(src, m.range.clone()).ok()?,
+            };
+            Some(container::plain_member(padding, m.stated, stored, MAX_MEMBER).map_err(drop))
+        };
         // how the member's own bytes were packed: the members inside are kept when they were
         let mut codec = None;
         let (plain, step) = match head.zip(tail) {
@@ -827,30 +875,35 @@ fn walk_level(
                     let r = record(m.len(), &head, m.len(), holds).with_tail(&tail);
                     cache.put(&here, Unpacked { peeked: true, ..r });
                 }
-                let seen = Seen {
-                    address: &here,
-                    len: m.len(),
-                    head: &head,
-                    tail: &tail,
-                    whole: false,
-                    short: false,
-                    codec: None,
-                };
-                match visit(&seen).full() {
-                    Step::Skip => continue,
-                    // only a container is gone into: its head tells
-                    Step::Enter
-                        if !kept.unwrap_or_else(|| holds_container(src, m, &head, kind)) =>
-                    {
-                        continue;
-                    }
-                    step => match whole(src).and_then(Result::ok) {
-                        Some((w, p)) => {
-                            codec = w;
-                            (Some(p), step)
+                let step = if hooks.whole {
+                    Step::Whole
+                } else {
+                    let seen = Seen {
+                        address: &here,
+                        len: m.len(),
+                        head: &head,
+                        tail: &tail,
+                        whole: false,
+                        short: false,
+                        codec: None,
+                    };
+                    match visit(&seen).full() {
+                        Step::Skip => continue,
+                        // only a container is gone into: its head tells
+                        Step::Enter
+                            if !kept.unwrap_or_else(|| holds_container(src, m, &head, kind)) =>
+                        {
+                            continue;
                         }
-                        None => (None, step),
-                    },
+                        step => step,
+                    }
+                };
+                match whole(src).and_then(Result::ok) {
+                    Some((w, p)) => {
+                        codec = w;
+                        (Some(p), step)
+                    }
+                    None => (None, step),
                 }
             }
             None => match cache.get(&here, m.len()).cloned() {
@@ -867,21 +920,23 @@ fn walk_level(
                         codec: None,
                     };
                     // a packed member (or a small one) shown as a walk without the cache would: whole
-                    let step = visit(&seen).full();
+                    let asked = visit(&seen);
+                    let step = asked.full();
                     let goes_in =
                         depth < container::MAX_DEPTH && held.saturating_add(u.len) <= HELD;
                     let mut done = HashSet::new();
                     let need = match (step, &u.children) {
                         (Step::Skip, _) => continue,
                         (Step::Enter, _) if !u.holds || !goes_in => continue,
-                        // shown whole already
-                        (Step::Whole, _) if seen.whole => continue,
+                        // shown whole already; for more, read now (with its codec)
+                        (Step::Whole, _) if seen.whole && asked == Step::Whole => continue,
                         (Step::Enter, Some(inner)) => {
                             match replay(
                                 inner,
                                 depth + 1,
                                 held.saturating_add(u.len),
                                 cache,
+                                hooks.admit,
                                 visit,
                                 &mut done,
                             ) {
@@ -899,9 +954,13 @@ fn walk_level(
                         // the replay stopped inside: the members inside walked from here on
                         let size = plain.len() as u64;
                         if let Some(inner) = container::detect_at(plain, size, None, Some(kind)) {
-                            let at = need.0.clone();
-                            let mut admits = admit_resumed(&done, &at, &mut *admit);
+                            let mut admits = admit_resumed(&done, &mut *hooks.admit);
                             let mut resumed = resume(&done, need, visit);
+                            let hooks = &mut Hooks {
+                                admit: &mut admits,
+                                listed: &mut *hooks.listed,
+                                whole: hooks.whole,
+                            };
                             let inside = walk_level(
                                 inner,
                                 &mut Cursor::new(plain),
@@ -911,7 +970,7 @@ fn walk_level(
                                 held + size,
                                 keep || unpacked,
                                 cache,
-                                &mut admits,
+                                hooks,
                                 &mut resumed,
                             );
                             if keep || unpacked {
@@ -970,8 +1029,14 @@ fn walk_level(
         let unpacked = codec.is_some();
         if let (Step::Enter, Some(inner)) = (step, nested)
             && depth < container::MAX_DEPTH
-            && held + size <= HELD
         {
+            if held + size > HELD {
+                // not gone into: told, so a visitor that counts on its members knows
+                if let Ok(list) = container::list(inner, &mut Cursor::new(&plain), size) {
+                    (hooks.listed)(&here, inner, &list, false);
+                }
+                continue;
+            }
             let inside = walk_level(
                 inner,
                 &mut Cursor::new(&plain),
@@ -981,7 +1046,7 @@ fn walk_level(
                 held + size,
                 keep || unpacked,
                 cache,
-                &mut *admit,
+                hooks,
                 visit,
             );
             if keep || unpacked {
@@ -3346,6 +3411,42 @@ mod tests {
         assert_eq!(seen, [(format!("{file}::a.msbt"), true)]);
     }
 
+    /// A walk of `file` under `root` whose admit refuses the members named `refuse` and notes
+    /// every address it is asked of in `asked`; it shows nothing more.
+    fn walk_noting(root: &Path, file: &str, refuse: &str, asked: &mut Vec<String>) {
+        let hooks = &mut Hooks {
+            admit: &mut |at: &str, _| {
+                asked.push(at.to_string());
+                !at.ends_with(refuse)
+            },
+            listed: &mut |_, _, _, _| {},
+            whole: false,
+        };
+        walk_admitted(root, file, true, hooks, &mut |_| Step::Skip).unwrap();
+    }
+
+    #[test]
+    fn a_member_that_failed_before_is_asked_of_on_a_replay() {
+        use crate::testing::sarc_bytes;
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text ".repeat(100));
+        let x = lz11::compress(&text);
+        let y = lz11::compress(&[text.clone(), b"y".to_vec()].concat());
+        let top = crate::yaz0::compress(&sarc_bytes(false, 4, &[("x.bin", &x), ("y.bin", &y)]));
+        let (dir, file) = loose("p.szs", &top);
+        let root = dir.path();
+        let at = format!("{file}::x.bin");
+        walk_noting(root, &file, "::x.bin", &mut Vec::new());
+        // the cache says x failed to unpack: a replay shows it not, but asks of it
+        let full = checked(root, &file).unwrap();
+        let mut cache = WalkCache::open(root, &file, file_key(&full));
+        cache.put(&at, failed(x.len() as u64));
+        cache.save();
+        let mut asked = Vec::new();
+        walk_noting(root, &file, "-", &mut asked);
+        assert_eq!(asked, [at]);
+    }
+
     #[test]
     fn a_member_the_walk_is_not_admitted_to_is_neither_read_nor_kept() {
         use crate::testing::{bg4_bytes, blz_bytes};
@@ -3363,19 +3464,18 @@ mod tests {
         let root = dir.path();
         let (before, _) = wrap::unpacked_so_far();
         let mut shown = Vec::new();
-        walk_admitted(
-            root,
-            &file,
-            true,
-            &mut |at, stored| {
+        let hooks = &mut Hooks {
+            admit: &mut |at: &str, stored: u64| {
                 assert!(stored > 0);
                 !at.ends_with("::a.msbt")
             },
-            &mut |m| {
-                shown.push((m.address.to_string(), m.codec));
-                Step::Skip
-            },
-        )
+            listed: &mut |_, _, _, _| {},
+            whole: false,
+        };
+        walk_admitted(root, &file, true, hooks, &mut |m| {
+            shown.push((m.address.to_string(), m.codec));
+            Step::Skip
+        })
         .unwrap();
         assert_eq!(wrap::unpacked_so_far().0 - before, 1);
         assert_eq!(shown, [(format!("{file}::b.msbt"), Some(Wrap::Blz))]);

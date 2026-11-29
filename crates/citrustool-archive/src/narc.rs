@@ -171,10 +171,15 @@ pub fn head_len(head: &[u8], len: u64) -> Option<usize> {
 /// bytes less the header's 4). 24 bits keep it under 16 MiB, so no upper bound is needed. Its
 /// codec is unknown: such a member is never unpacked.
 pub fn is_camelot(stored: &[u8]) -> bool {
-    match stored {
+    is_camelot_head(stored, stored.len() as u64)
+}
+
+/// [`is_camelot`] of a member stored as `len` bytes whose first ones are `head` (4 are enough).
+pub fn is_camelot_head(head: &[u8], len: u64) -> bool {
+    match head {
         [0x60, a, b, c, ..] => {
-            let size = u32::from_le_bytes([*a, *b, *c, 0]) as usize;
-            size > 0 && size >= stored.len() - 4
+            let size = u64::from(u32::from_le_bytes([*a, *b, *c, 0]));
+            size > 0 && size >= len.saturating_sub(4)
         }
         _ => false,
     }

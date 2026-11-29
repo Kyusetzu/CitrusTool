@@ -298,6 +298,37 @@ mod tests {
     }
 
     #[test]
+    fn small_members_from_the_walk_cache_keep_their_kinds_and_codecs() {
+        use citrustool_archive::lz11;
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let mut small = b"MsgStdBn".to_vec();
+        small.resize(40, 0);
+        let long = b"some text, some more text ".repeat(40);
+        let sarc = sarc_bytes(
+            false,
+            4,
+            &[
+                ("in.msbt", &small),
+                ("z.msbt", &lz11::compress(&small)),
+                ("pad.bin", &long),
+            ],
+        );
+        let bg4 = bg4_bytes(&[("s.sarc", true, &blz_bytes(&sarc))], 0, &[]);
+        std::fs::write(project.join("0000/romfs/t.dat"), bg4).unwrap();
+        let cold = list_files(&project, None, false, true).unwrap();
+        assert!(
+            cold.contains("t.dat::s.sarc::z.msbt  MSBT, LZ11\n"),
+            "{cold}"
+        );
+        assert!(cold.contains("t.dat::s.sarc::in.msbt  MSBT\n"), "{cold}");
+        std::fs::remove_dir_all(project.join(crate::front::archives::KINDS)).unwrap();
+        let warm = list_files(&project, None, false, true).unwrap();
+        assert_eq!(warm, cold);
+    }
+
+    #[test]
     fn a_nested_packed_bg4_member_keeps_its_tag_chain() {
         use citrustool_archive::lz11;
         use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};
