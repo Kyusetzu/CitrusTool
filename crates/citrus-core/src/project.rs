@@ -424,10 +424,14 @@ const HASH_THREADS: usize = 8;
 thread_local! {
     /// How many threads the last [`file_hashes`] on this thread hashed on.
     static HASH_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many files the last [`file_hashes`] on this thread hashed.
+    static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`file_hash`] of each of `rels`, in their order, as many as the machine has cores at a time:
-/// each file's hash or the error its hash gave. `seen` gets each file read, in that order.
+/// [`file_hash`] of each of `rels`, in their order, as many as the machine has cores at a time
+/// (at most [`HASH_THREADS`]): each file's hash or the error its hash gave. After the first
+/// error in order no file is hashed; the files after it give [`BuildError::Cancelled`], which a
+/// caller stopping at the first error never sees. `seen` gets each file read, in that order.
 fn file_hashes(
     seen: &mut Seen,
     root: &Path,
@@ -440,6 +444,9 @@ fn file_hashes(
         .min(rels.len())
         .max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // the lowest index whose hash failed (or was cancelled): files after it are not hashed, as
+    // the first error in order is what the caller gets
+    let failed = std::sync::atomic::AtomicUsize::new(usize::MAX);
     let mut slots: Vec<Option<(Seen, Result<String, BuildError>)>> =
         (0..rels.len()).map(|_| None).collect();
     let done = std::sync::Mutex::new(&mut slots);
@@ -451,8 +458,14 @@ fn file_hashes(
                     let Some(rel) = rels.get(i) else {
                         break;
                     };
+                    if i > failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
                     let mut read = Seen::new();
                     let hash = file_hash(&mut read, root, rel, cancel);
+                    if hash.is_err() {
+                        failed.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                    }
                     done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((read, hash));
                 }
             });
@@ -460,6 +473,8 @@ fn file_hashes(
     });
     #[cfg(test)]
     HASH_WORKERS.with(|w| w.set(workers));
+    #[cfg(test)]
+    HASHED.with(|h| h.set(slots.iter().flatten().filter(|(_, r)| r.is_ok()).count()));
     slots
         .into_iter()
         .map(|slot| {
@@ -1006,6 +1021,22 @@ fn exefs_set_error(folder: &str) -> BuildError {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_early_error_stops_the_hashing_of_later_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rels: Vec<String> = (0..200).map(|i| format!("f{i}.bin")).collect();
+        for rel in &rels {
+            std::fs::write(dir.path().join(rel), vec![7u8; 64 * 1024]).unwrap();
+        }
+        rels[1] = "missing.bin".into();
+        let mut seen = Vec::new();
+        let hashes = super::file_hashes(&mut seen, dir.path(), &rels, &Default::default());
+        assert!(hashes[0].is_ok());
+        assert!(matches!(hashes[1], Err(super::BuildError::Modified { .. })));
+        let hashed = super::HASHED.with(std::cell::Cell::get);
+        assert!(hashed < 100, "{hashed} of 199 files hashed after the error");
+    }
+
+    #[test]
     fn many_files_are_hashed_on_several_threads_in_their_order() {
         let dir = tempfile::tempdir().unwrap();
         let rels: Vec<String> = (0..64).map(|i| format!("f{i}.bin")).collect();
@@ -1019,15 +1050,15 @@ mod tests {
             .collect();
         let mut seen = Vec::new();
         let mut rels_missing = rels.clone();
-        rels_missing.insert(5, "missing.bin".into());
-        let hashes = super::file_hashes(&mut seen, dir.path(), &rels_missing, &Default::default());
-        assert!(matches!(hashes[5], Err(super::BuildError::Modified { .. })));
-        let hashes: Vec<String> = hashes
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| *i != 5)
-            .map(|(_, h)| h.unwrap())
-            .collect();
+        // the last one: an error stops the files after it
+        rels_missing.push("missing.bin".into());
+        let mut hashes =
+            super::file_hashes(&mut seen, dir.path(), &rels_missing, &Default::default());
+        assert!(matches!(
+            hashes.pop(),
+            Some(Err(super::BuildError::Modified { .. }))
+        ));
+        let hashes: Vec<String> = hashes.into_iter().map(|h| h.unwrap()).collect();
         assert_eq!(hashes, one_by_one);
         let names = |s: &super::Seen| s.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
         assert_eq!(names(&seen), names(&alone), "files seen, in order");

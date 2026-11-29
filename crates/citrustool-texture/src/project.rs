@@ -324,17 +324,18 @@ pub struct TextureProject {
     pub(crate) folders: Vec<String>,
     /// What the lists found of each loose file judged so far, by its project path
     /// ([`Judgement`]): the texture and layout lists of one scan judge a file once. Valid while
-    /// its size and time stay; shared by the clones of a project.
+    /// its size, time and state ([`Stamp::current`]) stay; shared by the clones of a project.
     judged: std::sync::Arc<std::sync::Mutex<HashMap<String, Judged>>>,
     /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]), opened by
     /// the first file judged.
     verdicts: std::sync::Arc<std::sync::Mutex<Option<Verdicts>>>,
 }
 
-/// See [`TextureProject::judged`]: a file's size and time when judged, its state for the kept
+/// See [`TextureProject::judged`]: a file's size, time and full state ([`Stamp::current`]) when
+/// judged, its state for the kept
 /// verdicts, and what was found.
 type Judged = (
-    (u64, Option<std::time::SystemTime>),
+    (u64, Option<std::time::SystemTime>, Option<Stamp>),
     Option<Stamp>,
     Judgement,
 );
@@ -886,7 +887,7 @@ impl TextureProject {
     fn judgement(&self, rel: &str, full: &Path) -> Judgement {
         let key = std::fs::metadata(full)
             .ok()
-            .map(|m| (m.len(), m.modified().ok()));
+            .map(|m| (m.len(), m.modified().ok(), Stamp::current(full)));
         let lock = || self.judged.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = key
             && let Some((_, _, j)) = lock().get(rel).filter(|(at, ..)| *at == key)
@@ -938,7 +939,7 @@ impl TextureProject {
             .put(rel, stamp, j.encode());
     }
 
-    /// Writes the verdicts the lists added.
+    /// Writes the verdicts after a whole listing, without those of files no listing asked about.
     pub(crate) fn save_verdicts(&self) {
         if let Some(v) = self
             .verdicts
@@ -946,7 +947,7 @@ impl TextureProject {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            v.save();
+            v.save_listing();
         }
     }
 
@@ -3129,6 +3130,39 @@ pub(crate) mod tests {
             "{after:?}"
         );
         verdicts::trust_fresh_files(false);
+    }
+
+    #[test]
+    fn a_same_size_write_keeping_its_time_between_the_lists_is_seen() {
+        let darc = |layout: &str| {
+            darc_bytes(&[
+                (layout, vec![0; 8]),
+                ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            ])
+        };
+        let file = "0000/romfs/ui/a.arc";
+        let dir = project_with(&[(file, darc("blyt/a.bclyt"))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.loose_files().len(), 1);
+        // as `cp -p` writes it: same size, the old modified time
+        let path = dir.path().join(file);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let other = darc("blyt/b.bclyt");
+        assert_eq!(other.len(), darc("blyt/a.bclyt").len());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, &other).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let layouts = |p: &TextureProject| -> Vec<Vec<String>> {
+            p.layout_files().into_iter().map(|f| f.layouts).collect()
+        };
+        let cold = layouts(&TextureProject::open(dir.path()).unwrap());
+        assert_eq!(cold, [["blyt/b.bclyt"]]);
+        assert_eq!(layouts(&p), cold);
     }
 
     #[test]

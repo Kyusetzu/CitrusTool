@@ -4,11 +4,15 @@
 //! and its state ([`Stamp`]): size, modified and changed times with nanoseconds, inode and
 //! device.
 //!
-//! Any write of a file, by CitrusTool or anything else, sets its changed time, and no program
-//! can set that time back. A file whose times lie less than [`RACY`] before it is judged is not
-//! kept, so a second write in the same clock tick cannot leave a kept state as it was. A file
-//! judged later is written, if ever, in a later tick, and its state changes. This is why writes
-//! need not drop entries one by one, as they do for the walk cache.
+//! On the filesystems whose changed time is one ([`KEEPS_CHANGE_TIMES`]: ext4, btrfs, XFS, F2FS,
+//! tmpfs, ZFS, bcachefs, NFS on Linux), any write of a file, by CitrusTool or anything else,
+//! sets its changed time, and no program can set that time back. A file whose times lie less
+//! than [`RACY`] before it is judged is not kept, so a second write in the same clock tick
+//! cannot leave a kept state as it was. A file judged later is written, if ever, in a later
+//! tick, and its state changes. This is why writes need not drop entries one by one, as they do
+//! for the walk cache. Elsewhere (vfat and exFAT, as on SD cards, whose "changed time" a write
+//! may leave; FUSE mounts such as ntfs-3g or sshfs; vboxsf, 9p; any other system) no verdict is
+//! kept at all.
 //!
 //! A cache file that cannot be read, or that breaks a bound, is no cache, and the listing judges
 //! every file as without one. Values are the tools' own bytes: each tool checks what it reads
@@ -63,6 +67,13 @@ impl Stamp {
             fresh_trusted() || i128::from(secs) + (RACY.as_secs() as i128) < now.as_secs() as i128
         };
         (settled(stamp.modified) && settled(stamp.changed)).then_some(stamp)
+    }
+
+    /// The state of the file at `path` as it is now, however recently it changed: for a memo
+    /// within one run, which a write in the same clock tick may not move on every filesystem
+    /// but whose changed time and inode a copy that keeps the modified time does move.
+    pub fn current(path: &Path) -> Option<Stamp> {
+        Stamp::from_meta(&std::fs::metadata(path).ok()?)
     }
 
     #[cfg(unix)]
@@ -131,6 +142,59 @@ fn fresh_trusted() -> bool {
     false
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FS_TYPE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: on this thread, take `f_type` as the type of every project's filesystem
+/// ([`Verdicts::open`]); None asks the system again.
+#[cfg(any(test, feature = "test-support"))]
+pub fn pretend_fs_type(f_type: Option<i64>) {
+    FS_TYPE.with(|t| t.set(f_type));
+}
+
+/// The Linux filesystem types (`statfs` `f_type`) whose changed time every write sets: ext4
+/// (also ext2/3), btrfs, XFS, F2FS, tmpfs, ZFS, bcachefs and NFS.
+pub const KEEPS_CHANGE_TIMES: [i64; 8] = [
+    0xEF53,
+    0x9123_683E,
+    0x5846_5342,
+    0xF2F5_2010,
+    0x0102_1994,
+    0x2FC1_2FC1,
+    0xCA45_1A4E,
+    0x6969,
+];
+
+/// Whether the filesystem of the project at `root` keeps changed times verdicts may rely on.
+fn keeps_change_times(root: &Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(t) = FS_TYPE.with(std::cell::Cell::get) {
+        return KEEPS_CHANGE_TIMES.contains(&t);
+    }
+    fs_type(root).is_some_and(|t| KEEPS_CHANGE_TIMES.contains(&t))
+}
+
+/// The `statfs` type of the filesystem holding `path`.
+#[cfg(target_os = "linux")]
+fn fs_type(path: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c` is a NUL-terminated path and `st` room for one `statfs`, which the call fills
+    // when it returns 0
+    let ok = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } == 0;
+    // SAFETY: filled by the call above
+    #[allow(clippy::unnecessary_cast)]
+    ok.then(|| unsafe { st.assume_init() }.f_type as i64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fs_type(_path: &Path) -> Option<i64> {
+    None
+}
+
 /// One tool's verdicts of one project, as read at the start of a listing and grown by it.
 #[derive(Debug, Default)]
 pub struct Verdicts {
@@ -138,6 +202,8 @@ pub struct Verdicts {
     path: Option<PathBuf>,
     known: HashMap<String, (Stamp, Vec<u8>)>,
     grown: bool,
+    /// The paths this listing asked about or kept a verdict for.
+    asked: std::collections::HashSet<String>,
 }
 
 impl Verdicts {
@@ -149,6 +215,9 @@ impl Verdicts {
     /// The verdicts `tool` keeps for the project at `root` (none when its file cannot be read
     /// or breaks a bound).
     pub fn open(root: &Path, tool: &str) -> Verdicts {
+        if !keeps_change_times(root) {
+            return Verdicts::none();
+        }
         let Ok(path) = crate::members::safe_under(root, VERDICTS, &format!("{tool}.bin")) else {
             return Verdicts::none();
         };
@@ -162,11 +231,15 @@ impl Verdicts {
             path: Some(path),
             known,
             grown: false,
+            asked: Default::default(),
         }
     }
 
     /// The verdict kept for the file at the project path `rel` in the state `stamp`.
-    pub fn get(&self, rel: &str, stamp: &Stamp) -> Option<&[u8]> {
+    pub fn get(&mut self, rel: &str, stamp: &Stamp) -> Option<&[u8]> {
+        if self.path.is_some() && !self.asked.contains(rel) {
+            self.asked.insert(rel.to_string());
+        }
         self.known
             .get(rel)
             .filter(|(s, _)| s == stamp)
@@ -179,7 +252,8 @@ impl Verdicts {
         if self.path.is_none() || value.len() > MAX_VALUE || rel.len() > MAX_PATH {
             return;
         }
-        if self.get(rel, &stamp) == Some(value.as_slice()) {
+        self.asked.insert(rel.to_string());
+        if self.known.get(rel) == Some(&(stamp, value.clone())) {
             return;
         }
         if !self.known.contains_key(rel) && self.known.len() >= MAX_ENTRIES {
@@ -187,6 +261,15 @@ impl Verdicts {
         }
         self.known.insert(rel.to_string(), (stamp, value));
         self.grown = true;
+    }
+
+    /// [`Self::save`] after a listing that asked about every file it lists.
+    pub fn save_listing(&mut self) {
+        let before = self.known.len();
+        let asked = &self.asked;
+        self.known.retain(|rel, _| asked.contains(rel));
+        self.grown |= self.known.len() != before;
+        self.save();
     }
 
     /// Writes the cache when the listing added to it. A cache that cannot be written is none.
@@ -271,7 +354,7 @@ mod tests {
         assert_eq!(v.get(&rel, &stamp), None);
         v.put(&rel, stamp, b"yes".to_vec());
         v.save();
-        let v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t");
         assert_eq!(v.get(&rel, &stamp), Some(b"yes".as_slice()));
         // a write of the same size changes the changed time
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -292,6 +375,51 @@ mod tests {
         trust_fresh_files(false);
         let (dir, rel) = project();
         assert_eq!(Stamp::of(&dir.path().join(rel)), None);
+    }
+
+    #[test]
+    fn a_project_on_a_filesystem_without_change_times_keeps_no_verdicts() {
+        trust_fresh_files(true);
+        let (dir, rel) = project();
+        let stamp = Stamp::of(&dir.path().join(&rel)).unwrap();
+        // vfat
+        pretend_fs_type(Some(0x4d44));
+        let mut v = Verdicts::open(dir.path(), "t");
+        v.put(&rel, stamp, b"yes".to_vec());
+        v.save();
+        pretend_fs_type(None);
+        assert!(
+            !dir.path().join(VERDICTS).exists(),
+            "a cache written on vfat"
+        );
+        trust_fresh_files(false);
+    }
+
+    #[test]
+    fn a_listing_drops_the_verdicts_of_files_it_no_longer_lists() {
+        trust_fresh_files(true);
+        let (dir, rel) = project();
+        let other = "0000/romfs/b.bin";
+        std::fs::write(dir.path().join(other), b"b").unwrap();
+        let (a, b) = (
+            Stamp::of(&dir.path().join(&rel)).unwrap(),
+            Stamp::of(&dir.path().join(other)).unwrap(),
+        );
+        let mut v = Verdicts::open(dir.path(), "t");
+        v.put(&rel, a, b"a".to_vec());
+        v.put(other, b, b"b".to_vec());
+        v.save();
+        let mut v = Verdicts::open(dir.path(), "t");
+        assert!(v.get(&rel, &a).is_some());
+        v.save_listing();
+        let mut v = Verdicts::open(dir.path(), "t");
+        assert_eq!(
+            v.get(other, &b),
+            None,
+            "a file the last listing did not ask about"
+        );
+        assert!(v.get(&rel, &a).is_some());
+        trust_fresh_files(false);
     }
 
     #[test]
@@ -320,7 +448,7 @@ mod tests {
             .enumerate()
         {
             std::fs::write(&cache, &bad).unwrap();
-            let v = Verdicts::open(dir.path(), "t");
+            let mut v = Verdicts::open(dir.path(), "t");
             assert_eq!(v.get(&rel, &stamp), None, "case {i}");
         }
         // a cache behind a link that leads nowhere is not read

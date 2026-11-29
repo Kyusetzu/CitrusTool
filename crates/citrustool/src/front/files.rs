@@ -119,7 +119,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
         let size = size_on_disk(&path);
         flat.push((path, FileState::Patch, size, None));
     }
-    verdicts.save();
+    verdicts.save_listing();
     let mut tree = tree_from(flat);
     attach_archives(root, &mut tree, cancel);
     tree

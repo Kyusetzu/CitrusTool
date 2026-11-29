@@ -13,6 +13,9 @@ test-support = []
 [dependencies]
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 # the BLZ decoder of ExeFS code, to check the archive's against it

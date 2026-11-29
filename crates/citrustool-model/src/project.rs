@@ -205,54 +205,70 @@ pub struct ModelProject {
     /// one container (a listing does) would unpack it again for each. Valid while its size and
     /// time stay.
     last_top: std::sync::Mutex<Option<LastTop>>,
-    /// The heads [`head_of`] gave for loose files, by full path, so that the model and support
-    /// lists of one scan read and unpack each file's head once. Valid while a file's size and
-    /// time stay. Only heads of at most [`HEAD_KEPT`] bytes are kept (none for a file without a
-    /// CGFX): a plain CGFX's 64 KiB head is read again, which costs no unpacking.
+    /// What the lists found of each loose file ([`Facts`]) and the heads [`head_of`] gave, by
+    /// project path, so that the model and support lists of one scan read and unpack each
+    /// file's head once. Valid while a file's size, time and state stay. Only heads of at most
+    /// [`HEAD_KEPT`] bytes are kept: a plain CGFX's 64 KiB head is read again, which costs no
+    /// unpacking.
     heads: std::sync::Mutex<HashMap<String, KeptHead>>,
-    /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]): heads and
-    /// whether a file is a support file, opened by the first file read.
+    /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]): the
+    /// [`Facts`] of each file, opened by the first file read.
     verdicts: std::sync::Mutex<Option<Verdicts>>,
     /// How often a top file was unpacked for its members.
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
 }
 
-/// See [`ModelProject::heads`]: a file's size and time when read, its state for the kept
-/// verdicts, its head and whether it is a support file (once asked).
+/// See [`ModelProject::heads`]: a file's size, time and full state ([`Stamp::current`]) when
+/// read, its state for the kept verdicts, what was found of it and its head (when kept).
 type KeptHead = (
-    (u64, Option<std::time::SystemTime>),
+    (u64, Option<std::time::SystemTime>, Option<Stamp>),
     Option<Stamp>,
+    Facts,
     Option<Vec<u8>>,
-    Option<bool>,
 );
+
+/// What the model lists found of one loose file: whether it is a CGFX ([`head_of`] gave a
+/// head), whether that head may hold models ([`cgfx::may_hold_models`]), and whether it is a
+/// support file, once asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Facts {
+    cgfx: bool,
+    models: bool,
+    support: Option<bool>,
+}
+
+impl Facts {
+    /// The two bytes a kept verdict holds of them.
+    fn encode(self) -> Vec<u8> {
+        vec![
+            u8::from(self.cgfx) | u8::from(self.models) << 1,
+            self.support.map_or(2, u8::from),
+        ]
+    }
+
+    /// What a kept verdict's bytes say ([`Self::encode`]); None for bytes that are none.
+    fn decode(b: &[u8]) -> Option<Facts> {
+        let [flags, support] = *b else {
+            return None;
+        };
+        let support = match support {
+            0 => Some(false),
+            1 => Some(true),
+            2 => None,
+            _ => return None,
+        };
+        let (cgfx, models) = (flags & 1 != 0, flags & 2 != 0);
+        (flags < 4 && (cgfx || !models && support.is_none())).then_some(Facts {
+            cgfx,
+            models,
+            support,
+        })
+    }
+}
 
 /// The tool name of the model lists' kept verdicts.
 const VERDICT_TOOL: &str = "model";
-
-/// The bytes a kept verdict holds of a head and of whether its file is a support file.
-fn encode_verdict(head: Option<&[u8]>, support: Option<bool>) -> Vec<u8> {
-    let mut b = vec![u8::from(head.is_some()), support.map_or(2, u8::from)];
-    b.extend(head.unwrap_or_default());
-    b
-}
-
-/// What a kept verdict's bytes say ([`encode_verdict`]); None for bytes that are none.
-fn decode_verdict(b: &[u8]) -> Option<(Option<Vec<u8>>, Option<bool>)> {
-    let support = match *b.get(1)? {
-        0 => Some(false),
-        1 => Some(true),
-        2 => None,
-        _ => return None,
-    };
-    let rest = &b[2..];
-    let head = match b[0] {
-        0 if rest.is_empty() => None,
-        1 if rest.len() <= HEAD_KEPT => Some(rest.to_vec()),
-        _ => return None,
-    };
-    Some((head, support))
-}
 
 /// The largest head [`ModelProject::heads`] keeps: what [`head_of`] unpacks of a packed file.
 const HEAD_KEPT: usize = 4096;
@@ -424,66 +440,77 @@ impl ModelProject {
         })
     }
 
-    /// [`head_of`] of the loose file at the project path `rel` (at `full`), read once while it
-    /// stays as it is ([`Self::heads`]), else from a kept verdict.
+    /// [`head_of`] of the loose file at the project path `rel` (at `full`): the one this
+    /// project's lists read before while the file stays as it is ([`Self::heads`]), else read.
     fn head(&self, rel: &str, full: &Path) -> Option<Vec<u8>> {
-        self.judged(rel, full).0
+        let facts = self.facts(rel, full);
+        if !facts.cgfx {
+            return None;
+        }
+        let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(head) = lock().get(rel).and_then(|(.., head)| head.clone()) {
+            return Some(head);
+        }
+        let head = head_of(full, rel.rsplit('/').next().unwrap_or(rel));
+        if let Some(entry) = lock().get_mut(rel)
+            && head.as_ref().is_some_and(|h| h.len() <= HEAD_KEPT)
+        {
+            entry.3 = head.clone();
+        }
+        head
     }
 
-    /// The head of the loose file at `rel` and whether it is a support file, when known.
-    fn judged(&self, rel: &str, full: &Path) -> (Option<Vec<u8>>, Option<bool>) {
+    /// What is known of the loose file at `rel`: from this project's memo while the file stays
+    /// as it is, else from a kept verdict, else from its head, read now.
+    fn facts(&self, rel: &str, full: &Path) -> Facts {
         let key = std::fs::metadata(full)
             .ok()
-            .map(|m| (m.len(), m.modified().ok()));
+            .map(|m| (m.len(), m.modified().ok(), Stamp::current(full)));
         let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = key
-            && let Some((_, _, head, support)) = lock().get(rel).filter(|(at, ..)| *at == key)
+            && let Some((_, _, facts, _)) = lock().get(rel).filter(|(at, ..)| *at == key)
         {
-            return (head.clone(), *support);
+            return *facts;
         }
         let stamp = key.and_then(|_| Stamp::of(full));
         let kept = stamp
-            .and_then(|stamp| self.with_verdicts(|v| v.get(rel, &stamp).and_then(decode_verdict)));
-        let (head, support) = kept.unwrap_or_else(|| {
-            let name = rel.rsplit('/').next().unwrap_or(rel);
-            let head = head_of(full, name);
-            if head.as_ref().is_none_or(|h| h.len() <= HEAD_KEPT) {
-                self.keep(rel, full, stamp, head.as_deref(), None);
+            .and_then(|stamp| self.with_verdicts(|v| v.get(rel, &stamp).and_then(Facts::decode)));
+        let (facts, head) = match kept {
+            Some(facts) => (facts, None),
+            None => {
+                let head = head_of(full, rel.rsplit('/').next().unwrap_or(rel));
+                let facts = Facts {
+                    cgfx: head.is_some(),
+                    models: head.as_ref().is_some_and(|h| cgfx::may_hold_models(h)),
+                    support: None,
+                };
+                self.keep(rel, full, stamp, facts);
+                (facts, head.filter(|h| h.len() <= HEAD_KEPT))
             }
-            (head, None)
-        });
-        if let Some(key) = key
-            && head.as_ref().is_none_or(|h| h.len() <= HEAD_KEPT)
-        {
-            lock().insert(rel.to_string(), (key, stamp, head.clone(), support));
+        };
+        if let Some(key) = key {
+            lock().insert(rel.to_string(), (key, stamp, facts, head));
         }
-        (head, support)
+        facts
     }
 
-    /// Notes whether the loose file at `rel` (read by [`Self::judged`]) is a support file.
+    /// Notes whether the loose file at `rel` (read by [`Self::facts`]) is a support file.
     fn learn_support(&self, rel: &str, full: &Path, support: bool) {
         let mut memo = self.heads.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, stamp, head, s)) = memo.get_mut(rel) else {
+        let Some((_, stamp, facts, _)) = memo.get_mut(rel) else {
             return;
         };
-        *s = Some(support);
-        let (stamp, head) = (*stamp, head.clone());
+        facts.support = Some(support);
+        let (stamp, facts) = (*stamp, *facts);
         drop(memo);
-        self.keep(rel, full, stamp, head.as_deref(), Some(support));
+        self.keep(rel, full, stamp, facts);
     }
 
     /// Keeps a verdict of the file at `rel`, read in the state `stamp`, while it is still in
     /// that state.
-    fn keep(
-        &self,
-        rel: &str,
-        full: &Path,
-        stamp: Option<Stamp>,
-        head: Option<&[u8]>,
-        support: Option<bool>,
-    ) {
+    fn keep(&self, rel: &str, full: &Path, stamp: Option<Stamp>, facts: Facts) {
         if let Some(stamp) = stamp.filter(|s| Stamp::of(full).as_ref() == Some(s)) {
-            self.with_verdicts(|v| v.put(rel, stamp, encode_verdict(head, support)));
+            self.with_verdicts(|v| v.put(rel, stamp, facts.encode()));
         }
     }
 
@@ -492,7 +519,7 @@ impl ModelProject {
         f(verdicts.get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL)))
     }
 
-    /// Writes the verdicts a list added.
+    /// Writes the verdicts after a whole list, without those of files no list asked about.
     fn save_verdicts(&self) {
         if let Some(v) = self
             .verdicts
@@ -500,7 +527,7 @@ impl ModelProject {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            v.save();
+            v.save_listing();
         }
     }
 
@@ -593,13 +620,16 @@ impl ModelProject {
             .filter(|p| {
                 let name = p.rsplit('/').next().unwrap_or(p);
                 let full = self.root.join(p);
-                let (head, known) = self.judged(p, &full);
-                let Some(head) = head else {
+                let facts = self.facts(p, &full);
+                if !facts.cgfx {
                     return false;
-                };
-                if let Some(support) = known {
+                }
+                if let Some(support) = facts.support {
                     return support;
                 }
+                let Some(head) = self.head(p, &full) else {
+                    return false;
+                };
                 let support = self
                     .support_by_prefix(&full, name, head)
                     .unwrap_or_else(|| {
@@ -789,10 +819,7 @@ impl ModelProject {
         let mut out = Vec::new();
         for path in self.paths() {
             let full = self.root.join(&path);
-            if self
-                .head(&path, &full)
-                .is_some_and(|h| cgfx::may_hold_models(&h))
-            {
+            if self.facts(&path, &full).models {
                 out.push(path.clone());
             }
             if !inside || !members::may_walk(&full) {
@@ -2082,6 +2109,28 @@ mod tests {
             after.1.contains(&"0000/romfs/m.cx".to_string()),
             "{after:?}"
         );
+        verdicts::trust_fresh_files(false);
+    }
+
+    #[test]
+    fn kept_model_verdicts_hold_facts_not_heads() {
+        use citrustool_archive::{lh, verdicts};
+        verdicts::trust_fresh_files(true);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/m.cx", lh::compress(&cgfx_model())),
+            ("0000/romfs/s.cx", lh::compress(&cgfx_textures_only())),
+            ("0000/romfs/p.bcres", cgfx_model()),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let cold = (p.loose_files(), p.support_files());
+        let kept = std::fs::read(dir.path().join(verdicts::VERDICTS).join("model.bin")).unwrap();
+        assert!(
+            !kept.windows(4).any(|w| w == b"CGFX"),
+            "a head kept in {} bytes",
+            kept.len()
+        );
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!((p.loose_files(), p.support_files()), cold);
         verdicts::trust_fresh_files(false);
     }
 
