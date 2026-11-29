@@ -191,7 +191,7 @@ fn check_rzpk(dir: &Path, name: &str, b: &[u8], c: &mut Counts) {
         return;
     };
     c.replaced_numbered += usize::from(numbered(m));
-    let replace = BTreeMap::from([(m.segment.clone(), zlib::compress(plain))]);
+    let replace = BTreeMap::from([(m.segment.clone(), zlib::compress(plain).unwrap())]);
     let mut new = Vec::new();
     if container::rebuild(Kind::Rzpk, &mut Cursor::new(b), &replace, &mut new).is_err() {
         return fail(c, "replace fails");

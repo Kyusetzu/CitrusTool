@@ -104,7 +104,7 @@ fn real_zlib() {
             match zlib::decompress(s, plain) {
                 Ok(raw) => {
                     unpacked += 1;
-                    if zlib::compress(&raw) == s {
+                    if zlib::compress(&raw).is_ok_and(|p| p == s) {
                         same += 1;
                     } else {
                         file_ok = false;

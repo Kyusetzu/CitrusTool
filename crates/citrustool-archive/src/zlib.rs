@@ -271,16 +271,23 @@ pub fn validate(b: &[u8]) -> Result<u64, ArchiveError> {
     result
 }
 
-/// `b` as a zlib stream: level 6, memLevel 8, windowBits 15.
-pub fn compress(b: &[u8]) -> Vec<u8> {
-    match compress_with(b, &no_progress) {
-        Ok(v) => v,
-        Err(e) => panic!("zlib could not allocate: {e}"),
-    }
+/// `b` as a zlib stream: level 6, memLevel 8, windowBits 15; refused when `b` is more than
+/// [`MAX_MEMBER`] bytes, which no reader here would unpack again.
+pub fn compress(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    compress_with(b, &no_progress)
 }
 
-/// [`compress`] reporting at least every MiB of input; false from `progress` stops it.
+/// [`compress`] reporting at least every MiB of input; false from `progress` stops it. More than
+/// [`MAX_MEMBER`] bytes are refused before anything is done.
 pub fn compress_with(b: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveError> {
+    if b.len() > MAX_MEMBER {
+        return Err(bad("the plain bytes are larger than 64 MiB"));
+    }
+    deflate(b, progress)
+}
+
+/// [`compress_with`] without the size cap (a test's bomb needs more).
+fn deflate(b: &[u8], progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = b.len() as u64;
     if !progress(0, total) {
         return Err(ArchiveError::Cancelled);
@@ -354,11 +361,11 @@ mod tests {
     #[test]
     fn zlib_round_trip_empty_short_long() {
         for plain in [Vec::new(), b"a".to_vec(), noise(100, 1), noise(3 << 20, 2)] {
-            let packed = compress(&plain);
+            let packed = compress(&plain).unwrap();
             assert_eq!(packed[0], 0x78);
             assert_eq!(decompress(&packed, plain.len()).unwrap(), plain);
             assert_eq!(decompress_all(&packed).unwrap(), plain);
-            assert_eq!(compress(&plain), packed, "deterministic");
+            assert_eq!(compress(&plain).unwrap(), packed, "deterministic");
         }
     }
 
@@ -379,7 +386,7 @@ mod tests {
             0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x40, 0x27, 0xB9, 0x00, 0x70,
             0xBE, 0x08, 0xBB,
         ];
-        assert_eq!(compress(PLAIN), PACKED);
+        assert_eq!(compress(PLAIN).unwrap(), PACKED);
         assert_eq!(decompress(&PACKED, PLAIN.len()).unwrap(), PLAIN);
     }
 
@@ -391,7 +398,7 @@ mod tests {
                     [((i * i + i / 3) % 53) as usize]
             })
             .collect();
-        let packed = compress(&plain);
+        let packed = compress(&plain).unwrap();
         assert_eq!(packed[2] & 6, 4, "a dynamic Huffman block");
         assert_eq!(
             hex(&packed),
@@ -414,14 +421,14 @@ mod tests {
             let room = one.capacity();
             let (rc, took, _) = st.step(&plain, &mut one, room, z::Z_FINISH);
             assert_eq!((rc, took), (z::Z_STREAM_END, n), "{n}");
-            assert_eq!(compress(&plain), one, "{n}");
+            assert_eq!(compress(&plain).unwrap(), one, "{n}");
         }
     }
 
     #[test]
     fn zlib_rejects_trailing_bytes_and_wrong_size() {
         let plain = noise(5000, 3);
-        let packed = compress(&plain);
+        let packed = compress(&plain).unwrap();
         let mut more = packed.clone();
         more.push(0);
         assert!(decompress(&more, plain.len()).is_err(), "trailing byte");
@@ -440,13 +447,13 @@ mod tests {
 
     #[test]
     fn zlib_hostile_size_bounded() {
-        let packed = compress(b"tiny");
+        let packed = compress(b"tiny").unwrap();
         // a stated size far past what the bytes can make fails without reserving it
         assert!(decompress(&packed, usize::MAX).is_err());
         assert!(decompress(&packed, 1 << 40).is_err());
         assert_eq!(decompress_prefix(&packed, usize::MAX).unwrap(), b"tiny");
         // a bomb stops at the limit
-        let bomb = compress(&vec![0u8; MAX_MEMBER + (1 << 20)]);
+        let bomb = deflate(&vec![0u8; MAX_MEMBER + (1 << 20)], &no_progress).unwrap();
         assert_eq!(decompress_prefix(&bomb, 1000).unwrap().len(), 1000);
         // the member cap holds: a stated size or limit above it is refused or clamped
         assert!(decompress(&bomb, MAX_MEMBER + 1).is_err());
@@ -460,7 +467,7 @@ mod tests {
             MAX_MEMBER
         );
         assert!(decompress_all(&bomb).is_err());
-        let exact = compress(&vec![7u8; MAX_MEMBER]);
+        let exact = compress(&vec![7u8; MAX_MEMBER]).unwrap();
         assert_eq!(decompress(&exact, MAX_MEMBER).unwrap().len(), MAX_MEMBER);
         assert_eq!(decompress_all(&exact).unwrap().len(), MAX_MEMBER);
     }
@@ -468,7 +475,7 @@ mod tests {
     #[test]
     fn zlib_every_prefix() {
         let plain = noise(3000, 4);
-        let packed = compress(&plain);
+        let packed = compress(&plain).unwrap();
         for k in 0..=packed.len() {
             if let Ok(got) = decompress_prefix(&packed[..k], usize::MAX) {
                 assert!(plain.starts_with(&got), "cut {k}");
@@ -483,7 +490,7 @@ mod tests {
 
     #[test]
     fn zlib_never_detected() {
-        let packed = compress(&noise(500, 5));
+        let packed = compress(&noise(500, 5)).unwrap();
         assert_eq!(&packed[..2], [0x78, 0x9C]);
         assert_eq!(wrap::detect(&packed), None);
         assert_eq!(wrap::by_type(&packed), None);
@@ -509,7 +516,7 @@ mod tests {
             true
         };
         let packed = compress_with(&big, &note).unwrap();
-        assert_eq!(packed, compress(&big));
+        assert_eq!(packed, compress(&big).unwrap());
         let s = seen.borrow();
         assert_eq!(s.first(), Some(&(0, big.len() as u64)));
         assert_eq!(s.last(), Some(&(big.len() as u64, big.len() as u64)));
@@ -527,5 +534,21 @@ mod tests {
             wrap::pack_with(Wrap::Zlib, big, &|_, _| false),
             Err(ArchiveError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn zlib_compress_refuses_more_than_max_member() {
+        let big = vec![0u8; MAX_MEMBER + 1];
+        let err = compress(&big).unwrap_err();
+        assert!(err.to_string().contains("larger than 64 MiB"), "{err}");
+        let calls = RefCell::new(0);
+        let r = compress_with(&big, &|_, _| {
+            *calls.borrow_mut() += 1;
+            true
+        });
+        assert!(r.is_err());
+        assert_eq!(*calls.borrow(), 0, "refused before it starts");
+        assert!(wrap::pack(Wrap::Zlib, big).is_err());
+        assert!(compress(&vec![0u8; MAX_MEMBER]).is_ok());
     }
 }

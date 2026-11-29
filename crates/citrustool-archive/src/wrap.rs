@@ -574,7 +574,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Yaz0 => yaz0::compress(&plain),
         Wrap::Lh => lh::compress(&plain),
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
-        Wrap::Zlib => zlib::compress(&plain),
+        Wrap::Zlib => zlib::compress(&plain)?,
         Wrap::Ndcf => ndcf::compress(&plain)?,
     })
 }

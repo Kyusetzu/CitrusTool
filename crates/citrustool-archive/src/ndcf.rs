@@ -131,7 +131,10 @@ mod tests {
             assert_eq!(b.len(), (HEADER + packed).next_multiple_of(16));
             assert!(b[HEADER + packed..].iter().all(|&c| c == 0));
             seen_fill[usize::from(b.len() == HEADER + packed)] = true;
-            assert_eq!(&b[HEADER..HEADER + packed], &zlib::compress(&p)[..]);
+            assert_eq!(
+                &b[HEADER..HEADER + packed],
+                &zlib::compress(&p).unwrap()[..]
+            );
             // a wrapper: detected by its header, unpacked, kept when unchanged
             assert_eq!(wrap::detect(&b), Some(Wrap::Ndcf));
             assert_eq!(wrap::by_type(&b), Some(Wrap::Ndcf));
@@ -170,7 +173,7 @@ mod tests {
         long.extend([0; 16]);
         assert_eq!(wrap::detect(&long), None);
         // the 0x78 0x9C stream alone is no wrapper
-        assert_eq!(wrap::detect(&zlib::compress(&plain(100))), None);
+        assert_eq!(wrap::detect(&zlib::compress(&plain(100)).unwrap()), None);
         assert!(wrap::pack(Wrap::Ndcf, Vec::new()).unwrap().is_empty());
         assert_eq!(Wrap::Ndcf.name(), "NDCF");
     }

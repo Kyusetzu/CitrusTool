@@ -362,12 +362,12 @@ pub fn build(
         .iter()
         .map(|(_, p)| {
             if p.is_empty() {
-                Vec::new()
+                Ok(Vec::new())
             } else {
                 zlib::compress(p)
             }
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     let entry = if inline { INLINE_ENTRY } else { POOL_ENTRY };
     let start = HEADER + pool.len() + members.len() * entry;
     let mut b = Vec::new();
@@ -477,7 +477,7 @@ mod tests {
             end = mem.range.end;
             assert_eq!(e.plain as usize, plain.len());
             let s = stored(&b, mem);
-            assert_eq!(s, zlib::compress(plain));
+            assert_eq!(s, zlib::compress(plain).unwrap());
             let (w, p) = container::unwrap_member(0, mem.stated, &s)
                 .unwrap()
                 .unwrap();
@@ -487,7 +487,10 @@ mod tests {
         assert_eq!(rebuilt(&b, &[]).unwrap(), b, "unchanged");
         // each member written back as it is packed: the same bytes
         for (name, plain) in members {
-            assert_eq!(rebuilt(&b, &[(name, &zlib::compress(plain))]).unwrap(), b);
+            assert_eq!(
+                rebuilt(&b, &[(name, &zlib::compress(plain).unwrap())]).unwrap(),
+                b
+            );
         }
     }
 
@@ -546,7 +549,7 @@ mod tests {
             assert_eq!(rebuilt(&b, &[]).unwrap(), b);
             assert_eq!(rebuilt(&b, &[("empty", &[])]).unwrap(), b);
             // filled: it takes its place in the data; emptied: no place, no sizes
-            let filled = rebuilt(&b, &[("empty", &zlib::compress(b"now some"))]).unwrap();
+            let filled = rebuilt(&b, &[("empty", &zlib::compress(b"now some").unwrap())]).unwrap();
             let r2 = read_head(&filled, filled.len() as u64).unwrap();
             assert_eq!(r2.entries[1].plain, 8);
             assert_eq!(r2.entries[1].offset, r.entries[0].packed);
@@ -674,7 +677,7 @@ mod tests {
             let b = rzpk_bytes(inline, (0x1234_5678, 0x9ABC), &[("a", &a), ("c", &c)]);
             let pool = at(&b, 0x14);
             let big = text(5000, 11);
-            let new = rebuilt(&b, &[("a", &zlib::compress(&big))]).unwrap();
+            let new = rebuilt(&b, &[("a", &zlib::compress(&big).unwrap())]).unwrap();
             assert_eq!(new[..0x0C], b[..0x0C], "magic, version, count");
             assert_eq!(at(&new, 0x0C), at(&b, 0x0C));
             let (table, entry) = layout(pool);
@@ -691,7 +694,10 @@ mod tests {
             assert_eq!(new[HEADER..table], b[HEADER..table], "pool kept");
             let r = read_head(&new, new.len() as u64).unwrap();
             assert_eq!(r.entries[0].plain as usize, big.len());
-            assert_eq!(r.entries[0].packed as usize, zlib::compress(&big).len());
+            assert_eq!(
+                r.entries[0].packed as usize,
+                zlib::compress(&big).unwrap().len()
+            );
             assert_eq!(r.entries[1].offset, r.entries[0].packed, "back to back");
             assert_eq!(r.entries[1].range.end, new.len() as u64);
             assert_eq!((r.field_10, r.field_18), (0x1234_5678, 0x9ABC));
@@ -702,13 +708,13 @@ mod tests {
             // the new bytes must be one whole zlib stream
             let err = rebuilt(&b, &[("a", b"plain bytes")]).unwrap_err();
             assert!(err.to_string().contains("no whole zlib stream"), "{err}");
-            let mut long = zlib::compress(&big);
+            let mut long = zlib::compress(&big).unwrap();
             long.push(0);
             assert!(rebuilt(&b, &[("a", &long)]).is_err());
             assert!(rebuilt(&b, &[("nothing", &[])]).is_err());
             // refused before it is built when too large
             let mut out = Vec::new();
-            let big = BTreeMap::from([("a".to_string(), zlib::compress(&text(9000, 1)))]);
+            let big = BTreeMap::from([("a".to_string(), zlib::compress(&text(9000, 1)).unwrap())]);
             let err =
                 container::rebuild_within(Kind::Rzpk, &mut Cursor::new(&b), &big, &mut out, 1500);
             assert!(err.unwrap_err().to_string().contains("larger than"));
@@ -750,7 +756,7 @@ mod tests {
             .unwrap();
             assert_eq!(found, [m[1].clone(), m[2].clone()]);
             // replaced by number, every other member kept
-            let new = rebuilt(&dup, &[("1", &zlib::compress(b"the second"))]).unwrap();
+            let new = rebuilt(&dup, &[("1", &zlib::compress(b"the second").unwrap())]).unwrap();
             let n = listed(&new);
             assert_eq!(segments(&n), ["0", "1", "one"]);
             assert_eq!(stored(&new, &n[0]), stored(&dup, &m[0]));
@@ -758,11 +764,11 @@ mod tests {
             let back = container::unwrap_member(0, n[1].stated, &stored(&new, &n[1]));
             assert_eq!(back.unwrap().unwrap().1, b"the second");
             assert_eq!(
-                rebuilt(&dup, &[("01", &zlib::compress(b"the second"))]).unwrap(),
+                rebuilt(&dup, &[("01", &zlib::compress(b"the second").unwrap())]).unwrap(),
                 new
             );
             // two spellings of one member, a name that is no address, a named member by number
-            let x = zlib::compress(b"x");
+            let x = zlib::compress(b"x").unwrap();
             assert!(rebuilt(&dup, &[("1", &x), ("001", &x)]).is_err());
             assert!(rebuilt(&dup, &[("same", &x)]).is_err());
             assert!(rebuilt(&dup, &[("2", &x)]).is_err());
@@ -900,8 +906,8 @@ mod tests {
                 let new = rebuilt(
                     &b,
                     &[
-                        (spec[grow].0, &zlib::compress(&text(4000, 99))),
-                        (spec[shrink].0, &zlib::compress(b"tiny")),
+                        (spec[grow].0, &zlib::compress(&text(4000, 99)).unwrap()),
+                        (spec[shrink].0, &zlib::compress(b"tiny").unwrap()),
                     ],
                 )
                 .unwrap();
