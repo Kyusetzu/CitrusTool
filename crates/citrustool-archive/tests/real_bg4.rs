@@ -7,8 +7,10 @@
 //! hashes are counted against the names; each plain BG4 rebuilds byte-identical with its members
 //! written back as they are (streamed and compared against the file, large ones too); in a copy,
 //! one member per file takes a grown write through `members::write`, every other member stays
-//! identical and every hash valid, and `members::restore` gives the file back byte for byte.
-//! Nested BG4s (in raw or packed members) list, rebuild identical and take a write.
+//! identical and every hash valid, the old bytes written back give the original byte for byte
+//! (size-0 members' offsets included), and `members::restore` gives the file back. Nested BG4s
+//! (in raw or packed members) list, rebuild identical and take a write, and by address list and
+//! open through `members` and are gone into by `members::walk`.
 //!
 //! Prints counts only. Skipped without the variable; run with `--release -- --ignored`.
 
@@ -61,6 +63,7 @@ struct Counts {
     others_kept: usize,
     hashes_valid_after: usize,
     restored: usize,
+    rebuilt_back: usize,
     nested: BTreeMap<&'static str, usize>,
     errors: BTreeMap<String, usize>,
 }
@@ -155,11 +158,16 @@ fn bounds(budget: &Budget) -> Bounds<'_> {
 
 /// A nested BG4 `plain` (a member's plain bytes): lists, rebuilds identical, takes a grown write
 /// of its first member with bytes through [`nested::apply_members`], the others kept.
-fn check_nested(plain: &[u8], packed: bool, c: &mut Counts) {
+fn check_nested(plain: &[u8], packed: bool, c: &mut Counts) -> bool {
     let len = plain.len() as u64;
     if container::detect(plain, len) != Some(Kind::Bg4) {
-        return;
+        return false;
     }
+    check_nested_bg4(plain, len, packed, c);
+    true
+}
+
+fn check_nested_bg4(plain: &[u8], len: u64, packed: bool, c: &mut Counts) {
     bump(
         &mut c.nested,
         if packed {
@@ -228,8 +236,9 @@ fn check_nested(plain: &[u8], packed: bool, c: &mut Counts) {
     }
 }
 
-/// A plain BG4 file at `path`: members, hashes, nested BG4s and the rebuild as it was.
-fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<Vec<Member>> {
+/// A plain BG4 file at `path`: members, hashes, nested BG4s and the rebuild as it was. Gives its
+/// members and the segments of those that hold a BG4.
+fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<(Vec<Member>, Vec<String>)> {
     let mut f = BufReader::new(File::open(path).unwrap());
     let g = bg4::read(&mut f).ok()?;
     *c.versions.entry(g.version).or_default() += 1;
@@ -237,8 +246,9 @@ fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<Vec<Member>> {
     c.hash_mismatches += mismatches;
     c.hashes_ok += g.members().count() - mismatches;
     let list = container::list(Kind::Bg4, &mut f, len).ok()?;
+    let mut nested_at = Vec::new();
     if g.index_only {
-        return Some(list);
+        return Some((list, nested_at));
     }
     for m in &list {
         c.members += 1;
@@ -251,7 +261,9 @@ fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<Vec<Member>> {
             Ok((Some(_), plain)) => {
                 c.packed += 1;
                 c.packed_blz += 1;
-                check_nested(&plain, true, c);
+                if check_nested(&plain, true, c) {
+                    nested_at.push(m.segment.clone());
+                }
             }
             Ok((None, stored)) => {
                 if m.stated == container::Stated::Plain {
@@ -260,7 +272,9 @@ fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<Vec<Member>> {
                     c.packed += 1;
                     c.packed_not_blz += 1;
                 }
-                check_nested(&stored, false, c);
+                if check_nested(&stored, false, c) {
+                    nested_at.push(m.segment.clone());
+                }
             }
             Err(e) => fail(c, format!("member does not read: {e}")),
         }
@@ -275,7 +289,44 @@ fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<Vec<Member>> {
         Some(false) => c.rebuilt_partly += 1,
         None => fail(c, "rebuild as it was differs"),
     }
-    Some(list)
+    Some((list, nested_at))
+}
+
+/// The nested BG4s of the file `name` in `dir` (at `nested_at`) by address: each lists and opens
+/// through `members`, and `members::walk` goes into each.
+fn check_nested_addresses(dir: &Path, name: &str, nested_at: &[String], c: &mut Counts) {
+    if nested_at.is_empty() {
+        return;
+    }
+    for seg in nested_at {
+        let at = format!("{name}::{seg}");
+        match members::list(dir, &at) {
+            Ok((Kind::Bg4, _)) => bump(&mut c.nested, "members::list by address"),
+            _ => fail(c, "nested: members::list by address fails"),
+        }
+        match members::open_container(dir, &at) {
+            Ok(o) if o.kind == Kind::Bg4 => bump(&mut c.nested, "members::open_container"),
+            _ => fail(c, "nested: members::open_container fails"),
+        }
+    }
+    let mut entered = std::collections::BTreeSet::new();
+    let walked = members::walk(dir, name, &mut |seen| {
+        let mut parts = seen.address.split("::");
+        if let (Some(_), Some(seg), Some(_)) = (parts.next(), parts.next(), parts.next()) {
+            entered.insert(seg.to_string());
+        }
+        members::Step::Enter
+    });
+    if walked.is_err() {
+        return fail(c, "nested: walk fails");
+    }
+    for seg in nested_at {
+        if entered.contains(seg) {
+            bump(&mut c.nested, "entered by members::walk");
+        } else {
+            fail(c, "nested: walk does not go in");
+        }
+    }
 }
 
 /// In a copy of `path`: the smallest member with bytes grows through `members::write`; the others
@@ -326,6 +377,19 @@ fn check_write(path: &Path, list: &[Member], c: &mut Counts) {
     c.others_kept += usize::from(kept);
     let g = bg4::read(&mut b).unwrap();
     c.hashes_valid_after += usize::from(g.hash_mismatches() == 0 && n % 4 == 0);
+    // the member's old bytes written back into the copy: the original file, byte for byte
+    let old = read_range(&mut a, m.range.clone());
+    let back = BTreeMap::from([(m.segment.clone(), old)]);
+    let mut cmp = Same {
+        other: BufReader::new(File::open(path).unwrap()),
+        same: true,
+        n: 0,
+    };
+    let len = std::fs::metadata(path).unwrap().len();
+    match container::rebuild(Kind::Bg4, &mut b, &back, &mut cmp) {
+        Ok(()) if cmp.same && cmp.n == len => c.rebuilt_back += 1,
+        _ => fail(c, "write: the old bytes back do not give the original"),
+    }
     match members::restore(dir.path(), &address) {
         Ok(true) if same_files(path, &copy) => c.restored += 1,
         Ok(_) => fail(c, "restore: not the original"),
@@ -377,7 +441,7 @@ fn real_bg4s_read_and_rebuild() {
                     c.ends_blz_as_blz_file += usize::from(wrap::detect(&whole).is_some());
                 }
             }
-            let Some(list) = check_plain(path, len, &mut c) else {
+            let Some((list, nested_at)) = check_plain(path, len, &mut c) else {
                 fail(&mut c, "plain BG4 does not read");
                 continue;
             };
@@ -394,6 +458,7 @@ fn real_bg4s_read_and_rebuild() {
                 fail(&mut c, "members::list differs from container::list");
             }
             if !index {
+                check_nested_addresses(dir, name, &nested_at, &mut c);
                 check_write(path, &list, &mut c);
             }
             continue;

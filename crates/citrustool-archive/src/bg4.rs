@@ -971,10 +971,54 @@ mod tests {
         let (kind, m) = crate::members::list(dir.path(), "big.dat").unwrap();
         assert_eq!(kind, Kind::Bg4);
         assert_eq!(m[1].len(), big.len() as u64);
+        let root = dir.path();
+        assert!(crate::members::changed(root, "big.dat::small").unwrap());
+        // a member past 64 MiB is beyond every member read, as in any container
+        assert!(crate::members::changed(root, "big.dat::big").is_err());
+        assert!(crate::members::archive_changed(root, "big.dat").unwrap());
+        let changed = crate::members::changed_addresses_until(root, "big.dat", &|| false).unwrap();
+        assert_eq!(
+            changed.unwrap().into_iter().collect::<Vec<_>>(),
+            ["big.dat::small"]
+        );
         assert!(crate::members::restore(dir.path(), "big.dat::small").unwrap());
         assert_eq!(
             crate::members::read(dir.path(), "big.dat::small").unwrap(),
             b"tiny"
+        );
+    }
+
+    #[test]
+    fn bg4_walk_reads_a_nested_header_past_the_peek() {
+        // a raw nested BG4 whose header is longer than the walk's first look, not ending as BLZ
+        let names: Vec<String> = (0..400).map(|i| format!("member/{i:04}.bin")).collect();
+        let specs: Vec<Bg4Spec> = names
+            .iter()
+            .map(|n| (n.as_str(), false, &b"data"[..]))
+            .collect();
+        let inner = bg4_bytes(&specs, 0, &[]);
+        assert!(head_len(&inner).unwrap() > crate::members::PEEK);
+        let top = bg4_bytes(
+            &[("first", false, b"plain"), ("inner", false, &inner)],
+            0,
+            &[],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.dat"), &top).unwrap();
+        let (kind, m) = crate::members::list(dir.path(), "t.dat::inner").unwrap();
+        assert_eq!((kind, m.len()), (Kind::Bg4, 400));
+        let opened = crate::members::open_container(dir.path(), "t.dat::inner").unwrap();
+        assert_eq!((opened.kind, opened.members.len()), (Kind::Bg4, 400));
+        let mut deep = 0;
+        crate::members::walk(dir.path(), "t.dat", &mut |seen| {
+            deep += usize::from(seen.address.starts_with("t.dat::inner::"));
+            crate::members::Step::Enter
+        })
+        .unwrap();
+        assert_eq!(deep, 400);
+        assert_eq!(
+            crate::members::read(dir.path(), "t.dat::inner::member/0399.bin").unwrap(),
+            b"data"
         );
     }
 

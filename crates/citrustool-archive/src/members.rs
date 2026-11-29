@@ -403,13 +403,13 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     Ok(level.into_plain())
 }
 
-/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
-/// NARC or BG4; a GARC's come from the file tree), plain or packed: a look at its magic in its first
+/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC or
+/// NARC; a GARC's come from the file tree), plain or packed: a look at its magic in its first
 /// bytes only, cheap enough for every file of a project. Whether it is one is for
 /// [`top_plain`] to tell.
 pub fn may_walk(path: &Path) -> bool {
     let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC", bg4::MAGIC]
+        [&b"darc"[..], b"SARC", b"NARC"]
             .iter()
             .any(|m| b.starts_with(m))
     };

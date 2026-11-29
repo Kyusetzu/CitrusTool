@@ -7,7 +7,8 @@
 //! the crate opens it counts what [`wrap::detect`] now takes for BLZ: no member, and files the
 //! survey did not name (BLZ-packed CGFX and CFNT, `.bcrez`, `.bctez`, `.bcfnz`, and some `.bin`),
 //! which get the same checks; a CGFX or CFNT among them must state its plain length. BG4 is read here with a
-//! table check of its own (the crate has no BG4 yet). Prints counts and sizes only. Skipped
+//! table check of its own, independent of [`citrustool_archive::bg4`] (and BG4 files are left out of
+//! the walk over other files: `real_bg4` covers them). Prints counts and sizes only. Skipped
 //! without the variable; run it with `--release`.
 
 use std::collections::BTreeMap;
