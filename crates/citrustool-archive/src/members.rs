@@ -311,7 +311,8 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
     (&mut f)
         .take(container::HEAD as u64)
         .read_to_end(&mut head)?;
-    if let Some(kind) = container::detect_at(&head, len, Some(file), None) {
+    let tail = last_bytes(&mut f, len)?;
+    if let Some(kind) = container::detect_file(&head, len, Some(file), None, &tail) {
         return Ok(Top {
             kind,
             src: Source::File(f),
@@ -343,10 +344,18 @@ fn may_be_packed(f: &mut (impl Read + Seek), head: &[u8], len: u64) -> std::io::
 /// Whether the last bytes of the file `f` of `len` bytes are a BLZ footer ([`wrap::by_footer`]).
 /// `f` is left anywhere.
 fn ends_as_blz(f: &mut (impl Read + Seek), len: u64) -> std::io::Result<bool> {
+    Ok(wrap::by_footer(&last_bytes(f, len)?, len).is_some())
+}
+
+/// The last [`crate::blz::TAIL`] bytes of the file `f` of `len` bytes (where a BLZ footer sits),
+/// `f` then back at the end of what [`open_top`] and [`list`] read first.
+fn last_bytes(f: &mut (impl Read + Seek), len: u64) -> std::io::Result<Vec<u8>> {
+    let back = f.stream_position()?;
     let mut tail = Vec::new();
     f.seek(SeekFrom::Start(len.saturating_sub(crate::blz::TAIL as u64)))?;
     f.take(crate::blz::TAIL as u64).read_to_end(&mut tail)?;
-    Ok(wrap::by_footer(&tail, len).is_some())
+    f.seek(SeekFrom::Start(back))?;
+    Ok(tail)
 }
 
 /// A packed top file's container (its whole stored bytes `bytes`, named `file`): how it is
@@ -370,7 +379,8 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         return Err(refuse(format!("{file} is larger than 64 MiB")));
     }
     let head = &bytes[..bytes.len().min(container::HEAD)];
-    if container::detect_at(head, bytes.len() as u64, Some(file), None).is_some() {
+    let tail = &bytes[bytes.len().saturating_sub(crate::blz::TAIL)..];
+    if container::detect_file(head, bytes.len() as u64, Some(file), None, tail).is_some() {
         return Ok(bytes);
     }
     if !may_be_packed(&mut Cursor::new(&bytes), head, bytes.len() as u64)? {
@@ -408,7 +418,7 @@ pub fn may_walk(path: &Path) -> bool {
     };
     let len = f.metadata().map_or(0, |m| m.len());
     let size = usize::try_from(len).unwrap_or(usize::MAX);
-    let Ok(head) = wrap::read_head(&mut f, 0x40, size) else {
+    let Ok(head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
         return false;
     };
     magic(&head)
@@ -1240,7 +1250,8 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     (&mut f)
         .take(container::HEAD as u64)
         .read_to_end(&mut stored)?;
-    if let Some(kind) = container::detect_at(&stored, len, Some(&p.file), None) {
+    let tail = last_bytes(&mut f, len)?;
+    if let Some(kind) = container::detect_file(&stored, len, Some(&p.file), None, &tail) {
         f.seek(SeekFrom::Start(0))?;
         return Ok((kind, container::list(kind, &mut f, len)?));
     }
@@ -1600,7 +1611,7 @@ fn starts_as_container(path: &Path) -> bool {
         return false;
     };
     let size = usize::try_from(len).unwrap_or(usize::MAX);
-    let Ok(mut head) = wrap::read_head(&mut f, 0x40, size) else {
+    let Ok(mut head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
         return false;
     };
     // a 0x40 start that cannot be CX LH ("@" text) is read no further

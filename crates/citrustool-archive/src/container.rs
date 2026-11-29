@@ -113,6 +113,48 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     pack::pack_head(head, len).map(|_| Kind::Pack)
 }
 
+/// The file size the header `head` of a `kind` container states, for the kinds that state one:
+/// DARC at 0x0C, SARC at 0x08 (in its byte order). Task 4 adds BG4 here.
+pub fn stated_len(kind: Kind, head: &[u8]) -> Option<u64> {
+    let le = |at: usize| {
+        head.get(at..at + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    match kind {
+        Kind::Darc => le(0x0C).map(u64::from),
+        Kind::Sarc => {
+            let s = head.get(8..12)?;
+            let v = match head.get(6..8)? {
+                [0xFE, 0xFF] => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+                _ => u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            };
+            Some(u64::from(v))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a `kind` container starting as `head` is one of `len` bytes by its own header: its
+/// stated file size ([`stated_len`]) is `len`, or it states none. A BLZ-packed container whose
+/// raw start keeps its header states its plain size instead.
+pub fn states_len(kind: Kind, head: &[u8], len: u64) -> bool {
+    stated_len(kind, head).is_none_or(|n| n == len)
+}
+
+/// [`detect_at`] for a whole file of `len` bytes whose last bytes are `tail` (at least
+/// [`crate::blz::TAIL`]): when they are a BLZ footer, a container counts only when its header
+/// states `len` ([`states_len`]); one that states another size is the BLZ-packed form of it.
+pub fn detect_file(
+    head: &[u8],
+    len: u64,
+    name: Option<&str>,
+    parent: Option<Kind>,
+    tail: &[u8],
+) -> Option<Kind> {
+    let kind = detect_at(head, len, name, parent)?;
+    (wrap::by_footer(tail, len).is_none() || states_len(kind, head, len)).then_some(kind)
+}
+
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
@@ -248,7 +290,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
         }
         Kind::Darc => {
             let bad = || ArchiveError::format("DARC", "no darc header");
-            let n = darc::head_len(&first(r, 0x1C)?).ok_or_else(bad)?;
+            let n = darc::head_len(&first(r, 0x1C)?, len).ok_or_else(bad)?;
             let head = first(r, n as u64)?;
             let whole = usize::try_from(len).map_err(|_| bad())?;
             Ok(darc::files_head(&head, whole)?

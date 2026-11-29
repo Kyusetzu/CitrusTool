@@ -670,9 +670,70 @@ mod tests {
         let (dir, file) = project("big.arz", &arz);
         let path = dir.path().join(&file);
         let mut f = std::fs::File::open(&path).unwrap();
-        let head = wrap::read_head(&mut f, 0x40, arz.len()).unwrap();
+        let head = wrap::read_head(&mut f, 0x40, arz.len(), None).unwrap();
         assert_eq!(head.len(), arz.len(), "read whole");
         assert!(members::may_walk(&path));
+    }
+
+    #[test]
+    fn blz_container_with_its_header_raw_is_blz() {
+        // an incompressible member first: the encoder keeps the start raw, the DARC header too
+        let mut first = noise(300_000, 13);
+        first.truncate(300_000);
+        let darc = testing::darc_bytes(&[
+            ("noise.bin", first.clone()),
+            ("text.bin", b"text text text text ".repeat(20_000)),
+        ]);
+        let arz = compress(&darc).unwrap();
+        assert!(crate::darc::is_darc(&arz), "the test needs the header raw");
+        let len = arz.len() as u64;
+        let tail = &arz[arz.len() - TAIL..];
+        assert_eq!(container::detect_file(&arz, len, None, None, tail), None);
+        assert_eq!(
+            container::detect_file(
+                &darc,
+                darc.len() as u64,
+                None,
+                None,
+                &darc[darc.len() - TAIL..]
+            ),
+            Some(container::Kind::Darc)
+        );
+        assert_eq!(wrap::detect(&arz), Some(Wrap::Blz));
+        let (dir, file) = project("noise.arz", &arz);
+        let root = dir.path();
+        let path = root.join(&file);
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            wrap::read_head(&mut f, 0x40, arz.len(), None)
+                .unwrap()
+                .len(),
+            arz.len(),
+            "whole"
+        );
+        assert!(members::may_walk(&path));
+        let (kind, listed) = members::list(root, &file).unwrap();
+        assert_eq!((kind, listed.len()), (container::Kind::Darc, 2));
+        assert_eq!(
+            members::read(root, &format!("{file}::noise.bin")).unwrap(),
+            first
+        );
+        assert_eq!(crate::members::top_plain(&file, arz.clone()).unwrap(), darc);
+        // a write of an incompressible member: packed again, and it lists and reads back
+        let other = noise(200_000, 17);
+        members::write(root, &format!("{file}::text.bin"), &other).unwrap();
+        let now = std::fs::read(&path).unwrap();
+        assert_eq!(wrap::detect(&now), Some(Wrap::Blz));
+        let (kind, listed) = members::list(root, &file).unwrap();
+        assert_eq!((kind, listed.len()), (container::Kind::Darc, 2));
+        assert_eq!(
+            members::read(root, &format!("{file}::text.bin")).unwrap(),
+            other
+        );
+        assert_eq!(
+            members::read(root, &format!("{file}::noise.bin")).unwrap(),
+            first
+        );
     }
 
     /// A reader that counts the bytes read from it.
@@ -699,7 +760,7 @@ mod tests {
         assert!(is_blz(&darc), "the test needs a file that ends in BLZ");
         assert!(darc.len() > 64 << 10);
         let mut r = Counted(std::io::Cursor::new(&darc), 0);
-        let head = wrap::read_head(&mut r, 0x40, darc.len()).unwrap();
+        let head = wrap::read_head(&mut r, 0x40, darc.len(), None).unwrap();
         assert_eq!(head.len(), 0x40, "the base head alone");
         assert_eq!(r.1, 0x40, "nothing more read");
         let len = darc.len() as u64;

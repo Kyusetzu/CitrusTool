@@ -68,8 +68,13 @@ impl Holder {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(path).ok()?;
         let len = f.metadata().map_or(0, |m| m.len());
-        let head =
-            wrap::read_head(&mut f, 0x40, usize::try_from(len).unwrap_or(usize::MAX)).ok()?;
+        let head = wrap::read_head(
+            &mut f,
+            0x40,
+            usize::try_from(len).unwrap_or(usize::MAX),
+            Some(name),
+        )
+        .ok()?;
         let tail = || {
             let mut tail = Vec::new();
             if len >= CLIM_FOOTER as u64
@@ -423,7 +428,12 @@ fn packed_head(path: &Path, len: usize) -> Vec<u8> {
     std::fs::File::open(path)
         .and_then(|mut f| {
             let size = f.metadata()?.len();
-            wrap::read_head(&mut f, len, usize::try_from(size).unwrap_or(usize::MAX))
+            wrap::read_head(
+                &mut f,
+                len,
+                usize::try_from(size).unwrap_or(usize::MAX),
+                path.to_str(),
+            )
         })
         .unwrap_or_default()
 }

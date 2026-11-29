@@ -1028,7 +1028,7 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     let size = usize::try_from(len).unwrap_or(usize::MAX);
     // a BLZ file comes whole: it is read from the end
     let mut bytes = std::fs::File::open(path)
-        .and_then(|mut f| wrap::read_head(&mut f, HEAD as usize, size))
+        .and_then(|mut f| wrap::read_head(&mut f, HEAD as usize, size, Some(name)))
         .ok()?;
     if !wrap::plain_sound(&bytes, len)
         && let Some((wrap::Wrap::Blz, out)) = wrap::head(&bytes, size, 4096)
@@ -1172,7 +1172,8 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     use std::io::Read;
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     let size = usize::try_from(len).unwrap_or(usize::MAX);
-    let Ok(head) = std::fs::File::open(path).and_then(|mut f| wrap::read_head(&mut f, 0x40, size))
+    let Ok(head) =
+        std::fs::File::open(path).and_then(|mut f| wrap::read_head(&mut f, 0x40, size, Some(name)))
     else {
         return false;
     };

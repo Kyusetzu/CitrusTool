@@ -57,8 +57,10 @@ fn by_start(b: &[u8]) -> Option<Wrap> {
 /// raw prefix; the check counts every OBT as hinted (a one-member raw one too, which alone is an
 /// OBT only under an `.obt` name or an OBT parent), so such data stays a file wherever it is.
 fn may_be_blz(b: &[u8]) -> bool {
+    let len = b.len() as u64;
     blz::footer_of(b).is_some()
-        && container::detect_at(b, b.len() as u64, None, Some(container::Kind::Obt)).is_none()
+        && !container::detect_at(b, len, None, Some(container::Kind::Obt))
+            .is_some_and(|k| container::states_len(k, b, len))
 }
 
 /// Whether `plain`, the first unpacked bytes (at least 16) of a packed file of `len` plain bytes,
@@ -112,7 +114,8 @@ pub fn may_read_whole(head: &[u8], len: u64, name: Option<&str>) -> bool {
     len <= BLZ_HEAD_MAX
         && !starts_as_codec
         && !plain_sound(head, len)
-        && container::detect_at(head, len, name, None).is_none()
+        && !container::detect_at(head, len, name, None)
+            .is_some_and(|k| container::states_len(k, head, len))
 }
 
 /// The most bytes a probe ([`read_head`]) reads of a file whose footer says BLZ: BLZ is read from
@@ -253,18 +256,31 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
 /// probe by [`head`], more when they start as a plausible CX LH stream: then as many as
 /// [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
 /// any data and may take more than `base`. A file of at most [`BLZ_HEAD_MAX`] bytes whose footer
-/// says BLZ ([`by_footer`], its last bytes read first) is read whole. `r` starts at the file's
-/// start and is left after the bytes given.
-pub fn read_head(r: &mut (impl Read + Seek), base: usize, len: usize) -> std::io::Result<Vec<u8>> {
+/// says BLZ ([`by_footer`], its last bytes read first) is read whole, unless its first
+/// [`container::HEAD`] bytes tell what it is ([`may_read_whole`], with `name`, the file's name or
+/// path when known); those are then given. `r` starts at the file's start and is left after the
+/// bytes given.
+pub fn read_head(
+    r: &mut (impl Read + Seek),
+    base: usize,
+    len: usize,
+    name: Option<&str>,
+) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
     r.take(base as u64).read_to_end(&mut head)?;
-    if head.len() < len && may_read_whole(&head, len as u64, None) {
+    let whole = len as u64;
+    if head.len() < len && may_read_whole(&head, whole, name) {
         let mut tail = Vec::new();
         r.seek(SeekFrom::Start(len.saturating_sub(blz::TAIL) as u64))?;
         r.take(blz::TAIL as u64).read_to_end(&mut tail)?;
         r.seek(SeekFrom::Start(head.len() as u64))?;
-        if by_footer(&tail, len as u64).is_some() {
-            r.take((len - head.len()) as u64).read_to_end(&mut head)?;
+        if by_footer(&tail, whole).is_some() {
+            // a container's table may take more than the base: decide on its head
+            let more = container::HEAD.min(len).saturating_sub(head.len());
+            r.take(more as u64).read_to_end(&mut head)?;
+            if may_read_whole(&head, whole, name) {
+                r.take((len - head.len()) as u64).read_to_end(&mut head)?;
+            }
             return Ok(head);
         }
     }

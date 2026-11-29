@@ -53,9 +53,11 @@ pub fn files(b: &[u8]) -> Result<Vec<DarcFile>, ArchiveError> {
 }
 
 /// How many first bytes of a DARC [`files_head`] needs (its header, table and names), from the
-/// first 0x1C bytes of it; `None` when they are no DARC header.
-pub fn head_len(head: &[u8]) -> Option<usize> {
-    if head.get(..4) != Some(b"darc".as_slice()) {
+/// first 0x1C bytes of it, for a DARC of `len` bytes; `None` when they are no DARC header or the
+/// file size it states (at 0x0C) is past `len` (as a BLZ-packed DARC with its header raw states
+/// its plain size). Less is allowed: a member's range can carry padding after it.
+pub fn head_len(head: &[u8], len: u64) -> Option<usize> {
+    if head.get(..4) != Some(b"darc".as_slice()) || u64::from(u32_at(head, 0x0C)?) > len {
         return None;
     }
     let table = u32_at(head, 0x10)? as usize;
@@ -238,13 +240,25 @@ mod tests {
     use crate::testing::darc_bytes;
 
     #[test]
+    fn head_len_asks_for_a_file_size_within_the_length() {
+        let b = darc_bytes(&[("a.bin", vec![1; 10])]);
+        let n = b.len() as u64;
+        assert!(head_len(&b, n).is_some());
+        assert!(
+            head_len(&b, n + 0x80).is_some(),
+            "a member's padding after it"
+        );
+        assert_eq!(head_len(&b, n - 1), None, "a size past the length");
+    }
+
+    #[test]
     fn files_from_the_head_alone() {
         let b = darc_bytes(&[("msg/a.msbt", vec![1; 10]), ("b.bin", vec![2; 300])]);
-        let n = head_len(&b).unwrap();
+        let n = head_len(&b, b.len() as u64).unwrap();
         assert!(n < b.len());
         assert_eq!(files_head(&b[..n], b.len()).unwrap(), files(&b).unwrap());
         assert!(files_head(&b[..n], 0x40).is_err(), "a file past the end");
-        assert_eq!(head_len(b"CRAG"), None);
+        assert_eq!(head_len(b"CRAG", 4), None);
         for cut in 0..n {
             let _ = files_head(&b[..cut], b.len());
         }

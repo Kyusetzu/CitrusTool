@@ -58,7 +58,7 @@ fn sniff_ext(path: &Path) -> Option<&'static str> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().map_or(0, |m| m.len());
     let size = usize::try_from(len).unwrap_or(usize::MAX);
-    let head = wrap::read_head(&mut f, 0x40, size).ok()?;
+    let head = wrap::read_head(&mut f, 0x40, size, path.to_str()).ok()?;
     // BLZ (read whole) leaves the start raw: its magic shows, but what counts is inside
     if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&head, size, 8) {
         return content_ext(&inner);
@@ -796,7 +796,12 @@ impl TextProject {
         std::fs::File::open(self.root.join(path))
             .and_then(|mut f| {
                 let len = f.metadata()?.len();
-                wrap::read_head(&mut f, 64, usize::try_from(len).unwrap_or(usize::MAX))
+                wrap::read_head(
+                    &mut f,
+                    64,
+                    usize::try_from(len).unwrap_or(usize::MAX),
+                    Some(path),
+                )
             })
             .is_ok_and(|head| {
                 wrap::codec_of(&head).is_some()
