@@ -42,6 +42,10 @@ const MAX_CHILDREN: usize = 1 << 17;
 /// one another, would show more is no cache (a walk shows each member once).
 const MAX_VISITS: u64 = 1 << 22;
 
+/// The most records one cache file may hold: what it decodes to stays some hundred MiB at most
+/// (a record is only for a packed member, or one whose members are listed).
+const MAX_RECORDS: usize = 1 << 20;
+
 /// What a walk unpacked of one packed member: what it shows of it without unpacking it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unpacked {
@@ -217,6 +221,9 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
         return None;
     }
     let n = u32_at(take(4)?) as usize;
+    if n > MAX_RECORDS {
+        return None;
+    }
     let mut known = HashMap::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let a = u32_at(take(4)?) as usize;
@@ -246,7 +253,8 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
         } else {
             None
         };
-        known.insert(
+        // a walk keeps one record a member: a cache naming one twice is no walk's
+        let twice = known.insert(
             address,
             Unpacked {
                 stored,
@@ -260,6 +268,9 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
                 children,
             },
         );
+        if twice.is_some() {
+            return None;
+        }
     }
     (at == b.len()).then_some(known)
 }
@@ -317,6 +328,11 @@ fn store(
     key: (u64, u64, u32),
     known: &HashMap<String, Unpacked>,
 ) -> std::io::Result<()> {
+    if known.len() > MAX_RECORDS {
+        // too many to be read again
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
     write_whole(path, &encode(key, known), MAX_FILE)
 }
 
@@ -400,6 +416,57 @@ mod tests {
         for cut in 0..b.len() {
             assert_eq!(decode(&b[..cut], (1, 2, 3)), None, "{cut}");
         }
+    }
+
+    /// A cache file of `addresses`, each a plain record of nothing.
+    fn raw_cache(addresses: impl ExactSizeIterator<Item = String>) -> Vec<u8> {
+        let mut b = MAGIC.to_vec();
+        b.extend(1u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend((addresses.len() as u32).to_le_bytes());
+        for a in addresses {
+            b.extend((a.len() as u32).to_le_bytes());
+            b.extend(a.as_bytes());
+            b.extend([0; 8 + 8 + 1 + 4 + 4]);
+        }
+        b
+    }
+
+    #[test]
+    fn a_cache_naming_an_address_twice_is_none() {
+        let once = raw_cache(["t.dat::a".to_string(), "t.dat::b".to_string()].into_iter());
+        assert!(decode(&once, (1, 2, 3)).is_some());
+        let twice = raw_cache(["t.dat::a".to_string(), "t.dat::a".to_string()].into_iter());
+        assert_eq!(decode(&twice, (1, 2, 3)), None);
+    }
+
+    #[test]
+    fn a_cache_of_more_records_than_kept_is_none_and_not_written() {
+        let names = |n: usize| (0..n).map(|i| format!("t.dat::{i}"));
+        assert!(decode(&raw_cache(names(MAX_RECORDS)), (1, 2, 3)).is_some());
+        assert_eq!(decode(&raw_cache(names(MAX_RECORDS + 1)), (1, 2, 3)), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.walk");
+        std::fs::write(&path, b"older").unwrap();
+        let known: HashMap<_, _> = names(MAX_RECORDS + 1)
+            .map(|a| {
+                let u = Unpacked {
+                    stored: 0,
+                    len: 0,
+                    holds: false,
+                    failed: false,
+                    peeked: false,
+                    probes: false,
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                    children: None,
+                };
+                (a, u)
+            })
+            .collect();
+        assert!(store(&path, (1, 2, 3), &known).is_err());
+        assert!(!path.exists(), "a cache no walk would read again");
     }
 
     #[test]

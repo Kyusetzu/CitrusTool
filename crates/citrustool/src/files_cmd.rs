@@ -325,6 +325,39 @@ mod tests {
     }
 
     #[test]
+    fn a_member_changed_after_a_cold_files_run_is_not_taken_from_its_walk_cache() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let (_f, project) = packed_bg4_project();
+        list_files(&project, None, false, true).unwrap();
+        assert!(
+            project.join(".citrus/archive-walk").is_dir(),
+            "the cold run kept a walk cache"
+        );
+        // the text member packed anew as other bytes, the rest as before
+        let blob = b"fedcba9876543210".repeat(500);
+        let bg4 = bg4_bytes(
+            &[
+                ("a.msbt", true, &blz_bytes(&blob)),
+                ("p.bin", false, b"plain"),
+            ],
+            0,
+            &[],
+        );
+        std::fs::write(project.join("0000/romfs/t.dat"), bg4).unwrap();
+        // the kind cache gone, the walk cache kept from the cold run
+        std::fs::remove_dir_all(project.join(crate::front::archives::KINDS)).unwrap();
+        let warm = list_files(&project, None, false, true).unwrap();
+        for cache in [crate::front::archives::KINDS, ".citrus/archive-walk"] {
+            let _ = std::fs::remove_dir_all(project.join(cache));
+        }
+        let cold = list_files(&project, None, false, true).unwrap();
+        assert_eq!(warm, cold);
+        // the text's kind is not the old record's
+        assert!(warm.contains("t.dat::a.msbt  BLZ\n"), "{warm}");
+        assert!(warm.contains("t.dat  BG4, 2 members, new\n"), "{warm}");
+    }
+
+    #[test]
     fn small_members_from_the_walk_cache_keep_their_kinds_and_codecs() {
         use citrustool_archive::lz11;
         use citrustool_archive::testing::{bg4_bytes, blz_bytes, sarc_bytes};

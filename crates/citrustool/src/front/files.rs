@@ -4,7 +4,7 @@
 use citrus_core::output::Cancel;
 use citrus_core::project::LoadedProject;
 
-use crate::front::kinds::{Category, FileKind, VERDICT_TOOL, detect_kept};
+use crate::front::kinds::{Category, FileKind, VERDICT_JUDGE, VERDICT_TOOL, detect_kept};
 
 /// What happened to a file since the project was unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,8 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
     let size_on_disk = |path: &str| std::fs::metadata(root.join(path)).ok().map(|m| m.len());
     let mut flat: Vec<Flat> = Vec::new();
     // the kinds found by a costly check before, while their files stay as they were
-    let mut verdicts = citrustool_archive::verdicts::Verdicts::open(root, VERDICT_TOOL);
+    let mut verdicts =
+        citrustool_archive::verdicts::Verdicts::open(root, VERDICT_TOOL, VERDICT_JUDGE);
     let system = || Some(FileKind::system());
     for (i, content) in project.manifest.content.iter().enumerate() {
         let changes = &project.changes[i];

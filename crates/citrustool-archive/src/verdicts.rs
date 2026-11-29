@@ -5,14 +5,19 @@
 //! device.
 //!
 //! On the filesystems whose changed time is one ([`KEEPS_CHANGE_TIMES`]: ext4, btrfs, XFS, F2FS,
-//! tmpfs, ZFS, bcachefs, NFS on Linux), any write of a file, by CitrusTool or anything else,
+//! tmpfs, ZFS, bcachefs on Linux), any write of a file, by CitrusTool or anything else,
 //! sets its changed time, and no program can set that time back. A file whose times lie less
 //! than [`RACY`] before it is judged is not kept, so a second write in the same clock tick
 //! cannot leave a kept state as it was. A file judged later is written, if ever, in a later
 //! tick, and its state changes. This is why writes need not drop entries one by one, as they do
 //! for the walk cache. Elsewhere (vfat and exFAT, as on SD cards, whose "changed time" a write
-//! may leave; FUSE mounts such as ntfs-3g or sshfs; vboxsf, 9p; any other system) no verdict is
-//! kept at all.
+//! may leave; NFS, whose client may show a changed time from before another client's write;
+//! FUSE mounts such as ntfs-3g or sshfs; vboxsf, 9p; any other system) no verdict is kept at
+//! all.
+//!
+//! A verdict is what the tool's code made of the file, so each cache file names the version of
+//! the judging code it was made by ([`Verdicts::open`]): a tool bumps its version with any change
+//! to how it judges, and a cache made by another version is no cache.
 //!
 //! A cache file that cannot be read, or that breaks a bound, is no cache, and the listing judges
 //! every file as without one. Values are the tools' own bytes: each tool checks what it reads
@@ -24,8 +29,9 @@ use std::path::{Path, PathBuf};
 /// Where the verdict caches live, project-relative: one file per tool.
 pub const VERDICTS: &str = ".citrus/loose-verdicts";
 
-/// The first bytes of a cache file: its format and version.
-const MAGIC: &[u8; 8] = b"CTVERD\x00\x01";
+/// The first bytes of a cache file: its format and version. The version of the tool's judging
+/// code follows ([`Verdicts::open`]).
+const MAGIC: &[u8; 8] = b"CTVERD\x00\x02";
 
 /// The largest cache file read or written.
 const MAX_FILE: u64 = 64 << 20;
@@ -155,8 +161,8 @@ pub fn pretend_fs_type(f_type: Option<i64>) {
 }
 
 /// The Linux filesystem types (`statfs` `f_type`) whose changed time every write sets: ext4
-/// (also ext2/3), btrfs, XFS, F2FS, tmpfs, ZFS, bcachefs and NFS.
-pub const KEEPS_CHANGE_TIMES: [i64; 8] = [
+/// (also ext2/3), btrfs, XFS, F2FS, tmpfs, ZFS and bcachefs.
+pub const KEEPS_CHANGE_TIMES: [i64; 7] = [
     0xEF53,
     0x9123_683E,
     0x5846_5342,
@@ -164,7 +170,6 @@ pub const KEEPS_CHANGE_TIMES: [i64; 8] = [
     0x0102_1994,
     0x2FC1_2FC1,
     0xCA45_1A4E,
-    0x6969,
 ];
 
 /// Whether the filesystem of the project at `root` keeps changed times verdicts may rely on.
@@ -200,6 +205,8 @@ fn fs_type(_path: &Path) -> Option<i64> {
 pub struct Verdicts {
     /// Where it is kept; `None` when no cache is kept.
     path: Option<PathBuf>,
+    /// The version of the judging code the verdicts are made by.
+    judge: u32,
     known: HashMap<String, (Stamp, Vec<u8>)>,
     grown: bool,
     /// The paths this listing asked about or kept a verdict for.
@@ -212,9 +219,10 @@ impl Verdicts {
         Verdicts::default()
     }
 
-    /// The verdicts `tool` keeps for the project at `root` (none when its file cannot be read
-    /// or breaks a bound).
-    pub fn open(root: &Path, tool: &str) -> Verdicts {
+    /// The verdicts `tool` keeps for the project at `root`, made by the version `judge` of its
+    /// judging code (none when its file cannot be read, breaks a bound or was made by another
+    /// version).
+    pub fn open(root: &Path, tool: &str, judge: u32) -> Verdicts {
         if !keeps_change_times(root) {
             return Verdicts::none();
         }
@@ -225,10 +233,11 @@ impl Verdicts {
             .ok()
             .filter(|m| m.is_file() && m.len() <= MAX_FILE)
             .and_then(|_| std::fs::read(&path).ok())
-            .and_then(|b| decode(&b))
+            .and_then(|b| decode(&b, judge))
             .unwrap_or_default();
         Verdicts {
             path: Some(path),
+            judge,
             known,
             grown: false,
             asked: Default::default(),
@@ -277,13 +286,14 @@ impl Verdicts {
         let (Some(path), true) = (&self.path, self.grown) else {
             return;
         };
-        let _ = crate::walk_cache::write_whole(path, &encode(&self.known), MAX_FILE);
+        let _ = crate::walk_cache::write_whole(path, &encode(self.judge, &self.known), MAX_FILE);
         self.grown = false;
     }
 }
 
-fn encode(known: &HashMap<String, (Stamp, Vec<u8>)>) -> Vec<u8> {
+fn encode(judge: u32, known: &HashMap<String, (Stamp, Vec<u8>)>) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
+    b.extend(judge.to_le_bytes());
     b.extend((known.len() as u32).to_le_bytes());
     let mut sorted: Vec<_> = known.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -297,7 +307,7 @@ fn encode(known: &HashMap<String, (Stamp, Vec<u8>)>) -> Vec<u8> {
     b
 }
 
-fn decode(b: &[u8]) -> Option<HashMap<String, (Stamp, Vec<u8>)>> {
+fn decode(b: &[u8], judge: u32) -> Option<HashMap<String, (Stamp, Vec<u8>)>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Option<&[u8]> {
         let s = b.get(at..at.checked_add(n)?)?;
@@ -308,6 +318,9 @@ fn decode(b: &[u8]) -> Option<HashMap<String, (Stamp, Vec<u8>)>> {
         return None;
     }
     let u32_of = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap_or([0; 4])) as usize;
+    if u32_of(take(4)?) != judge as usize {
+        return None;
+    }
     let n = u32_of(take(4)?);
     if n > MAX_ENTRIES {
         return None;
@@ -350,11 +363,11 @@ mod tests {
         let (dir, rel) = project();
         let file = dir.path().join(&rel);
         let stamp = Stamp::of(&file).unwrap();
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         assert_eq!(v.get(&rel, &stamp), None);
         v.put(&rel, stamp, b"yes".to_vec());
         v.save();
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         assert_eq!(v.get(&rel, &stamp), Some(b"yes".as_slice()));
         // a write of the same size changes the changed time
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -367,6 +380,35 @@ mod tests {
         std::fs::write(&other, b"abd").unwrap();
         std::fs::rename(&other, &file).unwrap();
         assert_ne!(Stamp::of(&file).unwrap(), now);
+        trust_fresh_files(false);
+    }
+
+    #[test]
+    fn a_cache_made_by_another_judging_version_or_format_is_none() {
+        trust_fresh_files(true);
+        let (dir, rel) = project();
+        let stamp = Stamp::of(&dir.path().join(&rel)).unwrap();
+        let mut v = Verdicts::open(dir.path(), "t", 1);
+        v.put(&rel, stamp, b"yes".to_vec());
+        v.save();
+        assert_eq!(Verdicts::open(dir.path(), "t", 2).get(&rel, &stamp), None);
+        let mut same = Verdicts::open(dir.path(), "t", 1);
+        assert_eq!(same.get(&rel, &stamp), Some(b"yes".as_slice()));
+        // a file of the format before (no version) is none
+        let cache = dir.path().join(VERDICTS).join("t.bin");
+        let mut old = b"CTVERD\x00\x01".to_vec();
+        old.extend(std::fs::read(&cache).unwrap()[12..].iter());
+        std::fs::write(&cache, old).unwrap();
+        assert_eq!(Verdicts::open(dir.path(), "t", 1).get(&rel, &stamp), None);
+        // a cache another version writes over is the new version's alone
+        let mut v = Verdicts::open(dir.path(), "t", 2);
+        v.put(&rel, stamp, b"no".to_vec());
+        v.save();
+        assert_eq!(Verdicts::open(dir.path(), "t", 1).get(&rel, &stamp), None);
+        assert_eq!(
+            Verdicts::open(dir.path(), "t", 2).get(&rel, &stamp),
+            Some(b"no".as_slice())
+        );
         trust_fresh_files(false);
     }
 
@@ -384,13 +426,23 @@ mod tests {
         let stamp = Stamp::of(&dir.path().join(&rel)).unwrap();
         // vfat
         pretend_fs_type(Some(0x4d44));
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         v.put(&rel, stamp, b"yes".to_vec());
         v.save();
         pretend_fs_type(None);
         assert!(
             !dir.path().join(VERDICTS).exists(),
             "a cache written on vfat"
+        );
+        // NFS: a client's attribute cache may show a changed time from before a write
+        pretend_fs_type(Some(0x6969));
+        let mut v = Verdicts::open(dir.path(), "t", 1);
+        v.put(&rel, stamp, b"yes".to_vec());
+        v.save();
+        pretend_fs_type(None);
+        assert!(
+            !dir.path().join(VERDICTS).exists(),
+            "a cache written on NFS"
         );
         trust_fresh_files(false);
     }
@@ -405,14 +457,14 @@ mod tests {
             Stamp::of(&dir.path().join(&rel)).unwrap(),
             Stamp::of(&dir.path().join(other)).unwrap(),
         );
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         v.put(&rel, a, b"a".to_vec());
         v.put(other, b, b"b".to_vec());
         v.save();
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         assert!(v.get(&rel, &a).is_some());
         v.save_listing();
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         assert_eq!(
             v.get(other, &b),
             None,
@@ -427,14 +479,14 @@ mod tests {
         trust_fresh_files(true);
         let (dir, rel) = project();
         let stamp = Stamp::of(&dir.path().join(&rel)).unwrap();
-        let mut v = Verdicts::open(dir.path(), "t");
+        let mut v = Verdicts::open(dir.path(), "t", 1);
         v.put(&rel, stamp, b"yes".to_vec());
-        let good = encode(&v.known);
-        assert!(decode(&good).is_some());
+        let good = encode(1, &v.known);
+        assert!(decode(&good, 1).is_some());
         let cache = dir.path().join(VERDICTS).join("t.bin");
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         let mut huge_count = good.clone();
-        huge_count[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        huge_count[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         let mut huge_value = good.clone();
         let value_len = good.len() - 3 - 4;
         huge_value[value_len..value_len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -448,7 +500,7 @@ mod tests {
             .enumerate()
         {
             std::fs::write(&cache, &bad).unwrap();
-            let mut v = Verdicts::open(dir.path(), "t");
+            let mut v = Verdicts::open(dir.path(), "t", 1);
             assert_eq!(v.get(&rel, &stamp), None, "case {i}");
         }
         // a cache behind a link that leads nowhere is not read
@@ -456,7 +508,7 @@ mod tests {
         {
             std::fs::remove_dir_all(dir.path().join(VERDICTS)).unwrap();
             std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join(VERDICTS)).unwrap();
-            let mut v = Verdicts::open(dir.path(), "t");
+            let mut v = Verdicts::open(dir.path(), "t", 1);
             v.put(&rel, stamp, b"yes".to_vec());
             v.save();
             assert!(!dir.path().join("gone").exists());

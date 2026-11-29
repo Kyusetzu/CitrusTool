@@ -107,7 +107,7 @@ impl TextureProject {
                 }
             }
         }
-        self.save_verdicts();
+        self.save_verdicts(false);
         out
     }
 

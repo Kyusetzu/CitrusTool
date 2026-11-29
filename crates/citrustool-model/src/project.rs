@@ -270,6 +270,11 @@ impl Facts {
 /// The tool name of the model lists' kept verdicts.
 const VERDICT_TOOL: &str = "model";
 
+/// The version of the model lists' judging code ([`head_of`], [`cgfx::may_hold_models`], what
+/// a support file is) the kept verdicts are made by: bumped with any change to it, so verdicts
+/// of the version before are dropped.
+const VERDICT_JUDGE: u32 = 1;
+
 /// The largest head [`ModelProject::heads`] keeps: what [`head_of`] unpacks of a packed file.
 const HEAD_KEPT: usize = 4096;
 
@@ -516,7 +521,7 @@ impl ModelProject {
 
     fn with_verdicts<T>(&self, f: impl FnOnce(&mut Verdicts) -> T) -> T {
         let mut verdicts = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
-        f(verdicts.get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL)))
+        f(verdicts.get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL, VERDICT_JUDGE)))
     }
 
     /// Writes the verdicts after a whole list, without those of files no list asked about.

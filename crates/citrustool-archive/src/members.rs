@@ -192,13 +192,18 @@ pub fn original_lookups_so_far() -> u64 {
 /// The most kept originals [`kept_files`] lists; past that it lists none.
 const MAX_KEPT: usize = 1 << 20;
 
+/// The most folders [`kept_files`] reads; past that it lists none.
+const MAX_KEPT_DIRS: usize = 1 << 16;
+
 /// Every project path some original is kept for: the files below [`ORIGINALS`] and each
 /// tool's folder ([`tool_originals`]), links followed as [`safe_under`] follows them, by their
 /// paths there. A listing asks which of its files changed with this, once, and looks at the
 /// originals of only the files named here. None when a folder cannot be read, goes deeper than
-/// 32 levels or holds more than [`MAX_KEPT`] files: then each file is asked on its own.
+/// 32 levels, is reached twice (by links), or when there are more than [`MAX_KEPT_DIRS`]
+/// folders or [`MAX_KEPT`] files: then each file is asked on its own.
 pub fn kept_files(root: &Path) -> Option<std::collections::HashSet<String>> {
     let mut out = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     let mut bases = tool_originals(root);
     bases.push(ORIGINALS.to_string());
     for base in bases {
@@ -208,7 +213,8 @@ pub fn kept_files(root: &Path) -> Option<std::collections::HashSet<String>> {
         }
         let mut stack = vec![(top, String::new(), 0usize)];
         while let Some((dir, prefix, depth)) = stack.pop() {
-            if depth > 32 {
+            // a folder reached again is a link graph no unpack makes (and may be exponential)
+            if depth > 32 || seen.len() >= MAX_KEPT_DIRS || !seen.insert(folder_id(&dir)?) {
                 return None;
             }
             for entry in std::fs::read_dir(&dir).ok()? {
@@ -234,6 +240,19 @@ pub fn kept_files(root: &Path) -> Option<std::collections::HashSet<String>> {
         }
     }
     Some(out)
+}
+
+/// What tells the folder at `path` from every other: its device and inode (its full path
+/// without links elsewhere).
+fn folder_id(path: &Path) -> Option<(u64, u64, PathBuf)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino(), PathBuf::new()))
+    }
+    #[cfg(not(unix))]
+    Some((0, 0, std::fs::canonicalize(path).ok()?))
 }
 
 /// The folders (project-relative) where the tools keep their originals of whole files:
@@ -2780,6 +2799,53 @@ mod tests {
         assert!(write(root, &at("0000"), b"changed").is_err());
         assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before);
         assert!(planted.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_files_gives_up_on_layered_links_in_the_originals() {
+        // 17 folders, each with two links to the next: 2^17 paths without a file or a cycle
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join(ORIGINALS);
+        for i in 0..17 {
+            std::fs::create_dir_all(top.join(format!("d{i}"))).unwrap();
+        }
+        std::fs::create_dir_all(top.join("d17")).unwrap();
+        for i in 0..17 {
+            for link in ["a", "b"] {
+                std::os::unix::fs::symlink(
+                    format!("../d{}", i + 1),
+                    top.join(format!("d{i}/{link}")),
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(top.join("d17/x.bin"), b"x").unwrap();
+        assert_eq!(kept_files(dir.path()), None);
+    }
+
+    #[test]
+    fn kept_files_gives_up_past_its_folder_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join(ORIGINALS);
+        for i in 0..=MAX_KEPT_DIRS {
+            std::fs::create_dir_all(top.join(format!("{i}"))).unwrap();
+        }
+        assert_eq!(kept_files(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_files_follows_a_link_to_a_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join(ORIGINALS);
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(outside.join("in")).unwrap();
+        std::fs::write(outside.join("in/x.bin"), b"x").unwrap();
+        std::fs::create_dir_all(top.join("0000/romfs")).unwrap();
+        std::os::unix::fs::symlink(&outside, top.join("0000/romfs/linked")).unwrap();
+        let kept = kept_files(dir.path()).unwrap();
+        assert!(kept.contains("0000/romfs/linked/in/x.bin"), "{kept:?}");
     }
 
     #[test]

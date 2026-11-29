@@ -62,6 +62,27 @@ impl Category {
         }
     }
 
+    /// The name a kept verdict ([`detect_kept`]) gives the category: fixed, apart from the label
+    /// a front end shows and the order of [`Self::ALL`].
+    fn verdict_name(self) -> &'static str {
+        match self {
+            Category::Text => "text",
+            Category::Model => "model",
+            Category::Texture => "texture",
+            Category::Animation => "animation",
+            Category::Layout => "layout",
+            Category::Archive => "archive",
+            Category::Font => "font",
+            Category::Sound => "sound",
+            Category::Shader => "shader",
+            Category::Effect => "effect",
+            Category::Code => "code",
+            Category::System => "system",
+            Category::Compressed => "compressed",
+            Category::Empty => "empty",
+        }
+    }
+
     /// The category of a lower-case label, as the CLI takes it.
     pub fn parse(word: &str) -> Option<Category> {
         Category::ALL
@@ -192,6 +213,11 @@ pub fn detect(path: &Path) -> Option<FileKind> {
 /// The verdicts a listing of kinds keeps ([`citrustool_archive::verdicts`]).
 pub const VERDICT_TOOL: &str = "kinds";
 
+/// The version of [`detect`] the kept kinds are made by: bumped with any change to what
+/// `detect` finds of a file (a new format, a rule fixed), so verdicts of the version before are
+/// dropped ([`citrustool_archive::verdicts`]).
+pub const VERDICT_JUDGE: u32 = 1;
+
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
 pub fn detect_kept(
@@ -219,16 +245,16 @@ pub fn detect_kept(
     kind
 }
 
-/// A kind as a verdict keeps it: none, or its category, format and detail.
+/// A kind as a verdict keeps it: none, or its category (by [`Category::verdict_name`]), format
+/// and detail.
 fn encode_kind(kind: Option<&FileKind>) -> Vec<u8> {
     let Some(kind) = kind else {
         return vec![0];
     };
-    let category = Category::ALL
-        .iter()
-        .position(|c| *c == kind.category)
-        .unwrap_or(0);
-    let mut b = vec![1, category as u8, kind.format.len() as u8];
+    let category = kind.category.verdict_name();
+    let mut b = vec![1, category.len() as u8];
+    b.extend(category.as_bytes());
+    b.push(kind.format.len() as u8);
     b.extend(kind.format.as_bytes());
     if let Some(detail) = &kind.detail {
         b.push(1);
@@ -244,8 +270,14 @@ fn encode_kind(kind: Option<&FileKind>) -> Vec<u8> {
 fn decode_kind(b: &[u8]) -> Option<Option<FileKind>> {
     match b {
         [0] => Some(None),
-        [1, category, n, rest @ ..] => {
-            let category = *Category::ALL.get(usize::from(*category))?;
+        [1, c, rest @ ..] => {
+            let name = std::str::from_utf8(rest.get(..usize::from(*c))?).ok()?;
+            let category = Category::ALL
+                .into_iter()
+                .find(|k| k.verdict_name() == name)?;
+            let [n, rest @ ..] = rest.get(usize::from(*c)..)? else {
+                return None;
+            };
             let format = known_format(std::str::from_utf8(rest.get(..usize::from(*n))?).ok()?)?;
             let detail = match rest.get(usize::from(*n)..)? {
                 [0] => None,
@@ -1543,6 +1575,22 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_kind_names_its_category_not_its_place_in_the_list() {
+        let mut kind = FileKind::new(Category::Model, "CGFX");
+        assert_eq!(encode_kind(Some(&kind)), b"\x01\x05model\x04CGFX\x00");
+        kind.detail = Some("1 model".into());
+        assert_eq!(decode_kind(&encode_kind(Some(&kind))), Some(Some(kind)));
+        let names: std::collections::HashSet<_> =
+            Category::ALL.iter().map(|c| c.verdict_name()).collect();
+        assert_eq!(names.len(), Category::ALL.len());
+        for c in Category::ALL {
+            let kind = FileKind::new(c, "MSBT");
+            assert_eq!(decode_kind(&encode_kind(Some(&kind))), Some(Some(kind)));
+        }
+        assert_eq!(decode_kind(b"\x01\x05mod3l\x04CGFX\x00"), None);
+    }
+
+    #[test]
     fn a_kept_kind_is_given_without_walking_the_stream_again() {
         use citrustool_archive::verdicts::{self, Verdicts};
         use citrustool_archive::{lh, wrap};
@@ -1574,10 +1622,10 @@ mod tests {
             .iter()
             .map(|(rel, _)| detect(&dir.path().join(rel)).map(|k| k.describe()))
             .collect();
-        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL);
+        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL, VERDICT_JUDGE);
         assert_eq!(listing(&mut v), cold_plain);
         v.save();
-        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL);
+        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL, VERDICT_JUDGE);
         let (before, _) = wrap::decoded_so_far();
         assert_eq!(listing(&mut v), cold_plain, "warm equals cold");
         let (after, _) = wrap::decoded_so_far();

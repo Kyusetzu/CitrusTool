@@ -57,7 +57,7 @@ pub enum Holder {
 }
 
 impl Holder {
-    /// Every kind, in the order a kept verdict numbers them.
+    /// Every kind.
     const ALL: [Holder; 15] = [
         Holder::Cgfx,
         Holder::Darc,
@@ -75,6 +75,27 @@ impl Holder {
         Holder::PackedRawImage,
         Holder::Pattern,
     ];
+
+    /// The name a kept verdict gives the kind: fixed, apart from the order of [`Self::ALL`].
+    fn verdict_name(self) -> &'static str {
+        match self {
+            Holder::Cgfx => "cgfx",
+            Holder::Darc => "darc",
+            Holder::PackedDarc => "packed-darc",
+            Holder::PackedCgfx => "packed-cgfx",
+            Holder::Icon => "icon",
+            Holder::Banner => "banner",
+            Holder::Font => "font",
+            Holder::Ptcl => "ptcl",
+            Holder::Clim => "clim",
+            Holder::Flim => "flim",
+            Holder::PackedFont => "packed-font",
+            Holder::RawImage => "raw-image",
+            Holder::PackedIcon => "packed-icon",
+            Holder::PackedRawImage => "packed-raw-image",
+            Holder::Pattern => "pattern",
+        }
+    }
 
     /// Whether a member of this kind is judged from its whole bytes: an archive's images, a
     /// packed image's whole stream. The others are judged from a head, a layout image from its
@@ -357,12 +378,10 @@ struct Judgement {
 impl Judgement {
     /// The bytes a kept verdict holds of it.
     fn encode(&self) -> Vec<u8> {
-        let mut b = vec![
-            self.holder
-                .and_then(|h| Holder::ALL.iter().position(|a| *a == h))
-                .map_or(0xFF, |i| i as u8),
-            self.has.map_or(2, u8::from),
-        ];
+        let holder = self.holder.map_or("", Holder::verdict_name);
+        let mut b = vec![holder.len() as u8];
+        b.extend(holder.as_bytes());
+        b.push(self.has.map_or(2, u8::from));
         match &self.layouts {
             None => b.push(0),
             Some(None) => b.push(1),
@@ -380,18 +399,21 @@ impl Judgement {
 
     /// What a kept verdict's bytes `b` say ([`Self::encode`]); None for bytes that are none.
     fn decode(b: &[u8]) -> Option<Judgement> {
-        let (&holder, &has, &layouts) = (b.first()?, b.get(1)?, b.get(2)?);
-        let holder = match holder {
-            0xFF => None,
-            i => Some(*Holder::ALL.get(usize::from(i))?),
+        let n = usize::from(*b.first()?);
+        let name = std::str::from_utf8(b.get(1..1 + n)?).ok()?;
+        let holder = match name {
+            "" => None,
+            name => Some(Holder::ALL.into_iter().find(|h| h.verdict_name() == name)?),
         };
+        let b = &b[1 + n..];
+        let (&has, &layouts) = (b.first()?, b.get(1)?);
         let has = match has {
             0 => Some(false),
             1 => Some(true),
             2 => None,
             _ => return None,
         };
-        let mut at = 3usize;
+        let mut at = 2usize;
         let mut take = |n: usize| -> Option<&[u8]> {
             let s = b.get(at..at.checked_add(n)?)?;
             at += n;
@@ -423,6 +445,11 @@ impl Judgement {
 
 /// The tool name of the texture lists' kept verdicts.
 const VERDICT_TOOL: &str = "texture";
+
+/// The version of the texture lists' judging code ([`Holder::of_file`], what holds textures,
+/// the layouts an archive names) the kept verdicts are made by: bumped with any change to it, so
+/// verdicts of the version before are dropped.
+const VERDICT_JUDGE: u32 = 1;
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
@@ -897,7 +924,8 @@ impl TextureProject {
         let stamp = key.and_then(|_| Stamp::of(full));
         let kept = stamp.and_then(|stamp| {
             let mut verdicts = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
-            let verdicts = verdicts.get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL));
+            let verdicts = verdicts
+                .get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL, VERDICT_JUDGE));
             verdicts.get(rel, &stamp).and_then(Judgement::decode)
         });
         let j = kept.unwrap_or_else(|| {
@@ -935,25 +963,35 @@ impl TextureProject {
         };
         let mut verdicts = self.verdicts.lock().unwrap_or_else(|e| e.into_inner());
         verdicts
-            .get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL))
+            .get_or_insert_with(|| Verdicts::open(&self.root, VERDICT_TOOL, VERDICT_JUDGE))
             .put(rel, stamp, j.encode());
     }
 
-    /// Writes the verdicts after a whole listing, without those of files no listing asked about.
-    pub(crate) fn save_verdicts(&self) {
+    /// Writes the verdicts after a whole listing; `prune` drops those of files no listing asked
+    /// about (for a listing that asks about every file a verdict is kept for: the texture list,
+    /// not the layout list, which leaves out the ExeFS).
+    pub(crate) fn save_verdicts(&self, prune: bool) {
         if let Some(v) = self
             .verdicts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            v.save_listing();
+            if prune {
+                v.save_listing();
+            } else {
+                v.save();
+            }
         }
     }
 
     /// Whether the loose file at `rel` (whose holder by its head is `holder`) holds textures,
     /// from what is known of it; else found, from `bytes` (its whole bytes) when given. An
     /// archive's unpacked bytes tell the layouts it names too, kept for the layout list.
+    ///
+    /// `bytes` must be read after the file's judgement ([`Self::judgement`]) took its stamp:
+    /// [`Self::keep`] checks only that the stamp still holds after judging, so bytes read before
+    /// it (of a state the stamp never saw) would be kept as a verdict for the later state.
     fn has_judged(&self, rel: &str, full: &Path, holder: Holder, bytes: Option<&[u8]>) -> bool {
         let known = self.judgement(rel, full);
         if let Some(has) = known.has {
@@ -1051,7 +1089,7 @@ impl TextureProject {
                 let walks = inside && members::may_walk(&full);
                 // a DARC is read whole for its images: its members are walked from those bytes
                 // (none read when what it holds is known: a readable one is one of at most
-                // 64 MiB)
+                // 64 MiB), after its judgement took its stamp ([`Self::has_judged`])
                 let darc = matches!(holder, Some(Holder::Darc | Holder::PackedDarc));
                 let bytes = (darc && walks && known.has.is_none())
                     .then(|| read_bounded(&full).ok())
@@ -1075,7 +1113,7 @@ impl TextureProject {
                 }
             }
         }
-        self.save_verdicts();
+        self.save_verdicts(true);
         out
     }
 
@@ -2008,6 +2046,32 @@ pub(crate) mod tests {
     use super::*;
     use crate::darc;
     use crate::testing::{cgfx_bytes, clim_bytes, darc_bytes};
+
+    #[test]
+    fn a_kept_judgement_names_its_holder_not_its_place_in_the_list() {
+        let j = Judgement {
+            holder: Some(Holder::PackedDarc),
+            has: Some(true),
+            layouts: Some(Some(vec!["a.bclyt".into()])),
+            named: None,
+        };
+        assert_eq!(
+            j.encode(),
+            b"\x0bpacked-darc\x01\x02\x01\0\0\0\x07\0\0\0a.bclyt"
+        );
+        assert_eq!(Judgement::decode(&j.encode()), Some(j));
+        let names: std::collections::HashSet<_> =
+            Holder::ALL.iter().map(|h| h.verdict_name()).collect();
+        assert_eq!(names.len(), Holder::ALL.len());
+        for holder in Holder::ALL.into_iter().map(Some).chain([None]) {
+            let j = Judgement {
+                holder,
+                ..Judgement::default()
+            };
+            assert_eq!(Judgement::decode(&j.encode()), Some(j));
+        }
+        assert_eq!(Judgement::decode(b"\x04darx\x02\x00"), None);
+    }
 
     #[test]
     fn a_chain_of_packed_darcs_is_no_packed_darc() {
@@ -3129,6 +3193,26 @@ pub(crate) mod tests {
             !after.iter().any(|l| l.starts_with("0000/romfs/ui/a.arc ")),
             "{after:?}"
         );
+        verdicts::trust_fresh_files(false);
+    }
+
+    #[test]
+    fn a_layout_list_keeps_the_verdicts_the_texture_list_made_of_the_exefs() {
+        use citrustool_archive::verdicts::{self, Stamp, Verdicts};
+        verdicts::trust_fresh_files(true);
+        let icon = "0000/exefs/icon.bin";
+        let dir = project_with(&[
+            (icon, b"not an icon".to_vec()),
+            (
+                "0000/romfs/ui/a.arc",
+                darc_bytes(&[("blyt/a.bclyt", vec![0; 8])]),
+            ),
+        ]);
+        TextureProject::open(dir.path()).unwrap().loose_files();
+        TextureProject::open(dir.path()).unwrap().layout_files();
+        let stamp = Stamp::of(&dir.path().join(icon)).unwrap();
+        let mut v = Verdicts::open(dir.path(), VERDICT_TOOL, VERDICT_JUDGE);
+        assert!(v.get(icon, &stamp).is_some(), "the icon's verdict dropped");
         verdicts::trust_fresh_files(false);
     }
 
