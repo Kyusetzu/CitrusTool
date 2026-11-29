@@ -330,12 +330,15 @@ fn walked_pass(
     };
     let (kind, padding) = (pass.top.kind, pass.top.padding);
     let mut failed = None;
+    // a packed top file, unpacked above, is not unpacked again by the walk
+    let shared = pass.top.shared_top();
     if pass.open(kind, padding, list, file, 0, 0, None, None) {
         let pass = std::cell::RefCell::new(&mut pass);
-        let walked = members::walk_admitted(
+        let walked = members::walk_shared(
             root,
             file,
             cached,
+            shared,
             &mut members::Hooks {
                 admit: &mut |at, _| pass.borrow_mut().begin(at, true),
                 listed: &mut |at, kind, list, entered| {

@@ -640,16 +640,73 @@ pub fn plain_member(
     stored: Vec<u8>,
     max: u64,
 ) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    let Some(w) = member_wrap(padding, stated, &stored) else {
-        return Ok((None, stored));
+    Ok(match unpacked(padding, stated, &stored, max)? {
+        Some((w, plain)) => (Some(w), plain),
+        None => (None, stored),
+    })
+}
+
+/// [`member_wrap`]'s rule and the unpack in one: how `stored` is packed and its plain bytes,
+/// `None` when it is not packed. A BLZ stream is walked once (decoded as it is checked), any
+/// other codec's checked by its start and unpacked; a claimed size past `max` is refused before
+/// anything is unpacked, as it is only for a sound stream.
+fn unpacked(
+    padding: usize,
+    stated: Stated,
+    stored: &[u8],
+    max: u64,
+) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
+    let blz = match stated {
+        Stated::Plain => return Ok(None),
+        Stated::Packed(Wrap::Blz) => true,
+        // `detect` past the start says BLZ or nothing, neither of which is `w`
+        Stated::Packed(w) => {
+            return unpack_within(
+                (wrap::by_start(stored) == Some(w)).then_some(w),
+                stored,
+                max,
+            );
+        }
+        Stated::Unsaid => match wrap::by_start(stored) {
+            Some(w) => return unpack_within(Some(w), stored, max),
+            None => wrap::may_be_blz(stored),
+        },
     };
-    if wrap::unpacked_len(w, &stored).unwrap_or(0) > max {
-        return Err(ArchiveError::format(
-            WHAT,
-            format!("the member unpacks to more than {}", mib(max)),
-        ));
+    if blz && let Some(f) = crate::blz::footer_of(stored) {
+        if f.plain_len as u64 > max {
+            if crate::blz::is_blz(stored) {
+                return Err(too_large(max));
+            }
+        } else if let Some(plain) = wrap::unpack_blz(stored) {
+            return Ok(Some((Wrap::Blz, plain)));
+        }
     }
-    Ok((Some(w), wrap::unpack(w, &stored)?))
+    match stated {
+        Stated::Unsaid if padding > 4 => unpack_within(wrap::padded(stored, padding), stored, max),
+        _ => Ok(None),
+    }
+}
+
+/// `stored` unpacked as `w`, when it is packed, its claimed size checked against `max` first.
+fn unpack_within(
+    w: Option<Wrap>,
+    stored: &[u8],
+    max: u64,
+) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
+    let Some(w) = w else {
+        return Ok(None);
+    };
+    if wrap::unpacked_len(w, stored).unwrap_or(0) > max {
+        return Err(too_large(max));
+    }
+    Ok(Some((w, wrap::unpack(w, stored)?)))
+}
+
+fn too_large(max: u64) -> ArchiveError {
+    ArchiveError::format(
+        WHAT,
+        format!("the member unpacks to more than {}", mib(max)),
+    )
 }
 
 /// How a member stored as `stored` in a container whose members carry `padding` bytes
@@ -673,10 +730,7 @@ pub fn unwrap_member(
     stated: Stated,
     stored: &[u8],
 ) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
-    match member_wrap(padding, stated, stored) {
-        Some(w) => Ok(Some((w, wrap::unpack(w, stored)?))),
-        None => Ok(None),
-    }
+    unpacked(padding, stated, stored, u64::MAX)
 }
 
 /// The members `segments` name in the container `kind` read from `src` (`len` bytes), each as
@@ -849,5 +903,54 @@ mod tests {
         let big = BTreeMap::from([("0000".to_string(), vec![0u8; 100])]);
         let err = rebuild_within(Kind::Garc, &mut Cursor::new(&garc), &big, &mut out, 64);
         assert!(err.unwrap_err().to_string().contains("larger than"));
+    }
+
+    #[test]
+    fn a_packed_blz_member_is_walked_once() {
+        let plain = b"some member text, some more member text ".repeat(50);
+        let stored = crate::testing::blz_bytes(&plain);
+        for stated in [Stated::Packed(Wrap::Blz), Stated::Unsaid] {
+            let (walks, _) = wrap::decoded_so_far();
+            let (unpacks, _) = wrap::unpacked_so_far();
+            let got = plain_member(0, stated, stored.clone(), 1 << 20).unwrap();
+            assert_eq!(got, (Some(Wrap::Blz), plain.clone()), "{stated:?}");
+            assert_eq!(wrap::decoded_so_far().0 - walks, 1, "{stated:?}: one walk");
+            assert_eq!(
+                wrap::unpacked_so_far().0 - unpacks,
+                1,
+                "{stated:?}: one unpack"
+            );
+        }
+        // a stream that is no sound BLZ stays plain, and one too large is refused, as before
+        let mut broken = stored.clone();
+        broken[plain.len().min(stored.len()) / 2] ^= 0xFF;
+        let mut bad = stored.clone();
+        let n = bad.len();
+        bad[n - 9] ^= 0x40;
+        for b in [broken, bad] {
+            let want = match member_wrap(0, Stated::Packed(Wrap::Blz), &b) {
+                Some(w) => (Some(w), wrap::unpack(w, &b).unwrap()),
+                None => (None, b.clone()),
+            };
+            assert_eq!(
+                plain_member(0, Stated::Packed(Wrap::Blz), b, 1 << 20).unwrap(),
+                want
+            );
+        }
+        assert!(plain_member(0, Stated::Packed(Wrap::Blz), stored.clone(), 16).is_err());
+        // an unsound stream claiming more than the limit is plain, not refused
+        let mut unsound = stored.clone();
+        unsound[0..4].copy_from_slice(b"\xFF\xFF\xFF\xFF");
+        let n = unsound.len();
+        unsound[n - 12] ^= 0x55;
+        assert!(!crate::blz::is_blz(&unsound) && crate::blz::footer_of(&unsound).is_some());
+        assert_eq!(
+            plain_member(0, Stated::Packed(Wrap::Blz), unsound.clone(), 16).unwrap(),
+            (None, unsound)
+        );
+        assert_eq!(
+            plain_member(0, Stated::Plain, stored.clone(), 1 << 20).unwrap(),
+            (None, stored)
+        );
     }
 }

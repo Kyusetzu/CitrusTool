@@ -42,7 +42,7 @@ pub fn detect(b: &[u8]) -> Option<Wrap> {
 }
 
 /// The codecs with a start of their own that take the whole of `b`.
-fn by_start(b: &[u8]) -> Option<Wrap> {
+pub(crate) fn by_start(b: &[u8]) -> Option<Wrap> {
     match b.first() {
         Some(0x11) if lz11::is_lz11(b) => Some(Wrap::Lz11),
         Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
@@ -56,7 +56,7 @@ fn by_start(b: &[u8]) -> Option<Wrap> {
 /// as a container. A container that ends in a BLZ member is itself a sound BLZ file with a long
 /// raw prefix; the check counts every OBT as hinted (a one-member raw one too, which alone is an
 /// OBT only under an `.obt` name or an OBT parent), so such data stays a file wherever it is.
-fn may_be_blz(b: &[u8]) -> bool {
+pub(crate) fn may_be_blz(b: &[u8]) -> bool {
     let len = b.len() as u64;
     blz::footer_of(b).is_some()
         && !container::detect_at(b, len, None, Some(container::Kind::Obt))
@@ -249,6 +249,39 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
     }
 }
 
+/// [`head`] of the whole file `b` (`len` bytes) in rounds, each asking for more of it, every round
+/// giving what [`head`] gives: a CX LH stream keeps its decoder ([`lh::Prefix`]), so its trees
+/// are parsed once and each round decodes on from the last. Other codecs decode anew each round.
+pub struct Rounds<'a> {
+    b: &'a [u8],
+    len: usize,
+    lh: Option<Option<lh::Prefix<'a>>>,
+}
+
+/// [`Rounds`] over `b`, a file of `len` bytes; nothing is decoded yet.
+pub fn rounds(b: &[u8], len: usize) -> Rounds<'_> {
+    Rounds { b, len, lh: None }
+}
+
+impl Rounds<'_> {
+    /// [`head`] of the file for `limit` bytes.
+    pub fn head(&mut self, limit: usize) -> Option<(Wrap, Vec<u8>)> {
+        let (b, len) = (self.b, self.len);
+        // the codec [`head`] takes is LH alone when the BLZ try does not come first
+        let lh = self.lh.get_or_insert_with(|| {
+            let blz_first = b.len() == len && may_be_blz(b) && by_start(b).is_none();
+            (!blz_first && b.first() == Some(&0x40) && lh::looks_lh(b, len))
+                .then(|| lh::Prefix::new(b).ok())
+                .flatten()
+        });
+        // a stream whose trees are broken has no head: [`head`] says so each round
+        match lh {
+            Some(p) => p.extend_to(limit).ok().map(|p| (Wrap::Lh, p.to_vec())),
+            None => head(b, len, limit),
+        }
+    }
+}
+
 /// The first `base` bytes of `r`, a file of `len` bytes (`usize::MAX` when not known), for a
 /// probe by [`head`], more when they start as a plausible CX LH stream: then as many as
 /// [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
@@ -319,9 +352,12 @@ pub fn stored_for(head: &[u8], len: usize, limit: usize) -> usize {
 /// How the whole of `b` is packed when it carries its own zero padding up to `align` (a pack
 /// member: the stream may be followed by fewer than `align` zero bytes), if it is.
 pub fn detect_padded(b: &[u8], align: usize) -> Option<Wrap> {
-    if let Some(w) = detect(b) {
-        return Some(w);
-    }
+    detect(b).or_else(|| padded(b, align))
+}
+
+/// What [`detect_padded`] says of `b` past [`detect`]: a stream with a start of its own followed
+/// by fewer than `align` zero bytes.
+pub(crate) fn padded(b: &[u8], align: usize) -> Option<Wrap> {
     let padding = |used: usize| {
         let rest = &b[used..];
         rest.len() < align && rest.iter().all(|&c| c == 0)
@@ -337,20 +373,47 @@ pub fn detect_padded(b: &[u8], align: usize) -> Option<Wrap> {
 }
 
 /// The plain bytes of `b` and how it was packed (None and `b` itself when it is not packed).
+/// BLZ, which [`detect`] can only tell by walking its stream, is walked once.
 pub fn unwrap(b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    unpack_as(detect(b), b)
+    unwrap_with(b, None)
 }
 
 /// [`unwrap`] as [`detect_padded`] sees `b`.
 pub fn unwrap_padded(b: &[u8], align: usize) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    unpack_as(detect_padded(b, align), b)
+    unwrap_with(b, Some(align))
 }
 
-fn unpack_as(wrap: Option<Wrap>, b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+fn unwrap_with(b: &[u8], align: Option<usize>) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    let wrap = match by_start(b) {
+        Some(w) => Some(w),
+        None => {
+            if may_be_blz(b)
+                && let Some(plain) = unpack_blz(b)
+            {
+                return Ok((Some(Wrap::Blz), plain));
+            }
+            align.and_then(|a| padded(b, a))
+        }
+    };
     Ok(match wrap {
         Some(w) => (Some(w), unpack(w, b)?),
         None => (None, b.to_vec()),
     })
+}
+
+/// The plain bytes of `b` when the whole of it is BLZ, walked once ([`blz::decompress_checked`])
+/// and counted as one unpack ([`unpacked_so_far`]); None when it is no sound BLZ.
+pub(crate) fn unpack_blz(b: &[u8]) -> Option<Vec<u8>> {
+    let plain = blz::decompress_checked(b).ok()?;
+    note_unpack(plain.len());
+    Some(plain)
+}
+
+fn note_unpack(n: usize) {
+    UNPACKED.with(|u| {
+        let (count, bytes) = u.get();
+        u.set((count + 1, bytes + n as u64));
+    });
 }
 
 /// `b` unpacked as `wrap` (what [`detect`] or [`detect_padded`] said of it).
@@ -363,10 +426,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
     }?;
-    UNPACKED.with(|u| {
-        let (n, bytes) = u.get();
-        u.set((n + 1, bytes + plain.len() as u64));
-    });
+    note_unpack(plain.len());
     Ok(plain)
 }
 
@@ -535,6 +595,38 @@ pub fn again(original: &[u8], plain: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_give_what_head_gives_and_parse_lh_trees_once() {
+        let data: Vec<u8> = (0..9000u32)
+            .map(|i| (i * 7 % 251) as u8 ^ (i / 89) as u8)
+            .collect();
+        let packed = [
+            lh::compress(&data),
+            lz11::compress(&data),
+            blz::compress(&data).unwrap(),
+        ];
+        for b in &packed {
+            let ns = [64, 700, 3000, 2000, 8000];
+            let one: Vec<_> = ns.iter().map(|&n| head(b, b.len(), n)).collect();
+            let (trees, _) = lh::work_so_far();
+            let mut r = rounds(b, b.len());
+            let resumed: Vec<_> = ns.iter().map(|&n| r.head(n)).collect();
+            assert_eq!(resumed, one);
+            if b[0] == 0x40 {
+                // the trees parsed once by the plausibility check, once by the decoder: not
+                // twice per round
+                assert_eq!(lh::work_so_far().0 - trees, 4);
+            }
+        }
+        // a cut-off stream: rounds fail where `head` fails
+        let lh = &packed[0];
+        let cut = &lh[..lh.len() / 3];
+        let mut r = rounds(cut, lh.len());
+        for n in [64, 1000, 6000, 9000] {
+            assert_eq!(r.head(n), head(cut, lh.len(), n), "{n}");
+        }
+    }
 
     /// A BLZ file whose raw start, the plain file's own, also starts as a stream of `lead`'s
     /// codec: `lead` then 2000 noise bytes (left raw) and text BLZ shrinks.

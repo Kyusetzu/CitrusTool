@@ -143,6 +143,170 @@ pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, LhError> {
     Ok(out)
 }
 
+/// A CX LH stream decoded in rounds, each taking it further ([`Prefix::extend_to`]): its header
+/// and trees are parsed once, and each round decodes only the bytes past the last one. Every
+/// round gives what [`decompress_prefix`] gives for its `n`, the same bytes or the same error.
+pub struct Prefix<'a> {
+    d: Decoder<'a>,
+    out: Vec<u8>,
+    /// The error a round met: a later round that needs to go past it meets it again.
+    failed: Option<LhError>,
+    /// Whether a round has been asked yet (the first one counts the trees' bytes).
+    asked: bool,
+}
+
+impl<'a> Prefix<'a> {
+    /// The decoder of `stream`, its header and trees checked as [`decompress_prefix`] checks
+    /// them; `stream` may be cut off after the data that makes the bytes asked for.
+    pub fn new(stream: &'a [u8]) -> Result<Prefix<'a>, LhError> {
+        Ok(Prefix {
+            d: Decoder::new(stream)?,
+            out: Vec::new(),
+            failed: None,
+            asked: false,
+        })
+    }
+
+    /// The first `n` unpacked bytes (all of them when there are fewer), decoded on from where
+    /// the rounds before stopped.
+    pub fn extend_to(&mut self, n: usize) -> Result<&[u8], LhError> {
+        let want = self.d.size.min(n);
+        let made = self.d.made;
+        if want > made {
+            if let Some(e) = &self.failed {
+                return Err(e.clone());
+            }
+            let first = if std::mem::replace(&mut self.asked, true) {
+                0
+            } else {
+                0x600
+            };
+            crate::wrap::note_decode(self.d.b.len(), (want - made).saturating_mul(21) / 8 + first);
+            if let Err(e) = self.d.advance(want, Some(&mut self.out)) {
+                self.failed = Some(e.clone());
+                return Err(e);
+            }
+        }
+        Ok(&self.out[..want])
+    }
+}
+
+/// The state of one decode of a stream: its trees, where its bits are, how much it has made and
+/// the copy a limit cut off.
+struct Decoder<'a> {
+    b: &'a [u8],
+    size: usize,
+    lengths: Vec<u16>,
+    offsets: Vec<u16>,
+    clean_trees: bool,
+    bits: Bits<'a>,
+    made: usize,
+    /// The rest of a copy the last limit cut off: its bytes left and its distance.
+    copy: (usize, usize),
+}
+
+impl<'a> Decoder<'a> {
+    /// The header and both trees of `b`.
+    fn new(b: &'a [u8]) -> Result<Decoder<'a>, LhError> {
+        let bad = LhError;
+        let (size, at) = size_and_start(b).ok_or(bad("no CX LH header"))?;
+        if size > MAX {
+            return Err(bad("larger than 64 MiB"));
+        }
+        let (lengths, at, clean_lengths) = read_tree(b, at, LENGTHS)?;
+        let (offsets, at, clean_offsets) = read_tree(b, at, OFFSETS)?;
+        Ok(Decoder {
+            b,
+            size,
+            lengths,
+            offsets,
+            clean_trees: clean_lengths && clean_offsets,
+            bits: Bits { b, at: at * 8 },
+            made: 0,
+            copy: (0, 0),
+        })
+    }
+
+    /// Decodes on until `want` (at most the size) bytes are made, into `out` (which holds the
+    /// bytes made so far) when given, else only counting them.
+    fn advance(&mut self, want: usize, mut out: Option<&mut Vec<u8>>) -> Result<(), LhError> {
+        let bad = LhError;
+        let start = self.made;
+        if let Some(out) = out.as_deref_mut() {
+            // a tiny stream may claim 64 MiB: reserve only what the input plausibly makes, the
+            // vector grows on demand beyond that
+            let room = self.b.len().saturating_mul(8).saturating_add(64);
+            out.reserve((want - start).min(room.saturating_sub(start)));
+        }
+        while self.made < want {
+            let (left, distance) = self.copy;
+            if left > 0 {
+                let n = left.min(want - self.made);
+                if let Some(out) = out.as_deref_mut() {
+                    for _ in 0..n {
+                        out.push(out[out.len() - distance]);
+                    }
+                }
+                self.copy.0 -= n;
+                self.made += n;
+                continue;
+            }
+            let sym = symbol(&self.lengths, LENGTHS, &mut self.bits)?;
+            if sym < 0x100 {
+                if let Some(out) = out.as_deref_mut() {
+                    out.push(sym as u8);
+                }
+                self.made += 1;
+                continue;
+            }
+            let len = sym - 0x100 + MIN_LEN;
+            let k = symbol(&self.offsets, OFFSETS, &mut self.bits)? as u32;
+            let d = if k <= 1 {
+                k as usize
+            } else {
+                1 << (k - 1) | self.bits.take(k - 1)?
+            };
+            let distance = d + 1;
+            if distance > self.made {
+                return Err(bad("a reference before the start"));
+            }
+            if self.made + len > self.size {
+                return Err(bad("a copy past the size"));
+            }
+            self.copy = (len, distance);
+        }
+        note_work(0, self.made - start);
+        Ok(())
+    }
+
+    /// How many input bytes the part decoded so far took, and whether every bit left unused is
+    /// zero (in the trees' blocks and after the last code).
+    fn finish(mut self) -> Result<(usize, bool), LhError> {
+        let used = self.bits.at.div_ceil(8);
+        let last = (used * 8 - self.bits.at) as u32;
+        let clean = self.clean_trees && self.bits.take(last)? == 0;
+        Ok((used, clean))
+    }
+}
+
+thread_local! {
+    static WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many trees this thread's CX LH decoders have parsed so far, and how many plain bytes
+/// they have made (or counted, for a check): the counting hook for decode costs.
+#[cfg(test)]
+pub(crate) fn work_so_far() -> (u64, u64) {
+    WORK.with(std::cell::Cell::get)
+}
+
+fn note_work(trees: u64, made: usize) {
+    WORK.with(|w| {
+        let (t, m) = w.get();
+        w.set((t + trees, m + made as u64));
+    });
+}
+
 /// Bits of `b` read most significant first, byte by byte.
 struct Bits<'a> {
     b: &'a [u8],
@@ -199,6 +363,7 @@ type Tree = (Vec<u16>, usize, bool);
 /// The tree whose block starts at `at`. Every node reachable from the root is checked once
 /// (nodes may share children): its children lie inside the table.
 fn read_tree(b: &[u8], at: usize, form: Form) -> Result<Tree, LhError> {
+    note_work(1, 0);
     let bad = LhError;
     let field = b
         .get(at..at + form.field)
@@ -258,58 +423,12 @@ fn symbol(table: &[u16], form: Form, bits: &mut Bits) -> Result<usize, LhError> 
 /// Decodes up to `limit` bytes into `out`, or only counts them when there is no `out`; how many
 /// input bytes the decoded part took, and whether every bit left unused is zero (in the trees'
 /// blocks and after the last code).
-fn run(b: &[u8], limit: usize, mut out: Option<&mut Vec<u8>>) -> Result<(usize, bool), LhError> {
+fn run(b: &[u8], limit: usize, out: Option<&mut Vec<u8>>) -> Result<(usize, bool), LhError> {
     crate::wrap::note_decode(b.len(), limit.saturating_mul(21) / 8 + 0x600);
-    let bad = LhError;
-    let (size, at) = size_and_start(b).ok_or(bad("no CX LH header"))?;
-    if size > MAX {
-        return Err(bad("larger than 64 MiB"));
-    }
-    let (lengths, at, clean_lengths) = read_tree(b, at, LENGTHS)?;
-    let (offsets, at, clean_offsets) = read_tree(b, at, OFFSETS)?;
-    let want = size.min(limit);
-    if let Some(out) = out.as_deref_mut() {
-        // a tiny stream may claim 64 MiB: reserve only what the input plausibly makes, the
-        // vector grows on demand beyond that
-        out.reserve(want.min(b.len().saturating_mul(8).saturating_add(64)));
-    }
-    let mut bits = Bits { b, at: at * 8 };
-    let mut made = 0usize;
-    while made < want {
-        let sym = symbol(&lengths, LENGTHS, &mut bits)?;
-        if sym < 0x100 {
-            if let Some(out) = out.as_deref_mut() {
-                out.push(sym as u8);
-            }
-            made += 1;
-            continue;
-        }
-        let len = sym - 0x100 + MIN_LEN;
-        let k = symbol(&offsets, OFFSETS, &mut bits)? as u32;
-        let d = if k <= 1 {
-            k as usize
-        } else {
-            1 << (k - 1) | bits.take(k - 1)?
-        };
-        let distance = d + 1;
-        if distance > made {
-            return Err(bad("a reference before the start"));
-        }
-        if made + len > size {
-            return Err(bad("a copy past the size"));
-        }
-        let n = len.min(want - made);
-        if let Some(out) = out.as_deref_mut() {
-            for _ in 0..n {
-                out.push(out[out.len() - distance]);
-            }
-        }
-        made += n;
-    }
-    let used = bits.at.div_ceil(8);
-    let last = (used * 8 - bits.at) as u32;
-    let clean = clean_lengths && clean_offsets && bits.take(last)? == 0;
-    Ok((used, clean))
+    let mut d = Decoder::new(b)?;
+    let want = d.size.min(limit);
+    d.advance(want, out)?;
+    d.finish()
 }
 
 /// The header for `n` unpacked bytes: 24 bits below 16 MiB (and above 0), else 0 and 32 bits.
@@ -1043,6 +1162,69 @@ mod tests {
         for cut in 0..hand.len() {
             let _ = decompress(&hand[..cut]);
             let _ = is_lh(&hand[..cut]);
+        }
+    }
+
+    #[test]
+    fn lh_prefix_rounds_parse_the_trees_once() {
+        let data: Vec<u8> = (0..20_000u32)
+            .map(|i| (i * 7 % 251) as u8 ^ (i / 97) as u8)
+            .collect();
+        let packed = compress(&data);
+        let (trees, made) = work_so_far();
+        let mut p = Prefix::new(&packed).unwrap();
+        for n in [100, 1000, 5000, 12_000] {
+            assert_eq!(p.extend_to(n).unwrap(), &data[..n]);
+        }
+        let (t, m) = work_so_far();
+        assert_eq!(t - trees, 2, "both trees parsed once");
+        assert_eq!(
+            m - made,
+            12_000,
+            "the bytes of the largest round, not their sum"
+        );
+        // a smaller round after a larger one decodes nothing
+        assert_eq!(p.extend_to(10).unwrap(), &data[..10]);
+        assert_eq!(p.extend_to(usize::MAX).unwrap(), &data[..]);
+        assert_eq!(work_so_far().1 - m, (20_000 - 12_000) as u64);
+    }
+
+    #[test]
+    fn lh_prefix_fails_like_the_one_shot_decoder() {
+        let data: Vec<u8> = (0..600u32).map(|i| (i * 7 % 13) as u8).collect();
+        let streams = [
+            compress(&data),
+            good_abc(),
+            abc(9, "0", "110001111"),
+            abc(8, "0", "110000001"),
+            abc(9, "1", "110000001"),
+            lh_literals(b"literals only, literals only"),
+        ];
+        let rounds: [&[usize]; 5] = [
+            &[usize::MAX],
+            &[1, 3, 7, 50, 700],
+            &[4, 5, 6, 8, 9, 10],
+            &[0, 2, 2, 1, 600, 599, 601],
+            &[700, 3, 700, 5, 9],
+        ];
+        for (i, s) in streams.iter().enumerate() {
+            for cut in 0..=s.len() {
+                let part = &s[..cut];
+                for steps in rounds {
+                    let mut p = Prefix::new(part);
+                    for &n in steps.iter() {
+                        let one = decompress_prefix(part, n);
+                        let resumed = match &mut p {
+                            Ok(p) => p.extend_to(n).map(<[u8]>::to_vec),
+                            Err(e) => Err(e.clone()),
+                        };
+                        assert_eq!(
+                            resumed, one,
+                            "stream {i}, cut {cut}, rounds {steps:?} at {n}"
+                        );
+                    }
+                }
+            }
         }
     }
 

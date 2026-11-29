@@ -2792,8 +2792,8 @@ mod tests {
         let unpacks = wrap::unpacked_so_far().0 - before;
         assert_eq!(kinds.limited, 2);
         assert_eq!(
-            unpacks, 2,
-            "the top file twice (its table, the walk), no member"
+            unpacks, 1,
+            "the top file once (its table and the walk share it), no member"
         );
     }
 
@@ -2845,8 +2845,8 @@ mod tests {
         let unpacks = wrap::unpacked_so_far().0 - before;
         assert_eq!(kinds.limited, 2);
         assert_eq!(
-            unpacks, 3,
-            "the top file twice and the first member, no other"
+            unpacks, 2,
+            "the top file once (its table and the walk share it) and the first member, no other"
         );
     }
 

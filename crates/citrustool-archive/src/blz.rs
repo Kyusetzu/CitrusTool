@@ -116,6 +116,18 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, BlzError> {
     Ok(out)
 }
 
+/// [`decompress`] in one walk of the stream: the plain bytes of `b` when it is whole BLZ (as
+/// [`validate`] checks it, with the same errors), its plain length allocated first. The footer
+/// bounds that to [`MAX`] and to [`MAX_RATIO`] bytes per stream byte; a caller that must not
+/// allocate even that for a broken stream uses [`decompress`].
+pub fn decompress_checked(b: &[u8]) -> Result<Vec<u8>, BlzError> {
+    let f = footer_of(b).ok_or(BlzError("no BLZ footer"))?;
+    let mut out = vec![0u8; f.plain_len];
+    out[..f.prefix].copy_from_slice(&b[..f.prefix]);
+    run(b, f, Some(&mut out))?;
+    Ok(out)
+}
+
 /// The first `limit` plain bytes of `b` (all of them when there are fewer), the stream checked in
 /// one walk. BLZ is read from the end, so `b` must be the whole file; a prefix within the raw part
 /// is had without writing the rest.

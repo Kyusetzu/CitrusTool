@@ -288,6 +288,33 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_tops_uncached_files_run_unpacks_the_top_once() {
+        use citrustool_archive::testing::sarc_bytes;
+        use citrustool_archive::{wrap, yaz0};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let mut text = b"MsgStdBn".to_vec();
+        text.extend(b"some text, some more text ".repeat(40));
+        let sarc = sarc_bytes(false, 4, &[("a.msbt", &text), ("b.bin", b"plain bytes")]);
+        std::fs::write(project.join("0000/romfs/t.szs"), yaz0::compress(&sarc)).unwrap();
+        let (before, _) = wrap::unpacked_so_far();
+        let all = list_files(&project, None, false, true).unwrap();
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        let inside: String = all
+            .lines()
+            .filter(|l| l.contains("t.szs"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            inside,
+            "Archive      0000/romfs/t.szs  SARC, 2 files, Yaz0, new\n\
+             -            0000/romfs/t.szs::b.bin\n\
+             Messages     0000/romfs/t.szs::a.msbt  MSBT\n"
+        );
+        assert_eq!(unpacks, 1, "the packed top once, its members are plain");
+    }
+
+    #[test]
     fn a_files_run_with_the_walk_cache_alone_lists_the_same() {
         let (_f, project) = packed_bg4_project();
         let first = list_files(&project, None, false, true).unwrap();

@@ -481,7 +481,6 @@ impl ModelProject {
     fn support_by_prefix(&self, full: &Path, name: &str, head: Vec<u8>) -> Option<bool> {
         let stored_len = std::fs::metadata(full).ok()?.len();
         let plain_cgfx = head.starts_with(b"CGFX") && wrap::plain_sound(&head, stored_len);
-        let mut stored: Option<Vec<u8>> = None;
         let len = if plain_cgfx {
             usize::try_from(stored_len).ok()?
         } else {
@@ -492,27 +491,31 @@ impl ModelProject {
             let w = wrap::codec_of(&first).filter(|_| !is_banner(name, &first))?;
             usize::try_from(wrap::unpacked_len(w, &first)?).ok()?
         };
-        let mut have = head;
-        for _ in 0..4 {
-            let need = match cgfx::support_within(&have, len) {
-                Ok(support) => return Some(support),
-                Err(n) if n > have.len() && n <= len => n,
-                Err(_) => return None,
-            };
-            let bytes = match &stored {
-                Some(b) => b,
-                None => stored.insert(read_bounded(full).ok()?),
-            };
-            have = if plain_cgfx {
+        let next = |have: &[u8]| match cgfx::support_within(have, len) {
+            Ok(support) => Err(Some(support)),
+            Err(n) if n > have.len() && n <= len => Ok(n),
+            Err(_) => Err(None),
+        };
+        let mut need = match next(&head) {
+            Ok(n) => n,
+            Err(told) => return told,
+        };
+        let bytes = read_bounded(full).ok()?;
+        // one decoder across the rounds: a CX LH stream's trees are parsed once
+        let mut rounds = wrap::rounds(&bytes, bytes.len());
+        for round in 0..4 {
+            let have = if plain_cgfx {
                 bytes[..need.min(bytes.len())].to_vec()
             } else {
-                let size = bytes.len();
-                let (_, prefix) = wrap::head(bytes, size, need)?;
-                prefix
+                rounds.head(need)?.1
             };
-            if have.len() < need {
+            if have.len() < need || round == 3 {
                 return None;
             }
+            need = match next(&have) {
+                Ok(n) => n,
+                Err(told) => return told,
+            };
         }
         None
     }

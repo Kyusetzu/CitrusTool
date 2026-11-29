@@ -276,7 +276,23 @@ fn unpack(stored: Vec<u8>) -> Result<(Vec<u8>, Option<Wrap>), ArchiveError> {
 /// What a top file is read from: the file itself, or its unpacked bytes.
 enum Source {
     File(BufReader<File>),
-    Bytes(Cursor<Vec<u8>>),
+    Bytes(Cursor<Shared>),
+}
+
+/// Plain bytes that several readers share, each with a cursor of its own.
+#[derive(Clone)]
+struct Shared(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Source {
+    fn bytes(plain: Vec<u8>) -> Source {
+        Source::Bytes(Cursor::new(Shared(std::sync::Arc::new(plain))))
+    }
 }
 
 impl Read for Source {
@@ -337,7 +353,7 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
     Ok(Top {
         kind,
         len: plain.len() as u64,
-        src: Source::Bytes(Cursor::new(plain)),
+        src: Source::bytes(plain),
         packed: Some((w, bytes)),
     })
 }
@@ -565,6 +581,19 @@ pub fn walk_admitted(
     hooks: &mut Hooks,
     visit: &mut dyn FnMut(&Seen) -> Step,
 ) -> Result<(), ArchiveError> {
+    walk_shared(root, file, cached, None, hooks, visit)
+}
+
+/// [`walk_admitted`], a packed top file read from `top` ([`Opened::shared_top`]) instead of
+/// unpacked again when it is the same file in the same state; else opened as there.
+pub fn walk_shared(
+    root: &Path,
+    file: &str,
+    cached: bool,
+    top: Option<SharedTop>,
+    hooks: &mut Hooks,
+    visit: &mut dyn FnMut(&Seen) -> Step,
+) -> Result<(), ArchiveError> {
     let full = checked(root, file)?;
     let key = file_key(&full);
     let mut cache = if cached {
@@ -584,7 +613,16 @@ pub fn walk_admitted(
         },
         None => None,
     };
-    let mut top = open_top(&full, file)?;
+    let mut top = match top.filter(|t| t.file == file && key.is_some() && t.key == key) {
+        Some(t) => Top {
+            kind: t.kind,
+            src: Source::Bytes(Cursor::new(t.plain)),
+            len: t.len,
+            // a walk needs only how it was packed, never its stored bytes
+            packed: Some((t.wrap, Vec::new())),
+        },
+        None => open_top(&full, file)?,
+    };
     let packed = top.packed.is_some();
     let kids = match need {
         Some(need) => {
@@ -1750,9 +1788,22 @@ pub fn changes_until(
 pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError> {
     let p = address::split(address).ok_or_else(|| refuse(format!("{address} is no address")))?;
     let full = checked(root, &p.file)?;
+    let mut shared = None;
     let (kind, len, mut src, streamed) = if p.segments.is_empty() {
+        // the state of the file before it is read: a walk handed the unpacked top checks it
+        let key = file_key(&full);
         let top = open_top(&full, &p.file)?;
         let streamed = top.packed.is_none() && streams(top.kind);
+        if let (Some((wrap, _)), Source::Bytes(c)) = (&top.packed, &top.src) {
+            shared = Some(SharedTop {
+                file: p.file.clone(),
+                key,
+                kind: top.kind,
+                len: top.len,
+                wrap: *wrap,
+                plain: c.get_ref().clone(),
+            });
+        }
         (top.kind, top.len, top.src, streamed)
     } else {
         let p = member_path(address)?;
@@ -1762,7 +1813,7 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
         let len = plain.len() as u64;
         let kind = container::detect_at(&plain, len, None, Some(parent))
             .ok_or_else(|| container::none_found(address))?;
-        (kind, len, Source::Bytes(Cursor::new(plain)), false)
+        (kind, len, Source::bytes(plain), false)
     };
     let members = container::list(kind, &mut src, len)?;
     let padding = container::padding(kind, &members);
@@ -1773,6 +1824,7 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
         members,
         padding,
         src,
+        shared,
     })
 }
 
@@ -1788,9 +1840,30 @@ pub struct Opened {
     /// The padding its members may carry ([`container::padding`]).
     pub padding: usize,
     src: Source,
+    /// A packed top file's plain bytes, for a walk of it ([`Opened::shared_top`]).
+    shared: Option<SharedTop>,
+}
+
+/// The plain bytes of a packed top file that [`open_container`] unpacked, handed to a walk of
+/// the same file ([`walk_shared`]) so it is not unpacked again.
+#[derive(Clone)]
+pub struct SharedTop {
+    file: String,
+    /// The file's state before it was read: a walk of another state opens it anew.
+    key: Option<(u64, u64, u32)>,
+    kind: Kind,
+    len: u64,
+    wrap: Wrap,
+    plain: Shared,
 }
 
 impl Opened {
+    /// The plain bytes of the packed top file this is, shared (nothing copied); None for a
+    /// plain top file, which a walk reads in place, and for a member.
+    pub fn shared_top(&self) -> Option<SharedTop> {
+        self.shared.clone()
+    }
+
     /// The stored bytes of `m` (one of [`Opened::members`]), refused past [`MAX_MEMBER`].
     pub fn stored(&mut self, m: &Member) -> Result<Vec<u8>, ArchiveError> {
         if m.len() > MAX_MEMBER {
@@ -2317,6 +2390,51 @@ mod tests {
     use crate::{lz10, lz11};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
+
+    #[test]
+    fn a_shared_top_is_walked_unless_the_file_changed() {
+        use crate::testing::sarc_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let szs = |files: &[(&str, &[u8])]| crate::yaz0::compress(&sarc_bytes(false, 4, files));
+        std::fs::write(root.join("t.szs"), szs(&[("a.bin", b"aaaa")])).unwrap();
+        let seen = |top: Option<SharedTop>| {
+            let mut out = Vec::new();
+            let hooks = &mut Hooks {
+                admit: &mut |_, _| true,
+                listed: &mut |_, _, _, _| {},
+                whole: true,
+            };
+            let (before, _) = wrap::unpacked_so_far();
+            walk_shared(root, "t.szs", false, top, hooks, &mut |m| {
+                out.push(m.address.to_string());
+                Step::Skip
+            })
+            .unwrap();
+            (out, wrap::unpacked_so_far().0 - before)
+        };
+        let shared = open_container(root, "t.szs").unwrap().shared_top();
+        assert!(shared.is_some());
+        assert_eq!(seen(shared.clone()), (vec!["t.szs::a.bin".to_string()], 0));
+        assert_eq!(seen(None), (vec!["t.szs::a.bin".to_string()], 1));
+        // another state of the file: the walk opens it anew
+        std::fs::write(root.join("t.szs"), szs(&[("b.bin", b"b"), ("c.bin", b"c")])).unwrap();
+        let (now, unpacks) = seen(shared);
+        assert_eq!(now, ["t.szs::b.bin", "t.szs::c.bin"]);
+        assert_eq!(unpacks, 1);
+        // a plain top file shares nothing: it is read in place
+        std::fs::write(
+            root.join("p.sarc"),
+            sarc_bytes(false, 4, &[("a.bin", b"a")]),
+        )
+        .unwrap();
+        assert!(
+            open_container(root, "p.sarc")
+                .unwrap()
+                .shared_top()
+                .is_none()
+        );
+    }
 
     /// An LZ11 stream of `plain` made of literals only (`compress` would make another one).
     fn literal_lz11(plain: &[u8]) -> Vec<u8> {
