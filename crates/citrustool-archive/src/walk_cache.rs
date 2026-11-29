@@ -2,7 +2,7 @@
 //! top file itself, a BG4's bit-31 members, an OBT's LZ11 ones, LZ, CX LH or BLZ members of any
 //! container, at any depth) and what it found inside, kept per top file under [`WALKS`] and keyed
 //! by the file's size and modified time. Per member: its plain length, its first and last bytes
-//! ([`SHORT`] each), whether it holds a container, and, once a walk went into it, the members
+//! ([`SHORT`] and [`SHORT_TAIL`]), whether it holds a container, and, once a walk went into it, the members
 //! inside in walk order (each with a record of its own). With it, the next walk shows such
 //! members without unpacking anything, and unpacks only when the visitor asks for more
 //! ([`crate::members::Step`]). A cache made for another state of the file, or one that cannot be
@@ -18,11 +18,16 @@ use crate::address::JOIN;
 pub const WALKS: &str = ".citrus/archive-walk";
 
 /// The first bytes of a cache file: its format and version.
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x03";
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x04";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
 pub(crate) const SHORT: usize = 0x40;
+
+/// How many last plain bytes a record keeps of a member: a layout image's footer (0x28 bytes)
+/// with the most zeros a pack puts after it (0x80), so a tool tells an image at the end of a
+/// member, padding or not, from the record alone.
+pub(crate) const SHORT_TAIL: usize = 0xA8;
 
 /// The most a cache file may be: larger ones are not read, nor written. What a walk holds is
 /// bounded by [`crate::members::MAX_MEMBER`] a level; the cache it reads counts against the same
@@ -52,7 +57,7 @@ pub(crate) struct Unpacked {
     pub peeked: bool,
     /// Its first plain bytes ([`SHORT`]), or all of them when it is that small.
     pub head: Vec<u8>,
-    /// Its last plain bytes ([`SHORT`]).
+    /// Its last plain bytes ([`SHORT_TAIL`]).
     pub tail: Vec<u8>,
     /// The members inside (by address, in walk order), once a walk went into it.
     pub children: Option<Vec<String>>,
@@ -64,9 +69,10 @@ impl Unpacked {
         self.head.len() as u64 == self.len
     }
 
-    /// The record with the last [`SHORT`] bytes of `tail` (the member's last bytes) as its tail.
+    /// The record with the last [`SHORT_TAIL`] bytes of `tail` (the member's last bytes) as its
+    /// tail.
     pub fn with_tail(mut self, tail: &[u8]) -> Unpacked {
-        self.tail = tail[tail.len().saturating_sub(SHORT)..].to_vec();
+        self.tail = tail[tail.len().saturating_sub(SHORT_TAIL)..].to_vec();
         self
     }
 }

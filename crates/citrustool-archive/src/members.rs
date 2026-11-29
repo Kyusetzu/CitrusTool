@@ -33,7 +33,7 @@ pub const ORIGINALS: &str = ".citrus/archive/original";
 /// Where the kind cache of archives lives, project-relative (kept by the front end).
 pub const KINDS: &str = ".citrus/archive-kinds";
 pub use crate::walk_cache::WALKS;
-use crate::walk_cache::{SHORT, Unpacked, WalkCache};
+use crate::walk_cache::{SHORT, SHORT_TAIL, Unpacked, WalkCache};
 
 /// The archive state a kind cache text was made for: its `size`, `modified` (seconds) and
 /// `nanos` lines, as the front end writes them.
@@ -484,7 +484,8 @@ pub struct Seen<'a> {
     /// Whether `head` is the whole member.
     pub whole: bool,
     /// Whether it is shown from the walk cache ([`WALKS`]), nothing read or unpacked for it:
-    /// `head` and `tail` are its plain bytes' first and last ones, cut to a few dozen. A visitor
+    /// `head` and `tail` are its plain bytes' first ones ([`SHORT`]) and last ones (0xA8, a
+    /// layout image's footer and a pack's zeros after it). A visitor
     /// that needs more than a magic and the header fields next to it asks for [`Step::More`].
     pub short: bool,
     /// How the member was stored, on a view of it unpacked now: `None` for a plain one, and on
@@ -1052,7 +1053,7 @@ fn walk_level(
                             let size = plain.len() as u64;
                             let holds =
                                 container::detect_at(&plain, size, None, Some(kind)).is_some();
-                            let tail = &plain[plain.len().saturating_sub(SHORT)..];
+                            let tail = &plain[plain.len().saturating_sub(SHORT_TAIL)..];
                             cache.put(&here, record(m.len(), &plain, size, holds).with_tail(tail));
                         }
                         (Some(plain), Step::Whole)

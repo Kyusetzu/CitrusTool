@@ -26,18 +26,26 @@ fn padded(v: usize) -> usize {
 
 /// The BCLIM's facts from its footer.
 pub fn read(b: &[u8]) -> Result<Clim, TextureError> {
-    let bad = |why: &str| TextureError::format(WHAT, why);
     if b.len() < FOOTER {
+        return Err(TextureError::format(WHAT, "shorter than its footer"));
+    }
+    read_footer(&b[b.len() - FOOTER..], b.len())
+}
+
+/// The facts from the footer `f` (the last 0x28 bytes) of a BCLIM of `len` bytes: everything
+/// [`read`] checks needs only these.
+pub fn read_footer(f: &[u8], len: usize) -> Result<Clim, TextureError> {
+    let bad = |why: &str| TextureError::format(WHAT, why);
+    if f.len() != FOOTER || len < FOOTER {
         return Err(bad("shorter than its footer"));
     }
-    let footer = b.len() - FOOTER;
-    if &b[footer..footer + 4] != b"CLIM" || &b[footer + 0x14..footer + 0x18] != b"imag" {
+    if &f[..4] != b"CLIM" || &f[0x14..0x18] != b"imag" {
         return Err(bad("no CLIM footer"));
     }
-    let imag = footer + 0x14;
-    let width = usize::from(u16::from_le_bytes([b[imag + 8], b[imag + 9]]));
-    let height = usize::from(u16::from_le_bytes([b[imag + 10], b[imag + 11]]));
-    let format = Format::from_clim(b[imag + 12]).ok_or_else(|| bad("an unknown format"))?;
+    let imag = 0x14;
+    let width = usize::from(u16::from_le_bytes([f[imag + 8], f[imag + 9]]));
+    let height = usize::from(u16::from_le_bytes([f[imag + 10], f[imag + 11]]));
+    let format = Format::from_clim(f[imag + 12]).ok_or_else(|| bad("an unknown format"))?;
     let clim = Clim {
         width,
         height,
@@ -48,7 +56,7 @@ pub fn read(b: &[u8]) -> Result<Clim, TextureError> {
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err(bad("a size of zero or over 4096"));
     }
-    if pica::data_size(format, clim.stored_width, clim.stored_height, 1) > footer {
+    if pica::data_size(format, clim.stored_width, clim.stored_height, 1) > len - FOOTER {
         return Err(bad("fewer pixel bytes than its size needs"));
     }
     Ok(clim)

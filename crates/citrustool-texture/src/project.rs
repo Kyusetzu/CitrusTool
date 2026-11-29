@@ -56,16 +56,13 @@ pub enum Holder {
 }
 
 impl Holder {
-    /// Whether a member of this kind is judged from its whole bytes: an image, an archive's
-    /// images, a packed image's whole stream. The others are judged from a head.
+    /// Whether a member of this kind is judged from its whole bytes: an archive's images, a
+    /// packed image's whole stream. The others are judged from a head, a layout image from its
+    /// footer and length.
     pub fn needs_whole(&self) -> bool {
         matches!(
             self,
-            Holder::Clim
-                | Holder::Flim
-                | Holder::Darc
-                | Holder::PackedDarc
-                | Holder::PackedRawImage
+            Holder::Darc | Holder::PackedDarc | Holder::PackedRawImage
         )
     }
 
@@ -483,7 +480,9 @@ const CLIM_FOOTER: usize = 0x28;
 
 /// The magic (`CLIM` or `FLIM`) of `tail`, the last bytes of a file of `len`, when it is a
 /// layout image's footer that gives the file's size.
+/// `tail` may be longer than the footer: its last [`CLIM_FOOTER`] bytes are read.
 fn layout_footer(tail: &[u8], len: u64) -> Option<&'static [u8; 4]> {
+    let tail = &tail[tail.len().saturating_sub(CLIM_FOOTER)..];
     if tail.len() != CLIM_FOOTER
         || &tail[0x14..0x18] != b"imag"
         || u64::from(u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]])) != len
@@ -493,6 +492,56 @@ fn layout_footer(tail: &[u8], len: u64) -> Option<&'static [u8; 4]> {
     [b"CLIM", b"FLIM"]
         .into_iter()
         .find(|m| tail.starts_with(*m))
+}
+
+/// What the last bytes `tail` of a member of `len` bytes say of a layout image in it, as
+/// [`clim_end`] would find it in all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailImage {
+    /// A CLIM or FLIM that ends at this length (before a pack's zeros).
+    Image(Holder, u64),
+    /// No layout image.
+    No,
+    /// Its zeros run on past `tail`: only the whole member tells.
+    Unknown,
+}
+
+fn tail_image(tail: &[u8], len: u64) -> TailImage {
+    let t = tail.len();
+    for pad in (0..=0x80usize).step_by(4) {
+        if (pad + CLIM_FOOTER) as u64 > len {
+            return TailImage::No;
+        }
+        if !tail[t - pad.min(t)..].iter().all(|&c| c == 0) {
+            return TailImage::No;
+        }
+        if pad + CLIM_FOOTER > t {
+            return TailImage::Unknown;
+        }
+        let end = len - pad as u64;
+        match layout_footer(&tail[t - pad - CLIM_FOOTER..t - pad], end) {
+            Some(b"CLIM") => return TailImage::Image(Holder::Clim, end),
+            Some(_) => return TailImage::Image(Holder::Flim, end),
+            None => {}
+        }
+    }
+    TailImage::No
+}
+
+/// Whether the layout image whose footer ends at `end` in a member of `len` bytes (`tail` its
+/// last bytes) reads: [`layout_image`] needs only the footer and the image's length.
+fn layout_tail_ok(tail: &[u8], len: u64, end: u64) -> bool {
+    let cut = (len - end) as usize;
+    let Some(at) = tail.len().checked_sub(cut + CLIM_FOOTER) else {
+        return false;
+    };
+    let f = &tail[at..at + CLIM_FOOTER];
+    let end = end as usize;
+    if f.starts_with(b"FLIM") {
+        flim::read_footer(f, end).is_ok()
+    } else {
+        clim::read_footer(f, end).is_ok()
+    }
 }
 
 /// Where a CLIM or FLIM followed by zero padding (a pack member's) ends: its footer's file size
@@ -709,38 +758,60 @@ impl TextureProject {
                     });
                 }
                 if walks {
-                    self.files_inside(&path, bytes, &mut out);
+                    self.files_inside(&path, bytes.is_some(), &mut out);
                 }
             }
         }
         out
     }
 
-    /// The texture files inside the container `path` (its stored bytes when at hand), at any
+    /// The texture files inside the container `path` (a DARC read whole when `darc`), at any
     /// depth, by address: tables and heads read, a member whole only when its kind needs it. A
     /// DARC's own images are its entries and a DARC inside is one file: neither is gone into.
     /// Whether a member changed is asked once for the container.
-    fn files_inside(&self, path: &str, bytes: Option<Vec<u8>>, out: &mut Vec<TextureFile>) {
+    fn files_inside(&self, path: &str, darc: bool, out: &mut Vec<TextureFile>) {
         let mut found = Vec::new();
         let mut visit = |m: &members::Seen| {
             let inner = &m.address[path.len() + 2..];
             let name = member_name(inner);
             let holder = Holder::by_content(name, m.head, m.len, || m.tail.to_vec());
-            // what a head and tail cannot settle: an image read whole, an archive's images, a
-            // packed image unpacked, a CLIM followed by a pack's zeros
+            // a layout image by its footer, also one before a pack's zeros, as the whole member
+            // would show it
+            let image = match holder {
+                None | Some(Holder::Clim | Holder::Flim) if !m.whole => tail_image(m.tail, m.len),
+                _ => TailImage::No,
+            };
+            let (holder, end) = match image {
+                TailImage::Image(h, end) => (Some(h), end),
+                _ => (holder, m.len),
+            };
+            // a BLZ stream by its end: it matters for a holder, or when the raw prefix is too
+            // short for the 16 unpacked bytes a kind is told by (with a longer one they are the
+            // head's, which shows no holder)
+            let blz_end = (m.head.len() as u64) < m.len
+                && blz::footer(m.tail, m.len).is_some_and(|f| holder.is_some() || f.prefix < 16);
+            // what a head and tail cannot settle: an archive's images, a packed image unpacked,
+            // zeros that may follow a CLIM, a BLZ stream
             let unsure = match holder {
-                None => m.tail.last() == Some(&0),
+                None => image == TailImage::Unknown || blz_end,
                 Some(h) => h.needs_whole(),
             };
-            // shown from the walk cache, cut short: one whose head cannot settle it (or whose
-            // bytes are packed again, at the start or as BLZ at the end) is shown as without the
-            // cache, and judged as then
+            let by_view = |h: Holder| match h {
+                Holder::Clim | Holder::Flim => Some(layout_tail_ok(m.tail, m.len, end)),
+                _ => holds_by_head(m.head, m.len as usize, h),
+            };
+            // shown from the walk cache, cut short: one whose head and tail cannot settle it (or
+            // whose bytes are packed again: a packed kind, whose whole stream must check out, or
+            // BLZ by its end) is shown as without the cache, and judged as then. A start that
+            // only looks like a codec's type byte (an image's pixels) is judged as shown: the
+            // whole member would show the same head
+
             if m.short
                 && !m.whole
                 && (unsure
-                    || wrap::by_type(m.head).is_some()
-                    || (m.head.len() as u64) < m.len && blz::footer(m.tail, m.len).is_some()
-                    || holder.is_some_and(|h| holds_by_head(m.head, m.len as usize, h).is_none()))
+                    || holder.is_some_and(Holder::is_packed)
+                    || blz_end
+                    || holder.is_some_and(|h| by_view(h).is_none()))
             {
                 return members::Step::More;
             }
@@ -751,7 +822,7 @@ impl TextureProject {
                 member_holder(name, m.head.to_vec())
                     .map(|(h, b)| (h, holds_textures(&b, b.len(), h)))
             } else {
-                holder.map(|h| (h, holds_textures(m.head, m.len as usize, h)))
+                holder.map(|h| (h, by_view(h) == Some(true)))
             };
             if let Some((h, true)) = holder {
                 found.push((m.address.to_string(), h, !inner.contains("::")));
@@ -761,15 +832,12 @@ impl TextureProject {
                 _ => members::Step::Enter,
             }
         };
-        let walked = match &bytes {
-            Some(b) => members::top_plain(path, b.clone())
-                .map(|top| members::walk_in(path, &top, &mut visit)),
-            None => members::walk(&self.root, path, &mut visit),
-        };
+        // through the walk cache, a DARC read whole for its images too: its packed members are
+        // then unpacked once, not on every scan
+        let walked = members::walk(&self.root, path, &mut visit);
         if walked.is_err() {
             return;
         }
-        let darc = bytes.is_some();
         found.retain(|(_, h, direct)| {
             !(darc && *direct && matches!(h, Holder::Clim | Holder::Flim))
         });
@@ -2886,5 +2954,138 @@ pub(crate) mod tests {
             let warm = listing(&p);
             assert_eq!(warm, cold, "{order:?}");
         }
+    }
+
+    #[test]
+    fn a_layout_footer_is_found_in_a_longer_tail() {
+        let clim = clim_bytes(64, 64, Format::Rgba4);
+        let flim = crate::testing::flim_bytes(64, 64, Format::Rgba4, 4);
+        for (b, want) in [(clim, Holder::Clim), (flim, Holder::Flim)] {
+            let head = &b[..0x40];
+            let tail = b[b.len() - 0x100..].to_vec();
+            let got = Holder::by_content("", head, b.len() as u64, || tail.clone());
+            assert_eq!(got, Some(want));
+        }
+    }
+
+    #[test]
+    fn a_cached_texture_scan_reads_no_layout_image_whole() {
+        use citrustool_archive::testing::sarc_bytes;
+        use citrustool_archive::wrap;
+        let clim = clim_bytes(32, 32, Format::Rgba4);
+        let flim = crate::testing::flim_bytes(32, 32, Format::Rgba4, 4);
+        let cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        // a sibling that is no image and ends in zeros
+        let mut blob = b"0123456789abcdef".repeat(16);
+        blob.extend([0u8; 0x10]);
+        let sarc = sarc_bytes(
+            false,
+            4,
+            &[("a.bclim", &clim), ("b.bin", &blob), ("c.bcres", &cgfx)],
+        );
+        let dir = packed_bg4_project(&[
+            ("a.bclim", clim.clone()),
+            ("b.bflim", flim),
+            ("s.sarc", sarc),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 4, "{cold:?}");
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(
+            unpacks, 0,
+            "images judged from the cached footer and length"
+        );
+    }
+
+    #[test]
+    fn a_cached_image_whose_pixels_start_like_a_codec_is_not_read_whole() {
+        use citrustool_archive::wrap;
+        let mut members = Vec::new();
+        for first in [0x10u8, 0x11, 0x40] {
+            let mut clim = clim_bytes(32, 32, Format::Rgba4);
+            clim[0] = first;
+            members.push((format!("{first:x}.bclim"), clim));
+        }
+        let members: Vec<(&str, Vec<u8>)> = members
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect();
+        let dir = packed_bg4_project(&members);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 3, "{cold:?}");
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(unpacks, 0, "judged from the cached footer and length");
+    }
+
+    #[test]
+    fn a_cached_scan_reads_no_member_whole_for_zeros_at_its_end() {
+        use citrustool_archive::testing::{pack_bytes, sarc_bytes};
+        use citrustool_archive::wrap;
+        // a CLIM followed by a pack's zeros (up to 0x80 of them), and a blob that ends in zeros
+        let clim = clim_bytes(32, 32, Format::Rgba4);
+        let pack = pack_bytes(b"PK", 0x80, &[&clim, b"other"]);
+        let mut blob = b"0123456789abcdef".repeat(16);
+        blob.extend([0u8; 0x100]);
+        let sarc = sarc_bytes(false, 4, &[("pk.bin", &pack), ("z.bin", &blob)]);
+        let dir = packed_bg4_project(&[("s.sarc", sarc), ("z.bin", blob.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 1, "{cold:?}");
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(unpacks, 0, "the cached tail reaches past a pack's zeros");
+    }
+
+    #[test]
+    fn a_cached_container_whose_end_looks_like_blz_is_not_read_whole() {
+        use citrustool_archive::testing::sarc_bytes;
+        use citrustool_archive::{blz, wrap};
+        let clim = clim_bytes(32, 32, Format::Rgba4);
+        // a last member whose last 8 bytes read as a BLZ footer with a raw prefix of more than
+        // 16 bytes: unpacked, its first bytes would be the ones the head shows
+        let mut odd = b"0123456789abcdef".repeat(8);
+        odd.extend(((8u32 << 24) | 0x40).to_le_bytes());
+        odd.extend(0x10u32.to_le_bytes());
+        let sarc = sarc_bytes(false, 4, &[("a.bclim", &clim), ("z.bin", &odd)]);
+        assert!(blz::footer_of(&sarc).is_some_and(|f| f.prefix >= 16));
+        let dir = packed_bg4_project(&[("s.sarc", sarc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 1, "{cold:?}");
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(unpacks, 0, "a BLZ end that cannot make a holder");
+    }
+
+    #[test]
+    fn a_cached_scan_of_a_darc_unpacks_none_of_its_packed_members() {
+        use citrustool_archive::wrap;
+        let blob = b"0123456789abcdef".repeat(64);
+        let darc = darc_bytes(&[
+            ("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4)),
+            ("x/b.bin", lz11::compress(&blob)),
+        ]);
+        let file = "0000/romfs/ui/a.arc";
+        let dir = project_with(&[(file, darc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold, [format!("{file} Darc false")]);
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(unpacks, 0, "the DARC's walk is cached too");
     }
 }
