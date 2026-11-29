@@ -527,6 +527,12 @@ pub fn obt_lz11(plain: &[u8]) -> Vec<u8> {
     b
 }
 
+/// An RZPK of `members` (name, plain bytes) as [`crate::rzpk::build`] makes it: the `inline`
+/// layout or a name pool, `fields` at 0x10 and 0x18.
+pub fn rzpk_bytes(inline: bool, fields: (u32, u32), members: &[(&str, &[u8])]) -> Vec<u8> {
+    crate::rzpk::build(inline, fields, members).expect("names that fit")
+}
+
 /// `plain` packed as BLZ by the crate's encoder, for tests that need BLZ members or files
 /// (`plain` must be compressible: BLZ has no form for data it cannot shrink).
 pub fn blz_bytes(plain: &[u8]) -> Vec<u8> {

@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, lh, obt};
+use crate::{bg4, lh, obt, rzpk};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -912,14 +912,17 @@ fn admit_resumed<'a>(
 }
 
 /// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
-/// holds a container: its head tells, or, for an OBT whose table or a BG4 whose header runs past
-/// `head` (more than [`PEEK`] / 12 OBT members), its table or header read in full.
+/// holds a container: its head tells, or, for an OBT whose table, a BG4 whose header or an RZPK
+/// whose table runs past `head` (more than [`PEEK`] / 12 OBT members), its table or header read
+/// in full.
 fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: Kind) -> bool {
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
         return true;
     }
     let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
-    let Some(t) = (obt::head_len(head).filter(past)).or_else(|| bg4::head_len(head).filter(past))
+    let Some(t) = (obt::head_len(head).filter(past))
+        .or_else(|| bg4::head_len(head).filter(past))
+        .or_else(|| rzpk::head_len(head).filter(past))
     else {
         return false;
     };
@@ -4065,7 +4068,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)"
         );
     }
 

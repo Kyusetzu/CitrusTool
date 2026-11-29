@@ -1,14 +1,15 @@
-//! The packing around a file or member: LZ10, LZ11, Yaz0, CX LH or BLZ. A wrapper is seen by a
-//! strict check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
+//! The packing around a file or member: LZ10, LZ11, Yaz0, CX LH, BLZ or NDCF. A wrapper is seen
+//! by a strict check, never by a trial decode while listing: LZ11 by [`lz11::is_lz11`], LZ10 by
 //! [`lz10::is_lz10`] and a stream that takes the whole file, Yaz0 by [`yaz0::is_yaz0`] (its magic
 //! and a size above 0), CX LH by [`lh::is_lh`] (a type byte of 0x40 alone is no stream: "@" starts
 //! text), BLZ by [`blz::is_blz`] (its footer at the end and a stream that ends exactly; it has no
-//! start of its own). A changed file is packed again with the codec it had; an unchanged one keeps
+//! start of its own), NDCF by its header ([`ndcf::is_ndcf`]). A bare zlib stream is never a
+//! wrapper: zlib is only what a container's table says ([`Wrap::Zlib`]). A changed file is packed again with the codec it had; an unchanged one keeps
 //! its bytes.
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::{ArchiveError, blz, container, lh, lz10, lz11, yaz0, zlib};
+use crate::{ArchiveError, blz, container, lh, lz10, lz11, ndcf, yaz0, zlib};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,6 +23,8 @@ pub enum Wrap {
     Blz,
     /// zlib (RFC 1950): inside the tables of RZPK and NDCF, never told by a start or an end.
     Zlib,
+    /// NDCF: one zlib stream behind a 16-byte header with its magic and sizes.
+    Ndcf,
 }
 
 impl Wrap {
@@ -34,6 +37,7 @@ impl Wrap {
             Wrap::Lh => "CX LH",
             Wrap::Blz => "BLZ",
             Wrap::Zlib => "zlib",
+            Wrap::Ndcf => "NDCF",
         }
     }
 }
@@ -51,6 +55,7 @@ pub(crate) fn by_start(b: &[u8]) -> Option<Wrap> {
         Some(0x10) if lz10::is_whole(b) => Some(Wrap::Lz10),
         Some(b'Y') if yaz0::is_yaz0(b) => Some(Wrap::Yaz0),
         Some(0x40) if lh::is_lh(b) => Some(Wrap::Lh),
+        Some(b'N') if ndcf::is_ndcf(b, b.len() as u64) => Some(Wrap::Ndcf),
         _ => None,
     }
 }
@@ -113,6 +118,7 @@ pub fn by_footer(tail: &[u8], len: u64) -> Option<Wrap> {
 pub fn may_read_whole(head: &[u8], len: u64, name: Option<&str>) -> bool {
     len <= BLZ_HEAD_MAX
         && !(head.first() == Some(&b'Y') && yaz0::is_yaz0(head))
+        && !ndcf::is_ndcf(head, len)
         && !plain_sound(head, len)
         && !container::detect_at(head, len, name, None)
             .is_some_and(|k| container::states_len(k, head, len))
@@ -140,7 +146,7 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
         Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
         Wrap::Lz11 => lz11::validate(s).ok(),
         // an LZ10 start that is no stream; no Yaz0, CX LH or BLZ chain is in the samples
-        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz | Wrap::Zlib => None,
+        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz | Wrap::Zlib | Wrap::Ndcf => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -203,7 +209,8 @@ pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
     (filled && head.get(next) == head.first()).then_some(wrap)
 }
 
-/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, the magic `Yaz0`),
+/// The codec the type byte of `b` names (0x10 LZ10, 0x11 LZ11, 0x40 CX LH, the magics `Yaz0` and
+/// `NDCF`),
 /// for content already judged packed (by [`head`] and the magic inside), or to ask whether it may
 /// be packed at all: no check of the stream. BLZ has no type byte: [`by_footer`] asks for it.
 pub fn by_type(b: &[u8]) -> Option<Wrap> {
@@ -212,6 +219,7 @@ pub fn by_type(b: &[u8]) -> Option<Wrap> {
         Some(0x11) => Some(Wrap::Lz11),
         Some(0x40) => Some(Wrap::Lh),
         _ if b.starts_with(b"Yaz0") => Some(Wrap::Yaz0),
+        _ if b.starts_with(b"NDCF") => Some(Wrap::Ndcf),
         _ => None,
     }
 }
@@ -253,6 +261,11 @@ pub fn head(head: &[u8], len: usize, limit: usize) -> Option<(Wrap, Vec<u8>)> {
         Some(0x40) if lh::looks_lh(head, len) => lh::decompress_prefix(head, limit)
             .ok()
             .map(|p| (Wrap::Lh, p)),
+        Some(b'N') if ndcf::is_ndcf(head, len as u64) => {
+            ndcf::decompress_prefix(head, len as u64, limit)
+                .ok()
+                .map(|p| (Wrap::Ndcf, p))
+        }
         _ => None,
     }
 }
@@ -353,6 +366,8 @@ pub fn stored_for(head: &[u8], len: usize, limit: usize) -> usize {
             .unwrap_or(lh::HEAD_MAX)
             .saturating_add(limit.saturating_mul(lh::MAX_CODE as usize) / 8)
             .saturating_add(16),
+        // deflate stores at most a few bytes more than it makes, plus a block's code tables
+        Some(Wrap::Ndcf) => limit.saturating_add(limit / 8 + ndcf::HEADER + 1024),
         _ => limit.saturating_add(limit / 8 + 16),
     }
 }
@@ -427,7 +442,7 @@ pub(crate) fn unpack_blz_checked(b: &[u8]) -> Option<Vec<u8>> {
     Some(plain)
 }
 
-fn note_unpack(n: usize) {
+pub(crate) fn note_unpack(n: usize) {
     UNPACKED.with(|u| {
         let (count, bytes) = u.get();
         u.set((count + 1, bytes + n as u64));
@@ -444,6 +459,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Zlib => zlib::decompress_all(b),
+        Wrap::Ndcf => ndcf::decompress(b),
     }?;
     note_unpack(plain.len());
     Ok(plain)
@@ -481,9 +497,13 @@ pub fn unpacked_so_far() -> (u64, u64) {
 }
 
 /// The plain length the header of `b` states (LZ10, LZ11 and CX LH: a 24-bit size, or 32 bits
-/// after a zero one; Yaz0: 32 bits big-endian), read before anything is unpacked.
+/// after a zero one; Yaz0: 32 bits big-endian; NDCF: 32 bits at 0x08), read before anything is
+/// unpacked.
 pub fn plain_len(b: &[u8]) -> Option<u64> {
     if let Some(n) = yaz0::size(b) {
+        return Some(u64::from(n));
+    }
+    if let Some(n) = ndcf::plain_len(b) {
         return Some(u64::from(n));
     }
     if !matches!(b.first(), Some(0x10 | 0x11 | 0x40)) {
@@ -497,10 +517,12 @@ pub fn plain_len(b: &[u8]) -> Option<u64> {
 }
 
 /// The plain length `b`, packed with `wrap`, states before anything is unpacked: [`plain_len`]
-/// from the header, and for BLZ from the footer of `b`, which must then be the whole file.
+/// from the header (NDCF's too), for BLZ from the footer of `b`, which must then be the whole
+/// file. A bare zlib stream states none.
 pub fn unpacked_len(wrap: Wrap, b: &[u8]) -> Option<u64> {
     match wrap {
         Wrap::Blz => blz::footer_of(b).map(|f| f.plain_len as u64),
+        Wrap::Zlib => None,
         _ => plain_len(b),
     }
 }
@@ -552,6 +574,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
         Wrap::Lh => lh::compress(&plain),
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
         Wrap::Zlib => zlib::compress(&plain),
+        Wrap::Ndcf => ndcf::compress(&plain),
     }
 }
 
@@ -564,8 +587,8 @@ pub fn no_progress(_done: u64, _total: u64) -> bool {
     true
 }
 
-/// [`pack`] reporting to `progress` before and after; Yaz0, CX LH and BLZ also report as they go,
-/// at least every MiB of input.
+/// [`pack`] reporting to `progress` before and after; Yaz0, CX LH, BLZ, zlib and NDCF also report
+/// as they go, at least every MiB of input.
 pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u8>, ArchiveError> {
     let total = plain.len() as u64;
     let packed = match wrap {
@@ -574,6 +597,7 @@ pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u
         Wrap::Lh if !plain.is_empty() => lh::compress_with(&plain, progress)?,
         Wrap::Blz if !plain.is_empty() => blz::compress_with(&plain, progress)?.unwrap_or(plain),
         Wrap::Zlib if !plain.is_empty() => zlib::compress_with(&plain, progress)?,
+        Wrap::Ndcf if !plain.is_empty() => ndcf::compress_with(&plain, progress)?,
         _ => {
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);

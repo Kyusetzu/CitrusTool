@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT and BG4: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4 and RZPK: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, bg4, darc, garc, narc, obt, pack, sarc};
+use crate::{ArchiveError, address, bg4, darc, garc, narc, obt, pack, rzpk, sarc, zlib};
 
 const WHAT: &str = "container";
 
@@ -24,6 +24,7 @@ pub enum Kind {
     Darc,
     Obt,
     Bg4,
+    Rzpk,
 }
 
 impl Kind {
@@ -37,6 +38,7 @@ impl Kind {
             Kind::Darc => "DARC",
             Kind::Obt => "OBT",
             Kind::Bg4 => "BG4",
+            Kind::Rzpk => "RZPK",
         }
     }
 }
@@ -52,7 +54,7 @@ pub struct Member {
     pub range: Range<u64>,
     /// Its name, for a named container.
     pub name: Option<String>,
-    /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4).
+    /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4 and RZPK).
     pub stated: Stated,
 }
 
@@ -64,8 +66,8 @@ pub enum Stated {
     Unsaid,
     /// Stored as it is (a BG4 member without bit 31): never seen through, whatever its bytes.
     Plain,
-    /// Packed with this codec (a BG4 member with bit 31: BLZ): seen through when its bytes are a
-    /// sound stream of it, else shown as stored.
+    /// Packed with this codec (a BG4 member with bit 31: BLZ; every RZPK member: zlib): seen
+    /// through when its bytes are a sound stream of it, else shown as stored.
     Packed(Wrap),
 }
 
@@ -97,7 +99,9 @@ pub const HEAD: usize = 4 + 4 * 0x10000;
 /// and DARC by their magic (DARC with its byte-order mark and header size, [`darc::is_darc`]), SARC by its magic, byte-order mark and
 /// SFAT ([`sarc::is_sarc`]), NARC by its magic, byte-order mark and chunk chain
 /// ([`narc::is_narc`]), a BG4 by its magic, version and a table whose members lie inside it
-/// ([`bg4::is_bg4`]; `head` must hold its header, [`bg4::head_len`]), an OBT by a table that
+/// ([`bg4::is_bg4`]; `head` must hold its header, [`bg4::head_len`]), an RZPK by its magic,
+/// version and a table whose members fill it exactly ([`rzpk::is_rzpk`]; `head` must hold its
+/// table, [`rzpk::head_len`]), an OBT by a table that
 /// fits it exactly ([`obt::is_obt`]; never a one-member raw one, see [`detect_at`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
@@ -122,6 +126,9 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     }
     if bg4::is_bg4(head, len) {
         return Some(Kind::Bg4);
+    }
+    if rzpk::is_rzpk(head, len) {
+        return Some(Kind::Rzpk);
     }
     let obt_named = name.is_some_and(|n| {
         let n = n.as_bytes();
@@ -181,7 +188,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)"
     ))
 }
 
@@ -277,7 +284,7 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
 /// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT and BG4
 /// members in table order (a BG4 without its empty slots; an index-only BG4 has none, its data
-/// being in another file).
+/// being in another file), RZPK members in table order (an empty one too, with an empty range).
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -404,6 +411,11 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                 })
                 .collect())
         }
+        Kind::Rzpk => {
+            let bad = || ArchiveError::format("RZPK", "no RZPK header");
+            let n = rzpk::head_len(&first(r, rzpk::HEADER as u64)?).ok_or_else(bad)?;
+            Ok(rzpk::members(&rzpk::read_head(&first(r, n as u64)?, len)?))
+        }
     }
 }
 
@@ -411,7 +423,8 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's or an
 /// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
 /// case, a NARC's by its exact path or (nameless) its index (none when two members share the
-/// segment; [`lookup`] says so), a BG4's by its exact name (none when two share it).
+/// segment; [`lookup`] says so), a BG4's and an RZPK's by its exact name (none when two share
+/// it).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -439,7 +452,7 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             }
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
-        Kind::Bg4 => {
+        Kind::Bg4 | Kind::Rzpk => {
             let mut named = members.iter().filter(|m| m.segment == segment);
             named.next().filter(|_| named.next().is_none())
         }
@@ -487,7 +500,8 @@ impl<W: Write> Write for Limited<'_, W> {
 }
 
 /// [`rebuild`], refused when the result would be larger than `max`. A GARC and a BG4 stream their
-/// untouched data from `src`; a pack, DARC, SARC, NARC or OBT (at most `max` bytes) is read whole. A pack's size is
+/// untouched data from `src`; a pack, DARC, SARC, NARC, OBT or RZPK (at most `max` bytes) is read
+/// whole. A pack's size is
 /// checked before it is built. A key naming no member is an error (a new SARC member is added by
 /// [`sarc::rebuild`]).
 pub fn rebuild_within(
@@ -595,6 +609,11 @@ pub fn rebuild_stated(
             Ok(())
         }
         Kind::Bg4 => bg4::rewrite(src, replace, stated, out, max),
+        Kind::Rzpk => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&rzpk::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
     }
 }
 
@@ -683,6 +702,7 @@ fn unpacked(
     let blz = match stated {
         Stated::Plain => return Ok(Unpacked::Plain),
         Stated::Packed(Wrap::Blz) => true,
+        Stated::Packed(Wrap::Zlib) => return Ok(unpack_zlib(stored, max)),
         // `detect` past the start says BLZ or nothing, neither of which is `w`
         Stated::Packed(w) => {
             return unpack_within(
@@ -722,6 +742,25 @@ fn unpacked(
     }
 }
 
+/// `stored` as a stated zlib member: a bare stream states no size, so it is unpacked up to `max`
+/// (at most [`zlib::MAX_MEMBER`]) and is too large past it; bytes that are no whole stream are
+/// shown as stored.
+fn unpack_zlib(stored: &[u8], max: Option<u64>) -> Unpacked {
+    let limit = max.map_or(zlib::MAX_MEMBER, |m| {
+        usize::try_from(m)
+            .unwrap_or(usize::MAX)
+            .min(zlib::MAX_MEMBER)
+    });
+    match zlib::decompress_within(stored, limit) {
+        Ok(Some(plain)) => {
+            wrap::note_unpack(plain.len());
+            Unpacked::Packed(Wrap::Zlib, plain)
+        }
+        Ok(None) => Unpacked::TooLarge(Wrap::Zlib, limit as u64 + 1),
+        Err(_) => Unpacked::Plain,
+    }
+}
+
 /// `stored` unpacked as `w`, when it is packed, its claimed size checked against `max` first.
 fn unpack_within(
     w: Option<Wrap>,
@@ -753,6 +792,7 @@ pub fn member_wrap(padding: usize, stated: Stated, stored: &[u8]) -> Option<Wrap
     match stated {
         Stated::Plain => None,
         Stated::Packed(Wrap::Blz) => crate::blz::is_blz(stored).then_some(Wrap::Blz),
+        Stated::Packed(Wrap::Zlib) => zlib::validate(stored).is_ok().then_some(Wrap::Zlib),
         Stated::Packed(w) => (wrap::detect(stored) == Some(w)).then_some(w),
         Stated::Unsaid if padding > 4 => wrap::detect_padded(stored, padding),
         Stated::Unsaid => wrap::detect(stored),
@@ -810,7 +850,9 @@ pub fn lookup(
                     let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
                     sarc::named_by(&segments, segment).len()
                 }
-                Kind::Narc | Kind::Bg4 => members.iter().filter(|m| m.segment == segment).count(),
+                Kind::Narc | Kind::Bg4 | Kind::Rzpk => {
+                    members.iter().filter(|m| m.segment == segment).count()
+                }
                 _ => 0,
             };
             if n > 1 {

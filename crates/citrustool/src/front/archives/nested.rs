@@ -224,6 +224,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("DARC") => Kind::Darc,
         Some("OBT") => Kind::Obt,
         Some("BG4") => Kind::Bg4,
+        Some("RZPK") => Kind::Rzpk,
         _ => Kind::Pack,
     };
     ContainerKinds::new(kind, Vec::new())
@@ -875,13 +876,14 @@ enum Got {
 }
 
 /// Whether a member of `len` bytes in a `holder` container, whose first stored bytes are `head`,
-/// may hold a container: its head says so, or starts a BG4 or OBT whose table runs past it.
+/// may hold a container: its head says so, or starts a BG4, OBT or RZPK whose table runs past it.
 fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
-    use citrustool_archive::{bg4, obt};
+    use citrustool_archive::{bg4, obt, rzpk};
     let past = |t: usize| t > head.len() && t as u64 <= len;
     container::detect_at(head, len, None, Some(holder)).is_some()
         || bg4::head_len(head).is_some_and(past)
         || obt::head_len(head).is_some_and(past)
+        || rzpk::head_len(head).is_some_and(past)
 }
 
 /// A walk of the kind pass into containers held in memory.
@@ -1076,6 +1078,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
             Kind::Darc,
             Kind::Obt,
             Kind::Bg4,
+            Kind::Rzpk,
         ]
         .into_iter()
         .find(|k| k.name() == c.container)?;

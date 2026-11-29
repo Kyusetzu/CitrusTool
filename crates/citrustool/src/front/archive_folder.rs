@@ -689,7 +689,10 @@ fn import(
     held: u64,
 ) -> Result<Option<i64>> {
     let top = rel.is_empty();
-    let named = matches!(level.kind, Kind::Sarc | Kind::Narc | Kind::Darc | Kind::Bg4);
+    let named = matches!(
+        level.kind,
+        Kind::Sarc | Kind::Narc | Kind::Darc | Kind::Bg4 | Kind::Rzpk
+    );
     let here = found(dir, named)?;
     let members: BTreeMap<String, Member> = level
         .shown()

@@ -168,7 +168,11 @@ fn unpack_within(
         }
         Unpacked::Packed(w, plain) => (w, plain),
     };
-    let n = wrap::unpacked_len(w, stored).unwrap_or(0);
+    // a bare zlib member states no size: its stream ending exactly was the check
+    let n = match w {
+        Wrap::Zlib => plain.len() as u64,
+        _ => wrap::unpacked_len(w, stored).unwrap_or(0),
+    };
     if plain.len() as u64 != n {
         return Err(ArchiveError::format(
             WHAT,
@@ -668,7 +672,7 @@ mod tests {
         let wrong = segs(&["0000", "0", "x"]);
         let err = open(Kind::Garc, &mut Cursor::new(&top), len, &wrong, &b, "f").unwrap_err();
         assert!(
-            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)")
+            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)")
         );
         assert_eq!(
             budget.left(),

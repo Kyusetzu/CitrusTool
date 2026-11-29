@@ -14,8 +14,9 @@ use libz_sys as z;
 use crate::ArchiveError;
 use crate::wrap::{Progress, no_progress};
 
-/// The most a stream without a stated size may unpack to (as for the other codecs).
-pub const MAX_MEMBER: usize = 64 << 20;
+/// The most a stream without a stated size may unpack to: the crate's member cap
+/// ([`crate::members::MAX_MEMBER`]).
+pub const MAX_MEMBER: usize = crate::members::MAX_MEMBER as usize;
 /// How much input the encoder takes between two reports.
 const CHUNK: usize = 1 << 20;
 /// The most one zlib call is given (its counters are 32 bits).
@@ -219,6 +220,55 @@ pub fn decompress_all(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         return Err(bad("bytes after the stream"));
     }
     Ok(r.out)
+}
+
+/// The whole of `b` unpacked when it makes at most `limit` bytes (clamped to [`MAX_MEMBER`]):
+/// `None` when it makes more (nothing past `limit` + 1 bytes is made), an error when it is no
+/// whole stream (it ends early, is damaged or has bytes after it).
+pub fn decompress_within(b: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ArchiveError> {
+    let limit = limit.min(MAX_MEMBER);
+    let r = inflate(b, limit + 1)?;
+    if r.out.len() > limit {
+        return Ok(None);
+    }
+    if !r.ended {
+        return Err(bad("ends early"));
+    }
+    if r.used != b.len() {
+        return Err(bad("bytes after the stream"));
+    }
+    Ok(Some(r.out))
+}
+
+/// How many bytes the whole of `b` unpacks to, when it is one whole stream (it ends at the end
+/// of `b`) of at most [`MAX_MEMBER`] bytes. Nothing is kept of the output: it is decoded into a
+/// buffer of 64 KiB, so a check costs one walk and no allocation for the size it makes.
+pub fn validate(b: &[u8]) -> Result<u64, ArchiveError> {
+    let mut st = Stream::new(false)?;
+    let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
+    let (mut used, mut made) = (0usize, 0u64);
+    let result = loop {
+        out.clear();
+        let room = out.capacity();
+        let (rc, took, n) = st.step(&b[used..], &mut out, room, z::Z_NO_FLUSH);
+        used += took;
+        made += n as u64;
+        if made > MAX_MEMBER as u64 {
+            break Err(bad("larger than 64 MiB"));
+        }
+        match rc {
+            z::Z_STREAM_END if used == b.len() => break Ok(made),
+            z::Z_STREAM_END => break Err(bad("bytes after the stream")),
+            z::Z_OK => {}
+            z::Z_BUF_ERROR if took == 0 && n == 0 => break Err(bad("ends early")),
+            z::Z_BUF_ERROR => {}
+            z::Z_NEED_DICT => break Err(bad("needs a dictionary")),
+            z::Z_DATA_ERROR => break Err(bad("damaged data")),
+            code => break Err(bad(format!("zlib error {code}"))),
+        }
+    };
+    crate::wrap::note_decode(used, used);
+    result
 }
 
 /// `b` as a zlib stream: level 6, memLevel 8, windowBits 15.
