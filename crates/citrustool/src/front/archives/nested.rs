@@ -227,6 +227,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("RZPK") => Kind::Rzpk,
         Some("FARC") => Kind::Farc,
         Some("LZ chain" | "LZ10 chain" | "LZ11 chain") => Kind::LzChain,
+        Some("CPK") => Kind::Cpk,
         _ => Kind::Pack,
     };
     ContainerKinds::new(kind, Vec::new())
@@ -881,13 +882,14 @@ enum Got {
 /// may hold a container: its head says so, or starts a BG4, OBT, RZPK or FARC whose table runs past
 /// it.
 fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
-    use citrustool_archive::{bg4, farc, obt, rzpk};
+    use citrustool_archive::{bg4, cpk, farc, obt, rzpk};
     let past = |t: usize| t > head.len() && t as u64 <= len;
     container::detect_at(head, len, None, Some(holder)).is_some()
         || bg4::head_len(head).is_some_and(past)
         || obt::head_len(head).is_some_and(past)
         || rzpk::head_len(head).is_some_and(past)
         || farc::head_len(head).is_some_and(past)
+        || cpk::head_len(head).is_some_and(past)
 }
 
 /// A walk of the kind pass into containers held in memory.
@@ -1085,6 +1087,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
             Kind::Rzpk,
             Kind::Farc,
             Kind::LzChain,
+            Kind::Cpk,
         ]
         .into_iter()
         .find(|k| k.name() == c.container)?;

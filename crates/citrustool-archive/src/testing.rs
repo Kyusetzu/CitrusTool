@@ -637,3 +637,97 @@ pub const FARC_FIELDS: [u32; 6] = [
 pub fn farc_bytes(version: u32, hashed: bool, members: &[(&str, &[u8])]) -> Vec<u8> {
     crate::farc::build(version, hashed, FARC_FIELDS, members).expect("a FARC that fits")
 }
+
+/// One token of a hand-built CRILAYLA stream ([`crilayla_bytes`]), in the order the decoder
+/// reads it: from the end of the plain bytes backwards.
+#[derive(Debug, Clone, Copy)]
+pub enum CriToken {
+    /// One plain byte.
+    Lit(u8),
+    /// `len` bytes (at least 3) copied from `dist` bytes (3 to 8194) further on.
+    Match { dist: usize, len: usize },
+}
+
+/// A CRILAYLA file of `plain` (its first 0x100 bytes the stored prefix) whose stream is the
+/// bits of `tokens`, written by hand in [`crate::crilayla`]'s layout, after `fill` zero bytes:
+/// no encoder, the tokens must make the rest of `plain` themselves.
+pub fn crilayla_bytes(plain: &[u8], tokens: &[CriToken], fill: usize) -> Vec<u8> {
+    let prefix = crate::crilayla::PREFIX;
+    let mut bits: Vec<bool> = Vec::new();
+    let mut push = |v: usize, n: usize| {
+        for i in (0..n).rev() {
+            bits.push(v >> i & 1 == 1);
+        }
+    };
+    for t in tokens {
+        match *t {
+            CriToken::Lit(c) => {
+                push(0, 1);
+                push(usize::from(c), 8);
+            }
+            CriToken::Match { dist, len } => {
+                push(1, 1);
+                push(dist - 3, 13);
+                let mut rest = len - 3;
+                let mut done = false;
+                for level in [2, 3, 5] {
+                    let all = (1 << level) - 1;
+                    if rest < all {
+                        push(rest, level);
+                        done = true;
+                        break;
+                    }
+                    push(all, level);
+                    rest -= all;
+                }
+                if !done {
+                    while rest >= 0xFF {
+                        push(0xFF, 8);
+                        rest -= 0xFF;
+                    }
+                    push(rest, 8);
+                }
+            }
+        }
+    }
+    // the first bit read is the top bit of the last stream byte
+    let n = bits.len().div_ceil(8);
+    let mut stream = vec![0u8; fill + n];
+    let last = stream.len() - 1;
+    for (i, &bit) in bits.iter().enumerate() {
+        if bit {
+            stream[last - i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    let mut out = crate::crilayla::MAGIC.to_vec();
+    out.extend(((plain.len() - prefix) as u32).to_le_bytes());
+    out.extend((stream.len() as u32).to_le_bytes());
+    out.extend(stream);
+    out.extend(&plain[..prefix]);
+    out
+}
+
+/// A CRILAYLA file of `plain` (at least 0x100 bytes) whose stream holds only literals.
+pub fn crilayla_literals(plain: &[u8]) -> Vec<u8> {
+    let prefix = crate::crilayla::PREFIX;
+    let tokens: Vec<CriToken> = plain[prefix..]
+        .iter()
+        .rev()
+        .map(|&c| CriToken::Lit(c))
+        .collect();
+    crilayla_bytes(plain, &tokens, 0)
+}
+
+/// A CPK in ID mode of `members` (stored bytes, ExtractSize), each aligned to `align`: a
+/// member whose sizes fit 16 bits in `DataL`, else in `DataH` ([`crate::cpk::build`]).
+pub fn cpk_bytes(align: u16, members: &[(&[u8], u64)]) -> Vec<u8> {
+    let specs: Vec<crate::cpk::Spec> = members
+        .iter()
+        .map(|&(stored, extract)| crate::cpk::Spec {
+            stored,
+            extract,
+            wide: stored.len() > 0xFFFF || extract > 0xFFFF,
+        })
+        .collect();
+    crate::cpk::build(align, 0, &specs)
+}

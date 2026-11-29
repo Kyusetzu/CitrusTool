@@ -20,6 +20,8 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
         // tells it), so no texture file reaches this
         Some(wrap::Wrap::Zlib) => return Err(TextureError::Unsupported("zlib".into())),
         Some(wrap::Wrap::Ndcf) => ndcf::decompress(b)?,
+        // like zlib, only a CPK's table says CRILAYLA: `codec_of` never does
+        Some(wrap::Wrap::Crilayla) => citrustool_archive::crilayla::decompress(b)?,
         Some(wrap::Wrap::Lz11) | None => citrustool_archive::lz11::decompress(b)?,
     })
 }

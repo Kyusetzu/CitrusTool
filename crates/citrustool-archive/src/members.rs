@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, farc, lh, lz10, lz11, lzchain, obt, rzpk};
+use crate::{bg4, cpk, farc, lh, lz10, lz11, lzchain, obt, rzpk};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -437,7 +437,7 @@ fn open_top_with(
         });
     }
     if len > MAX_MEMBER || !may_be_packed(&mut f, &head, len)? {
-        return Err(container::none_found(file));
+        return Err(container::none_found_in(file, &head));
     }
     let mut bytes = head;
     f.seek(SeekFrom::Start(bytes.len() as u64))?;
@@ -493,14 +493,20 @@ fn top_kind(file: &str, top: &[u8]) -> Option<(Kind, Option<lzchain::Chain>)> {
 }
 
 /// The first bytes of the top file `f` (`len` bytes) that tell whether it is a container: the first
-/// [`container::HEAD`], or a FARC's whole table when it runs past them (a FAT reaches 398 KiB).
+/// [`container::HEAD`], or a FARC's whole table or a CPK's tables when they run past them (a FAT
+/// reaches 398 KiB).
 fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveError> {
     f.seek(SeekFrom::Start(0))?;
     let mut head = Vec::new();
     (&mut *f)
         .take(container::HEAD as u64)
         .read_to_end(&mut head)?;
-    if let Some(n) = farc::head_len(&head).filter(|&n| n > head.len() && n as u64 <= len) {
+    // a CPK's header tells where its ITOC ends: two rounds at most
+    for _ in 0..2 {
+        let more = farc::head_len(&head).or_else(|| cpk::head_len(&head));
+        let Some(n) = more.filter(|&n| n > head.len() && n as u64 <= len) else {
+            break;
+        };
         (&mut *f)
             .take((n - head.len()) as u64)
             .read_to_end(&mut head)?;
@@ -554,7 +560,9 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse(format!("{file} is larger than 64 MiB")));
     }
-    let need = farc::head_len(&bytes).map_or(0, |n| n.min(bytes.len()));
+    let need = farc::head_len(&bytes)
+        .or_else(|| cpk::head_len(&bytes))
+        .map_or(0, |n| n.min(bytes.len()));
     let head = &bytes[..bytes.len().min(container::HEAD.max(need))];
     let tail = &bytes[bytes.len().saturating_sub(crate::blz::TAIL)..];
     if container::detect_file(head, bytes.len() as u64, Some(file), None, tail).is_some() {
@@ -1020,11 +1028,21 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
         .or_else(|| bg4::head_len(head).filter(past))
         .or_else(|| rzpk::head_len(head).filter(past))
         .or_else(|| farc::head_len(head).filter(past))
+        .or_else(|| cpk::head_len(head).filter(past))
     else {
         return false;
     };
-    read_range(src, m.range.start..m.range.start + t as u64)
-        .is_ok_and(|table| container::detect_at(&table, m.len(), None, Some(kind)).is_some())
+    let Ok(mut table) = read_range(src, m.range.start..m.range.start + t as u64) else {
+        return false;
+    };
+    // a CPK's header table tells where its ITOC ends
+    if let Some(n) = cpk::head_len(&table).filter(|&n| n > table.len() && n as u64 <= m.len()) {
+        let Ok(more) = read_range(src, m.range.start..m.range.start + n as u64) else {
+            return false;
+        };
+        table = more;
+    }
+    container::detect_at(&table, m.len(), None, Some(kind)).is_some()
 }
 
 /// The members of the container `kind` read from `src` (`len` bytes, at `at`), `depth` levels
@@ -1394,10 +1412,10 @@ fn write_top(
     }
 }
 
-/// Whether an unpacked top file of `kind` is written back streamed, with no size limit (GARC, BG4
-/// and FARC, whose rebuilds copy untouched data from the source).
-fn streams(kind: Kind) -> bool {
-    matches!(kind, Kind::Garc | Kind::Bg4 | Kind::Farc)
+/// Whether an unpacked top file of `kind` is written back streamed, with no size limit (GARC, BG4,
+/// FARC and CPK, whose rebuilds copy untouched data from the source).
+pub(crate) fn streams(kind: Kind) -> bool {
+    matches!(kind, Kind::Garc | Kind::Bg4 | Kind::Farc | Kind::Cpk)
 }
 
 /// What the levels of one walk may hold together in memory.
@@ -2123,7 +2141,6 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
         return Ok((opened.kind, opened.members));
     }
     let full = checked(root, &p.file)?;
-    let none = || container::none_found(&p.file);
     let mut f = BufReader::new(File::open(&full)?);
     let len = f.seek(SeekFrom::End(0))?;
     f.seek(SeekFrom::Start(0))?;
@@ -2133,6 +2150,10 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
         f.seek(SeekFrom::Start(0))?;
         return Ok((kind, container::list(kind, &mut f, len)?));
     }
+    if let Some(why) = cpk::refused(&stored) {
+        return Err(ArchiveError::format("CPK", format!("{}: {why}", p.file)));
+    }
+    let none = || container::none_found(&p.file);
     // BLZ is read from the end (its raw start may show any type byte): the whole file, unpacked
     // as an open does
     if len <= MAX_MEMBER && ends_as_blz(&mut f, len)? {
@@ -4267,7 +4288,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC or LZ chain)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC, LZ chain or CPK)"
         );
     }
 

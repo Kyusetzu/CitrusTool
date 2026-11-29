@@ -4,12 +4,13 @@
 //! and a size above 0), CX LH by [`lh::is_lh`] (a type byte of 0x40 alone is no stream: "@" starts
 //! text), BLZ by [`blz::is_blz`] (its footer at the end and a stream that ends exactly; it has no
 //! start of its own), NDCF by its header ([`ndcf::is_ndcf`]). A bare zlib stream is never a
-//! wrapper: zlib is only what a container's table says ([`Wrap::Zlib`]). A changed file is packed again with the codec it had; an unchanged one keeps
+//! wrapper: zlib is only what a container's table says ([`Wrap::Zlib`]), and so is CRILAYLA
+//! ([`Wrap::Crilayla`], a CPK member whose sizes differ). A changed file is packed again with the codec it had; an unchanged one keeps
 //! its bytes.
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::{ArchiveError, blz, container, lh, lz10, lz11, ndcf, yaz0, zlib};
+use crate::{ArchiveError, blz, container, crilayla, lh, lz10, lz11, ndcf, yaz0, zlib};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +26,9 @@ pub enum Wrap {
     Zlib,
     /// NDCF: one zlib stream behind a 16-byte header with its magic and sizes.
     Ndcf,
+    /// CRILAYLA: CRI's backward LZ inside CPK members, only ever what a CPK's table says
+    /// ([`crate::crilayla`]); decoded only, a changed member goes back stored.
+    Crilayla,
 }
 
 impl Wrap {
@@ -38,6 +42,7 @@ impl Wrap {
             Wrap::Blz => "BLZ",
             Wrap::Zlib => "zlib",
             Wrap::Ndcf => "NDCF",
+            Wrap::Crilayla => "CRILAYLA",
         }
     }
 }
@@ -146,7 +151,13 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
         Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
         Wrap::Lz11 => lz11::validate(s).ok(),
         // an LZ10 start that is no stream; no Yaz0, CX LH or BLZ chain is in the samples
-        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz | Wrap::Zlib | Wrap::Ndcf => None,
+        Wrap::Lz10
+        | Wrap::Yaz0
+        | Wrap::Lh
+        | Wrap::Blz
+        | Wrap::Zlib
+        | Wrap::Ndcf
+        | Wrap::Crilayla => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -458,6 +469,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Zlib => zlib::decompress_all(b),
         Wrap::Ndcf => ndcf::decompress(b),
+        Wrap::Crilayla => crilayla::decompress(b),
     }?;
     note_unpack(plain.len());
     Ok(plain)
@@ -503,6 +515,9 @@ pub fn plain_len(b: &[u8]) -> Option<u64> {
     }
     if let Some(n) = ndcf::plain_len(b) {
         return Some(u64::from(n));
+    }
+    if let Some(n) = crilayla::plain_len(b) {
+        return Some(n);
     }
     if !matches!(b.first(), Some(0x10 | 0x11 | 0x40)) {
         return None;
@@ -563,7 +578,8 @@ pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> 
 /// raw bytes (a size of 0 is no stream), so an empty file or entry is stored as zero bytes. BLZ
 /// that cannot make `plain` smaller has no form (its delta is unsigned), so `plain` is stored as
 /// it is, as the reference tools do; it then reads back as not packed.
-/// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back.
+/// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back. CRILAYLA has
+/// no encoder: `plain` comes back as it is, and its CPK stores it so (ExtractSize = FileSize).
 pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if plain.is_empty() {
         return Ok(plain);
@@ -576,6 +592,8 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
         Wrap::Zlib => zlib::compress(&plain)?,
         Wrap::Ndcf => ndcf::compress(&plain)?,
+        // no encoder: the container stores the plain bytes ([`container::stored_as`])
+        Wrap::Crilayla => plain,
     })
 }
 
@@ -628,9 +646,14 @@ pub fn rewrap_with(
 }
 
 /// Whether `stored`, what [`rewrap`] made of a file packed with `wrap`, came out not packed: BLZ
-/// that could not shrink the new data stores it plain.
+/// that could not shrink the new data stores it plain, and CRILAYLA, which has no encoder, always
+/// does (only unchanged plain bytes keep their stream).
 pub fn stored_unpacked(wrap: Option<Wrap>, stored: &[u8]) -> bool {
-    wrap == Some(Wrap::Blz) && !stored.is_empty() && detect(stored) != Some(Wrap::Blz)
+    match wrap {
+        Some(Wrap::Blz) => !stored.is_empty() && detect(stored) != Some(Wrap::Blz),
+        Some(Wrap::Crilayla) => !crilayla::is_crilayla(stored, stored.len() as u64),
+        _ => false,
+    }
 }
 
 /// [`rewrap`] with the codec [`detect`] sees in `original`.

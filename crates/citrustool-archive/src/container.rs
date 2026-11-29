@@ -1,5 +1,5 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK, FARC and LZ
-//! chains: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK, FARC, LZ
+//! chains and CPK: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -12,7 +12,8 @@ use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
 use crate::{
-    ArchiveError, address, bg4, darc, farc, garc, lzchain, narc, obt, pack, rzpk, sarc, zlib,
+    ArchiveError, address, bg4, cpk, crilayla, darc, farc, garc, lzchain, narc, obt, pack, rzpk,
+    sarc, zlib,
 };
 
 const WHAT: &str = "container";
@@ -32,6 +33,8 @@ pub enum Kind {
     /// LZ10 or LZ11 streams one after another ([`lzchain`]): found by its full check on the
     /// whole file, never by [`detect`].
     LzChain,
+    /// CRI CPK in ID mode ([`cpk`]).
+    Cpk,
 }
 
 impl Kind {
@@ -48,6 +51,7 @@ impl Kind {
             Kind::Rzpk => "RZPK",
             Kind::Farc => "FARC",
             Kind::LzChain => "LZ chain",
+            Kind::Cpk => "CPK",
         }
     }
 }
@@ -63,7 +67,8 @@ pub struct Member {
     pub range: Range<u64>,
     /// Its name, for a named container.
     pub name: Option<String>,
-    /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4 and RZPK).
+    /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4, RZPK and
+    /// CPK).
     pub stated: Stated,
     /// The hash a hashed table keys it by in place of a name (a hashed FARC's CRC-32), shown in 8
     /// hex digits; its segment is then its number, and a name is shown only where a name set
@@ -79,7 +84,8 @@ pub enum Stated {
     Unsaid,
     /// Stored as it is (a BG4 member without bit 31): never seen through, whatever its bytes.
     Plain,
-    /// Packed with this codec (a BG4 member with bit 31: BLZ; every RZPK member: zlib): seen
+    /// Packed with this codec (a BG4 member with bit 31: BLZ; every RZPK member: zlib; a CPK
+    /// member whose ExtractSize differs from its FileSize: CRILAYLA): seen
     /// through when its bytes are a sound stream of it, else shown as stored.
     Packed(Wrap),
 }
@@ -150,6 +156,9 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     if farc::is_farc(head, len) {
         return Some(Kind::Farc);
     }
+    if cpk::is_cpk(head, len) {
+        return Some(Kind::Cpk);
+    }
     let obt_named = name.is_some_and(|n| {
         let n = n.as_bytes();
         n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(b".obt")
@@ -208,8 +217,17 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC or LZ chain)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC, LZ chain or CPK)"
     ))
+}
+
+/// [`none_found`] for a file or member whose first bytes are `head`, with the reason when it is a
+/// CPK this crate does not open (an encrypted table, a mode other than ID: [`cpk::refused`]).
+pub fn none_found_in(at: &str, head: &[u8]) -> ArchiveError {
+    match cpk::refused(head) {
+        Some(why) => ArchiveError::format("CPK", format!("{at}: {why}")),
+        None => none_found(at),
+    }
 }
 
 pub(crate) fn no_member(at: &str) -> ArchiveError {
@@ -456,6 +474,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                 lzchain::find(&b).ok_or_else(|| ArchiveError::format("LZ chain", "no LZ chain"))?;
             Ok(lzchain::members(&c))
         }
+        Kind::Cpk => Ok(cpk::members(&cpk::read(r)?)),
     }
 }
 
@@ -477,7 +496,9 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
                 .ok()?;
             members.get(at)
         }
-        Kind::Pack | Kind::Obt | Kind::LzChain => members.get(address::number(segment)?),
+        Kind::Pack | Kind::Obt | Kind::LzChain | Kind::Cpk => {
+            members.get(address::number(segment)?)
+        }
         // a NARC whose members show no name is numbered like a pack
         Kind::Narc => {
             let numbered = members.iter().all(|m| m.name.is_none());
@@ -653,6 +674,7 @@ pub fn rebuild_stated(
         }
         Kind::Bg4 => bg4::rewrite(src, replace, stated, out, max),
         Kind::Farc => farc::rewrite(src, replace, out, max),
+        Kind::Cpk => cpk::rewrite(src, replace, stated, out, max),
         Kind::LzChain => {
             let b = read_all(kind, src, MAX_CHAIN)?;
             out.write_all(&lzchain::rebuild(&b, replace, max)?)?;
@@ -672,7 +694,8 @@ pub fn rebuild_stated(
 /// packs to nothing ([`wrap::pack`]), and zero bytes are no BLZ stream: an empty member is plain,
 /// so a BG4's bit 31 never sits over bytes the game cannot unpack.
 pub fn stored_as(w: Wrap, plain_len: usize, stored: &[u8]) -> Stated {
-    if w == Wrap::Blz && stored.len() >= plain_len {
+    // no CRILAYLA encoder: its "packed" bytes are the plain ones ([`wrap::pack`])
+    if w == Wrap::Crilayla || (w == Wrap::Blz && stored.len() >= plain_len) {
         Stated::Plain
     } else {
         Stated::Packed(w)
@@ -752,6 +775,7 @@ fn unpacked(
         Stated::Plain => return Ok(Unpacked::Plain),
         Stated::Packed(Wrap::Blz) => true,
         Stated::Packed(Wrap::Zlib) => return Ok(unpack_zlib(stored, max)),
+        Stated::Packed(Wrap::Crilayla) => return Ok(unpack_crilayla(stored, max)),
         // `detect` past the start says BLZ or nothing, neither of which is `w`
         Stated::Packed(w) => {
             return unpack_within(
@@ -810,6 +834,26 @@ fn unpack_zlib(stored: &[u8], max: Option<u64>) -> Unpacked {
     }
 }
 
+/// `stored` as a stated CRILAYLA member: its header's plain size checked against `max` (at most
+/// 64 MiB) before anything is unpacked; bytes that are no whole stream are shown as stored.
+fn unpack_crilayla(stored: &[u8], max: Option<u64>) -> Unpacked {
+    if !crilayla::is_crilayla(stored, stored.len() as u64) {
+        return Unpacked::Plain;
+    }
+    let n = crilayla::plain_len(stored).unwrap_or(0);
+    let max = max.unwrap_or(crate::members::MAX_MEMBER);
+    if n > max {
+        return Unpacked::TooLarge(Wrap::Crilayla, n);
+    }
+    match crilayla::decompress_within(stored, max) {
+        Ok(plain) => {
+            wrap::note_unpack(plain.len());
+            Unpacked::Packed(Wrap::Crilayla, plain)
+        }
+        Err(_) => Unpacked::Plain,
+    }
+}
+
 /// `stored` unpacked as `w`, when it is packed, its claimed size checked against `max` first.
 fn unpack_within(
     w: Option<Wrap>,
@@ -842,6 +886,9 @@ pub fn member_wrap(padding: usize, stated: Stated, stored: &[u8]) -> Option<Wrap
         Stated::Plain => None,
         Stated::Packed(Wrap::Blz) => crate::blz::is_blz(stored).then_some(Wrap::Blz),
         Stated::Packed(Wrap::Zlib) => zlib::validate(stored).is_ok().then_some(Wrap::Zlib),
+        Stated::Packed(Wrap::Crilayla) => {
+            crilayla::validate(stored).is_ok().then_some(Wrap::Crilayla)
+        }
         Stated::Packed(w) => (wrap::detect(stored) == Some(w)).then_some(w),
         Stated::Unsaid if padding > 4 => wrap::detect_padded(stored, padding),
         Stated::Unsaid => wrap::detect(stored),
