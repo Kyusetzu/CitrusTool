@@ -589,3 +589,28 @@ pub fn bg4_bytes(members: &[Bg4Spec], slots: usize, order: &[usize]) -> Vec<u8> 
     b.extend(data);
     b
 }
+
+/// A hostile BG4 (version 0x0104) of `n` members of size 0 that all share one name of `name_len`
+/// bytes at name offset 0: the header is the whole file. Its names, listed one by one, would take
+/// `n × name_len` bytes.
+pub fn bg4_shared_name(n: usize, name_len: usize) -> Vec<u8> {
+    let table = 0x10 + 14 * n;
+    let h = align(table + name_len + 1, 4);
+    let name = vec![b'a'; name_len];
+    let mut b = b"BG4\0".to_vec();
+    b.extend(0x0104u16.to_le_bytes());
+    b.extend((n as u16).to_le_bytes());
+    b.extend((h as u32).to_le_bytes());
+    b.extend([0; 4]);
+    let hash = crate::bg4::name_hash(&name);
+    for _ in 0..n {
+        b.extend((h as u32).to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(hash.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+    }
+    b.extend(&name);
+    b.push(0);
+    b.resize(h, 0xFF);
+    b
+}

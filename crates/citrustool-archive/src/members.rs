@@ -21,7 +21,7 @@ use crate::ArchiveError;
 use crate::address::{self, Address};
 use crate::container::{self, Kind, Member, Stated};
 use crate::garc::{self, Garc};
-use crate::nested::{self, Bounds, Budget, Edit, Level};
+use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
 use crate::{bg4, lh, obt};
@@ -532,11 +532,17 @@ fn walk_level(
             None
         };
         // a member that may be packed is unpacked whole: its head alone cannot tell, nor its
-        // tail for BLZ
-        let head = head.filter(|h| wrap::by_type(h).is_none());
+        // tail for BLZ. Where the table says (BG4), it decides: a plain member is peeked
+        // whatever it looks like, a packed one unpacked whole.
+        let head = match m.stated {
+            Stated::Plain => head,
+            Stated::Packed(_) => None,
+            Stated::Unsaid => head.filter(|h| wrap::by_type(h).is_none()),
+        };
         let tail = match head {
             Some(_) => match read_range(src, m.range.end - TAIL as u64..m.range.end) {
-                Ok(tail) => Some(tail).filter(|t| wrap::by_footer(t, m.len()).is_none()),
+                Ok(tail) => Some(tail)
+                    .filter(|t| m.stated == Stated::Plain || wrap::by_footer(t, m.len()).is_none()),
                 Err(_) => continue,
             },
             None => None,
@@ -616,7 +622,7 @@ fn read_range(
 /// rewritten by streaming, may grow past [`MAX_MEMBER`].
 fn write_top(
     top: Top,
-    replace: &BTreeMap<String, Vec<u8>>,
+    replace: &Written,
     w: &mut impl Write,
     progress: wrap::Progress,
 ) -> Result<(), ArchiveError> {
@@ -633,11 +639,11 @@ fn write_top(
             } else {
                 MAX_MEMBER
             };
-            container::rebuild_within(kind, &mut src, replace, w, max)
+            replace.rebuild(kind, &mut src, w, max)
         }
         Some((wrap, bytes)) => {
             let mut plain = Vec::new();
-            container::rebuild_within(kind, &mut src, replace, &mut plain, MAX_MEMBER)?;
+            replace.rebuild(kind, &mut src, &mut plain, MAX_MEMBER)?;
             w.write_all(&wrap::rewrap_with(Some(wrap), &bytes, plain, progress)?)?;
             Ok(())
         }
@@ -774,7 +780,7 @@ fn rewrite_kept(
     file: &str,
     full: &Path,
     top: Top,
-    replace: &BTreeMap<String, Vec<u8>>,
+    replace: &Written,
     keep: Keep,
     progress: wrap::Progress,
 ) -> Result<(), ArchiveError> {
@@ -862,11 +868,7 @@ impl<R: Read> std::io::Write for SameAs<R> {
 /// Whether the top file at `full` is, byte for byte, the kept one (`backup`, opened) with only
 /// the members of `replace` stored as given (as member writes leave it): the kept file rewritten
 /// that way, streamed against the file, nothing written.
-fn only_these_differ(
-    full: &Path,
-    backup: Top,
-    replace: &BTreeMap<String, Vec<u8>>,
-) -> Result<bool, ArchiveError> {
+fn only_these_differ(full: &Path, backup: Top, replace: &Written) -> Result<bool, ArchiveError> {
     let mut cmp = SameAs {
         other: BufReader::new(File::open(full)?),
         same: true,
@@ -939,7 +941,7 @@ fn write_edit(
         return Ok(0);
     }
     rewrite_kept(root, file, &full, top, &replace, keep, progress)?;
-    Ok(replace.len())
+    Ok(replace.bytes.len())
 }
 
 /// Puts the member at `address` back from the top file's one original ([`original_of`]: kept
@@ -959,38 +961,51 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let (_, then) = open_levels(&backup, &p, &budget)?;
     let (top, now) = open_levels(&full, &p, &budget)?;
     let n = now.len();
+    // the member's new stored bytes and how they are stored (a BG4's bit 31), level by level
+    let one = |segment: &str, bytes: Vec<u8>, how: Stated| Written {
+        bytes: BTreeMap::from([(segment.to_string(), bytes)]),
+        stated: BTreeMap::from([(segment.to_string(), how)]),
+    };
     let mut new = then[n - 1].stored.clone();
+    let mut how = then[n - 1].member.stated;
     for i in (1..n).rev() {
         let (holder_now, holder_then) = (&now[i - 1], &then[i - 1]);
         let back = new == then[i].stored;
-        let plain = if new == now[i].stored {
+        let plain = if new == now[i].stored && how == now[i].member.stated {
             holder_now.plain().to_vec()
         } else {
-            let replace = BTreeMap::from([(p.segments[i].clone(), new)]);
+            let replace = one(&p.segments[i], new, how);
             let mut out = Vec::new();
             let inner = &mut Cursor::new(holder_now.plain());
-            container::rebuild_within(now[i].kind, inner, &replace, &mut out, MAX_MEMBER)?;
+            replace.rebuild(now[i].kind, inner, &mut out, MAX_MEMBER)?;
             out
         };
         // the member back as it was, in a level that differs from its original only by the
         // member as written (a grown member lays the level out anew): the level goes back as
         // it was stored. Any other change of the level (its header, its padding) stays.
         let as_written = || {
-            let replace = BTreeMap::from([(p.segments[i].clone(), now[i].stored.clone())]);
+            let replace = one(&p.segments[i], now[i].stored.clone(), now[i].member.stated);
             let mut out = Vec::new();
             let then = &mut Cursor::new(holder_then.plain());
-            container::rebuild_within(now[i].kind, then, &replace, &mut out, MAX_MEMBER).is_ok()
+            replace
+                .rebuild(now[i].kind, then, &mut out, MAX_MEMBER)
+                .is_ok()
                 && out == holder_now.plain()
         };
-        new = if plain == holder_then.plain() || (back && as_written()) {
-            holder_then.stored.clone()
+        (new, how) = if plain == holder_then.plain() || (back && as_written()) {
+            (holder_then.stored.clone(), holder_then.member.stated)
         } else if plain == holder_now.plain() {
-            holder_now.stored.clone()
+            (holder_now.stored.clone(), holder_now.member.stated)
         } else {
             // a rebuilt container never reads as packed: no refusal needed
             match holder_now.wrap {
-                Some(w) => wrap::keep_header(w, &holder_now.stored, wrap::pack(w, plain)),
-                None => plain,
+                Some(w) => {
+                    let n = plain.len();
+                    let packed = wrap::keep_header(w, &holder_now.stored, wrap::pack(w, plain));
+                    let how = container::stored_as(w, n, &packed);
+                    (packed, how)
+                }
+                None => (plain, holder_now.member.stated),
             }
         };
     }
@@ -998,11 +1013,11 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     // the last change taken back: the kept file goes back as it is, no rewrite needed. Only when
     // the file differs from it in this member alone, as a member write makes it (a whole-file
     // edit elsewhere, in padding or the header, stays)
-    if new == *then_stored {
-        let only = if now_stored == then_stored {
-            BTreeMap::new()
+    if new == *then_stored && how == then[0].member.stated {
+        let only = if now_stored == then_stored && now[0].member.stated == how {
+            Written::default()
         } else {
-            BTreeMap::from([(p.segments[0].clone(), now_stored.clone())])
+            one(&p.segments[0], now_stored.clone(), now[0].member.stated)
         };
         if only_these_differ(&full, open_top(&backup, &p.file)?, &only)? {
             drop(top);
@@ -1011,9 +1026,9 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             return Ok(true);
         }
     }
-    let changed = new != *now_stored;
+    let changed = new != *now_stored || how != now[0].member.stated;
     if changed {
-        let replace = BTreeMap::from([(p.segments[0].clone(), new)]);
+        let replace = one(&p.segments[0], new, how);
         replace_file(&full, |w| write_top(top, &replace, w, &wrap::no_progress))?;
     }
     Ok(changed)

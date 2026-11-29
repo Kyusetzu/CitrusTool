@@ -762,7 +762,13 @@ mod tests {
         )
         .unwrap();
         let mut new = Vec::new();
-        container::rebuild(Kind::Darc, &mut Cursor::new(&darc), &replace, &mut new).unwrap();
+        container::rebuild(
+            Kind::Darc,
+            &mut Cursor::new(&darc),
+            &replace.bytes,
+            &mut new,
+        )
+        .unwrap();
         let n = new.len() as u64;
         let levels = nested::open(Kind::Darc, &mut Cursor::new(&new), n, &path, &b, "x").unwrap();
         assert_eq!(levels[0].wrap, Some(Wrap::Yaz0));

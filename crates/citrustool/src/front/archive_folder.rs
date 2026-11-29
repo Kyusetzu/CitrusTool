@@ -648,8 +648,8 @@ fn rebuilt(
         return Ok(None);
     };
     let mut out = Vec::new();
-    let made =
-        container::rebuild_within(kind, &mut Cursor::new(now), &replace, &mut out, MAX_MEMBER);
+    // how each new member is stored goes along (a BG4 member BLZ could not shrink: bit 31 off)
+    let made = replace.rebuild(kind, &mut Cursor::new(now), &mut out, MAX_MEMBER);
     Ok(made.ok().map(|_| out))
 }
 

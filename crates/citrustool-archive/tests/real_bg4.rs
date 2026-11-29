@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use citrustool_archive::container::{self, Kind, Member};
 use citrustool_archive::members::{self, MAX_MEMBER};
 use citrustool_archive::nested::{self, Bounds, Budget, Edit};
-use citrustool_archive::{bg4, blz, wrap};
+use citrustool_archive::{ArchiveError, bg4, blz, wrap};
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -66,6 +66,17 @@ struct Counts {
     rebuilt_back: usize,
     nested: BTreeMap<&'static str, usize>,
     errors: BTreeMap<String, usize>,
+}
+
+/// An error's kind alone: its text may name members.
+fn kind(e: &ArchiveError) -> &'static str {
+    match e {
+        ArchiveError::Format { what, .. } => what,
+        ArchiveError::Missing(_) => "missing",
+        ArchiveError::Unsupported(_) => "unsupported",
+        ArchiveError::Io(_) => "I/O",
+        ArchiveError::Cancelled => "cancelled",
+    }
 }
 
 fn fail(c: &mut Counts, why: impl Into<String>) {
@@ -212,10 +223,13 @@ fn check_nested_bg4(plain: &[u8], len: u64, packed: bool, c: &mut Counts) {
         "n",
     ) {
         Ok(r) => r,
-        Err(e) => return fail(c, format!("nested: write fails: {e}")),
+        Err(e) => return fail(c, format!("nested: write fails: {}", kind(&e))),
     };
     let mut out = Vec::new();
-    if container::rebuild(Kind::Bg4, &mut Cursor::new(plain), &replace, &mut out).is_err() {
+    if replace
+        .rebuild(Kind::Bg4, &mut Cursor::new(plain), &mut out, u64::MAX)
+        .is_err()
+    {
         return fail(c, "nested: rebuild with the write fails");
     }
     let n = out.len() as u64;
@@ -276,7 +290,7 @@ fn check_plain(path: &Path, len: u64, c: &mut Counts) -> Option<(Vec<Member>, Ve
                     nested_at.push(m.segment.clone());
                 }
             }
-            Err(e) => fail(c, format!("member does not read: {e}")),
+            Err(e) => fail(c, format!("member does not read: {}", kind(&e))),
         }
     }
     match rebuild_as_it_was(
@@ -348,7 +362,7 @@ fn check_write(path: &Path, list: &[Member], c: &mut Counts) {
     };
     grown.extend(b"grown member");
     if let Err(e) = members::write(dir.path(), &address, &grown) {
-        return fail(c, format!("write fails: {e}"));
+        return fail(c, format!("write fails: {}", kind(&e)));
     }
     c.written += 1;
     if members::read(dir.path(), &address).ok().as_deref() != Some(&grown[..]) {
@@ -393,7 +407,7 @@ fn check_write(path: &Path, list: &[Member], c: &mut Counts) {
     match members::restore(dir.path(), &address) {
         Ok(true) if same_files(path, &copy) => c.restored += 1,
         Ok(_) => fail(c, "restore: not the original"),
-        Err(e) => fail(c, format!("restore fails: {e}")),
+        Err(e) => fail(c, format!("restore fails: {}", kind(&e))),
     }
 }
 

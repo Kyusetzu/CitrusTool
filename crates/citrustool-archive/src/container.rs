@@ -497,6 +497,20 @@ pub fn rebuild_within(
     out: &mut impl Write,
     max: u64,
 ) -> Result<(), ArchiveError> {
+    rebuild_stated(kind, src, replace, &BTreeMap::new(), out, max)
+}
+
+/// [`rebuild_within`] with how some of the new members are stored (by segment), for a table that
+/// says so (a BG4's bit 31: [`Stated::Packed`] sets it, [`Stated::Plain`] clears it); for a member
+/// left out the table's own rule applies ([`bg4::rewrite`]). Other kinds do not use it.
+pub fn rebuild_stated(
+    kind: Kind,
+    src: &mut (impl Read + Seek),
+    replace: &BTreeMap<String, Vec<u8>>,
+    stated: &BTreeMap<String, Stated>,
+    out: &mut impl Write,
+    max: u64,
+) -> Result<(), ArchiveError> {
     let too_large = |limit: u64| {
         ArchiveError::format(
             WHAT,
@@ -580,7 +594,18 @@ pub fn rebuild_within(
             out.write_all(&obt::rebuild(&b, replace, max)?)?;
             Ok(())
         }
-        Kind::Bg4 => bg4::rewrite(src, replace, out, max),
+        Kind::Bg4 => bg4::rewrite(src, replace, stated, out, max),
+    }
+}
+
+/// How the stored bytes `stored` that packing `plain_len` plain bytes with `w` gave
+/// ([`wrap::pack`]) are stored: [`Stated::Plain`] when BLZ could not shrink them and kept them as
+/// they are (its stream is always shorter than its plain bytes), else packed with `w`.
+pub fn stored_as(w: Wrap, plain_len: usize, stored: &[u8]) -> Stated {
+    if w == Wrap::Blz && plain_len > 0 && stored.len() >= plain_len {
+        Stated::Plain
+    } else {
+        Stated::Packed(w)
     }
 }
 

@@ -301,7 +301,35 @@ impl Edit {
     }
 }
 
-/// The new stored bytes of the members that `edits` change in the container `kind` read from
+/// What [`apply_members`] gives: the new stored bytes of the members that change, and for those
+/// whose table says how they are stored ([`Member::stated`], a BG4's bit 31), how the new bytes
+/// are: a BG4 member BLZ could not shrink is stored [`Stated::Plain`], whatever its bytes look
+/// like. A rebuild takes both ([`container::rebuild_stated`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    pub bytes: BTreeMap<String, Vec<u8>>,
+    pub stated: BTreeMap<String, Stated>,
+}
+
+impl Written {
+    /// Whether nothing changes.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The container `kind` read from `src` rebuilt with these members, refused past `max`.
+    pub fn rebuild(
+        &self,
+        kind: Kind,
+        src: &mut (impl Read + Seek),
+        out: &mut impl std::io::Write,
+        max: u64,
+    ) -> Result<(), ArchiveError> {
+        container::rebuild_stated(kind, src, &self.bytes, &self.stated, out, max)
+    }
+}
+
+/// The new w stored bytes of the members that `edits` change in the container `kind` read from
 /// `src` (`len` bytes), keyed by each member's own segment ([`Member::segment`]); members whose
 /// content stays are left out. Two spellings of one member (`0001` and `1`) are refused. `depth`
 /// is this container's level (1 for the top file); `b` bounds every member and rebuilt container
@@ -315,8 +343,8 @@ pub fn apply_members(
     depth: usize,
     b: &Bounds,
     at: &str,
-) -> Result<BTreeMap<String, Vec<u8>>, ArchiveError> {
-    let mut out = BTreeMap::new();
+) -> Result<Written, ArchiveError> {
+    let mut out = Written::default();
     let Some(first) = edits.keys().next() else {
         return Ok(out);
     };
@@ -353,8 +381,11 @@ pub fn apply_members(
         }
         let _stored_hold = b.budget.hold(m.len(), &here)?;
         let stored = container::read(kind, src, m)?;
-        if let Some(new) = apply(kind, &stored, padding, m.stated, edit, depth, b, &here)? {
-            out.insert(m.segment.clone(), new);
+        if let Some((new, how)) = apply(kind, &stored, padding, m.stated, edit, depth, b, &here)? {
+            out.bytes.insert(m.segment.clone(), new);
+            if let Some(how) = how.filter(|_| m.stated != Stated::Unsaid) {
+                out.stated.insert(m.segment.clone(), how);
+            }
         }
     }
     Ok(out)
@@ -363,8 +394,8 @@ pub fn apply_members(
 /// The new stored bytes of a member stored as `stored` (in a container of kind `parent` at level
 /// `depth`, whose members carry up to `padding` bytes, its table saying `stated` of it) once
 /// `edit` is made, packed again as it
-/// was; `None` when its content stays (packing anew may give other bytes for the same content, so
-/// the content decides). `at` names it in errors.
+/// was, and how they are stored (see [`store`]); `None` when its content stays (packing anew may
+/// give other bytes for the same content, so the content decides). `at` names it in errors.
 #[allow(clippy::too_many_arguments)]
 fn apply(
     parent: Kind,
@@ -375,7 +406,7 @@ fn apply(
     depth: usize,
     b: &Bounds,
     at: &str,
-) -> Result<Option<Vec<u8>>, ArchiveError> {
+) -> Result<Option<Stored>, ArchiveError> {
     let (wrap, unpacked) = unpack_within(padding, stated, stored, b, at)?;
     let _plain_hold = Hold {
         budget: b.budget,
@@ -408,10 +439,10 @@ fn apply(
         )?;
         if !replace.is_empty() {
             // the new members and the rebuilt container: at most the old one and the new members
-            let grown = len + replace.values().map(|v| v.len() as u64).sum::<u64>();
+            let grown = len + replace.bytes.values().map(|v| v.len() as u64).sum::<u64>();
             _rebuilt_hold = Some(b.budget.hold(grown, at)?);
             let mut out = Vec::new();
-            container::rebuild_within(kind, &mut Cursor::new(&new[..]), &replace, &mut out, b.max)?;
+            replace.rebuild(kind, &mut Cursor::new(&new[..]), &mut out, b.max)?;
             new = Cow::Owned(out);
         }
     }
@@ -421,10 +452,15 @@ fn apply(
     store(wrap, stored, new.into_owned(), padding, stated, b, at).map(Some)
 }
 
+/// A member's new stored bytes and how they are stored, where that is said ([`store`]).
+type Stored = (Vec<u8>, Option<Stated>);
+
 /// Plain bytes stored the way `wrap` says: packed again if they were packed, keeping the header
-/// bytes of `original` (the old stored bytes) the codec keeps. A plain member must
-/// read back as written, so bytes that would read as packed (with the container's `padding` and
-/// what its table says, `stated`) are refused for it.
+/// bytes of `original` (the old stored bytes) the codec keeps, and how they are stored: packed,
+/// or [`Stated::Plain`] where BLZ could not shrink them (stored as they are); `None` for a plain
+/// member, which keeps what its table says. A plain member must read back as written, so bytes
+/// that would read as packed (with the container's `padding` and what its table says, `stated`)
+/// are refused for it.
 fn store(
     wrap: Option<Wrap>,
     original: &[u8],
@@ -433,13 +469,14 @@ fn store(
     stated: Stated,
     b: &Bounds,
     at: &str,
-) -> Result<Vec<u8>, ArchiveError> {
+) -> Result<Stored, ArchiveError> {
     match wrap {
-        Some(w) => Ok(wrap::keep_header(
-            w,
-            original,
-            wrap::pack_with(w, plain, b.progress)?,
-        )),
+        Some(w) => {
+            let n = plain.len();
+            let packed = wrap::keep_header(w, original, wrap::pack_with(w, plain, b.progress)?);
+            let how = container::stored_as(w, n, &packed);
+            Ok((packed, Some(how)))
+        }
         None => match container::member_wrap(padding, stated, &plain) {
             Some(w) => Err(ArchiveError::format(
                 WHAT,
@@ -448,7 +485,7 @@ fn store(
                     w.name()
                 ),
             )),
-            None => Ok(plain),
+            None => Ok((plain, None)),
         },
     }
 }
@@ -511,7 +548,7 @@ mod tests {
         .unwrap();
         assert_eq!(budget.left(), 1 << 20, "a write gives back what it held");
         let mut out = Vec::new();
-        container::rebuild(Kind::Garc, &mut Cursor::new(&top), &replace, &mut out).unwrap();
+        container::rebuild(Kind::Garc, &mut Cursor::new(&top), &replace.bytes, &mut out).unwrap();
         let new = open(
             Kind::Garc,
             &mut Cursor::new(&out),

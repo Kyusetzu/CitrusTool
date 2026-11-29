@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
+use crate::container::Stated;
 use crate::{ArchiveError, blz, container, sarc};
 
 const WHAT: &str = "BG4";
@@ -100,20 +101,28 @@ pub struct Bg4 {
     pub header_len: u32,
     /// Every entry, empty slots too, in table order.
     pub entries: Vec<Entry>,
-    /// Each entry's name (None for an empty slot).
-    pub names: Vec<Option<String>>,
     /// A version-0x0004 index: the header is the whole file, the data is in another one.
     pub index_only: bool,
+    /// The header as read (H bytes): the names are kept as ranges into it.
+    header: Vec<u8>,
+    /// Each entry's name in `header` (None for an empty slot).
+    names: Vec<Option<Range<usize>>>,
 }
 
 impl Bg4 {
-    /// The members (no empty slots) in table order: their entry's index, the entry, the name.
-    pub fn members(&self) -> impl Iterator<Item = (usize, &Entry, &str)> {
-        (self.entries.iter().zip(&self.names).enumerate())
-            .filter_map(|(i, (e, n))| n.as_deref().map(|n| (i, e, n)))
+    /// The name of entry `i`, as stored (None for an empty slot).
+    pub fn name(&self, i: usize) -> Option<&str> {
+        let r = self.names.get(i)?.clone()?;
+        // checked as UTF-8 when read
+        std::str::from_utf8(&self.header[r]).ok()
     }
 
-    /// How many members' hashes differ from their name's ([`name_hash`]).
+    /// The members (no empty slots) in table order: their entry's index, the entry, the name.
+    pub fn members(&self) -> impl Iterator<Item = (usize, &Entry, &str)> {
+        (self.entries.iter().enumerate()).filter_map(|(i, e)| self.name(i).map(|n| (i, e, n)))
+    }
+
+    /// How many members' hashes differ from the hash of their stored name bytes ([`name_hash`]).
     pub fn hash_mismatches(&self) -> usize {
         self.members()
             .filter(|(_, e, n)| e.hash != name_hash(n.as_bytes()))
@@ -160,11 +169,19 @@ pub fn head_len(head: &[u8]) -> Option<usize> {
     fixed(head).map(|(_, _, h)| h)
 }
 
-/// The BG4 whose first bytes are `head` (at least its header, [`head_len`]) and whose whole
-/// length is `len`, refused unless every count, name and range fits: each name ends in a NUL
-/// before H; each member lies inside the file, at or after H, and one with bytes starts on 4
-/// bytes. An index-only BG4 (version 0x0004, H = `len`) is not checked for its ranges.
-pub fn read_head(head: &[u8], len: u64) -> Result<Bg4, ArchiveError> {
+/// The most name bytes (with their NULs) all members of a BG4 may name together, as a multiple
+/// of H: real names are distinct but for a short placeholder, so they fit in H. A table whose
+/// entries share one long name would otherwise list it once per entry.
+const NAME_BYTES_PER_HEADER: usize = 2;
+
+/// Walks the BG4 whose first bytes are `head`, `len` long, as [`read_head`] checks it, giving
+/// each entry and the range of its name in `head` (None for an empty slot) to `each`; nothing is
+/// allocated. Gives the version, the entry count, H and whether it is an index.
+fn walk(
+    head: &[u8],
+    len: u64,
+    mut each: impl FnMut(Entry, Option<Range<usize>>),
+) -> Result<(u16, usize, usize, bool), ArchiveError> {
     let bad = |why: &str| Err(ArchiveError::format(WHAT, why));
     let Some((version, n, h)) = fixed(head) else {
         return bad("no BG4 header");
@@ -177,8 +194,8 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Bg4, ArchiveError> {
     }
     let table = HEADER + ENTRY * n;
     let index_only = version == INDEX_VERSION && h as u64 == len;
-    let mut entries = Vec::with_capacity(n);
-    let mut names = Vec::with_capacity(n);
+    // every name byte looked at counts, so a shared long name ends the walk early
+    let mut left = NAME_BYTES_PER_HEADER * h;
     for at in (HEADER..table).step_by(ENTRY) {
         let e = Entry {
             offset: u32_at(head, at).unwrap_or_default(),
@@ -186,45 +203,62 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Bg4, ArchiveError> {
             hash: u32_at(head, at + 8).unwrap_or_default(),
             name_at: u16_at(head, at + 12).unwrap_or_default(),
         };
-        entries.push(e);
         if e.is_slot() {
-            names.push(None);
+            each(e, None);
             continue;
         }
         let from = table + usize::from(e.name_at);
-        let Some(end) = head
-            .get(from..h)
-            .and_then(|s| s.iter().position(|&c| c == 0))
-        else {
-            return bad("a name lies outside the name table or has no end");
+        let Some(window) = head.get(from..h.min(from.saturating_add(left))) else {
+            return bad("a name lies outside the name table");
         };
-        names.push(Some(
-            String::from_utf8_lossy(&head[from..from + end]).into_owned(),
-        ));
-        if index_only {
-            continue;
+        let Some(end) = window.iter().position(|&c| c == 0) else {
+            return bad("a name has no end, or the names are longer than the header");
+        };
+        left -= end + 1;
+        if std::str::from_utf8(&window[..end]).is_err() {
+            return bad("a name is no UTF-8");
         }
-        let r = e.range();
-        if r.end > len || r.start < h as u64 {
-            return bad("a member lies outside the data");
+        if !index_only {
+            let r = e.range();
+            if r.end > len || r.start < h as u64 {
+                return bad("a member lies outside the data");
+            }
+            if e.size > 0 && r.start % 4 != 0 {
+                return bad("a member does not start on 4 bytes");
+            }
         }
-        if e.size > 0 && r.start % 4 != 0 {
-            return bad("a member does not start on 4 bytes");
-        }
+        each(e, Some(from..from + end));
     }
+    Ok((version, n, h, index_only))
+}
+
+/// The BG4 whose first bytes are `head` (at least its header, [`head_len`]) and whose whole
+/// length is `len`, refused unless every count, name and range fits: each name is UTF-8 and ends
+/// in a NUL before H, and all names together take at most twice H; each member lies inside the
+/// file, at or after H, and one with bytes starts on 4 bytes. An index-only BG4 (version 0x0004,
+/// H = `len`) is not checked for its ranges.
+pub fn read_head(head: &[u8], len: u64) -> Result<Bg4, ArchiveError> {
+    let mut entries = Vec::new();
+    let mut names = Vec::new();
+    let (version, n, h, index_only) = walk(head, len, |e, name| {
+        entries.push(e);
+        names.push(name);
+    })?;
+    debug_assert_eq!(entries.len(), n);
     Ok(Bg4 {
         version,
         header_len: h as u32,
         entries,
-        names,
         index_only,
+        header: head[..h].to_vec(),
+        names,
     })
 }
 
 /// Whether `head` (the first bytes of something `len` long, at least its header) is a BG4, as
-/// [`read_head`] checks it. A head shorter than the header says no.
+/// [`read_head`] checks it, allocating nothing. A head shorter than the header says no.
 pub fn is_bg4(head: &[u8], len: u64) -> bool {
-    read_head(head, len).is_ok()
+    walk(head, len, |_, _| {}).is_ok()
 }
 
 /// The length a BG4 starting as `head` (at least its table) has by its table: the end of its
@@ -280,12 +314,17 @@ enum Piece<'a> {
 /// The header goes out as it was but for the offsets and sizes; the members keep their data
 /// order. Each untouched member keeps its bytes and the gap before it; a new one starts on 4 bytes
 /// and is followed by 0xFF to 4 bytes, the old fill after it dropped. A member of size 0 moves
-/// with the member starting (else ending) where it sat. Bit 31 of a new member stays set when
-/// its bytes are BLZ, or when its old ones were no BLZ stream either; else (BLZ could not shrink
-/// it, so it is stored raw) it is cleared. Unchanged, the BG4 is copied as it is.
+/// with the member starting (else ending) where it sat.
+///
+/// Bit 31 of a new member is what `stated` says of it (by name): [`Stated::Packed`] sets it,
+/// [`Stated::Plain`] clears it (BLZ could not shrink the member, so it is stored as it is; its
+/// bytes may still look like BLZ). Without a word there, the bit stays set when the new bytes are
+/// BLZ, or when the old ones were no BLZ stream either, and is cleared otherwise. Unchanged, the
+/// BG4 is copied as it is.
 pub fn rewrite(
     src: &mut (impl Read + Seek),
     replace: &BTreeMap<String, Vec<u8>>,
+    stated: &BTreeMap<String, Stated>,
     out: &mut impl Write,
     max: u64,
 ) -> Result<(), ArchiveError> {
@@ -298,8 +337,10 @@ pub fn rewrite(
             format!("the BG4 would be larger than {}", container::mib(limit)),
         )
     };
-    let limit = max.min(u64::from(PACKED));
+    // every offset below bit 31
+    let limit = max.min(u64::from(PACKED) - 1);
     let mut new: BTreeMap<usize, &[u8]> = BTreeMap::new();
+    let mut how: BTreeMap<usize, Stated> = BTreeMap::new();
     if !g.index_only {
         let segments: Vec<&str> = g.members().map(|(_, _, n)| n).collect();
         let index: Vec<usize> = g.members().map(|(i, _, _)| i).collect();
@@ -309,7 +350,12 @@ pub fn rewrite(
                 .map(|(k, _)| index[k])
                 .collect();
             match named[..] {
-                [i] => new.insert(i, bytes.as_slice()),
+                [i] => {
+                    if let Some(&s) = stated.get(segment) {
+                        how.insert(i, s);
+                    }
+                    new.insert(i, bytes.as_slice())
+                }
                 [] => return Err(container::no_member(segment)),
                 _ => return Err(sarc::ambiguous(WHAT, segment, named.len())),
             };
@@ -414,15 +460,17 @@ pub fn rewrite(
     src.seek(SeekFrom::Start(0))?;
     src.read_exact(&mut header)?;
     for (i, e) in g.entries.iter().enumerate() {
-        if g.names[i].is_none() {
+        if g.name(i).is_none() {
             continue;
         }
         let (start, size) = match &new_range[i] {
             Some(r) => (r.start, r.end - r.start),
             None => (follow(e.start()), u64::from(e.size)),
         };
-        let packed = match new.get(&i) {
-            Some(bytes) if e.packed() && !blz::is_blz(bytes) => {
+        let packed = match (new.get(&i), how.get(&i)) {
+            (Some(_), Some(Stated::Packed(_))) => true,
+            (Some(_), Some(Stated::Plain)) => false,
+            (Some(bytes), _) if e.packed() && !blz::is_blz(bytes) => {
                 if e.size as usize > blz::MAX {
                     // too large for a stream: the old bytes were none either
                     true
@@ -683,7 +731,9 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        container::rebuild(Kind::Bg4, &mut Cursor::new(&top), &replace, &mut out).unwrap();
+        replace
+            .rebuild(Kind::Bg4, &mut Cursor::new(&top), &mut out, u64::MAX)
+            .unwrap();
         let before = listed(&top);
         let after = listed(&out);
         for (o, n) in before.iter().zip(&after) {
@@ -718,7 +768,9 @@ mod tests {
         )
         .unwrap();
         let mut again = Vec::new();
-        container::rebuild(Kind::Bg4, &mut Cursor::new(&out), &replace, &mut again).unwrap();
+        replace
+            .rebuild(Kind::Bg4, &mut Cursor::new(&out), &mut again, u64::MAX)
+            .unwrap();
         let inner_now = nested::open_last(
             Kind::Bg4,
             &mut Cursor::new(&again),
@@ -730,6 +782,145 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(inner_now.plain(), inner, "the inner BG4 as it was");
+        assert_eq!(again, top, "packed again the same way, the top as it was");
+    }
+
+    /// A BLZ stream that BLZ cannot shrink again.
+    fn incompressible_stream() -> Vec<u8> {
+        (1..10_000u32)
+            .find_map(|seed| {
+                let mut plain = noise(300, seed);
+                plain.extend(vec![0u8; 160]);
+                let s = crate::blz::compress(&plain)?;
+                (crate::blz::compress(&s).is_none()).then_some(s)
+            })
+            .expect("an incompressible stream")
+    }
+
+    #[test]
+    fn bg4_incompressible_blz_content_reads_back() {
+        let content = incompressible_stream();
+        assert!(crate::blz::is_blz(&content));
+        let packed = blz_bytes(&squeezable(b"BCH\0", 500));
+        let top = bg4_bytes(&[("p", true, &packed), ("q", false, b"keep")], 0, &[]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.dat"), &top).unwrap();
+        assert!(crate::members::write(dir.path(), "t.dat::p", &content).unwrap());
+        assert_eq!(
+            crate::members::read(dir.path(), "t.dat::p").unwrap(),
+            content
+        );
+        let now = std::fs::read(dir.path().join("t.dat")).unwrap();
+        let g = read_head(&now, now.len() as u64).unwrap();
+        assert!(!g.entries[0].packed(), "stored raw, bit 31 cleared");
+        assert!(crate::members::restore(dir.path(), "t.dat::p").unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join("t.dat")).unwrap(),
+            top,
+            "bit 31 back too"
+        );
+        // one level down, through a nested write
+        let inner = bg4_bytes(&[("p", true, &packed)], 0, &[]);
+        let outer = bg4_bytes(&[("in", false, &inner)], 0, &[]);
+        std::fs::write(dir.path().join("o.dat"), &outer).unwrap();
+        assert!(crate::members::write(dir.path(), "o.dat::in::p", &content).unwrap());
+        assert_eq!(
+            crate::members::read(dir.path(), "o.dat::in::p").unwrap(),
+            content
+        );
+    }
+
+    #[test]
+    fn bg4_three_packed_levels_write_and_restore() {
+        let leaf = squeezable(b"SARC", 1200);
+        let pad = [0u8; 512];
+        let l3 = bg4_bytes(
+            &[
+                ("leaf", true, &blz_bytes(&leaf)),
+                ("k3", false, b"k3"),
+                ("z", false, &pad),
+            ],
+            0,
+            &[],
+        );
+        let l2 = bg4_bytes(
+            &[
+                ("k2", false, b"k2"),
+                ("c", true, &blz_bytes(&l3)),
+                ("z", false, &pad),
+            ],
+            1,
+            &[1, 0, 2],
+        );
+        let l1 = bg4_bytes(
+            &[
+                ("b", true, &blz_bytes(&l2)),
+                ("k1", false, b"k1"),
+                ("z", false, &pad),
+            ],
+            0,
+            &[],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("t.dat"), &l1).unwrap();
+        let at = "t.dat::b::c::leaf";
+        assert_eq!(crate::members::read(root, at).unwrap(), leaf);
+        assert_eq!(
+            crate::members::wraps(root, at).unwrap(),
+            [None, Some(Wrap::Blz), Some(Wrap::Blz), Some(Wrap::Blz)]
+        );
+        let mut grown = leaf.clone();
+        grown.extend(b"three levels down");
+        assert!(crate::members::write(root, at, &grown).unwrap());
+        assert_eq!(crate::members::read(root, at).unwrap(), grown);
+        for (a, want) in [
+            ("t.dat::k1", &b"k1"[..]),
+            ("t.dat::b::k2", b"k2"),
+            ("t.dat::b::c::k3", b"k3"),
+        ] {
+            assert_eq!(crate::members::read(root, a).unwrap(), want, "{a}");
+        }
+        assert!(crate::members::restore(root, at).unwrap());
+        assert_eq!(
+            std::fs::read(root.join("t.dat")).unwrap(),
+            l1,
+            "restored exactly"
+        );
+    }
+
+    #[test]
+    fn bg4_walk_peeks_a_plain_member_that_looks_packed() {
+        // a raw member starting 0x11 and ending as BLZ does: bit 31 is clear, so the walk peeks
+        let mut looks = crate::lz11::compress(&noise(6000, 7));
+        looks.resize(looks.len().next_multiple_of(4), 0);
+        let looks = [looks, blz_bytes(&squeezable(b"x", 600))].concat();
+        let top = bg4_bytes(
+            &[
+                ("raw", false, &looks),
+                ("p", true, &blz_bytes(&squeezable(b"y", 6000))),
+            ],
+            0,
+            &[],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.dat"), &top).unwrap();
+        let mut first = BTreeMap::new();
+        crate::members::walk(dir.path(), "t.dat", &mut |seen| {
+            first.entry(seen.address.to_string()).or_insert(seen.whole);
+            crate::members::Step::Skip
+        })
+        .unwrap();
+        assert_eq!(
+            first.get("t.dat::raw"),
+            Some(&false),
+            "peeked, not read whole"
+        );
+        assert_eq!(
+            first.get("t.dat::p"),
+            Some(&true),
+            "a packed member unpacked whole"
+        );
     }
 
     #[test]
@@ -1086,6 +1277,20 @@ mod tests {
         let h = u32_at(&b, 8) as usize;
         b[0x10 + 14..h].fill(b'z');
         assert_eq!(detect(&b), None, "no NUL");
+        // a name shared by every entry: refused in bounded time, not listed 8,192 times
+        let shared = crate::testing::bg4_shared_name(8192, 147_400);
+        let t = std::time::Instant::now();
+        assert_eq!(detect(&shared), None, "names past what the header holds");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        // names are UTF-8: a broken one is no BG4, a sound one is hashed by its bytes
+        let mut b = bg4_bytes(&[("\u{e9}t\u{e9}", false, b"x")], 0, &[]);
+        assert_eq!(detect(&b), Some(Kind::Bg4));
+        let g = read_head(&b, b.len() as u64).unwrap();
+        assert_eq!(g.hash_mismatches(), 0);
+        let at = 0x10 + 14 + 2;
+        b[at] = 0xC3;
+        b[at + 1] = 0x28;
+        assert_eq!(detect(&b), None, "no UTF-8");
         // a head shorter than the header tells nothing
         assert!(!is_bg4(&good[..0x10 + 14], good.len() as u64));
         assert_eq!(head_len(&good[..0x10]), Some(u32_at(&good, 8) as usize));

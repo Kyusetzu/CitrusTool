@@ -1359,7 +1359,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        container::rebuild(Kind::Garc, &mut Cursor::new(&top), &replace, &mut out).unwrap();
+        container::rebuild(Kind::Garc, &mut Cursor::new(&top), &replace.bytes, &mut out).unwrap();
         let new = nested::open(
             Kind::Garc,
             &mut Cursor::new(&out),

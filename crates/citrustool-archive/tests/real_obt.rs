@@ -216,7 +216,7 @@ fn nested_writes(b: &[u8], s: &mut Obts) {
         )
         .and_then(|replace| {
             let mut out = Vec::new();
-            container::rebuild(Kind::Obt, &mut Cursor::new(b), &replace, &mut out)?;
+            container::rebuild(Kind::Obt, &mut Cursor::new(b), &replace.bytes, &mut out)?;
             Ok(out)
         });
         let Ok(new) = done else {

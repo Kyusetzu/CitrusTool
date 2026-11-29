@@ -383,9 +383,9 @@ mod tests {
             "f",
         )
         .unwrap();
-        assert_eq!(replace.keys().collect::<Vec<_>>(), ["1"]);
+        assert_eq!(replace.bytes.keys().collect::<Vec<_>>(), ["1"]);
         let mut new = Vec::new();
-        container::rebuild(Kind::Obt, &mut Cursor::new(&top), &replace, &mut new).unwrap();
+        container::rebuild(Kind::Obt, &mut Cursor::new(&top), &replace.bytes, &mut new).unwrap();
         assert_eq!(detect(&new), Some(Kind::Obt));
         let levels = open(&new, &["1", "1", "1"]);
         assert_eq!(levels[2].wrap, Some(Wrap::Lz11));
@@ -418,7 +418,7 @@ mod tests {
         )
         .unwrap();
         let mut back = Vec::new();
-        container::rebuild(Kind::Obt, &mut Cursor::new(&new), &replace, &mut back).unwrap();
+        container::rebuild(Kind::Obt, &mut Cursor::new(&new), &replace.bytes, &mut back).unwrap();
         let levels = open(&back, &["1", "1", "1"]);
         assert_eq!(levels[2].plain(), b"leaf one, packed");
         assert_eq!(levels[1].plain(), inner, "the inner OBT restored exactly");
