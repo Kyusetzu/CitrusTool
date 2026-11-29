@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use citrustool_archive::container::{self, Kind};
-use citrustool_archive::{members, wrap};
+use citrustool_archive::{blz, members, wrap};
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
@@ -56,6 +56,19 @@ pub enum Holder {
 }
 
 impl Holder {
+    /// Whether a member of this kind is judged from its whole bytes: an image, an archive's
+    /// images, a packed image's whole stream. The others are judged from a head.
+    pub fn needs_whole(&self) -> bool {
+        matches!(
+            self,
+            Holder::Clim
+                | Holder::Flim
+                | Holder::Darc
+                | Holder::PackedDarc
+                | Holder::PackedRawImage
+        )
+    }
+
     /// What the file of `bytes` (all of them) is; None for a file without textures.
     pub fn of(name: &str, bytes: &[u8]) -> Option<Holder> {
         let tail = || bytes[bytes.len().saturating_sub(CLIM_FOOTER)..].to_vec();
@@ -377,13 +390,31 @@ fn holds_raw_image(stored: &[u8]) -> bool {
 
 /// A dictionary count that is not 0 in the first bytes of a CGFX.
 fn cgfx_has(head: &[u8]) -> bool {
-    let data = head
-        .get(6..8)
-        .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
-    head.get(data..data + 4) == Some(b"DATA".as_slice())
-        && head
-            .get(data + 16..data + 20)
-            .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) > 0)
+    cgfx_known(head) == Some(true)
+}
+
+/// [`cgfx_has`], or None when `head` is too short for the header and the DATA block's first
+/// count: then it tells nothing.
+fn cgfx_known(head: &[u8]) -> Option<bool> {
+    let data = usize::from(u16::from_le_bytes([*head.get(6)?, *head.get(7)?]));
+    let count = head.get(data + 16..data + 20)?;
+    Some(
+        &head[data..data + 4] == b"DATA"
+            && u32::from_le_bytes([count[0], count[1], count[2], count[3]]) > 0,
+    )
+}
+
+/// [`holds_textures`] for a member shown short from the walk cache (`head` its first plain bytes,
+/// `len` of them in all), or None when those bytes cannot settle it.
+fn holds_by_head(head: &[u8], len: usize, holder: Holder) -> Option<bool> {
+    match holder {
+        _ if holder.needs_whole() => None,
+        Holder::Cgfx => cgfx_known(head),
+        Holder::PackedCgfx => lz11::decompress_prefix(head, 0x40)
+            .ok()
+            .and_then(|h| cgfx_known(&h)),
+        _ => Some(holds_textures(head, len, holder)),
+    }
 }
 
 /// [`has_textures`] for a file whose bytes are at hand (a member of a container), `len` long:
@@ -699,20 +730,17 @@ impl TextureProject {
             // packed image unpacked, a CLIM followed by a pack's zeros
             let unsure = match holder {
                 None => m.tail.last() == Some(&0),
-                Some(h) => matches!(
-                    h,
-                    Holder::Clim
-                        | Holder::Flim
-                        | Holder::Darc
-                        | Holder::PackedDarc
-                        | Holder::PackedRawImage
-                ),
+                Some(h) => h.needs_whole(),
             };
-            // shown from the walk cache, cut short: one that may hold images (or whose start is
-            // packed again) is shown as without the cache, and judged as then
+            // shown from the walk cache, cut short: one whose head cannot settle it (or whose
+            // bytes are packed again, at the start or as BLZ at the end) is shown as without the
+            // cache, and judged as then
             if m.short
                 && !m.whole
-                && (unsure || holder.is_some() || wrap::by_type(m.head).is_some())
+                && (unsure
+                    || wrap::by_type(m.head).is_some()
+                    || (m.head.len() as u64) < m.len && blz::footer(m.tail, m.len).is_some()
+                    || holder.is_some_and(|h| holds_by_head(m.head, m.len as usize, h).is_none()))
             {
                 return members::Step::More;
             }
@@ -2748,5 +2776,92 @@ pub(crate) mod tests {
         p.replace(file, std::slice::from_ref(&change)).unwrap();
         assert_eq!(p.images(file).unwrap()[0].1, change.1);
         assert_eq!(p.stored(file).unwrap().images.len(), 1);
+    }
+
+    /// A BG4 of BLZ-packed members `members` in the romfs of a fresh project.
+    fn packed_bg4_project(members: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let packed: Vec<(String, Vec<u8>)> = members
+            .iter()
+            .map(|(name, plain)| (name.to_string(), blz_bytes(plain)))
+            .collect();
+        let specs: Vec<(&str, bool, &[u8])> = packed
+            .iter()
+            .map(|(name, b)| (name.as_str(), true, b.as_slice()))
+            .collect();
+        project_with(&[("0000/romfs/t.dat", bg4_bytes(&specs, 0, &[]))])
+    }
+
+    fn listing(p: &TextureProject) -> Vec<String> {
+        p.files()
+            .into_iter()
+            .map(|f| format!("{} {:?} {}", f.path, f.holder, f.changed))
+            .collect()
+    }
+
+    #[test]
+    fn a_cached_texture_scan_unpacks_no_cgfx_or_icon_member() {
+        use citrustool_archive::wrap;
+        let cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        let dir = packed_bg4_project(&[
+            ("m.bcres", cgfx),
+            ("icon.bin", crate::testing::smdh_bytes()),
+            ("f.bcfnt", crate::testing::font_bytes(0x41)),
+            ("banner.bin", crate::testing::cbmd_bytes(&[], &[0; 0x40])),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 4, "{cold:?}");
+        let (before, _) = wrap::unpacked_so_far();
+        let warm = listing(&p);
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(warm, cold);
+        assert_eq!(unpacks, 0, "judged from the cached heads");
+    }
+
+    #[test]
+    fn a_short_cgfx_head_still_asks_for_more() {
+        // a header of 0x60 bytes: DATA lies past the cached head of 0x40
+        let cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        let mut wide = cgfx[..0x14].to_vec();
+        wide[6..8].copy_from_slice(&0x60u16.to_le_bytes());
+        wide.resize(0x60, 0);
+        wide.extend(&cgfx[0x14..]);
+        let size = wide.len() as u32;
+        wide[0x0C..0x10].copy_from_slice(&size.to_le_bytes());
+        assert!(cgfx_has(&wide));
+        let dir = packed_bg4_project(&[("m.bcres", wide)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold, ["0000/romfs/t.dat::m.bcres Cgfx false"]);
+        assert_eq!(
+            listing(&p),
+            cold,
+            "a head too short is read again, never dropped"
+        );
+    }
+
+    #[test]
+    fn a_cached_member_packed_again_as_blz_is_judged_as_without_the_cache() {
+        use citrustool_archive::{blz, testing::blz_bytes};
+        // a BLZ stream of a CGFX that leaves its first 0x40 bytes raw: the cached head shows a
+        // whole CGFX header with a texture count
+        let mut cgfx = cgfx_bytes(&[("skin", 8, 8, Format::Rgba8, 0)], &[]);
+        cgfx.extend(std::iter::repeat_n(0u8, 0x400));
+        let size = cgfx.len() as u32;
+        cgfx[0x0C..0x10].copy_from_slice(&size.to_le_bytes());
+        let mut inner = cgfx[..0x40].to_vec();
+        inner.extend(blz_bytes(&cgfx[0x40..]));
+        assert_eq!(blz::decompress(&inner).unwrap(), cgfx);
+        assert_eq!(cgfx_known(&inner[..0x40]), Some(true));
+        let dir = packed_bg4_project(&[("m.bcres", inner)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold, ["0000/romfs/t.dat::m.bcres PackedCgfx false"]);
+        assert_eq!(
+            listing(&p),
+            cold,
+            "the BLZ inside is seen as without the cache"
+        );
     }
 }
