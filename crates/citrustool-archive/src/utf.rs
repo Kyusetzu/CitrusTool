@@ -268,9 +268,9 @@ impl Table {
         self.data.end
     }
 
-    /// Whether the table is only its header (never: a table has a header of 0x20 bytes).
+    /// Whether the table has no rows.
     pub fn is_empty(&self) -> bool {
-        self.data.end == 0
+        self.rows == 0
     }
 
     /// The column called `name`.

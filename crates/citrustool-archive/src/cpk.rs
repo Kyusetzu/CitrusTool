@@ -62,7 +62,8 @@ pub struct Entry {
     pub extract_size: u64,
     /// Its stored bytes in the file.
     pub range: Range<u64>,
-    /// In `DataH` (32-bit sizes), else in `DataL` (16-bit).
+    /// In `DataH` (32-bit sizes in the samples), else in `DataL` (16-bit); a rebuild limits each
+    /// size by its own cell's width.
     pub wide: bool,
     /// Where its FileSize and ExtractSize cells lie in the file.
     pub file_cell: Range<usize>,
@@ -238,7 +239,7 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Cpk, ArchiveError> {
                 file_size: get("FileSize")?,
                 extract_size: get("ExtractSize")?,
                 range: 0..0,
-                wide: fc.len() > 2 || ec.len() > 2,
+                wide: name == "DataH",
                 file_cell: at + fc.start..at + fc.end,
                 extract_cell: at + ec.start..at + ec.end,
             });
@@ -403,9 +404,7 @@ pub fn rewrite(
         if len > max {
             return Err(too_large(max));
         }
-        src.seek(SeekFrom::Start(0))?;
-        std::io::copy(&mut src.take(len), out)?;
-        return Ok(());
+        return copy(src, 0..len, out);
     }
     let mut head = vec![0u8; c.content_offset as usize];
     src.seek(SeekFrom::Start(0))?;
@@ -418,19 +417,27 @@ pub fn rewrite(
             Some(&(b, x)) => (b.len() as u64, x),
             None => (e.file_size, e.extract_size),
         };
-        let limit = if e.wide { u64::from(u32::MAX) } else { 0xFFFF };
-        if size > limit || extract > limit {
-            return Err(ArchiveError::format(
-                WHAT,
-                if e.wide {
-                    format!("member {} would outgrow its DataH size (32 bits)", e.id)
+        // each cell by its own width, FileSize and ExtractSize apart
+        for (what, v, cell) in [
+            ("FileSize", size, &e.file_cell),
+            ("ExtractSize", extract, &e.extract_cell),
+        ] {
+            let bits = 8 * cell.len() as u32;
+            if bits < 64 && v >> bits != 0 {
+                let table = if e.wide { "DataH" } else { "DataL" };
+                let more = if e.wide {
+                    ""
                 } else {
+                    "; moving it to DataH is not built"
+                };
+                return Err(ArchiveError::format(
+                    WHAT,
                     format!(
-                        "member {} would outgrow its DataL size (16 bits); moving it to DataH is not built",
+                        "member {} would outgrow its {table} {what} ({bits} bits){more}",
                         e.id
-                    )
-                },
-            ));
+                    ),
+                ));
+            }
         }
         let start = at.next_multiple_of(c.align);
         at = start + size;
@@ -473,7 +480,8 @@ pub fn rewrite(
     copy(src, prev_old..len, out)
 }
 
-/// `v` written big-endian into the cell `at` of `head` (its width checked by [`rewrite`]).
+/// `v` written big-endian into the cell `at` of `head` (its width checked by [`rewrite`] before
+/// anything is written).
 fn put(head: &mut [u8], at: &Range<usize>, v: u64) {
     let w = at.len();
     head[at.clone()].copy_from_slice(&v.to_be_bytes()[8 - w..]);
@@ -545,6 +553,18 @@ impl<'a> Spec<'a> {
 /// after it, the last member ending the file. Each size table lists its rows in reverse ID
 /// order. A `toc` offset other than 0 makes a CPK in another mode (for tests).
 pub fn build(align: u16, toc: u64, members: &[Spec]) -> Vec<u8> {
+    use utf::Type::{U16, U32};
+    build_with(align, toc, members, [(U16, U16), (U32, U32)])
+}
+
+/// [`build`] with the types of the FileSize and ExtractSize cells of `DataL` and `DataH`
+/// (`types[0]`, `types[1]`), for tests of other widths.
+pub fn build_with(
+    align: u16,
+    toc: u64,
+    members: &[Spec],
+    types: [(utf::Type, utf::Type); 2],
+) -> Vec<u8> {
     use utf::{Cell, Col, Storage::*, Type::*};
     let sub = |name: &str, wide: bool| -> Vec<u8> {
         let rows: Vec<(usize, &Spec)> = members
@@ -553,7 +573,7 @@ pub fn build(align: u16, toc: u64, members: &[Spec]) -> Vec<u8> {
             .filter(|(_, m)| m.wide == wide)
             .rev()
             .collect();
-        let ty = if wide { U32 } else { U16 };
+        let (file_ty, extract_ty) = types[usize::from(wide)];
         let col = |n: &str, ty, f: &dyn Fn(usize, &Spec) -> u64| {
             Col::new(
                 n,
@@ -564,8 +584,8 @@ pub fn build(align: u16, toc: u64, members: &[Spec]) -> Vec<u8> {
         };
         let cols = [
             col("ID", U16, &|i, _| i as u64),
-            col("FileSize", ty, &|_, m| m.stored.len() as u64),
-            col("ExtractSize", ty, &|_, m| m.extract),
+            col("FileSize", file_ty, &|_, m| m.stored.len() as u64),
+            col("ExtractSize", extract_ty, &|_, m| m.extract),
         ];
         if rows.is_empty() {
             Vec::new()
@@ -857,6 +877,29 @@ mod tests {
         assert_eq!(stored(inner_now, &im[1]), &new[..]);
         assert_eq!(stored(inner_now, &im[0]), &parts[0][..]);
         assert_eq!(stored(inner_now, &im[2]), &parts[2][..]);
+        // the header fields follow the content at both levels
+        for (b, align) in [(inner_now, 32u64), (&out[..], 128)] {
+            let c = read_head(b, b.len() as u64).unwrap();
+            let end = c.entries.last().unwrap().range.end;
+            let files: u64 = c.entries.iter().map(|e| e.file_size).sum();
+            let extracts: u64 = c.entries.iter().map(|e| e.extract_size).sum();
+            assert_eq!(
+                header_uint(b, "ContentSize"),
+                Some((end - c.content_offset).next_multiple_of(align))
+            );
+            assert_eq!(header_uint(b, "EnabledDataSize"), Some(files));
+            assert_eq!(header_uint(b, "EnabledPackedSize"), Some(extracts));
+        }
+        let inner_c = read_head(inner_now, inner_now.len() as u64).unwrap();
+        assert_eq!(inner_c.entries[1].file_size, new.len() as u64);
+        assert_eq!(inner_c.entries[1].extract_size, new.len() as u64);
+        let outer = read_head(&out, out.len() as u64).unwrap();
+        assert_eq!(outer.entries[1].file_size, inner_now.len() as u64);
+        assert_eq!(
+            outer.entries[1].extract_size,
+            inner_now.len() as u64,
+            "stored"
+        );
     }
 
     #[test]
@@ -1162,6 +1205,64 @@ mod tests {
         assert_eq!(c.entries[0].extract_size, stream.len() as u64);
         // a packed member written back as its stream, nothing stated, keeps its ExtractSize
         assert_eq!(rebuilt(&b, &[("1", &parts[1])]).unwrap(), b);
+    }
+
+    #[test]
+    fn cpk_size_cells_limited_by_their_own_width() {
+        use utf::Type::{U8, U16, U32};
+        let a = text(200, 1);
+        let plain = text(300, 2);
+        let packed = crilayla_literals(&plain);
+        let specs = [
+            Spec::stored(&a),
+            Spec {
+                stored: &packed,
+                extract: plain.len() as u64,
+                wide: true,
+            },
+        ];
+        // U8 cells in DataL: 255 fits, 256 is refused before anything is written
+        let b = build_with(32, 0, &specs[..1], [(U8, U8), (U32, U32)]);
+        assert_eq!(detect(&b), Some(Kind::Cpk));
+        assert!(rebuilt(&b, &[("0", &text(255, 3))]).is_ok());
+        let replace = BTreeMap::from([("0".to_string(), text(256, 3))]);
+        let mut out = Vec::new();
+        let err = container::rebuild(Kind::Cpk, &mut Cursor::new(&b), &replace, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FileSize") && err.contains("8 bits"), "{err}");
+        assert!(out.is_empty(), "nothing written");
+        // DataH with a U32 FileSize and a U16 ExtractSize: a stored member of 70,000 bytes fits
+        // FileSize but not ExtractSize
+        let b = build_with(32, 0, &specs, [(U16, U16), (U32, U16)]);
+        assert_eq!(detect(&b), Some(Kind::Cpk));
+        assert!(rebuilt(&b, &[("1", &text(0xFFFF, 4))]).is_ok());
+        let replace = BTreeMap::from([("1".to_string(), text(70_000, 4))]);
+        let mut out = Vec::new();
+        let err = container::rebuild(Kind::Cpk, &mut Cursor::new(&b), &replace, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ExtractSize") && err.contains("16 bits"),
+            "{err}"
+        );
+        assert!(out.is_empty(), "nothing written");
+    }
+
+    #[test]
+    fn cpk_unchanged_rebuild_copies_in_pieces() {
+        let big: Vec<Vec<u8>> = (0..2).map(|i| text(300_000, i)).collect();
+        let members: Vec<(&[u8], u64)> = big.iter().map(|m| (&m[..], m.len() as u64)).collect();
+        let b = cpk_bytes(128, &members);
+        let mut src = Counted {
+            r: Cursor::new(&b),
+            total: 0,
+            largest: 0,
+        };
+        let mut out = Vec::new();
+        container::rebuild(Kind::Cpk, &mut src, &BTreeMap::new(), &mut out).unwrap();
+        assert_eq!(out, b);
+        assert!(src.largest <= 64 << 10, "copied in pieces: {}", src.largest);
     }
 
     #[test]

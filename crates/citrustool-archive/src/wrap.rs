@@ -516,9 +516,6 @@ pub fn plain_len(b: &[u8]) -> Option<u64> {
     if let Some(n) = ndcf::plain_len(b) {
         return Some(u64::from(n));
     }
-    if let Some(n) = crilayla::plain_len(b) {
-        return Some(n);
-    }
     if !matches!(b.first(), Some(0x10 | 0x11 | 0x40)) {
         return None;
     }
@@ -536,6 +533,8 @@ pub fn unpacked_len(wrap: Wrap, b: &[u8]) -> Option<u64> {
     match wrap {
         Wrap::Blz => blz::footer_of(b).map(|f| f.plain_len as u64),
         Wrap::Zlib => None,
+        // only a CPK's table says CRILAYLA: never from a bare start ([`plain_len`])
+        Wrap::Crilayla => crilayla::plain_len(b),
         _ => plain_len(b),
     }
 }
@@ -870,5 +869,15 @@ mod tests {
             rewrap_with(Some(Wrap::Lz10), &packed, vec![1; 9], &stop).unwrap(),
             packed
         );
+    }
+
+    #[test]
+    fn crilayla_size_only_where_stated() {
+        let mut plain: Vec<u8> = (0..0x100).map(|i| i as u8).collect();
+        plain.extend(b"stated only");
+        let b = crate::testing::crilayla_literals(&plain);
+        assert_eq!(plain_len(&b), None, "no answer from a bare start");
+        assert_eq!(unpacked_len(Wrap::Crilayla, &b), Some(plain.len() as u64));
+        assert_eq!(detect(&b), None);
     }
 }
