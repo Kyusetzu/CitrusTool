@@ -28,6 +28,7 @@ pub mod verdicts;
 mod walk_cache;
 pub mod wrap;
 pub mod yaz0;
+pub mod zlib;
 
 pub use address::{Address, format, parse};
 pub use container::{Kind, MAX_DEPTH, Member};

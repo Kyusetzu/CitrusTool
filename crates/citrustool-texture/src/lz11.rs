@@ -16,7 +16,10 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, TextureError> {
         Some(wrap::Wrap::Yaz0) => yaz0::decompress(b)?,
         Some(wrap::Wrap::Lh) => lh::decompress(b)?,
         Some(wrap::Wrap::Blz) => blz::decompress(b)?,
-        Some(wrap::Wrap::Lz11) | None => citrustool_archive::lz11::decompress(b)?,
+        // `codec_of` never says zlib (it has no start of its own)
+        Some(wrap::Wrap::Lz11 | wrap::Wrap::Zlib) | None => {
+            citrustool_archive::lz11::decompress(b)?
+        }
     })
 }
 

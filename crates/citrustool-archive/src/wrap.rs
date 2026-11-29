@@ -8,7 +8,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::{ArchiveError, blz, container, lh, lz10, lz11, yaz0};
+use crate::{ArchiveError, blz, container, lh, lz10, lz11, yaz0, zlib};
 
 /// How a file is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +20,8 @@ pub enum Wrap {
     Lh,
     /// BLZ: the 3DS backward LZ, told by its footer at the end.
     Blz,
+    /// zlib (RFC 1950): inside the tables of RZPK and NDCF, never told by a start or an end.
+    Zlib,
 }
 
 impl Wrap {
@@ -31,6 +33,7 @@ impl Wrap {
             Wrap::Yaz0 => "Yaz0",
             Wrap::Lh => "CX LH",
             Wrap::Blz => "BLZ",
+            Wrap::Zlib => "zlib",
         }
     }
 }
@@ -137,7 +140,7 @@ pub fn chain_len(b: &[u8]) -> Option<(Wrap, usize)> {
         Wrap::Lz10 if lz10::is_lz10(s) => lz10::validate(s).ok(),
         Wrap::Lz11 => lz11::validate(s).ok(),
         // an LZ10 start that is no stream; no Yaz0, CX LH or BLZ chain is in the samples
-        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz => None,
+        Wrap::Lz10 | Wrap::Yaz0 | Wrap::Lh | Wrap::Blz | Wrap::Zlib => None,
     };
     let mut at = 0;
     let mut n = 0;
@@ -440,6 +443,7 @@ pub fn unpack(wrap: Wrap, b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Yaz0 => yaz0::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Lh => lh::decompress(b).map_err(|e| refuse(e.to_string())),
         Wrap::Blz => blz::decompress(b).map_err(|e| refuse(e.to_string())),
+        Wrap::Zlib => zlib::decompress_all(b),
     }?;
     note_unpack(plain.len());
     Ok(plain)
@@ -547,6 +551,7 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Vec<u8> {
         Wrap::Yaz0 => yaz0::compress(&plain),
         Wrap::Lh => lh::compress(&plain),
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
+        Wrap::Zlib => zlib::compress(&plain),
     }
 }
 
@@ -568,6 +573,7 @@ pub fn pack_with(wrap: Wrap, plain: Vec<u8>, progress: Progress) -> Result<Vec<u
         Wrap::Yaz0 if !plain.is_empty() => yaz0::compress_with(&plain, progress)?,
         Wrap::Lh if !plain.is_empty() => lh::compress_with(&plain, progress)?,
         Wrap::Blz if !plain.is_empty() => blz::compress_with(&plain, progress)?.unwrap_or(plain),
+        Wrap::Zlib if !plain.is_empty() => zlib::compress_with(&plain, progress)?,
         _ => {
             if !progress(0, total) {
                 return Err(ArchiveError::Cancelled);
