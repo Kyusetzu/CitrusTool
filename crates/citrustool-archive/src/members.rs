@@ -19,12 +19,12 @@ use std::path::{Path, PathBuf};
 
 use crate::ArchiveError;
 use crate::address::{self, Address};
-use crate::container::{self, Kind, Member};
+use crate::container::{self, Kind, Member, Stated};
 use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{lh, obt};
+use crate::{bg4, lh, obt};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -403,13 +403,13 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     Ok(level.into_plain())
 }
 
-/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC or
-/// NARC; a GARC's come from the file tree), plain or packed: a look at its magic in its first
+/// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
+/// NARC or BG4; a GARC's come from the file tree), plain or packed: a look at its magic in its first
 /// bytes only, cheap enough for every file of a project. Whether it is one is for
 /// [`top_plain`] to tell.
 pub fn may_walk(path: &Path) -> bool {
     let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC"]
+        [&b"darc"[..], b"SARC", b"NARC", bg4::MAGIC]
             .iter()
             .any(|m| b.starts_with(m))
     };
@@ -484,13 +484,15 @@ pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
 }
 
 /// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
-/// holds a container: its head tells, or, for an OBT whose table runs past `head` (more than
-/// [`PEEK`] / 12 members), its table read in full.
+/// holds a container: its head tells, or, for an OBT whose table or a BG4 whose header runs past
+/// `head` (more than [`PEEK`] / 12 OBT members), its table or header read in full.
 fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: Kind) -> bool {
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
         return true;
     }
-    let Some(t) = obt::head_len(head).filter(|&t| t > head.len() && t as u64 <= m.len()) else {
+    let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
+    let Some(t) = (obt::head_len(head).filter(past)).or_else(|| bg4::head_len(head).filter(past))
+    else {
         return false;
     };
     read_range(src, m.range.start..m.range.start + t as u64)
@@ -519,7 +521,7 @@ fn walk_level(
         let here = format!("{at}{}{}", address::JOIN, m.segment);
         let whole = |src: &mut (dyn ReadSeek + '_)| -> Option<Vec<u8>> {
             let stored = read_range(src, m.range.clone()).ok()?;
-            container::plain_member(padding, stored, MAX_MEMBER)
+            container::plain_member(padding, m.stated, stored, MAX_MEMBER)
                 .ok()
                 .map(|(_, p)| p)
         };
@@ -610,8 +612,8 @@ fn read_range(
 }
 
 /// The top file `top` written to `w` with the members in `replace` (stored bytes, by segment)
-/// swapped in, packed again if it was packed (reporting to `progress`). Only a GARC may grow past
-/// [`MAX_MEMBER`].
+/// swapped in, packed again if it was packed (reporting to `progress`). Only a plain GARC or BG4,
+/// rewritten by streaming, may grow past [`MAX_MEMBER`].
 fn write_top(
     top: Top,
     replace: &BTreeMap<String, Vec<u8>>,
@@ -626,7 +628,7 @@ fn write_top(
     } = top;
     match packed {
         None => {
-            let max = if kind == Kind::Garc {
+            let max = if matches!(kind, Kind::Garc | Kind::Bg4) {
                 u64::MAX
             } else {
                 MAX_MEMBER
@@ -1222,14 +1224,19 @@ impl Opened {
     /// [`container::unwrap_member`]'s rule, its claimed size checked first.
     pub fn plain(&mut self, m: &Member) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
         let stored = self.stored(m)?;
-        plain_of(self.padding, stored)
+        plain_of(self.padding, m.stated, stored)
     }
 }
 
-/// `stored` (a member of a container whose members carry `padding` bytes) unpacked when it is
-/// packed, its claimed size checked against [`MAX_MEMBER`] before anything is unpacked.
-fn plain_of(padding: usize, stored: Vec<u8>) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    container::plain_member(padding, stored, MAX_MEMBER)
+/// `stored` (a member of a container whose members carry `padding` bytes, its table saying
+/// `stated` of it) unpacked when it is packed, its claimed size checked against [`MAX_MEMBER`]
+/// before anything is unpacked.
+fn plain_of(
+    padding: usize,
+    stated: Stated,
+    stored: Vec<u8>,
+) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
+    container::plain_member(padding, stated, stored, MAX_MEMBER)
 }
 
 /// The container at `address` and its members, as [`open_container`] gives them, but a top
@@ -1373,12 +1380,22 @@ fn changed_within(
             if sn.length > MAX_MEMBER || sb.length > MAX_MEMBER {
                 continue;
             }
-            let now = container::plain_member(0, garc::read_sub(&mut rn, &gn, e, k)?, cap);
+            let now = container::plain_member(
+                0,
+                Stated::Unsaid,
+                garc::read_sub(&mut rn, &gn, e, k)?,
+                cap,
+            );
             let Ok((_, now)) = now else {
                 continue;
             };
             let room = cap.saturating_sub(now.len() as u64);
-            let then = container::plain_member(0, garc::read_sub(&mut rb, &gb, e, k)?, room);
+            let then = container::plain_member(
+                0,
+                Stated::Unsaid,
+                garc::read_sub(&mut rb, &gb, e, k)?,
+                room,
+            );
             if let Ok((_, then)) = then {
                 let held = (now.len() + then.len()) as u64;
                 let mut d = Diff {
@@ -1495,9 +1512,9 @@ impl Diff<'_> {
                 continue;
             }
             let room = self.cap.saturating_sub(held).min(MAX_MEMBER);
-            let x = container::plain_member(pn, sn, room);
+            let x = container::plain_member(pn, m.stated, sn, room);
             let left = room.saturating_sub(x.as_ref().map_or(0, |(_, x)| x.len() as u64));
-            let y = container::plain_member(pb, sb, left);
+            let y = container::plain_member(pb, b.stated, sb, left);
             let (Ok((_, x)), Ok((_, y))) = (x, y) else {
                 self.out.insert(here(&m.segment));
                 continue;
@@ -2833,7 +2850,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC or OBT)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)"
         );
     }
 

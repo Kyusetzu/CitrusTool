@@ -532,3 +532,60 @@ pub fn obt_lz11(plain: &[u8]) -> Vec<u8> {
 pub fn blz_bytes(plain: &[u8]) -> Vec<u8> {
     crate::blz::compress(plain).expect("BLZ needs data it can shrink")
 }
+
+/// One BG4 member for [`bg4_bytes`]: its name, whether bit 31 marks it packed, its stored bytes.
+pub type Bg4Spec<'a> = (&'a str, bool, &'a [u8]);
+
+/// A BG4 (version 0x0104) of `members` with `slots` empty slots after them, laid out as real ones
+/// are: the 16-byte header (A = the slot count, C = 0), one 14-byte entry per slot (offset with
+/// bit 31 for a packed member, size, the name's reversed ×31 hash, name offset), the names
+/// (the placeholder `-` first, NUL-terminated, 0xFF to 4 bytes), then the members in `order`
+/// (indices into `members`; table order when empty), each on 4 bytes with 0xFF fill, also after
+/// the last.
+pub fn bg4_bytes(members: &[Bg4Spec], slots: usize, order: &[usize]) -> Vec<u8> {
+    let n = members.len() + slots;
+    let table = 0x10 + 14 * n;
+    let mut names = b"-\0".to_vec();
+    let mut name_at = Vec::new();
+    for (name, _, _) in members {
+        name_at.push(names.len() as u16);
+        names.extend(name.as_bytes());
+        names.push(0);
+    }
+    let h = align(table + names.len(), 4);
+    let order: Vec<usize> = if order.is_empty() {
+        (0..members.len()).collect()
+    } else {
+        order.to_vec()
+    };
+    let mut data = Vec::new();
+    let mut at = vec![0usize; members.len()];
+    for &i in &order {
+        at[i] = h + data.len();
+        data.extend(members[i].2);
+        data.resize(align(data.len(), 4), 0xFF);
+    }
+    let mut b = b"BG4\0".to_vec();
+    b.extend(0x0104u16.to_le_bytes());
+    b.extend((n as u16).to_le_bytes());
+    b.extend((h as u32).to_le_bytes());
+    b.extend((n as u16).to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    for (i, (name, packed, bytes)) in members.iter().enumerate() {
+        let offset = at[i] as u32 | if *packed { 1 << 31 } else { 0 };
+        b.extend(offset.to_le_bytes());
+        b.extend((bytes.len() as u32).to_le_bytes());
+        b.extend(crate::bg4::name_hash(name.as_bytes()).to_le_bytes());
+        b.extend(name_at[i].to_le_bytes());
+    }
+    for _ in 0..slots {
+        b.extend(0u32.to_le_bytes());
+        b.extend(0x8000_0000u32.to_le_bytes());
+        b.extend(u32::MAX.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+    }
+    b.extend(names);
+    b.resize(h, 0xFF);
+    b.extend(data);
+    b
+}

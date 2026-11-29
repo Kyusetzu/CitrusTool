@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member};
+use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member, Stated};
 use citrustool_archive::wrap::{self, Wrap};
 use citrustool_archive::{
     Address, Garc, Pack, Sub, address, lz10, lz11, members, pack_head, read_tables,
@@ -806,7 +806,14 @@ fn lz_kind(
         let mut kind = pack_kind(r, &p, |m| {
             // a member unpacked whole is judged as the members walk judges it
             if m.end <= view.len() {
-                return stored_kind(Kind::Pack, padding, view[m.clone()].to_vec(), 0).kind;
+                return stored_kind(
+                    Kind::Pack,
+                    padding,
+                    Stated::Unsaid,
+                    view[m.clone()].to_vec(),
+                    0,
+                )
+                .kind;
             }
             let end = m.end.min(view.len());
             let head = &view[m.start.min(end)..end.min(m.start.saturating_add(HEAD))];
@@ -871,7 +878,7 @@ fn raw_pack(r: &mut Reader, at: u64, p: &Pack) -> std::io::Result<SubKind> {
                 } else {
                     r.read(at + m.start as u64, size)?
                 };
-                return Ok(stored_kind(Kind::Pack, padding, whole, 0).kind);
+                return Ok(stored_kind(Kind::Pack, padding, Stated::Unsaid, whole, 0).kind);
             }
             let head = grow(r, at + m.start as u64, size, head)?;
             let last = if size <= head.len() {

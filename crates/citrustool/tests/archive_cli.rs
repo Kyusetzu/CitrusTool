@@ -788,7 +788,7 @@ fn no_container_message() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("x.bin");
     std::fs::write(&file, b"not an archive at all, just text").unwrap();
-    let message = "no container found (GARC, pack, SARC, NARC, DARC or OBT)";
+    let message = "no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)";
     run(&[Path::new("list"), &file])
         .assert()
         .failure()

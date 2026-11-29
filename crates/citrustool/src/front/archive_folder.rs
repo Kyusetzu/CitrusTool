@@ -148,7 +148,7 @@ impl Level<'_> {
             bail!("{name}: larger than 64 MiB");
         }
         let stored = (self.read)(m)?;
-        if let Some(w) = container::member_wrap(self.padding, &stored) {
+        if let Some(w) = container::member_wrap(self.padding, m.stated, &stored) {
             let n = wrap::unpacked_len(w, &stored).unwrap_or(0);
             if n > max {
                 bail!(
@@ -159,7 +159,8 @@ impl Level<'_> {
                 );
             }
         }
-        container::plain_member(self.padding, stored, max).with_context(|| name.to_string())
+        container::plain_member(self.padding, m.stated, stored, max)
+            .with_context(|| name.to_string())
     }
 
     /// The members an address can name, and how many others there are (a name with `::`
@@ -839,7 +840,7 @@ fn import(
         } else if new == now {
             count_unchanged(&mut g.report);
         } else if let Some(w) =
-            container::member_wrap(level.padding, &new).filter(|_| packed.is_none())
+            container::member_wrap(level.padding, m.stated, &new).filter(|_| packed.is_none())
         {
             g.report.refused.push((
                 file_name,

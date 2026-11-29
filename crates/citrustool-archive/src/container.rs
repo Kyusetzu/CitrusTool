@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC and OBT: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT and BG4: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, darc, garc, narc, obt, pack, sarc};
+use crate::{ArchiveError, address, bg4, darc, garc, narc, obt, pack, sarc};
 
 const WHAT: &str = "container";
 
@@ -23,6 +23,7 @@ pub enum Kind {
     Narc,
     Darc,
     Obt,
+    Bg4,
 }
 
 impl Kind {
@@ -35,6 +36,7 @@ impl Kind {
             Kind::Narc => "NARC",
             Kind::Darc => "DARC",
             Kind::Obt => "OBT",
+            Kind::Bg4 => "BG4",
         }
     }
 }
@@ -50,6 +52,21 @@ pub struct Member {
     pub range: Range<u64>,
     /// Its name, for a named container.
     pub name: Option<String>,
+    /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4).
+    pub stated: Stated,
+}
+
+/// How a member's container says it is stored, where its table says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stated {
+    /// The table says nothing: the member's bytes tell ([`member_wrap`]).
+    #[default]
+    Unsaid,
+    /// Stored as it is (a BG4 member without bit 31): never seen through, whatever its bytes.
+    Plain,
+    /// Packed with this codec (a BG4 member with bit 31: BLZ): seen through when its bytes are a
+    /// sound stream of it, else shown as stored.
+    Packed(Wrap),
 }
 
 impl Member {
@@ -79,8 +96,9 @@ pub const HEAD: usize = 4 + 4 * 0x10000;
 /// The container whose first bytes are `head` and whose whole length is `len`, if it is one: GARC
 /// and DARC by their magic (DARC with its byte-order mark and header size, [`darc::is_darc`]), SARC by its magic, byte-order mark and
 /// SFAT ([`sarc::is_sarc`]), NARC by its magic, byte-order mark and chunk chain
-/// ([`narc::is_narc`]), an OBT by a table that fits it exactly ([`obt::is_obt`]; never a
-/// one-member raw one, see [`detect_at`]), a pack by a table that fits it exactly
+/// ([`narc::is_narc`]), a BG4 by its magic, version and a table whose members lie inside it
+/// ([`bg4::is_bg4`]; `head` must hold its header, [`bg4::head_len`]), an OBT by a table that
+/// fits it exactly ([`obt::is_obt`]; never a one-member raw one, see [`detect_at`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
     detect_at(head, len, None, None)
@@ -102,6 +120,9 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     if narc::is_narc(head, len) {
         return Some(Kind::Narc);
     }
+    if bg4::is_bg4(head, len) {
+        return Some(Kind::Bg4);
+    }
     let obt_named = name.is_some_and(|n| {
         let n = n.as_bytes();
         n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(b".obt")
@@ -114,7 +135,8 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
 }
 
 /// The file size the header `head` of a `kind` container states, for the kinds that state one:
-/// DARC at 0x0C, SARC at 0x08 (in its byte order). Task 4 adds BG4 here.
+/// DARC at 0x0C, SARC at 0x08 (in its byte order), BG4 by where its data ends
+/// ([`bg4::stated_len`]; `head` must hold its table).
 pub fn stated_len(kind: Kind, head: &[u8]) -> Option<u64> {
     let le = |at: usize| {
         head.get(at..at + 4)
@@ -130,6 +152,7 @@ pub fn stated_len(kind: Kind, head: &[u8]) -> Option<u64> {
             };
             Some(u64::from(v))
         }
+        Kind::Bg4 => bg4::stated_len(head),
         _ => None,
     }
 }
@@ -158,7 +181,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC or OBT)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)"
     ))
 }
 
@@ -252,8 +275,9 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 
 /// The members of the container `kind` read from `r` (`len` bytes long). Only the header and
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
-/// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT members in
-/// table order.
+/// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT and BG4
+/// members in table order (a BG4 without its empty slots; an index-only BG4 has none, its data
+/// being in another file).
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -268,6 +292,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                         segment: address::garc_segment(e, k),
                         range: base + s.start..base + s.start + s.length,
                         name: None,
+                        stated: Stated::Unsaid,
                     })
                 })
                 .collect())
@@ -285,6 +310,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     segment: i.to_string(),
                     range: m.start as u64..m.end as u64,
                     name: None,
+                    stated: Stated::Unsaid,
                 })
                 .collect())
         }
@@ -299,6 +325,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     segment: f.path.clone(),
                     range: f.offset as u64..(f.offset + f.size) as u64,
                     name: Some(f.path),
+                    stated: Stated::Unsaid,
                 })
                 .collect())
         }
@@ -314,6 +341,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     segment: n.segment(),
                     range: s.range(n),
                     name: n.shown_name(),
+                    stated: Stated::Unsaid,
                 })
                 .collect())
         }
@@ -337,6 +365,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     segment: n.segment(i),
                     range: n.range(&n.files[i]),
                     name: n.files[i].shown_name(),
+                    stated: Stated::Unsaid,
                 })
                 .collect())
         }
@@ -351,6 +380,27 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     segment: i.to_string(),
                     range: e.range(),
                     name: None,
+                    stated: Stated::Unsaid,
+                })
+                .collect())
+        }
+        Kind::Bg4 => {
+            let bad = || ArchiveError::format("BG4", "no BG4 header");
+            let n = bg4::head_len(&first(r, bg4::HEADER as u64)?).ok_or_else(bad)?;
+            let g = bg4::read_head(&first(r, n as u64)?, len)?;
+            if g.index_only {
+                return Ok(Vec::new());
+            }
+            Ok(g.members()
+                .map(|(_, e, name)| Member {
+                    segment: name.to_string(),
+                    range: e.range(),
+                    name: Some(name.to_string()),
+                    stated: if e.packed() {
+                        Stated::Packed(Wrap::Blz)
+                    } else {
+                        Stated::Plain
+                    },
                 })
                 .collect())
         }
@@ -361,7 +411,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
 /// segment by its entry and sub-file (`12`, `0012` and `0012.0` name the same), a pack's or an
 /// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
 /// case, a NARC's by its exact path or (nameless) its index (none when two members share the
-/// segment; [`lookup`] says so).
+/// segment; [`lookup`] says so), a BG4's by its exact name (none when two share it).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -389,6 +439,10 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             }
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
+        Kind::Bg4 => {
+            let mut named = members.iter().filter(|m| m.segment == segment);
+            named.next().filter(|_| named.next().is_none())
+        }
     }
 }
 
@@ -432,8 +486,8 @@ impl<W: Write> Write for Limited<'_, W> {
     }
 }
 
-/// [`rebuild`], refused when the result would be larger than `max`. A GARC streams its untouched
-/// data from `src`; a pack, DARC, SARC, NARC or OBT (at most `max` bytes) is read whole. A pack's size is
+/// [`rebuild`], refused when the result would be larger than `max`. A GARC and a BG4 stream their
+/// untouched data from `src`; a pack, DARC, SARC, NARC or OBT (at most `max` bytes) is read whole. A pack's size is
 /// checked before it is built. A key naming no member is an error (a new SARC member is added by
 /// [`sarc::rebuild`]).
 pub fn rebuild_within(
@@ -526,6 +580,7 @@ pub fn rebuild_within(
             out.write_all(&obt::rebuild(&b, replace, max)?)?;
             Ok(())
         }
+        Kind::Bg4 => bg4::rewrite(src, replace, out, max),
     }
 }
 
@@ -550,14 +605,15 @@ pub fn padding_of(starts: impl IntoIterator<Item = u64>) -> usize {
 }
 
 /// A member's stored bytes as plain ones and how they were packed, by [`member_wrap`]'s rule
-/// (`padding` as [`padding`] gives it): its claimed size checked against `max` before anything is
-/// unpacked, so a header claiming 4 GiB allocates nothing.
+/// (`padding` as [`padding`] gives it, `stated` the member's [`Member::stated`]): its claimed size
+/// checked against `max` before anything is unpacked, so a header claiming 4 GiB allocates nothing.
 pub fn plain_member(
     padding: usize,
+    stated: Stated,
     stored: Vec<u8>,
     max: u64,
 ) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    let Some(w) = member_wrap(padding, &stored) else {
+    let Some(w) = member_wrap(padding, stated, &stored) else {
         return Ok((None, stored));
     };
     if wrap::unpacked_len(w, &stored).unwrap_or(0) > max {
@@ -570,12 +626,16 @@ pub fn plain_member(
 }
 
 /// How a member stored as `stored` in a container whose members carry `padding` bytes
-/// ([`padding`]) is packed: the one rule the walk and the kind pass share.
-pub fn member_wrap(padding: usize, stored: &[u8]) -> Option<Wrap> {
-    if padding > 4 {
-        wrap::detect_padded(stored, padding)
-    } else {
-        wrap::detect(stored)
+/// ([`padding`]) and whose table says `stated` of it ([`Member::stated`]) is packed: the one rule
+/// the walk and the kind pass share. Where the table says, it decides: a plain member is never
+/// seen through, a packed one only when its bytes are a sound stream of the codec stated.
+pub fn member_wrap(padding: usize, stated: Stated, stored: &[u8]) -> Option<Wrap> {
+    match stated {
+        Stated::Plain => None,
+        Stated::Packed(Wrap::Blz) => crate::blz::is_blz(stored).then_some(Wrap::Blz),
+        Stated::Packed(w) => (wrap::detect(stored) == Some(w)).then_some(w),
+        Stated::Unsaid if padding > 4 => wrap::detect_padded(stored, padding),
+        Stated::Unsaid => wrap::detect(stored),
     }
 }
 
@@ -583,9 +643,10 @@ pub fn member_wrap(padding: usize, stored: &[u8]) -> Option<Wrap> {
 /// plain bytes are `stored` itself, nothing copied).
 pub fn unwrap_member(
     padding: usize,
+    stated: Stated,
     stored: &[u8],
 ) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
-    match member_wrap(padding, stored) {
+    match member_wrap(padding, stated, stored) {
         Some(w) => Ok(Some((w, wrap::unpack(w, stored)?))),
         None => Ok(None),
     }
@@ -614,6 +675,7 @@ pub fn lookup(
                 segment: address::garc_segment(e, k),
                 range: start..start + s.length,
                 name: None,
+                stated: Stated::Unsaid,
             });
         }
         return Ok((out, 0));
@@ -627,7 +689,7 @@ pub fn lookup(
                     let segments: Vec<&str> = members.iter().map(|m| m.segment.as_str()).collect();
                     sarc::named_by(&segments, segment).len()
                 }
-                Kind::Narc => members.iter().filter(|m| m.segment == segment).count(),
+                Kind::Narc | Kind::Bg4 => members.iter().filter(|m| m.segment == segment).count(),
                 _ => 0,
             };
             if n > 1 {

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
-use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member};
+use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member, Stated};
 use citrustool_archive::{Garc, address, members, narc, pack_head};
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +158,7 @@ pub(super) fn garc_nested(
             limited_subs += 1;
             continue;
         }
-        let inside = read.map(|stored| stored_kind(Kind::Garc, 0, stored, 0));
+        let inside = read.map(|stored| stored_kind(Kind::Garc, 0, Stated::Unsaid, stored, 0));
         match inside.and_then(|i| i.inner) {
             Some((inner, plain)) => {
                 // a pack's own members were counted against the limit when the sub-file was
@@ -217,6 +217,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("NARC") => Kind::Narc,
         Some("DARC") => Kind::Darc,
         Some("OBT") => Kind::Obt,
+        Some("BG4") => Kind::Bg4,
         _ => Kind::Pack,
     };
     ContainerKinds::new(kind, Vec::new())
@@ -279,11 +280,17 @@ pub(super) struct Inside {
 }
 
 /// What the member stored as `stored` in a `holder` container (whose members carry `padding`
-/// bytes) holds: unpacked by [`container::unwrap_member`]'s rule (no more than 64 MiB, nor more
+/// bytes, its table saying `stated` of it) holds: unpacked by [`container::unwrap_member`]'s rule (no more than 64 MiB, nor more
 /// than leaves the levels above, holding `held` bytes, within 128 MiB), a NARC's Camelot member
 /// of an unknown codec, a container by [`container::detect`], else by [`detect_bytes`] (a pack
 /// member's texture footer before its padding).
-pub(super) fn stored_kind(holder: Kind, padding: usize, stored: Vec<u8>, held: u64) -> Inside {
+pub(super) fn stored_kind(
+    holder: Kind,
+    padding: usize,
+    stated: Stated,
+    stored: Vec<u8>,
+    held: u64,
+) -> Inside {
     if stored.is_empty() {
         return Inside {
             kind: Some(FileKind::empty()),
@@ -299,7 +306,7 @@ pub(super) fn stored_kind(holder: Kind, padding: usize, stored: Vec<u8>, held: u
     let room = (2 * members::MAX_MEMBER)
         .saturating_sub(held)
         .min(members::MAX_MEMBER);
-    let Ok((wrap, plain)) = container::plain_member(padding, stored, room) else {
+    let Ok((wrap, plain)) = container::plain_member(padding, stated, stored, room) else {
         return Inside {
             kind: None,
             inner: None,
@@ -425,7 +432,7 @@ impl Pass<'_> {
                         None
                     }
                     Some(stored) => {
-                        let inside = stored_kind(kind, padding, stored, held);
+                        let inside = stored_kind(kind, padding, m.stated, stored, held);
                         match inside.inner {
                             Some((inner, plain)) if level + 1 < MAX_DEPTH => {
                                 let more = held + plain.len() as u64;
@@ -535,6 +542,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
             Kind::Narc,
             Kind::Darc,
             Kind::Obt,
+            Kind::Bg4,
         ]
         .into_iter()
         .find(|k| k.name() == c.container)?;

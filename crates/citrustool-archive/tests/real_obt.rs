@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use citrustool_archive::container::{self, Kind};
+use citrustool_archive::container::{self, Kind, Stated};
 use citrustool_archive::members::{self, Step};
 use citrustool_archive::nested::{self, Bounds, Budget, Edit};
 use citrustool_archive::{lz11, obt, wrap};
@@ -101,7 +101,7 @@ fn check(b: &[u8], depth: usize, s: &mut Obts) {
         };
         let plain = if e.packed() {
             s.lz11_members += 1;
-            match container::unwrap_member(padding, &stored) {
+            match container::unwrap_member(padding, Stated::Unsaid, &stored) {
                 Ok(Some((wrap::Wrap::Lz11, plain))) => {
                     s.lz11_unpacked += 1;
                     plain
@@ -113,7 +113,7 @@ fn check(b: &[u8], depth: usize, s: &mut Obts) {
             }
         } else {
             s.raw_members += 1;
-            if container::member_wrap(padding, &stored).is_some() {
+            if container::member_wrap(padding, Stated::Unsaid, &stored).is_some() {
                 fail(s, "a raw member reads as packed");
             }
             stored
@@ -164,7 +164,7 @@ fn check(b: &[u8], depth: usize, s: &mut Obts) {
             == b[o.range.start as usize..o.range.end as usize]
     });
     let first = &new[after[0].range.start as usize..after[0].range.end as usize];
-    let back = match container::unwrap_member(padding, first) {
+    let back = match container::unwrap_member(padding, Stated::Unsaid, first) {
         Ok(Some((_, p))) => p,
         Ok(None) => first.to_vec(),
         Err(_) => Vec::new(),
@@ -187,7 +187,7 @@ fn nested_writes(b: &[u8], s: &mut Obts) {
     let bo = bounds(&budget);
     for (i, m) in members.iter().enumerate() {
         let stored = &b[m.range.start as usize..m.range.end as usize];
-        let plain = match container::unwrap_member(0, stored) {
+        let plain = match container::unwrap_member(0, Stated::Unsaid, stored) {
             Ok(Some((_, p))) => p,
             _ => stored.to_vec(),
         };
@@ -258,7 +258,7 @@ fn project_level(root: &Path, rel: &str, b: &[u8], s: &mut Obts) {
     let members = container::list(Kind::Obt, &mut Cursor::new(b), b.len() as u64).unwrap();
     for (i, m) in members.iter().enumerate() {
         let stored = &b[m.range.start as usize..m.range.end as usize];
-        let plain = match container::unwrap_member(0, stored) {
+        let plain = match container::unwrap_member(0, Stated::Unsaid, stored) {
             Ok(Some((_, p))) => p,
             _ => stored.to_vec(),
         };

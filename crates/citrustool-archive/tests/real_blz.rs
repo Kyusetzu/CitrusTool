@@ -246,11 +246,11 @@ fn scan(kind: Kind, src: &mut (impl Read + Seek), len: u64, depth: usize, t: &mu
         let Some(stored) = read_range(src, m.range.start, m.len()) else {
             continue;
         };
-        let w = container::member_wrap(padding, &stored);
+        let w = container::member_wrap(padding, m.stated, &stored);
         if w == Some(Wrap::Blz) {
             *t.members_blz.entry(start(&stored)).or_default() += 1;
         }
-        let plain = match container::plain_member(padding, stored, MAX_MEMBER) {
+        let plain = match container::plain_member(padding, m.stated, stored, MAX_MEMBER) {
             Ok((_, p)) => p,
             Err(_) => continue,
         };

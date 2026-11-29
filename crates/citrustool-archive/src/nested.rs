@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
-use crate::container::{self, Kind, MAX_DEPTH, Member, mib};
+use crate::container::{self, Kind, MAX_DEPTH, Member, Stated, mib};
 use crate::wrap::{self, Progress, Wrap};
 use crate::{ArchiveError, address};
 
@@ -131,16 +131,17 @@ pub fn held(levels: &[Level]) -> u64 {
     levels.iter().map(Level::held).sum()
 }
 
-/// Unpacks `stored` (a member of a container whose members carry `padding` bytes) when it is
-/// packed, its plain size checked against `b` from its header before anything is unpacked. The
-/// bytes taken stay taken.
+/// Unpacks `stored` (a member of a container whose members carry `padding` bytes, its table
+/// saying `stated` of it) when it is packed, its plain size checked against `b` from its header
+/// before anything is unpacked. The bytes taken stay taken.
 fn unpack_within(
     padding: usize,
+    stated: Stated,
     stored: &[u8],
     b: &Bounds,
     at: &str,
 ) -> Result<(Option<Wrap>, Option<Vec<u8>>), ArchiveError> {
-    let Some(w) = container::member_wrap(padding, stored) else {
+    let Some(w) = container::member_wrap(padding, stated, stored) else {
         return Ok((None, None));
     };
     let n = wrap::unpacked_len(w, stored).unwrap_or(0);
@@ -187,8 +188,12 @@ fn open_member(
         ));
     }
     b.budget.take(member.len(), &here)?;
-    let read = container::read(kind, src, &member)
-        .and_then(|stored| Ok((unpack_within(padding, &stored, b, &here)?, stored)));
+    let read = container::read(kind, src, &member).and_then(|stored| {
+        Ok((
+            unpack_within(padding, member.stated, &stored, b, &here)?,
+            stored,
+        ))
+    });
     let ((wrap, unpacked), stored) = read.inspect_err(|_| b.budget.give(member.len()))?;
     Ok(Level {
         kind,
@@ -348,7 +353,7 @@ pub fn apply_members(
         }
         let _stored_hold = b.budget.hold(m.len(), &here)?;
         let stored = container::read(kind, src, m)?;
-        if let Some(new) = apply(kind, &stored, padding, edit, depth, b, &here)? {
+        if let Some(new) = apply(kind, &stored, padding, m.stated, edit, depth, b, &here)? {
             out.insert(m.segment.clone(), new);
         }
     }
@@ -356,19 +361,22 @@ pub fn apply_members(
 }
 
 /// The new stored bytes of a member stored as `stored` (in a container of kind `parent` at level
-/// `depth`, whose members carry up to `padding` bytes) once `edit` is made, packed again as it
+/// `depth`, whose members carry up to `padding` bytes, its table saying `stated` of it) once
+/// `edit` is made, packed again as it
 /// was; `None` when its content stays (packing anew may give other bytes for the same content, so
 /// the content decides). `at` names it in errors.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     parent: Kind,
     stored: &[u8],
     padding: usize,
+    stated: Stated,
     edit: &Edit,
     depth: usize,
     b: &Bounds,
     at: &str,
 ) -> Result<Option<Vec<u8>>, ArchiveError> {
-    let (wrap, unpacked) = unpack_within(padding, stored, b, at)?;
+    let (wrap, unpacked) = unpack_within(padding, stated, stored, b, at)?;
     let _plain_hold = Hold {
         budget: b.budget,
         n: unpacked.as_ref().map_or(0, |p| p.len() as u64),
@@ -410,18 +418,19 @@ fn apply(
     if *new == *plain {
         return Ok(None);
     }
-    store(wrap, stored, new.into_owned(), padding, b, at).map(Some)
+    store(wrap, stored, new.into_owned(), padding, stated, b, at).map(Some)
 }
 
 /// Plain bytes stored the way `wrap` says: packed again if they were packed, keeping the header
 /// bytes of `original` (the old stored bytes) the codec keeps. A plain member must
-/// read back as written, so bytes that would read as packed (with the container's `padding`) are
-/// refused for it.
+/// read back as written, so bytes that would read as packed (with the container's `padding` and
+/// what its table says, `stated`) are refused for it.
 fn store(
     wrap: Option<Wrap>,
     original: &[u8],
     plain: Vec<u8>,
     padding: usize,
+    stated: Stated,
     b: &Bounds,
     at: &str,
 ) -> Result<Vec<u8>, ArchiveError> {
@@ -431,7 +440,7 @@ fn store(
             original,
             wrap::pack_with(w, plain, b.progress)?,
         )),
-        None => match container::member_wrap(padding, &plain) {
+        None => match container::member_wrap(padding, stated, &plain) {
             Some(w) => Err(ArchiveError::format(
                 WHAT,
                 format!(
@@ -534,7 +543,7 @@ mod tests {
         let wrong = segs(&["0000", "0", "x"]);
         let err = open(Kind::Garc, &mut Cursor::new(&top), len, &wrong, &b, "f").unwrap_err();
         assert!(
-            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC or OBT)")
+            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC, OBT or BG4)")
         );
         assert_eq!(
             budget.left(),

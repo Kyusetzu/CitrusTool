@@ -197,7 +197,7 @@ pub fn rebuild(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::{self, Kind, Member};
+    use crate::container::{self, Kind, Member, Stated};
     use crate::nested::{self, Bounds, Budget, Edit};
     use crate::testing::{obt_bytes, obt_lz11, pack_bytes};
     use crate::wrap::{self, Wrap};
@@ -290,10 +290,18 @@ mod tests {
             let padding = container::padding(Kind::Obt, &members);
             assert_eq!(padding, 0);
             let s = stored(&b, &members[0]);
-            assert_eq!(container::member_wrap(padding, &s), Some(Wrap::Lz11));
-            let (w, p) = container::unwrap_member(padding, &s).unwrap().unwrap();
+            assert_eq!(
+                container::member_wrap(padding, Stated::Unsaid, &s),
+                Some(Wrap::Lz11)
+            );
+            let (w, p) = container::unwrap_member(padding, Stated::Unsaid, &s)
+                .unwrap()
+                .unwrap();
             assert_eq!((w, &p[..]), (Wrap::Lz11, plain));
-            assert_eq!(container::member_wrap(padding, b"tail"), None);
+            assert_eq!(
+                container::member_wrap(padding, Stated::Unsaid, b"tail"),
+                None
+            );
 
             let budget = Budget::new(1 << 30);
             let bo = bounds(&budget);
