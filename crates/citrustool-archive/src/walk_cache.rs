@@ -18,7 +18,7 @@ use crate::address::JOIN;
 pub const WALKS: &str = ".citrus/archive-walk";
 
 /// The first bytes of a cache file: its format and version.
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x04";
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x05";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
@@ -30,8 +30,9 @@ pub(crate) const SHORT: usize = 0x40;
 pub(crate) const SHORT_TAIL: usize = 0xA8;
 
 /// The most a cache file may be: larger ones are not read, nor written. What a walk holds is
-/// bounded by [`crate::members::MAX_MEMBER`] a level; the cache it reads counts against the same
-/// budget ([`WalkCache::size`]).
+/// bounded by [`crate::members::MAX_MEMBER`] a level; the cache it reads is bounded by this cap
+/// alone, apart from that budget, so a walk with the cache goes into the same members as one
+/// without.
 const MAX_FILE: u64 = crate::members::MAX_MEMBER;
 
 /// The most members one record may list inside it (a BG4, OBT or NARC lists at most 65,536).
@@ -59,6 +60,10 @@ pub(crate) struct Unpacked {
     pub head: Vec<u8>,
     /// Its last plain bytes ([`SHORT_TAIL`]).
     pub tail: Vec<u8>,
+    /// Whether the plain bytes it was made from (all of them, or the head a walk without the
+    /// cache shows) start as a packed stream by [`crate::wrap::head`]: a probe of [`SHORT`]
+    /// bytes may not tell (CX LH's trees can take more).
+    pub probes: bool,
     /// The members inside (by address, in walk order), once a walk went into it.
     pub children: Option<Vec<String>>,
 }
@@ -85,8 +90,6 @@ pub(crate) struct WalkCache {
     /// The top file's state the records are for.
     key: Option<(u64, u64, u32)>,
     known: HashMap<String, Unpacked>,
-    /// The bytes of the file it was read from.
-    size: u64,
     /// Whether the walk added records.
     grown: bool,
 }
@@ -110,22 +113,15 @@ impl WalkCache {
             .ok()
             .filter(|m| m.is_file() && m.len() <= MAX_FILE)
             .and_then(|_| std::fs::read(&path).ok());
-        let size = read.as_ref().map_or(0, |b| b.len() as u64);
         let known = read
             .and_then(|b| decode(&b, key))
             .filter(|known| sound(file, known));
         WalkCache {
             path: Some(path),
             key: Some(key),
-            size: if known.is_some() { size } else { 0 },
             known: known.unwrap_or_default(),
             grown: false,
         }
-    }
-
-    /// The bytes of the cache file it was read from (0 for none): what it holds in memory.
-    pub fn size(&self) -> u64 {
-        self.size
     }
 
     /// The record of the member at `address` stored as `stored` bytes, if there is one.
@@ -185,7 +181,8 @@ pub(crate) fn encode(key: (u64, u64, u32), known: &HashMap<String, Unpacked>) ->
             u8::from(u.holds)
                 | u8::from(u.failed) << 1
                 | u8::from(u.children.is_some()) << 2
-                | u8::from(u.peeked) << 3,
+                | u8::from(u.peeked) << 3
+                | u8::from(u.probes) << 4,
         );
         b.extend((u.head.len() as u32).to_le_bytes());
         b.extend(&u.head);
@@ -227,9 +224,16 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
         let stored = u64_at(take(8)?);
         let len = u64_at(take(8)?);
         let flags = take(1)?[0];
+        // a record keeps at most what a walk keeps: a longer head or tail is no walk's
         let h = u32_at(take(4)?) as usize;
+        if h > SHORT {
+            return None;
+        }
         let head = take(h)?.to_vec();
         let t = u32_at(take(4)?) as usize;
+        if t > SHORT_TAIL {
+            return None;
+        }
         let tail = take(t)?.to_vec();
         let children = if flags & 4 != 0 {
             let k = u32_at(take(4)?) as usize;
@@ -250,6 +254,7 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
                 holds: flags & 1 != 0,
                 failed: flags & 2 != 0,
                 peeked: flags & 8 != 0,
+                probes: flags & 16 != 0,
                 head,
                 tail,
                 children,
@@ -363,6 +368,7 @@ mod tests {
                 holds: true,
                 failed: false,
                 peeked: true,
+                probes: true,
                 head: b"head".to_vec(),
                 tail: b"tail".to_vec(),
                 children: Some(vec!["t.dat::a::x".to_string(), "t.dat::a::y".to_string()]),
@@ -376,6 +382,7 @@ mod tests {
                 holds: false,
                 failed: true,
                 peeked: false,
+                probes: false,
                 head: Vec::new(),
                 tail: Vec::new(),
                 children: None,
@@ -387,5 +394,30 @@ mod tests {
         for cut in 0..b.len() {
             assert_eq!(decode(&b[..cut], (1, 2, 3)), None, "{cut}");
         }
+    }
+
+    #[test]
+    fn a_record_with_a_head_or_tail_longer_than_kept_is_no_cache() {
+        let record = |head: usize, tail: usize| {
+            let mut known = HashMap::new();
+            known.insert(
+                "t.dat::a".to_string(),
+                Unpacked {
+                    stored: 9,
+                    len: 0x1000,
+                    holds: false,
+                    failed: false,
+                    peeked: false,
+                    probes: false,
+                    head: vec![1; head],
+                    tail: vec![2; tail],
+                    children: None,
+                },
+            );
+            encode((1, 2, 3), &known)
+        };
+        assert!(decode(&record(SHORT, SHORT_TAIL), (1, 2, 3)).is_some());
+        assert_eq!(decode(&record(SHORT + 1, SHORT_TAIL), (1, 2, 3)), None);
+        assert_eq!(decode(&record(SHORT, SHORT_TAIL + 1), (1, 2, 3)), None);
     }
 }

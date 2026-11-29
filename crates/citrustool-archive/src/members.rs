@@ -492,6 +492,10 @@ pub struct Seen<'a> {
     /// any view that is no whole one read now (a head and tail, a short view from the walk cache,
     /// which keeps no codec). A visitor that needs it asks for [`Step::More`] first.
     pub codec: Option<Wrap>,
+    /// On a view shown [`Seen::short`]: whether the member's plain bytes, as the walk that
+    /// cached them saw them, start as a packed stream by [`crate::wrap::head`] (a probe of the
+    /// short head alone may not tell). False on any other view.
+    pub probes: bool,
 }
 
 /// What a walk does next with the member it showed.
@@ -601,8 +605,9 @@ pub fn walk_shared(
     } else {
         WalkCache::none()
     };
-    // the cache read counts against what the walk's levels may hold
-    let held = cache.size();
+    // the levels hold what a walk without the cache would: the cache's own bytes (at most
+    // its file cap) do not count, so both walks go into the same members
+    let held = 0;
     let stored = key.map_or(0, |k| k.0);
     // a packed top file's members, as a walk before found them: nothing opened
     let mut done = Done::new();
@@ -736,6 +741,7 @@ fn replay(
             whole: u.whole(),
             short: true,
             codec: None,
+            probes: u.probes,
         };
         let step = visit(&seen);
         *done.entry(c.clone()).or_default() += 1;
@@ -941,6 +947,7 @@ fn walk_level(
                         whole: false,
                         short: false,
                         codec: None,
+                        probes: false,
                     };
                     match visit(&seen).full() {
                         Step::Skip => continue,
@@ -973,6 +980,7 @@ fn walk_level(
                         whole: u.whole(),
                         short: true,
                         codec: None,
+                        probes: u.probes,
                     };
                     // a packed member (or a small one) shown as a walk without the cache would: whole
                     let asked = visit(&seen);
@@ -1073,6 +1081,7 @@ fn walk_level(
             whole: true,
             short: false,
             codec,
+            probes: false,
         };
         let step = if step == Step::Whole {
             visit(&seen).full()
@@ -1127,6 +1136,8 @@ fn record(stored: u64, head: &[u8], len: u64, holds: bool) -> Unpacked {
         holds,
         failed: false,
         peeked: false,
+        probes: crate::wrap::by_type(head).is_some()
+            && crate::wrap::head(head, usize::try_from(len).unwrap_or(usize::MAX), 16).is_some(),
         head: head[..short.min(head.len())].to_vec(),
         tail: Vec::new(),
         children: None,
@@ -1142,6 +1153,7 @@ fn failed(stored: u64) -> Unpacked {
         holds: false,
         failed: true,
         peeked: false,
+        probes: false,
         head: Vec::new(),
         tail: Vec::new(),
         children: None,

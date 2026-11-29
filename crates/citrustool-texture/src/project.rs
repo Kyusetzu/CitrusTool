@@ -785,11 +785,16 @@ impl TextureProject {
                 TailImage::Image(h, end) => (Some(h), end),
                 _ => (holder, m.len),
             };
-            // a BLZ stream by its end: it matters for a holder, or when the raw prefix is too
-            // short for the 16 unpacked bytes a kind is told by (with a longer one they are the
-            // head's, which shows no holder)
+            // a BLZ stream by its end: it matters for a holder, for a name that says packed (a
+            // packed image is told by its name and its whole stream), or when the raw prefix is
+            // too short for the 16 unpacked bytes a kind is told by (with a longer one they are
+            // the head's, which shows no holder)
             let blz_end = (m.head.len() as u64) < m.len
-                && blz::footer(m.tail, m.len).is_some_and(|f| holder.is_some() || f.prefix < 16);
+                && blz::footer(m.tail, m.len)
+                    .is_some_and(|f| holder.is_some() || f.prefix < 16 || lz11::packed_name(name));
+            // plain bytes that start as a packed stream where the short head cannot show it (CX
+            // LH's trees past the head): the whole member may unpack to a kind
+            let lh_short = m.probes && wrap::head(m.head, m.len as usize, 16).is_none();
             // what a head and tail cannot settle: an archive's images, a packed image unpacked,
             // zeros that may follow a CLIM, a BLZ stream
             let unsure = match holder {
@@ -801,16 +806,17 @@ impl TextureProject {
                 _ => holds_by_head(m.head, m.len as usize, h),
             };
             // shown from the walk cache, cut short: one whose head and tail cannot settle it (or
-            // whose bytes are packed again: a packed kind, whose whole stream must check out, or
-            // BLZ by its end) is shown as without the cache, and judged as then. A start that
-            // only looks like a codec's type byte (an image's pixels) is judged as shown: the
-            // whole member would show the same head
+            // whose bytes are packed again: a packed kind, whose whole stream must check out,
+            // BLZ by its end, a packed start the head cannot show) is shown as without the cache, and
+            // judged as then. A start that only looks like a codec's type byte (an image's
+            // pixels) is judged as shown: the whole member would show the same head
 
             if m.short
                 && !m.whole
                 && (unsure
                     || holder.is_some_and(Holder::is_packed)
                     || blz_end
+                    || lh_short
                     || holder.is_some_and(|h| by_view(h).is_none()))
             {
                 return members::Step::More;
@@ -3087,5 +3093,65 @@ pub(crate) mod tests {
         let unpacks = wrap::unpacked_so_far().0 - before;
         assert_eq!(warm, cold);
         assert_eq!(unpacks, 0, "the DARC's walk is cached too");
+    }
+
+    #[test]
+    fn a_cached_member_packed_again_as_cx_lh_is_judged_as_without_the_cache() {
+        use citrustool_archive::lh;
+        let font = crate::testing::font_bytes(0x41);
+        let smdh = crate::testing::smdh_bytes();
+        let darc = darc_bytes(&[("timg/a.bclim", clim_bytes(8, 8, Format::Rgba4))]);
+        let mut smdh = smdh;
+        smdh.iter_mut()
+            .enumerate()
+            .skip(4)
+            .for_each(|(i, b)| *b = (i * 7 % 251) as u8);
+        let packed: Vec<(String, Vec<u8>)> = [("f.bin", font), ("i.bin", smdh), ("d.bin", darc)]
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), lh::compress(&b)))
+            .collect();
+        for (_, b) in &packed {
+            // longer than the cached head, and the trees reach past it
+            assert!(b.len() > 0x40 && lh::head_need(b, b.len()).is_some_and(|n| n > 0x40));
+        }
+        // stored LZ11-packed: the walk unpacks that, the CX LH stream inside stays as it is
+        let packed: Vec<(String, Vec<u8>)> = packed
+            .into_iter()
+            .map(|(n, b)| (n, citrustool_archive::lz11::compress(&b)))
+            .collect();
+        // in a SARC with room to pack: the LH streams themselves do not shrink
+        let fill = vec![0u8; 0x4000];
+        let mut files: Vec<(&str, &[u8])> = packed
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        files.push(("fill.bin", &fill));
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 4, &files);
+        let dir = packed_bg4_project(&[("s.sarc", sarc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        assert_eq!(cold.len(), 3, "{cold:?}");
+        assert_eq!(listing(&p), cold);
+    }
+
+    #[test]
+    fn a_cached_texture_named_packed_with_a_blz_end_is_judged_as_without_the_cache() {
+        use citrustool_archive::{blz, testing::blz_bytes, wrap};
+        // a BLZ stream with a raw prefix of 0x40 bytes, named as a packed texture: the name-based
+        // packed image check reads the whole member
+        let plain = b"0123456789abcdef".repeat(64);
+        let mut inner = plain[..0x40].to_vec();
+        inner.extend(blz_bytes(&plain[0x40..]));
+        assert!(blz::footer_of(&inner).is_some_and(|f| f.prefix >= 16));
+        let dir = packed_bg4_project(&[("a_texture.lz", inner)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let cold = listing(&p);
+        let (before, _) = wrap::unpacked_so_far();
+        assert_eq!(listing(&p), cold);
+        assert_eq!(
+            wrap::unpacked_so_far().0 - before,
+            1,
+            "shown as without the cache"
+        );
     }
 }
