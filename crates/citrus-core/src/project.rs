@@ -417,6 +417,59 @@ fn file_hash(
     Ok(hex(&hash))
 }
 
+/// The most threads [`file_hashes`] hashes on.
+const HASH_THREADS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// How many threads the last [`file_hashes`] on this thread hashed on.
+    static HASH_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`file_hash`] of each of `rels`, in their order, as many as the machine has cores at a time:
+/// each file's hash or the error its hash gave. `seen` gets each file read, in that order.
+fn file_hashes(
+    seen: &mut Seen,
+    root: &Path,
+    rels: &[String],
+    cancel: &Cancel,
+) -> Vec<Result<String, BuildError>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(HASH_THREADS)
+        .min(rels.len())
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<(Seen, Result<String, BuildError>)>> =
+        (0..rels.len()).map(|_| None).collect();
+    let done = std::sync::Mutex::new(&mut slots);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rel) = rels.get(i) else {
+                        break;
+                    };
+                    let mut read = Seen::new();
+                    let hash = file_hash(&mut read, root, rel, cancel);
+                    done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((read, hash));
+                }
+            });
+        }
+    });
+    #[cfg(test)]
+    HASH_WORKERS.with(|w| w.set(workers));
+    slots
+        .into_iter()
+        .map(|slot| {
+            let (read, hash) = slot.unwrap_or_else(|| (Seen::new(), Err(BuildError::Cancelled)));
+            seen.extend(read);
+            hash
+        })
+        .collect()
+}
+
 fn check_blob(
     seen: &mut Seen,
     root: &Path,
@@ -803,9 +856,20 @@ impl LoadedProject {
                         added: files.difference(&expected_files).cloned().collect(),
                         removed: expected_files.difference(&files).cloned().collect(),
                     };
-                    for file in index.files.iter().filter(|f| files.contains(&f.path)) {
-                        let rel = format!("{prefix}/{}", file.path);
-                        if file_hash(&mut seen, root, &rel, cancel)? != file.sha256 {
+                    let present: Vec<_> = index
+                        .files
+                        .iter()
+                        .filter(|f| files.contains(&f.path))
+                        .collect();
+                    let rels: Vec<String> = present
+                        .iter()
+                        .map(|f| format!("{prefix}/{}", f.path))
+                        .collect();
+                    for (file, hash) in present
+                        .iter()
+                        .zip(file_hashes(&mut seen, root, &rels, cancel))
+                    {
+                        if hash? != file.sha256 {
                             tree.changed.push(file.path.clone());
                         }
                     }
@@ -941,6 +1005,40 @@ fn exefs_set_error(folder: &str) -> BuildError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn many_files_are_hashed_on_several_threads_in_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let rels: Vec<String> = (0..64).map(|i| format!("f{i}.bin")).collect();
+        for (i, rel) in rels.iter().enumerate() {
+            std::fs::write(dir.path().join(rel), vec![i as u8; 1000 + i]).unwrap();
+        }
+        let mut alone = Vec::new();
+        let one_by_one: Vec<String> = rels
+            .iter()
+            .map(|r| super::file_hash(&mut alone, dir.path(), r, &Default::default()).unwrap())
+            .collect();
+        let mut seen = Vec::new();
+        let mut rels_missing = rels.clone();
+        rels_missing.insert(5, "missing.bin".into());
+        let hashes = super::file_hashes(&mut seen, dir.path(), &rels_missing, &Default::default());
+        assert!(matches!(hashes[5], Err(super::BuildError::Modified { .. })));
+        let hashes: Vec<String> = hashes
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 5)
+            .map(|(_, h)| h.unwrap())
+            .collect();
+        assert_eq!(hashes, one_by_one);
+        let names = |s: &super::Seen| s.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&seen), names(&alone), "files seen, in order");
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(
+            super::HASH_WORKERS.with(std::cell::Cell::get),
+            cores.min(super::HASH_THREADS),
+            "threads hashing"
+        );
+    }
+
     use crate::build::BuildError;
     use crate::extract::extract_cia;
     use crate::output::Cancel;
