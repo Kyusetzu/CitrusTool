@@ -2496,12 +2496,17 @@ fn manifest_text(project: &Path) -> Result<Outcome> {
 /// project changed on disk since it was read.
 fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     let mut newest = std::fs::metadata(dir).ok()?.modified().ok();
+    // the tools' walk cache changes when a tool lists the project, not the project itself
+    let walks = dir.join(citrustool_archive::members::WALKS);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if entry.path() == walks {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             if let Ok(time) = meta.modified() {
                 newest = newest.max(Some(time));
@@ -2540,4 +2545,23 @@ pub(crate) fn categories(
         .filter_map(|(node, _)| node.kind.as_ref().map(|k| k.category))
         .collect();
     present.into_iter().collect()
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::newest_mtime;
+
+    #[test]
+    fn a_tool_writing_the_walk_cache_leaves_the_project_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let walks = dir.path().join(citrustool_archive::members::WALKS);
+        std::fs::create_dir_all(&walks).unwrap();
+        std::fs::write(dir.path().join("citrus.toml"), b"x").unwrap();
+        let before = newest_mtime(dir.path());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(walks.join("a.walk"), b"cache").unwrap();
+        assert_eq!(newest_mtime(dir.path()), before);
+        std::fs::write(dir.path().join("citrus.toml"), b"y").unwrap();
+        assert_ne!(newest_mtime(dir.path()), before);
+    }
 }

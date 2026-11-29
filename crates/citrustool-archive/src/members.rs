@@ -482,6 +482,8 @@ pub enum Step {
     /// For a member shown [`Seen::short`]: show it again as a walk without the cache would show
     /// it (a packed member whole, a large plain one by its head and tail), so a visitor judges it
     /// as it would without the cache. Any other member is shown whole, as for [`Step::Whole`].
+    /// A visitor asks for it before it takes anything from the short view: inside packed levels
+    /// the same member may be shown short more than once before its full view.
     More,
 }
 
