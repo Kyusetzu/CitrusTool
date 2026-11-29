@@ -691,7 +691,7 @@ fn import(
     let top = rel.is_empty();
     let named = matches!(
         level.kind,
-        Kind::Sarc | Kind::Narc | Kind::Darc | Kind::Bg4 | Kind::Rzpk
+        Kind::Sarc | Kind::Narc | Kind::Darc | Kind::Bg4 | Kind::Rzpk | Kind::Farc
     );
     let here = found(dir, named)?;
     let members: BTreeMap<String, Member> = level

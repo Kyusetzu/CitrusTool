@@ -1,4 +1,4 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4 and RZPK: each lists
+//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK and FARC: each lists
 //! its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
-use crate::{ArchiveError, address, bg4, darc, garc, narc, obt, pack, rzpk, sarc, zlib};
+use crate::{ArchiveError, address, bg4, darc, farc, garc, narc, obt, pack, rzpk, sarc, zlib};
 
 const WHAT: &str = "container";
 
@@ -25,6 +25,7 @@ pub enum Kind {
     Obt,
     Bg4,
     Rzpk,
+    Farc,
 }
 
 impl Kind {
@@ -39,6 +40,7 @@ impl Kind {
             Kind::Obt => "OBT",
             Kind::Bg4 => "BG4",
             Kind::Rzpk => "RZPK",
+            Kind::Farc => "FARC",
         }
     }
 }
@@ -56,6 +58,10 @@ pub struct Member {
     pub name: Option<String>,
     /// How its container says it is stored ([`Stated::Unsaid`] for every kind but BG4 and RZPK).
     pub stated: Stated,
+    /// The hash a hashed table keys it by in place of a name (a hashed FARC's CRC-32), shown in 8
+    /// hex digits; its segment is then its number, and a name is shown only where a name set
+    /// knows the hash ([`farc::show_names`]).
+    pub hash: Option<u32>,
 }
 
 /// How a member's container says it is stored, where its table says so.
@@ -101,7 +107,8 @@ pub const HEAD: usize = 4 + 4 * 0x10000;
 /// ([`narc::is_narc`]), a BG4 by its magic, version and a table whose members lie inside it
 /// ([`bg4::is_bg4`]; `head` must hold its header, [`bg4::head_len`]), an RZPK by its magic,
 /// version and a table whose members fill it exactly ([`rzpk::is_rzpk`]; `head` must hold its
-/// table, [`rzpk::head_len`]), an OBT by a table that
+/// table, [`rzpk::head_len`]), a FARC by its magic, version and a table whose members fit it
+/// ([`farc::is_farc`]; `head` must hold its table, [`farc::head_len`]), an OBT by a table that
 /// fits it exactly ([`obt::is_obt`]; never a one-member raw one, see [`detect_at`]), a pack by a table that fits it exactly
 /// (`head` must hold the table: up to [`HEAD`] bytes, or the whole file).
 pub fn detect(head: &[u8], len: u64) -> Option<Kind> {
@@ -129,6 +136,9 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     }
     if rzpk::is_rzpk(head, len) {
         return Some(Kind::Rzpk);
+    }
+    if farc::is_farc(head, len) {
+        return Some(Kind::Farc);
     }
     let obt_named = name.is_some_and(|n| {
         let n = n.as_bytes();
@@ -188,7 +198,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK or FARC)"
     ))
 }
 
@@ -284,7 +294,8 @@ fn read_all(kind: Kind, r: &mut (impl Read + Seek), max: u64) -> Result<Vec<u8>,
 /// tables are read; GARC sub-files come in entry order, pack members in index order, DARC files
 /// in table order, SARC files in SFAT (hash) order, NARC files in BTAF order, OBT and BG4
 /// members in table order (a BG4 without its empty slots; an index-only BG4 has none, its data
-/// being in another file), RZPK members in table order (an empty one too, with an empty range).
+/// being in another file), RZPK and FARC members in table order (an empty one too, with an empty
+/// range; a hashed FARC member with its hash and no name, [`farc::show_names`]).
 pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Member>, ArchiveError> {
     let first = |r: &mut _, n: u64| read_range(r, 0..n.min(len));
     match kind {
@@ -300,6 +311,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                         range: base + s.start..base + s.start + s.length,
                         name: None,
                         stated: Stated::Unsaid,
+                        hash: None,
                     })
                 })
                 .collect())
@@ -318,6 +330,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     range: m.start as u64..m.end as u64,
                     name: None,
                     stated: Stated::Unsaid,
+                    hash: None,
                 })
                 .collect())
         }
@@ -333,6 +346,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     range: f.offset as u64..(f.offset + f.size) as u64,
                     name: Some(f.path),
                     stated: Stated::Unsaid,
+                    hash: None,
                 })
                 .collect())
         }
@@ -349,6 +363,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     range: s.range(n),
                     name: n.shown_name(),
                     stated: Stated::Unsaid,
+                    hash: None,
                 })
                 .collect())
         }
@@ -373,6 +388,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     range: n.range(&n.files[i]),
                     name: n.files[i].shown_name(),
                     stated: Stated::Unsaid,
+                    hash: None,
                 })
                 .collect())
         }
@@ -388,6 +404,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     range: e.range(),
                     name: None,
                     stated: Stated::Unsaid,
+                    hash: None,
                 })
                 .collect())
         }
@@ -408,6 +425,7 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
                     } else {
                         Stated::Plain
                     },
+                    hash: None,
                 })
                 .collect())
         }
@@ -415,6 +433,11 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
             let bad = || ArchiveError::format("RZPK", "no RZPK header");
             let n = rzpk::head_len(&first(r, rzpk::HEADER as u64)?).ok_or_else(bad)?;
             Ok(rzpk::members(&rzpk::read_head(&first(r, n as u64)?, len)?))
+        }
+        Kind::Farc => {
+            let bad = || ArchiveError::format("FARC", "no FARC header");
+            let n = farc::head_len(&first(r, farc::HEADER as u64)?).ok_or_else(bad)?;
+            Ok(farc::members(&farc::read_head(&first(r, n as u64)?, len)?))
         }
     }
 }
@@ -424,7 +447,8 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
 /// OBT's by its index, a DARC's by its exact path, a SARC's by its exact name or a `#` hash in any
 /// case, a NARC's by its exact path or (nameless) its index (none when two members share the
 /// segment; [`lookup`] says so), a BG4's by its exact name (none when two share it), an RZPK's by
-/// its name or, numbered, its index ([`rzpk::index_of`]).
+/// its name or, numbered, its index ([`rzpk::index_of`]), a FARC's likewise ([`farc::index_of`]; a
+/// hashed one's always by its index).
 pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a Member> {
     match kind {
         Kind::Garc => {
@@ -453,6 +477,7 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
         Kind::Rzpk => rzpk::index_of(members, segment).and_then(|i| members.get(i)),
+        Kind::Farc => farc::index_of(members, segment).and_then(|i| members.get(i)),
         Kind::Bg4 => {
             let mut named = members.iter().filter(|m| m.segment == segment);
             named.next().filter(|_| named.next().is_none())
@@ -500,7 +525,7 @@ impl<W: Write> Write for Limited<'_, W> {
     }
 }
 
-/// [`rebuild`], refused when the result would be larger than `max`. A GARC and a BG4 stream their
+/// [`rebuild`], refused when the result would be larger than `max`. A GARC, a BG4 and a FARC stream their
 /// untouched data from `src`; a pack, DARC, SARC, NARC, OBT or RZPK (at most `max` bytes) is read
 /// whole. A pack's size is
 /// checked before it is built. A key naming no member is an error (a new SARC member is added by
@@ -610,6 +635,7 @@ pub fn rebuild_stated(
             Ok(())
         }
         Kind::Bg4 => bg4::rewrite(src, replace, stated, out, max),
+        Kind::Farc => farc::rewrite(src, replace, out, max),
         Kind::Rzpk => {
             let b = read_all(kind, src, max)?;
             out.write_all(&rzpk::rebuild(&b, replace, max)?)?;
@@ -838,6 +864,7 @@ pub fn lookup(
                 range: start..start + s.length,
                 name: None,
                 stated: Stated::Unsaid,
+                hash: None,
             });
         }
         return Ok((out, 0));

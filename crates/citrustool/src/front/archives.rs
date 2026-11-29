@@ -1258,12 +1258,20 @@ fn inside(root: &Path, dir: &Path) -> Result<()> {
 fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds, nested: &Nested) -> Result<()> {
     let target = cache_path(root, path).context("not a project path")?;
     let text = encode(key, kinds, nested)?;
+    write_inside(root, &target, text.as_bytes())
+}
+
+/// Writes `bytes` to the cache file `target` in the project `root` through a temporary file
+/// beside it (`<name>.tmp`), renamed into place: refused when a folder on the way leads out of
+/// the project or the file or its temporary is a link; a failed write leaves no temporary file.
+pub(crate) fn write_inside(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let dir = target.parent().context("no parent")?;
     inside(root, dir)?;
     std::fs::create_dir_all(dir)?;
     inside(root, dir)?;
-    let tmp = target.with_extension("toml.tmp");
-    if is_link(&target) || is_link(&tmp) {
+    let name = target.file_name().context("no file name")?;
+    let tmp = target.with_file_name(format!("{}.tmp", name.to_string_lossy()));
+    if is_link(target) || is_link(&tmp) {
         bail!("{} is a link", target.display());
     }
     if tmp.exists() {
@@ -1274,9 +1282,9 @@ fn store(root: &Path, path: &str, key: Key, kinds: &ArchiveKinds, nested: &Neste
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         drop(f);
-        std::fs::rename(&tmp, &target)?;
+        std::fs::rename(&tmp, target)?;
         Ok(())
     })();
     if written.is_err() {

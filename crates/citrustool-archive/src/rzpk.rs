@@ -228,6 +228,7 @@ pub(crate) fn members(r: &Rzpk) -> Vec<Member> {
             range: e.range.clone(),
             name: (!e.raw_name.is_empty()).then(|| e.name.clone()),
             stated: Stated::Packed(Wrap::Zlib),
+            hash: None,
         })
         .collect()
 }

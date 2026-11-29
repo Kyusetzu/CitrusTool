@@ -672,7 +672,7 @@ mod tests {
         let wrong = segs(&["0000", "0", "x"]);
         let err = open(Kind::Garc, &mut Cursor::new(&top), len, &wrong, &b, "f").unwrap_err();
         assert!(
-            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)")
+            matches!(&err, ArchiveError::Missing(m) if m == "f::0000::0: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK or FARC)")
         );
         assert_eq!(
             budget.left(),

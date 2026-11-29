@@ -620,3 +620,20 @@ pub fn bg4_shared_name(n: usize, name_len: usize) -> Vec<u8> {
     b.resize(h, 0xFF);
     b
 }
+
+/// The unknown header fields (0x04, 0x08, 0x0C, 0x10, 0x14, 0x1C) [`farc_bytes`] gives a FARC.
+pub const FARC_FIELDS: [u32; 6] = [
+    0x0039_0000,
+    0x7C80_0000,
+    0x0012_FA84,
+    0x0382_0382,
+    0,
+    0x0039_0000,
+];
+
+/// A FARC of `members` (name, stored bytes) as [`crate::farc::build`] makes it: `version` 1, 4 or
+/// 5, `hashed` (version 5) with its table sorted by the names' hashes, [`FARC_FIELDS`] in its
+/// header.
+pub fn farc_bytes(version: u32, hashed: bool, members: &[(&str, &[u8])]) -> Vec<u8> {
+    crate::farc::build(version, hashed, FARC_FIELDS, members).expect("a FARC that fits")
+}

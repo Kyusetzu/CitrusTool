@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, lh, obt, rzpk};
+use crate::{bg4, farc, lh, obt, rzpk};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -409,10 +409,7 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
     let mut f = BufReader::new(File::open(full)?);
     let len = f.seek(SeekFrom::End(0))?;
     f.seek(SeekFrom::Start(0))?;
-    let mut head = Vec::new();
-    (&mut f)
-        .take(container::HEAD as u64)
-        .read_to_end(&mut head)?;
+    let head = top_head(&mut f, len)?;
     let tail = last_bytes(&mut f, len)?;
     if let Some(kind) = container::detect_file(&head, len, Some(file), None, &tail) {
         return Ok(Top {
@@ -435,6 +432,22 @@ fn open_top(full: &Path, file: &str) -> Result<Top, ArchiveError> {
         src: Source::bytes(plain),
         packed: Some((w, bytes)),
     })
+}
+
+/// The first bytes of the top file `f` (`len` bytes) that tell whether it is a container: the first
+/// [`container::HEAD`], or a FARC's whole table when it runs past them (a FAT reaches 398 KiB).
+fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveError> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::new();
+    (&mut *f)
+        .take(container::HEAD as u64)
+        .read_to_end(&mut head)?;
+    if let Some(n) = farc::head_len(&head).filter(|&n| n > head.len() && n as u64 <= len) {
+        (&mut *f)
+            .take((n - head.len()) as u64)
+            .read_to_end(&mut head)?;
+    }
+    Ok(head)
 }
 
 /// Whether the file `f` of `len` bytes, starting as `head`, may be packed: its type byte, or a BLZ
@@ -480,7 +493,8 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse(format!("{file} is larger than 64 MiB")));
     }
-    let head = &bytes[..bytes.len().min(container::HEAD)];
+    let need = farc::head_len(&bytes).map_or(0, |n| n.min(bytes.len()));
+    let head = &bytes[..bytes.len().min(container::HEAD.max(need))];
     let tail = &bytes[bytes.len().saturating_sub(crate::blz::TAIL)..];
     if container::detect_file(head, bytes.len() as u64, Some(file), None, tail).is_some() {
         return Ok(bytes);
@@ -913,7 +927,7 @@ fn admit_resumed<'a>(
 
 /// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
 /// holds a container: its head tells, or, for an OBT whose table, a BG4 whose header or an RZPK
-/// whose table runs past `head` (more than [`PEEK`] / 12 OBT members), its table or header read
+/// or FARC whose table runs past `head` (more than [`PEEK`] / 12 OBT members), its table or header read
 /// in full.
 fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: Kind) -> bool {
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
@@ -923,6 +937,7 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
     let Some(t) = (obt::head_len(head).filter(past))
         .or_else(|| bg4::head_len(head).filter(past))
         .or_else(|| rzpk::head_len(head).filter(past))
+        .or_else(|| farc::head_len(head).filter(past))
     else {
         return false;
     };
@@ -2013,10 +2028,7 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
     let mut f = BufReader::new(File::open(&full)?);
     let len = f.seek(SeekFrom::End(0))?;
     f.seek(SeekFrom::Start(0))?;
-    let mut stored = Vec::new();
-    (&mut f)
-        .take(container::HEAD as u64)
-        .read_to_end(&mut stored)?;
+    let mut stored = top_head(&mut f, len)?;
     let tail = last_bytes(&mut f, len)?;
     if let Some(kind) = container::detect_file(&stored, len, Some(&p.file), None, &tail) {
         f.seek(SeekFrom::Start(0))?;
@@ -4068,7 +4080,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4 or RZPK)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK or FARC)"
         );
     }
 

@@ -70,6 +70,7 @@ pub mod actions;
 pub mod archive_folder;
 pub mod archives;
 pub mod audio;
+pub mod farc_names;
 pub mod files;
 pub mod guide;
 pub mod hex;
