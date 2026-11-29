@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, cpk, farc, lh, lz10, lz11, lzchain, obt, rzpk};
+use crate::{bg4, camelot, cpk, farc, lh, lz10, lz11, lzchain, obt, rzpk};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -1094,11 +1094,22 @@ fn walk_level(
         };
         // a member that may be packed is unpacked whole: its head alone cannot tell, nor its
         // tail for BLZ. Where the table says (BG4), it decides: a plain member is peeked
-        // whatever it looks like, a packed one unpacked whole.
+        // whatever it looks like, a packed one unpacked whole. A 0x60 start whose length and
+        // last two bytes cannot make a Camelot stream is peeked too: nothing else starts so.
         let head = match m.stated {
             Stated::Plain => head,
             Stated::Packed(_) => None,
-            Stated::Unsaid => head.filter(|h| wrap::by_type(h).is_none()),
+            Stated::Unsaid => head.filter(|h| match wrap::by_type(h) {
+                None => true,
+                Some(Wrap::Camelot) => {
+                    let end = match &once {
+                        Some(b) => Some(b[b.len() - 2..].to_vec()),
+                        None => read_range(src, m.range.end - 2..m.range.end).ok(),
+                    };
+                    end.is_some_and(|t| !camelot::may_be_whole_at(h, &t, m.len()))
+                }
+                Some(_) => false,
+            }),
         };
         let tail = match head {
             Some(_) => match once.as_ref().map_or_else(
@@ -2182,6 +2193,13 @@ pub fn list(root: &Path, address: &str) -> Result<(Kind, Vec<Member>), ArchiveEr
         && let Some(c) = chain_at(&mut f, len, cached().as_deref())?
     {
         return Ok((Kind::LzChain, lzchain::members(&c)));
+    }
+    // a 0x60 start that cannot be a whole Camelot stream by its length and last bytes is none:
+    // its prefix may decode far without telling
+    if wrap::by_type(&stored) == Some(Wrap::Camelot)
+        && !camelot::may_be_whole_at(&stored, &tail, len)
+    {
+        return Err(none());
     }
     let n = wrap::plain_len(&stored).filter(|&n| n > 0 && n <= MAX_MEMBER);
     let (Some(n), true, Ok(whole)) = (n, wrap::by_type(&stored).is_some(), usize::try_from(len))
@@ -4440,5 +4458,84 @@ mod tests {
             "{} seen",
             seen.len()
         );
+    }
+
+    /// A 0x60 start of `n` bytes that is no Camelot stream: literals only (each group's flag
+    /// byte 0), so any prefix decodes, but its last bytes are no end token.
+    fn camelot_non_stream(n: usize) -> Vec<u8> {
+        let mut b = vec![crate::camelot::TYPE];
+        b.extend(&(n as u32).to_le_bytes()[..3]);
+        let mut i = 0u32;
+        while b.len() < n {
+            if (b.len() - 4) % 9 == 0 {
+                b.push(0);
+            } else {
+                i = i.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                b.push((i >> 16) as u8 | 1);
+            }
+        }
+        *b.last_mut().unwrap() = 0xFF;
+        assert!(!crate::camelot::is_camelot(&b));
+        b
+    }
+
+    #[test]
+    fn a_large_0x60_non_stream_member_is_peeked_not_read_whole() {
+        let big = camelot_non_stream(4 << 20);
+        let mut x = 0x9E37_79B9u32;
+        let plain: Vec<u8> = (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let stream = crate::camelot::compress(&plain).unwrap();
+        assert!(stream.len() > PEEK + TAIL);
+        let top = crate::testing::narc_bytes(false, false, 4, &[("a", &big), ("b", &stream)]);
+        let len = top.len() as u64;
+        let mut src = Counted(Cursor::new(top.as_slice()), 0);
+        let mut seen = Vec::new();
+        walk_level(
+            Kind::Narc,
+            None,
+            &mut src,
+            len,
+            "f",
+            1,
+            len,
+            false,
+            &mut WalkCache::none(),
+            &mut Hooks {
+                admit: &mut |_, _| true,
+                listed: &mut |_, _, _, _| {},
+                whole: false,
+            },
+            &mut |m| {
+                seen.push((m.whole, m.head.len(), m.codec));
+                Step::Skip
+            },
+        );
+        assert_eq!(seen.len(), 2);
+        // the non-stream is peeked: its head and tail only
+        assert_eq!(seen[0], (false, PEEK, None));
+        // the stream is unpacked whole, as any packed member
+        assert_eq!(seen[1].2, Some(Wrap::Camelot));
+        assert!(
+            src.1 < (stream.len() + (64 << 10)) as u64,
+            "{} bytes read of {}",
+            src.1,
+            top.len()
+        );
+    }
+
+    #[test]
+    fn a_0x60_top_that_cannot_be_a_stream_lists_without_decoding() {
+        let big = camelot_non_stream(4 << 20);
+        let (dir, file) = loose("a.bin", &big);
+        let before = wrap::decoded_so_far();
+        assert!(list(dir.path(), &file).is_err());
+        assert_eq!(wrap::decoded_so_far().0, before.0, "no prefix decode");
     }
 }

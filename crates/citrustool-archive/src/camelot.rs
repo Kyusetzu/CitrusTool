@@ -76,15 +76,27 @@ fn bad(why: &str) -> ArchiveError {
 /// a flag byte and the end token, an end token as its last two bytes, and no more bytes than all
 /// literals would take (a literal stores one byte per plain byte, any match at most as many).
 fn may_be_whole(b: &[u8]) -> Result<usize, ArchiveError> {
-    let size = size(b).ok_or_else(|| bad("no Camelot 0x60 header"))? as usize;
+    let tail = &b[b.len().saturating_sub(2)..];
+    gate(b, tail, b.len() as u64)
+}
+
+/// [`may_be_whole`] of a stream of `len` bytes from its first bytes `head` (4 are enough) and its
+/// last ones `tail` (2 are enough) alone, nothing else read: for a listing or a walk that must
+/// not read a 0x60 start whole that cannot be a stream.
+pub fn may_be_whole_at(head: &[u8], tail: &[u8], len: u64) -> bool {
+    gate(head, tail, len).is_ok()
+}
+
+fn gate(head: &[u8], tail: &[u8], len: u64) -> Result<usize, ArchiveError> {
+    let size = size(head).ok_or_else(|| bad("no Camelot 0x60 header"))? as usize;
     if size == 0 {
         return Err(bad("a size of 0 is no stream"));
     }
-    let len = b.len();
-    if len < HEADER + 3 || !matches!(b[len - 2..], [0 | 1, 0]) {
+    let end = tail.get(tail.len().saturating_sub(2)..);
+    if len < (HEADER + 3) as u64 || !matches!(end, Some([0 | 1, 0])) {
         return Err(bad("no end token at its end"));
     }
-    if len > HEADER + size + (size + 1).div_ceil(8) + 2 {
+    if len > (HEADER + size + (size + 1).div_ceil(8) + 2) as u64 {
         return Err(bad("more bytes than its size takes"));
     }
     Ok(size)
@@ -110,8 +122,12 @@ pub fn decompress(b: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 
 /// The first `limit` plain bytes (all of them when there are fewer); `b` may be cut off after the
 /// items that make them. Fails at the first item that reaches before the start or past the stated
-/// size, or at an end token before it; the end token itself is not looked for.
+/// size, or at an end token before it; the end token itself is not looked for. A `limit` of 0
+/// is refused: no item would be read, so it would tell nothing of `b`.
 pub fn decompress_prefix(b: &[u8], limit: usize) -> Result<Vec<u8>, ArchiveError> {
+    if limit == 0 {
+        return Err(bad("a prefix of 0 bytes tells nothing"));
+    }
     let size = plain_len(b).ok_or_else(|| bad("no Camelot 0x60 header with a size"))? as usize;
     let mut out = Vec::new();
     run(b, size.min(limit), false, Some(&mut out)).map_err(bad)?;
@@ -134,24 +150,19 @@ fn run(
     };
     crate::wrap::note_decode(b.len(), bound);
     let size = size(b).ok_or("no Camelot 0x60 header")? as usize;
-    let mut at = HEADER;
-    let mut next = || {
-        let c = b.get(at).copied().ok_or("the data ends early");
-        at += 1;
-        c
-    };
+    let mut r = Bytes { b, at: HEADER };
     let mut made = 0usize;
     loop {
         if !whole && made >= want {
             return Ok(made);
         }
-        let flags = next()?.wrapping_neg();
+        let flags = r.next()?.wrapping_neg();
         for i in 0..8 {
             if !whole && made >= want {
                 return Ok(made);
             }
             if flags & (0x80 >> i) == 0 {
-                let c = next()?;
+                let c = r.next()?;
                 if made >= size {
                     return Err("more than its size");
                 }
@@ -161,21 +172,20 @@ fn run(
                 made += 1;
                 continue;
             }
-            let (b1, b2) = (next()?, next()?);
+            let (b1, b2) = (r.next()?, r.next()?);
             let dist = usize::from(b1 >> 4) | usize::from(b2) << 4;
             let len = match b1 & 0xF {
                 0 | 1 if dist == 0 => {
                     if made != size {
                         return Err("the end token before its size");
                     }
-                    drop(next);
-                    if whole && at != b.len() {
+                    if whole && r.at != b.len() {
                         return Err("bytes after its end token");
                     }
                     return Ok(made);
                 }
-                0 => usize::from(next()?) + 16,
-                1 => usize::from(u16::from_le_bytes([next()?, next()?])) + 272,
+                0 => usize::from(r.next()?) + 16,
+                1 => usize::from(u16::from_le_bytes([r.next()?, r.next()?])) + 272,
                 n => usize::from(n),
             };
             if dist == 0 || dist > made {
@@ -192,6 +202,20 @@ fn run(
             }
             made += n;
         }
+    }
+}
+
+/// The stream's bytes read in order.
+struct Bytes<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Bytes<'_> {
+    fn next(&mut self) -> Result<u8, &'static str> {
+        let c = self.b.get(self.at).copied().ok_or("the data ends early")?;
+        self.at += 1;
+        Ok(c)
     }
 }
 
@@ -472,7 +496,12 @@ mod tests {
             assert_eq!(wrap::plain_len(&b), Some(p.len() as u64));
             assert_eq!(wrap::unpacked_len(Wrap::Camelot, &b), Some(p.len() as u64));
             assert_eq!(wrap::unwrap(&b).unwrap(), (Some(Wrap::Camelot), p.clone()));
-            for limit in [0, 1, 8, 9, 10, 25, 600, 70_000, usize::MAX] {
+            assert!(
+                decompress_prefix(&b, 0).is_err(),
+                "a 0-byte prefix tells nothing"
+            );
+            assert_eq!(wrap::head(&b, b.len(), 0), None);
+            for limit in [1, 8, 9, 10, 25, 600, 70_000, usize::MAX] {
                 let got = decompress_prefix(&b, limit).unwrap();
                 assert_eq!(got, p[..limit.min(p.len())], "{limit}");
             }
@@ -632,8 +661,15 @@ mod tests {
                 camelot_bytes(5, &[Lit(1), Lit(2), Match { dist: 0, len: 3 }, End(0)]),
             ),
             (
-                "an end mid-stream",
+                "an item after the end token (the gate)",
                 camelot_bytes(1, &[Lit(1), End(0), Lit(2)]),
+            ),
+            (
+                "an end token before its size (the walk)",
+                camelot_bytes(
+                    102,
+                    &[Lit(1), Match { dist: 1, len: 100 }, End(0), Lit(2), End(0)],
+                ),
             ),
             (
                 "past its size",
@@ -646,6 +682,10 @@ mod tests {
             bad.push(("bytes after its end", [&good[..], tail].concat()));
         }
         for (why, b) in &bad {
+            // the cases named for the walk pass the cheap gate and fail inside the walk
+            if why.ends_with("(the walk)") {
+                assert!(may_be_whole_at(b, b, b.len() as u64), "{why}");
+            }
             assert!(!is_camelot(b), "{why}");
             assert!(validate(b).is_err(), "{why}");
             assert_eq!(wrap::detect(b), None, "{why}");
@@ -728,6 +768,10 @@ mod tests {
         );
         assert_eq!(detected[..2], [0, 0], "plain noise is never a stream");
         assert!(detected[2] * 10_000 <= N / 3, "{detected:?}");
+        // the inner magic is the caller's gate; the head itself stays rare on noise
+        for h in heads {
+            assert!(h * 100 <= N / 3, "{heads:?}");
+        }
     }
 
     #[test]
