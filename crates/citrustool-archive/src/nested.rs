@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek};
 
-use crate::container::{self, Kind, MAX_DEPTH, Member, Stated, mib};
+use crate::container::{self, Kind, MAX_DEPTH, Member, Stated, Unpacked, mib};
 use crate::wrap::{self, Progress, Wrap};
 use crate::{ArchiveError, address};
 
@@ -146,31 +146,37 @@ fn unpack_within(
     if let (Stated::Packed(w), true) = (stated, stored.is_empty()) {
         return Ok((Some(w), Some(Vec::new())));
     }
-    let Some(w) = container::member_wrap(padding, stated, stored) else {
-        return Ok((None, None));
+    // bounded by what the budget has left, so a sound stream is decoded in one walk and a
+    // claim past it is refused before anything is unpacked
+    let room = b.max.min(b.budget.left());
+    let (w, plain) = match container::unpack_member(padding, stated, stored, room)? {
+        Unpacked::Plain => return Ok((None, None)),
+        Unpacked::TooLarge(_, n) if n > b.max => {
+            return Err(ArchiveError::format(
+                WHAT,
+                format!("{at} unpacks to more than {}", mib(b.max)),
+            ));
+        }
+        Unpacked::TooLarge(_, n) => {
+            // past what is left: the budget's own refusal
+            b.budget.take(n, at)?;
+            b.budget.give(n);
+            return Err(ArchiveError::format(
+                WHAT,
+                format!("{at} unpacks to more than the memory left"),
+            ));
+        }
+        Unpacked::Packed(w, plain) => (w, plain),
     };
     let n = wrap::unpacked_len(w, stored).unwrap_or(0);
-    if n > b.max {
+    if plain.len() as u64 != n {
         return Err(ArchiveError::format(
             WHAT,
-            format!("{at} unpacks to more than {}", mib(b.max)),
+            format!("{at} unpacks to a size its header does not give"),
         ));
     }
     b.budget.take(n, at)?;
-    match wrap::unpack(w, stored) {
-        Ok(plain) if plain.len() as u64 == n => Ok((Some(w), Some(plain))),
-        Ok(_) => {
-            b.budget.give(n);
-            Err(ArchiveError::format(
-                WHAT,
-                format!("{at} unpacks to a size its header does not give"),
-            ))
-        }
-        Err(e) => {
-            b.budget.give(n);
-            Err(e)
-        }
-    }
+    Ok((Some(w), Some(plain)))
 }
 
 /// The member `segment` of the container `kind` read from `src` (`len` bytes), its bytes taken
@@ -522,6 +528,61 @@ mod tests {
     use super::*;
     use crate::testing::{darc_bytes, garc_bytes, pack_bytes};
     use crate::{lz10, lz11};
+
+    #[test]
+    fn a_packed_blz_member_is_unpacked_in_one_walk_within_the_budget() {
+        let plain = b"nested member text, nested member text ".repeat(60);
+        let stored = crate::testing::blz_bytes(&plain);
+        let budget = Budget::new(1 << 20);
+        let (walks, _) = wrap::decoded_so_far();
+        let got = unpack_within(
+            0,
+            Stated::Packed(Wrap::Blz),
+            &stored,
+            &bounds(1 << 20, &budget),
+            "m",
+        );
+        assert_eq!(got.unwrap(), (Some(Wrap::Blz), Some(plain.clone())));
+        assert_eq!(wrap::decoded_so_far().0 - walks, 1, "one walk");
+        assert_eq!(
+            budget.left(),
+            (1 << 20) - plain.len() as u64,
+            "its plain bytes taken"
+        );
+        // past the budget: refused, nothing taken; past the bound: refused as larger
+        let small = Budget::new(16);
+        let err = unpack_within(
+            0,
+            Stated::Packed(Wrap::Blz),
+            &stored,
+            &bounds(1 << 20, &small),
+            "m",
+        );
+        assert!(err.is_err());
+        assert_eq!(small.left(), 16);
+        let err = unpack_within(
+            0,
+            Stated::Packed(Wrap::Blz),
+            &stored,
+            &bounds(16, &budget),
+            "m",
+        );
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("unpacks to more than")
+        );
+        // a plain member whose last bytes look like a BLZ footer is no BLZ, whatever the budget
+        // (its first token a copy past the end)
+        let mut fake = vec![0u8; 4096];
+        fake[4095] = 0x80;
+        fake.extend(((4096u32 + 8) | (8 << 24)).to_le_bytes());
+        fake.extend(4096u32.to_le_bytes());
+        assert!(!crate::blz::is_blz(&fake) && crate::blz::footer_of(&fake).is_some());
+        let got = unpack_within(0, Stated::Unsaid, &fake, &bounds(1 << 20, &small), "m");
+        assert_eq!(got.unwrap(), (None, None));
+        assert_eq!(small.left(), 16);
+    }
 
     fn bounds(max: u64, budget: &Budget) -> Bounds<'_> {
         Bounds {

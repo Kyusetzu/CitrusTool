@@ -155,19 +155,19 @@ impl Level<'_> {
             bail!("{name}: larger than 64 MiB");
         }
         let stored = (self.read)(m)?;
-        if let Some(w) = container::member_wrap(self.padding, m.stated, &stored) {
-            let n = wrap::unpacked_len(w, &stored).unwrap_or(0);
-            if n > max {
-                bail!(
-                    "{name}: it unpacks to {} bytes, which exceeds the memory limit of {} bytes \
-                     left for the levels read at once",
-                    n,
-                    max
-                );
-            }
+        // one walk: the codec told and the member unpacked together, its claim checked first
+        match container::unpack_member(self.padding, m.stated, &stored, max)
+            .with_context(|| name.to_string())?
+        {
+            container::Unpacked::Packed(w, plain) => Ok((Some(w), plain)),
+            container::Unpacked::Plain => Ok((None, stored)),
+            container::Unpacked::TooLarge(_, n) => bail!(
+                "{name}: it unpacks to {} bytes, which exceeds the memory limit of {} bytes \
+                 left for the levels read at once",
+                n,
+                max
+            ),
         }
-        container::plain_member(self.padding, m.stated, stored, max)
-            .with_context(|| name.to_string())
     }
 
     /// The members an address can name, and how many others there are (a name with `::`
@@ -889,6 +889,32 @@ mod tests {
     use citrustool_archive::testing::{SubSpec, garc_bytes};
 
     const GARC: &str = "0000/romfs/a/0/0/1";
+
+    #[test]
+    fn a_packed_blz_member_is_read_in_one_walk() {
+        use citrustool_archive::testing::{bg4_bytes, blz_bytes};
+        let plain = b"folder member text, folder member text ".repeat(60);
+        let bg4 = bg4_bytes(&[("a.bin", true, &blz_bytes(&plain))], 0, &[]);
+        let mut level = Level::of(Kind::Bg4, &bg4).unwrap();
+        let m = level.members[0].clone();
+        let (walks, _) = citrustool_archive::wrap::decoded_so_far();
+        let got = level.plain(&m, 1 << 20, "a.bin").unwrap();
+        assert_eq!(got, (Some(Wrap::Blz), plain.clone()));
+        assert_eq!(
+            citrustool_archive::wrap::decoded_so_far().0 - walks,
+            1,
+            "one walk"
+        );
+        let err = level.plain(&m, 16, "a.bin").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "a.bin: it unpacks to {} bytes, which exceeds the memory limit of 16 bytes left \
+                 for the levels read at once",
+                plain.len()
+            )
+        );
+    }
 
     fn one(bytes: Vec<u8>) -> Vec<SubSpec> {
         vec![(0, bytes, 0)]

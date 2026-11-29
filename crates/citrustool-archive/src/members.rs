@@ -266,11 +266,10 @@ fn open(full: &Path) -> Result<(BufReader<File>, Garc), ArchiveError> {
 }
 
 /// Stored bytes as plain ones, and how they were packed.
+/// One walk for BLZ, nothing copied for plain bytes; at most [`MAX_MEMBER`], as every codec
+/// unpacks.
 fn unpack(stored: Vec<u8>) -> Result<(Vec<u8>, Option<Wrap>), ArchiveError> {
-    match wrap::detect(&stored) {
-        None => Ok((stored, None)),
-        Some(_) => wrap::unwrap(&stored).map(|(w, plain)| (plain, w)),
-    }
+    container::plain_member(0, Stated::Unsaid, stored, MAX_MEMBER).map(|(w, plain)| (plain, w))
 }
 
 /// What a top file is read from: the file itself, or its unpacked bytes.
@@ -2390,6 +2389,19 @@ mod tests {
     use crate::{lz10, lz11};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
+
+    #[test]
+    fn a_blz_sub_file_is_compared_after_one_walk() {
+        let plain = b"sub-file text, sub-file text, sub-file text ".repeat(40);
+        let stored = crate::testing::blz_bytes(&plain);
+        let (walks, _) = wrap::decoded_so_far();
+        assert_eq!(unpack(stored).unwrap(), (plain, Some(Wrap::Blz)));
+        assert_eq!(wrap::decoded_so_far().0 - walks, 1, "one walk");
+        assert_eq!(
+            unpack(b"plain".to_vec()).unwrap(),
+            (b"plain".to_vec(), None)
+        );
+    }
 
     #[test]
     fn a_shared_top_is_walked_unless_the_file_changed() {

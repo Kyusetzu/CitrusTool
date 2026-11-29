@@ -373,7 +373,8 @@ pub(crate) fn padded(b: &[u8], align: usize) -> Option<Wrap> {
 }
 
 /// The plain bytes of `b` and how it was packed (None and `b` itself when it is not packed).
-/// BLZ, which [`detect`] can only tell by walking its stream, is walked once.
+/// BLZ, which [`detect`] can only tell by walking its stream, is told and unpacked in the same
+/// two walks ([`blz::decompress`]), not three.
 pub fn unwrap(b: &[u8]) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
     unwrap_with(b, None)
 }
@@ -401,9 +402,18 @@ fn unwrap_with(b: &[u8], align: Option<usize>) -> Result<(Option<Wrap>, Vec<u8>)
     })
 }
 
-/// The plain bytes of `b` when the whole of it is BLZ, walked once ([`blz::decompress_checked`])
-/// and counted as one unpack ([`unpacked_so_far`]); None when it is no sound BLZ.
+/// The plain bytes of `b` when the whole of it is BLZ, counted as one unpack
+/// ([`unpacked_so_far`]); None when it is no sound BLZ. Its stream is walked before the output
+/// is made ([`blz::decompress`]), so a broken one allocates nothing for the size it claims.
 pub(crate) fn unpack_blz(b: &[u8]) -> Option<Vec<u8>> {
+    let plain = blz::decompress(b).ok()?;
+    note_unpack(plain.len());
+    Some(plain)
+}
+
+/// [`unpack_blz`] in one walk ([`blz::decompress_checked`]), for a caller that bounded the
+/// footer's plain length first.
+pub(crate) fn unpack_blz_checked(b: &[u8]) -> Option<Vec<u8>> {
     let plain = blz::decompress_checked(b).ok()?;
     note_unpack(plain.len());
     Some(plain)

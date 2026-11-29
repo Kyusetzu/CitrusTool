@@ -640,24 +640,48 @@ pub fn plain_member(
     stored: Vec<u8>,
     max: u64,
 ) -> Result<(Option<Wrap>, Vec<u8>), ArchiveError> {
-    Ok(match unpacked(padding, stated, &stored, max)? {
-        Some((w, plain)) => (Some(w), plain),
-        None => (None, stored),
-    })
+    match unpack_member(padding, stated, &stored, max)? {
+        Unpacked::Packed(w, plain) => Ok((Some(w), plain)),
+        Unpacked::Plain => Ok((None, stored)),
+        Unpacked::TooLarge(..) => Err(too_large(max)),
+    }
 }
 
-/// [`member_wrap`]'s rule and the unpack in one: how `stored` is packed and its plain bytes,
-/// `None` when it is not packed. A BLZ stream is walked once (decoded as it is checked), any
-/// other codec's checked by its start and unpacked; a claimed size past `max` is refused before
-/// anything is unpacked, as it is only for a sound stream.
-fn unpacked(
+/// What [`unpack_member`] found of a member's stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unpacked {
+    /// Not packed: its plain bytes are its stored ones.
+    Plain,
+    /// Packed with the codec, and its plain bytes.
+    Packed(Wrap, Vec<u8>),
+    /// A sound stream of the codec whose header claims more plain bytes than the bound, nothing
+    /// unpacked.
+    TooLarge(Wrap, u64),
+}
+
+/// [`member_wrap`]'s rule and the unpack in one, its claimed size checked against `max` before
+/// anything is unpacked (as it is only for a sound stream). A BLZ stream is walked once, decoded
+/// as it is checked: its plain length, bounded by `max`, is allocated first. Any other codec is
+/// checked by its start and unpacked.
+pub fn unpack_member(
     padding: usize,
     stated: Stated,
     stored: &[u8],
     max: u64,
-) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
+) -> Result<Unpacked, ArchiveError> {
+    unpacked(padding, stated, stored, Some(max))
+}
+
+/// [`unpack_member`]; with no `max`, a BLZ stream is walked before its output is made
+/// ([`wrap::unpack_blz`]), so a broken one allocates nothing.
+fn unpacked(
+    padding: usize,
+    stated: Stated,
+    stored: &[u8],
+    max: Option<u64>,
+) -> Result<Unpacked, ArchiveError> {
     let blz = match stated {
-        Stated::Plain => return Ok(None),
+        Stated::Plain => return Ok(Unpacked::Plain),
         Stated::Packed(Wrap::Blz) => true,
         // `detect` past the start says BLZ or nothing, neither of which is `w`
         Stated::Packed(w) => {
@@ -673,17 +697,28 @@ fn unpacked(
         },
     };
     if blz && let Some(f) = crate::blz::footer_of(stored) {
-        if f.plain_len as u64 > max {
-            if crate::blz::is_blz(stored) {
-                return Err(too_large(max));
+        let n = f.plain_len as u64;
+        match max {
+            Some(max) if n > max => {
+                if crate::blz::is_blz(stored) {
+                    return Ok(Unpacked::TooLarge(Wrap::Blz, n));
+                }
             }
-        } else if let Some(plain) = wrap::unpack_blz(stored) {
-            return Ok(Some((Wrap::Blz, plain)));
+            Some(_) => {
+                if let Some(plain) = wrap::unpack_blz_checked(stored) {
+                    return Ok(Unpacked::Packed(Wrap::Blz, plain));
+                }
+            }
+            None => {
+                if let Some(plain) = wrap::unpack_blz(stored) {
+                    return Ok(Unpacked::Packed(Wrap::Blz, plain));
+                }
+            }
         }
     }
     match stated {
         Stated::Unsaid if padding > 4 => unpack_within(wrap::padded(stored, padding), stored, max),
-        _ => Ok(None),
+        _ => Ok(Unpacked::Plain),
     }
 }
 
@@ -691,15 +726,16 @@ fn unpacked(
 fn unpack_within(
     w: Option<Wrap>,
     stored: &[u8],
-    max: u64,
-) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
+    max: Option<u64>,
+) -> Result<Unpacked, ArchiveError> {
     let Some(w) = w else {
-        return Ok(None);
+        return Ok(Unpacked::Plain);
     };
-    if wrap::unpacked_len(w, stored).unwrap_or(0) > max {
-        return Err(too_large(max));
+    let n = wrap::unpacked_len(w, stored).unwrap_or(0);
+    if max.is_some_and(|max| n > max) {
+        return Ok(Unpacked::TooLarge(w, n));
     }
-    Ok(Some((w, wrap::unpack(w, stored)?)))
+    Ok(Unpacked::Packed(w, wrap::unpack(w, stored)?))
 }
 
 fn too_large(max: u64) -> ArchiveError {
@@ -730,7 +766,11 @@ pub fn unwrap_member(
     stated: Stated,
     stored: &[u8],
 ) -> Result<Option<(Wrap, Vec<u8>)>, ArchiveError> {
-    unpacked(padding, stated, stored, u64::MAX)
+    Ok(match unpacked(padding, stated, stored, None)? {
+        Unpacked::Packed(w, plain) => Some((w, plain)),
+        // no bound, nothing is too large
+        Unpacked::Plain | Unpacked::TooLarge(..) => None,
+    })
 }
 
 /// The members `segments` name in the container `kind` read from `src` (`len` bytes), each as
