@@ -2498,6 +2498,49 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The explorer with an OBT unfolded, a BG4 with its hash note, a BG4 index in hex and a CX LH
+    /// model, in every look, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with
+    /// `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_new_containers() {
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (look, theme, seed, size) in super::super::tests::looks() {
+            let f = new_containers();
+            let state = state_at(&f, "project/");
+            let mut h = super::super::tests::gpu_sized(state, theme, seed, size);
+            h.get_by_label("Files (F)").click();
+            h.run();
+            open_folders(&mut h);
+            settle(&mut h);
+            let shot = |h: &mut egui_kittest::Harness<'static, GuiState>, png: &str| {
+                h.run_steps(6);
+                h.render()
+                    .unwrap()
+                    .save(dir.join(format!("{look}containers-{png}.png")))
+                    .unwrap();
+            };
+            press(&mut h, "pic.obt", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "1").click();
+            settle(&mut h);
+            shot(&mut h, "obt");
+            press(&mut h, "pic.obt", egui::Key::ArrowLeft);
+            press(&mut h, "msg.dat", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "msg.dat").click();
+            settle(&mut h);
+            shot(&mut h, "bg4");
+            press(&mut h, "msg.dat", egui::Key::ArrowLeft);
+            get(&h, "idx.dat").click();
+            settle(&mut h);
+            shot(&mut h, "bg4-index");
+            get(&h, "m.cx").click();
+            settle(&mut h);
+            shot(&mut h, "cx");
+        }
+    }
+
     /// The hex editor: an entry, the same while a save runs, and a file with a note, in every
     /// look, to `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by hand with `-- --ignored`).
     #[test]
