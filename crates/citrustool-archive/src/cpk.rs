@@ -41,6 +41,9 @@ pub const HEADER: usize = 0x10;
 /// The most bytes before the content a CPK may have (header and ITOC); the samples have 36 KiB.
 pub const MAX_HEAD: usize = 16 << 20;
 
+/// The largest alignment a CPK may state; the samples use 32 and 128.
+pub const MAX_ALIGN: u64 = 1 << 16;
+
 /// The most members a CPK may have; the samples have up to 4,303.
 pub const MAX_MEMBERS: usize = 1 << 20;
 
@@ -164,7 +167,11 @@ pub fn refused(head: &[u8]) -> Option<String> {
     if !head.starts_with(MAGIC) {
         return None;
     }
-    let encrypted = |at: usize| head.get(at + HEADER..).is_some_and(utf::is_encrypted);
+    let encrypted = |at: usize| {
+        at.checked_add(HEADER)
+            .and_then(|from| head.get(from..))
+            .is_some_and(utf::is_encrypted)
+    };
     if encrypted(0) {
         return Some("the @UTF table is encrypted (XOR); encrypted CPKs are not supported".into());
     }
@@ -190,8 +197,8 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Cpk, ArchiveError> {
     }
     let f = |n: &str| field(&header, head, n);
     let align = f("Align");
-    if align == 0 || !align.is_power_of_two() {
-        return Err(bad("an alignment that is no power of two"));
+    if align == 0 || !align.is_power_of_two() || align > MAX_ALIGN {
+        return Err(bad("an alignment that is no power of two up to 64 KiB"));
     }
     let (io, is, co) = (f("ItocOffset"), f("ItocSize"), f("ContentOffset"));
     let t_end = HEADER as u64 + header.len() as u64;
@@ -329,9 +336,15 @@ pub(crate) fn members(c: &Cpk) -> Vec<Member> {
 }
 
 /// The ExtractSize new stored bytes `b` of a member get: a whole CRILAYLA stream's plain size
-/// when `stated` says so (refused when it is none) or, said nothing of, when it is one; else
-/// `b`'s own length (stored).
-fn extract_of(segment: &str, b: &[u8], stated: Option<&Stated>) -> Result<u64, ArchiveError> {
+/// when `stated` says so (refused when it is none) or, said nothing of, when the member is
+/// packed now (`packed`) and `b` is one; else `b`'s own length (stored). A stored member said
+/// nothing of stays stored, whatever its new bytes look like, so it reads back as written.
+fn extract_of(
+    segment: &str,
+    b: &[u8],
+    stated: Option<&Stated>,
+    packed: bool,
+) -> Result<u64, ArchiveError> {
     let stream = || {
         crilayla::is_crilayla(b, b.len() as u64)
             .then(|| crilayla::validate(b).ok())
@@ -346,7 +359,8 @@ fn extract_of(segment: &str, b: &[u8], stated: Option<&Stated>) -> Result<u64, A
             )
         }),
         Some(Stated::Plain) => Ok(b.len() as u64),
-        _ => Ok(stream().unwrap_or(b.len() as u64)),
+        _ if packed => Ok(stream().unwrap_or(b.len() as u64)),
+        _ => Ok(b.len() as u64),
     }
 }
 
@@ -375,7 +389,9 @@ pub fn rewrite(
         let i = address::number(segment)
             .filter(|&i| i < c.entries.len())
             .ok_or_else(|| container::no_member(segment))?;
-        let extract = extract_of(segment, bytes, stated.get(segment))?;
+        let e = &c.entries[i];
+        let packed = e.file_size != e.extract_size;
+        let extract = extract_of(segment, bytes, stated.get(segment), packed)?;
         if new.insert(i, (bytes, extract)).is_some() {
             return Err(ArchiveError::format(
                 WHAT,
@@ -792,6 +808,7 @@ mod tests {
             let _ = detect(&b[..n]);
             let _ = read_head(&b[..n], n as u64);
             let _ = head_len(&b[..n]);
+            let _ = refused(&b[..n]);
         }
     }
 
@@ -1082,6 +1099,69 @@ mod tests {
         std::fs::write(root.join("t.cpk"), build(32, 0x800, &[Spec::stored(b"x")])).unwrap();
         let err = crate::members::list(root, "t.cpk").unwrap_err().to_string();
         assert!(err.contains("CPK mode not supported"), "{err}");
+    }
+
+    #[test]
+    fn cpk_hostile_cells_stay_files() {
+        let (b, parts) = three(128);
+        let t = utf::read(&b[0x10..]).unwrap();
+        let c = read_head(&b, b.len() as u64).unwrap();
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for (name, v) in [
+            ("ItocOffset", u64::MAX),
+            ("ItocOffset", u64::MAX - 0x0F),
+            ("ItocSize", u64::MAX),
+            ("ContentOffset", u64::MAX),
+            ("Align", 0x8000),
+            ("Align", 3),
+            ("Files", 0xFFFF_FFFF),
+        ] {
+            let mut x = b.clone();
+            t.set_uint(&mut x[0x10..], 0, name, v).unwrap();
+            cases.push(x);
+        }
+        let mut x = b.clone();
+        x[c.entries[2].file_cell.clone()].copy_from_slice(&u32::MAX.to_be_bytes());
+        cases.push(x);
+        let dir = tempfile::tempdir().unwrap();
+        for (i, x) in cases.iter().enumerate() {
+            let len = x.len() as u64;
+            assert_eq!(detect(x), None, "case {i}");
+            assert!(read_head(x, len).is_err(), "case {i}");
+            let _ = head_len(x);
+            let _ = refused(x);
+            std::fs::write(dir.path().join("h.cpk"), x).unwrap();
+            assert!(
+                crate::members::list(dir.path(), "h.cpk").is_err(),
+                "case {i}"
+            );
+        }
+        // a huge alignment the header states as a power of two is no CPK either
+        let mut x = b.clone();
+        let wide = utf::build(
+            "CpkHeader",
+            &[utf::Col::new(
+                "Align",
+                utf::Storage::PerRow,
+                utf::Type::U64,
+                vec![utf::Cell::Int(1 << 62)],
+            )],
+            1,
+        );
+        assert!(read_head(&wide, wide.len() as u64).is_err());
+        x.truncate(0x10);
+        let _ = refused(&x);
+        // a stored member written with bytes that are a whole CRILAYLA stream, nothing stated:
+        // it stays stored, read back as written
+        let stream = crilayla_literals(&text(400, 3));
+        let new = rebuilt(&b, &[("0", &stream)]).unwrap();
+        let m = listed(&new);
+        assert_eq!(m[0].stated, Stated::Plain);
+        assert_eq!(stored(&new, &m[0]), &stream[..]);
+        let c = read_head(&new, new.len() as u64).unwrap();
+        assert_eq!(c.entries[0].extract_size, stream.len() as u64);
+        // a packed member written back as its stream, nothing stated, keeps its ExtractSize
+        assert_eq!(rebuilt(&b, &[("1", &parts[1])]).unwrap(), b);
     }
 
     #[test]
