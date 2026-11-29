@@ -12,7 +12,7 @@
 //! caller's originals folder; a restore takes the member from there and drops the kept file once
 //! the file equals it again.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -576,7 +576,7 @@ pub fn walk_admitted(
     let held = cache.size();
     let stored = key.map_or(0, |k| k.0);
     // a packed top file's members, as a walk before found them: nothing opened
-    let mut done = HashSet::new();
+    let mut done = Done::new();
     let need = match cache.get(file, stored).and_then(|u| u.children.clone()) {
         Some(kids) => match replay(&kids, 1, held, &cache, hooks.admit, visit, &mut done) {
             Ok(()) => return Ok(()),
@@ -657,6 +657,10 @@ pub fn walk_in(file: &str, top: &[u8], visit: &mut dyn FnMut(&Seen) -> Step) {
     }
 }
 
+/// The members a replay ([`replay`]) came to, by address, with how many times (members of one
+/// container may share an address).
+type Done = std::collections::HashMap<String, usize>;
+
 /// A member a replay ([`replay`]) needs the bytes of: its address, and what the visitor asked
 /// of it (`None`: it was not shown yet).
 type Need = (String, Option<Step>);
@@ -675,7 +679,7 @@ fn replay(
     cache: &WalkCache,
     admit: &mut dyn FnMut(&str, u64) -> bool,
     visit: &mut dyn FnMut(&Seen) -> Step,
-    done: &mut HashSet<String>,
+    done: &mut Done,
 ) -> Result<(), Need> {
     for c in kids {
         let Some(u) = cache.get_any(c) else {
@@ -683,7 +687,7 @@ fn replay(
         };
         if u.failed {
             admit(c, u.stored);
-            done.insert(c.clone());
+            *done.entry(c.clone()).or_default() += 1;
             continue;
         }
         let seen = Seen {
@@ -696,7 +700,7 @@ fn replay(
             codec: None,
         };
         let step = visit(&seen);
-        done.insert(c.clone());
+        *done.entry(c.clone()).or_default() += 1;
         let goes_in = depth < container::MAX_DEPTH && held.saturating_add(u.len) <= HELD;
         match step {
             Step::Skip => {}
@@ -727,11 +731,13 @@ fn replay(
 /// into; the needed member is given the visitor's answer (or shown, when it was not), and every
 /// member after it is shown as usual.
 fn resume<'a>(
-    done: &'a HashSet<String>,
+    done: &Done,
     need: Need,
     visit: &'a mut dyn FnMut(&Seen) -> Step,
 ) -> impl FnMut(&Seen) -> Step + 'a {
     let (at, mut answer) = need;
+    // each address skipped as often as the replay showed it
+    let mut left = done.clone();
     move |s: &Seen| {
         if s.address == at {
             return match answer {
@@ -752,7 +758,10 @@ fn resume<'a>(
             .is_some_and(|rest| rest.starts_with(address::JOIN));
         if on_the_way {
             Step::Enter
-        } else if done.contains(s.address) {
+        } else if let Some(n) = left.get_mut(s.address)
+            && *n > 0
+        {
+            *n -= 1;
             Step::Skip
         } else {
             visit(s)
@@ -762,12 +771,20 @@ fn resume<'a>(
 
 /// `admit` for a walk that takes up where a replay stopped: the members the replay showed or
 /// asked of (`done`, the containers on the way among them) were asked of then, so they are let
-/// through without asking again; any other member is asked of.
+/// through without asking again, each address as often as the replay came to it (members may
+/// share one); any other member is asked of.
 fn admit_resumed<'a>(
-    done: &'a HashSet<String>,
+    done: &Done,
     admit: &'a mut dyn FnMut(&str, u64) -> bool,
 ) -> impl FnMut(&str, u64) -> bool + 'a {
-    move |here: &str, stored: u64| done.contains(here) || admit(here, stored)
+    let mut left = done.clone();
+    move |here: &str, stored: u64| match left.get_mut(here) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => admit(here, stored),
+    }
 }
 
 /// Whether the plain member `m` of a `kind` container in `src`, whose first bytes are `head`,
@@ -924,7 +941,7 @@ fn walk_level(
                     let step = asked.full();
                     let goes_in =
                         depth < container::MAX_DEPTH && held.saturating_add(u.len) <= HELD;
-                    let mut done = HashSet::new();
+                    let mut done = Done::new();
                     let need = match (step, &u.children) {
                         (Step::Skip, _) => continue,
                         (Step::Enter, _) if !u.holds || !goes_in => continue,

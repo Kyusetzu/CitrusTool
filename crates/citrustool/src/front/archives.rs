@@ -2815,6 +2815,42 @@ mod tests {
     }
 
     #[test]
+    fn members_named_alike_past_the_read_limit_are_not_unpacked_on_a_resume() {
+        use citrustool_archive::testing::narc_bytes;
+        use citrustool_archive::{lz11, wrap, yaz0};
+        let packed: Vec<Vec<u8>> = (1..=3)
+            .map(|n| {
+                // hard to pack, so the stored lengths differ
+                let mut text = b"MsgStdBn".to_vec();
+                let mut x = 0x2545_f491u32 + n as u32;
+                text.extend((0..200 * n).map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                }));
+                lz11::compress(&text)
+            })
+            .collect();
+        assert!(packed[0].len() < packed[1].len() && packed[1].len() < packed[2].len());
+        let files: Vec<(&str, &[u8])> = packed.iter().map(|p| ("a", p.as_slice())).collect();
+        let narc = narc_bytes(false, true, 4, &files);
+        let (_f, project) = project_with(&garc_bytes(0x0400, 4, &[one(b"x".to_vec())]));
+        let file = "0000/romfs/p.narc";
+        std::fs::write(project.join(file), yaz0::compress(&narc)).unwrap();
+        pass_of(&project, file, Limits::default());
+        // room for the first only
+        let (before, _) = wrap::unpacked_so_far();
+        let (kinds, _) = pass_of(&project, file, read_limit_of(packed[0].len() as u64));
+        let unpacks = wrap::unpacked_so_far().0 - before;
+        assert_eq!(kinds.limited, 2);
+        assert_eq!(
+            unpacks, 3,
+            "the top file twice and the first member, no other"
+        );
+    }
+
+    #[test]
     fn a_camelot_member_is_told_before_any_unpack() {
         use citrustool_archive::testing::{blz_bytes, narc_bytes};
         use citrustool_archive::{blz, narc, wrap};
