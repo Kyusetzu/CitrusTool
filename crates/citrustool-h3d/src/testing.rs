@@ -33,6 +33,107 @@ pub struct Scene {
     pub lights: Vec<LightSpec>,
     pub fogs: Vec<FogSpec>,
     pub shaders: Vec<ShaderSpec>,
+    /// Animation items of slots 8 to 13 (survey §9).
+    pub animations: Vec<AnimSpec>,
+}
+
+/// An animation item (survey §9.1) of slot `slot` (8 to 13): 24 bytes, 40 in slot 11 and 36
+/// in slot 12.
+#[derive(Debug, Clone)]
+pub struct AnimSpec {
+    pub slot: u8,
+    pub name: String,
+    pub frames: f32,
+    pub elements: Vec<ElementSpec>,
+}
+
+/// An element (survey §9.2): its name (none when empty), target code, value type, channel
+/// flags and payload words.
+#[derive(Debug, Clone)]
+pub struct ElementSpec {
+    pub name: String,
+    pub target: u16,
+    pub kind: u16,
+    pub flags: u32,
+    pub words: Vec<WordSpec>,
+}
+
+/// A payload word.
+#[derive(Debug, Clone)]
+pub enum WordSpec {
+    /// 0, not relocated.
+    Zero,
+    /// An f32 constant.
+    Value(f32),
+    /// A kind-0 offset to a curve.
+    Curve(CurveSpec),
+    /// A kind-0 offset to constant floats (type 7).
+    Floats(Vec<f32>),
+    /// A kind-0 offset to a type-7 track: start, end, and its values (3 or 4 per frame).
+    Track {
+        start: f32,
+        end: f32,
+        values: Vec<f32>,
+    },
+}
+
+/// A curve (survey §9.3). Each key is (frame, value, in-slope, out-slope) as the format stores
+/// them: f32 bits in the float formats, integers in the others.
+#[derive(Debug, Clone)]
+pub struct CurveSpec {
+    pub start: f32,
+    pub end: f32,
+    pub repeat: [u8; 2],
+    pub index: u16,
+    pub interpolation: u8,
+    pub format: u8,
+    pub scale: f32,
+    pub offset: f32,
+    pub frame_scale: f32,
+    pub keys: Vec<[u32; 4]>,
+}
+
+impl CurveSpec {
+    /// A curve of f32 keys (format 0) from `keys` (frame, value, in-slope, out-slope).
+    pub fn floats(start: f32, end: f32, interpolation: u8, keys: &[[f32; 4]]) -> CurveSpec {
+        CurveSpec {
+            start,
+            end,
+            repeat: [0, 0],
+            index: 0,
+            interpolation,
+            format: 0,
+            scale: 1.0,
+            offset: 0.0,
+            frame_scale: 1.0,
+            keys: keys.iter().map(|k| k.map(f32::to_bits)).collect(),
+        }
+    }
+}
+
+/// The bytes of one key of `format` (survey §9.3).
+pub fn key_bytes(format: u8, [frame, value, a, b]: [u32; 4]) -> Vec<u8> {
+    let w = |v: u32| v.to_le_bytes().to_vec();
+    let h = |v: u32| (v as u16).to_le_bytes().to_vec();
+    match format {
+        0 => [w(frame), w(value), w(a), w(b)].concat(),
+        1 => [w(frame & 0xFFF | value << 12), h(a), h(b)].concat(),
+        2 => {
+            let slopes = a & 0xFFF | (b & 0xFFF) << 12;
+            [
+                vec![frame as u8],
+                h(value),
+                slopes.to_le_bytes()[..3].to_vec(),
+            ]
+            .concat()
+        }
+        3 => [w(frame), w(value), w(a)].concat(),
+        4 => [h(frame), h(value), h(a)].concat(),
+        5 => w(frame & 0xFF | (value & 0xFFF) << 8 | (a & 0xFFF) << 20),
+        6 => [w(frame), w(value)].concat(),
+        7 => w(frame & 0xFFF | value << 12),
+        _ => panic!("key format {format}"),
+    }
 }
 
 /// A light (survey §8.1): the 52-byte type 2 holds `colors[0]` at +44; types 9 to 11 are 108
@@ -411,6 +512,13 @@ pub fn scene(
         slots > 7 || (scene.lights.is_empty() && scene.fogs.is_empty()),
         "lights and fog are the sixth and eighth slots"
     );
+    assert!(
+        scene
+            .animations
+            .iter()
+            .all(|a| (8..14).contains(&a.slot) && usize::from(a.slot) < slots),
+        "animations are slots 8 to 13"
+    );
     let n = textures.len();
     let mut o = Out::default();
 
@@ -425,6 +533,9 @@ pub fn scene(
     if slots > 7 {
         slot_names[5] = scene.lights.iter().map(|l| l.name.as_str()).collect();
         slot_names[7] = scene.fogs.iter().map(|l| l.name.as_str()).collect();
+    }
+    for a in &scene.animations {
+        slot_names[usize::from(a.slot)].push(a.name.as_str());
     }
 
     // main: the content header, a name tree per slot (slot 0's right after it), the texture
@@ -515,6 +626,7 @@ pub fn scene(
         || !scene.lights.is_empty()
         || !scene.fogs.is_empty()
         || !scene.shaders.is_empty()
+        || !scene.animations.is_empty()
     {
         let mut params = Vec::new();
         for (k, count) in [
@@ -524,6 +636,12 @@ pub fn scene(
             (4, scene.luts.len()),
             (5, scene.lights.len()),
             (7, scene.fogs.len()),
+            (8, anim_count(scene, 8)),
+            (9, anim_count(scene, 9)),
+            (10, anim_count(scene, 10)),
+            (11, anim_count(scene, 11)),
+            (12, anim_count(scene, 12)),
+            (13, anim_count(scene, 13)),
         ] {
             if count == 0 {
                 continue;
@@ -587,6 +705,23 @@ pub fn scene(
             o.put16(at + 32, shader.vertex);
             o.put16(at + 34, shader.geometry as u16);
             o.name(at + 40, &shader.name);
+        }
+        for slot in 8..14u8 {
+            for (i, a) in scene
+                .animations
+                .iter()
+                .filter(|a| a.slot == slot)
+                .enumerate()
+            {
+                let size = match slot {
+                    11 => 40,
+                    12 => 36,
+                    _ => 24,
+                };
+                let at = o.alloc(size);
+                o.offset(tables[usize::from(slot)] + 4 * i, at);
+                write_animation(&mut o, at, a);
+            }
         }
     }
 
@@ -1090,6 +1225,78 @@ pub fn bch_skinned_triangle() -> Vec<u8> {
     scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &skinned_triangle_scene())
 }
 
+fn anim_count(scene: &Scene, slot: u8) -> usize {
+    scene.animations.iter().filter(|a| a.slot == slot).count()
+}
+
+/// An animation item (survey §9.1), its elements and what their words point to.
+fn write_animation(o: &mut Out, at: usize, a: &AnimSpec) {
+    o.name(at, &a.name);
+    o.floats(at + 8, &[a.frames]);
+    o.put(at + 16, a.elements.len() as u32);
+    if a.elements.is_empty() {
+        return;
+    }
+    let table = o.alloc(4 * a.elements.len());
+    o.offset(at + 12, table);
+    for (i, e) in a.elements.iter().enumerate() {
+        let el = o.alloc(12 + 4 * e.words.len());
+        o.offset(table + 4 * i, el);
+        if !e.name.is_empty() {
+            o.name(el, &e.name);
+        }
+        o.put(el + 4, u32::from(e.target) | u32::from(e.kind) << 16);
+        o.put(el + 8, e.flags);
+        for (k, word) in e.words.iter().enumerate() {
+            let w = el + 12 + 4 * k;
+            match word {
+                WordSpec::Zero => {}
+                WordSpec::Value(v) => o.floats(w, &[*v]),
+                WordSpec::Floats(v) => {
+                    let t = o.alloc(4 * v.len());
+                    o.floats(t, v);
+                    o.offset(w, t);
+                }
+                WordSpec::Track { start, end, values } => {
+                    let t = o.alloc(16);
+                    o.floats(t, &[*start, *end]);
+                    let list = o.alloc(4 * values.len());
+                    o.floats(list, values);
+                    o.offset(t + 12, list);
+                    o.offset(w, t);
+                }
+                WordSpec::Curve(c) => {
+                    let t = o.alloc(36);
+                    write_curve(o, t, c);
+                    o.offset(w, t);
+                }
+            }
+        }
+    }
+}
+
+/// A curve header (36 bytes) and its keys.
+fn write_curve(o: &mut Out, at: usize, c: &CurveSpec) {
+    o.floats(at, &[c.start, c.end]);
+    o.main[at + 8] = c.repeat[0];
+    o.main[at + 9] = c.repeat[1];
+    o.put16(at + 10, c.index);
+    o.main[at + 12] = c.interpolation;
+    o.main[at + 13] = c.format;
+    o.put16(at + 14, c.keys.len() as u16);
+    let span = c.end - c.start;
+    let inverse = if span == 0.0 { 0.0 } else { 1.0 / span };
+    o.floats(at + 16, &[c.scale, c.offset, c.frame_scale, inverse]);
+    let bytes: Vec<u8> = c
+        .keys
+        .iter()
+        .flat_map(|k| key_bytes(c.format, *k))
+        .collect();
+    let keys = o.alloc(bytes.len().max(4));
+    o.main[keys..keys + bytes.len()].copy_from_slice(&bytes);
+    o.offset(at + 32, keys);
+}
+
 /// A light item (survey §8.1).
 fn write_light(o: &mut Out, at: usize, l: &LightSpec) {
     o.name(at, &l.name);
@@ -1194,4 +1401,156 @@ pub fn lit_scene() -> Scene {
 /// [`lit_scene`] as a 0x22 file with the full 15-slot content header.
 pub fn bch_lit() -> Vec<u8> {
     scene(0x22, 15, &[], &lit_scene())
+}
+
+/// A material element of `skin` (slot 9).
+fn skin(target: u16, kind: u16, flags: u32, words: Vec<WordSpec>) -> ElementSpec {
+    ElementSpec {
+        name: "skin".into(),
+        target,
+        kind,
+        flags,
+        words,
+    }
+}
+
+/// [`model_scene`] with an animation in each of slots 8 to 13:
+/// - `wave` (slot 8, 20 frames): bone `arm` (type 4) turns about z from 0 to π/2, linearly over
+///   frames 0 to 20, stays at (0, 2, 0) and keeps its scale (the scale group is absent); bone
+///   `root` (type 7) has a rotation track of three frames (the unit quaternion) and a constant
+///   translation;
+/// - `glow` (slot 9, 10 frames) on material `skin`: constant colour 0's red channel runs from 0 to
+///   1 over frames 0 to 10 (target 1, type 5); texture coordinate 0 is scaled by (2, 3) (target
+///   19, type 2) and turned in steps (target 20, type 0); the blend colour (target 18) and the
+///   texture of unit 0 (target 13, type 6) change too;
+/// - `blink` (slot 10): one visibility element (type 8);
+/// - `lamp`, `eye` and `haze` in slots 11, 12 and 13, without elements.
+pub fn animated_scene() -> Scene {
+    let mut scene = model_scene();
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    let turn = CurveSpec::floats(
+        0.0,
+        20.0,
+        1,
+        &[[0.0, 0.0, 0.0, 0.0], [20.0, half_pi, 0.0, 0.0]],
+    );
+    let red = CurveSpec::floats(0.0, 10.0, 1, &[[0.0, 0.0, 0.0, 0.0], [10.0, 1.0, 0.0, 0.0]]);
+    let steps = CurveSpec {
+        format: 6,
+        interpolation: 0,
+        ..CurveSpec::floats(0.0, 10.0, 0, &[[0.0, 0.0, 0.0, 0.0], [5.0, 1.0, 0.0, 0.0]])
+    };
+    let unit = [0.0, 0.0, 0.0, 1.0];
+    scene.animations = vec![
+        AnimSpec {
+            slot: 8,
+            name: "wave".into(),
+            frames: 20.0,
+            elements: vec![
+                ElementSpec {
+                    name: "arm".into(),
+                    target: 0,
+                    kind: 4,
+                    // scale group absent; rotation x, y and the translation constant
+                    flags: 0x70000 | 1 << 9 | 1 << 10 | 1 << 13 | 1 << 14 | 1 << 15,
+                    words: vec![
+                        WordSpec::Zero,
+                        WordSpec::Zero,
+                        WordSpec::Zero,
+                        WordSpec::Value(0.0),
+                        WordSpec::Value(0.0),
+                        WordSpec::Curve(turn),
+                        WordSpec::Value(0.0),
+                        WordSpec::Value(2.0),
+                        WordSpec::Value(0.0),
+                    ],
+                },
+                ElementSpec {
+                    name: "root".into(),
+                    target: 0,
+                    kind: 7,
+                    // scale absent, translation constant, rotation a track
+                    flags: 1 << 5 | 1,
+                    words: vec![
+                        WordSpec::Zero,
+                        WordSpec::Track {
+                            start: 0.0,
+                            end: 2.0,
+                            values: [unit, unit, unit].concat(),
+                        },
+                        WordSpec::Floats(vec![0.0, 0.0, 0.0]),
+                    ],
+                },
+            ],
+        },
+        AnimSpec {
+            slot: 9,
+            name: "glow".into(),
+            frames: 10.0,
+            elements: vec![
+                // red a curve, green, blue and alpha absent
+                skin(
+                    1,
+                    5,
+                    0xE00,
+                    vec![
+                        WordSpec::Curve(red),
+                        WordSpec::Zero,
+                        WordSpec::Zero,
+                        WordSpec::Zero,
+                    ],
+                ),
+                skin(19, 2, 3, vec![WordSpec::Value(2.0), WordSpec::Value(3.0)]),
+                skin(20, 0, 0, vec![WordSpec::Curve(steps)]),
+                skin(
+                    18,
+                    5,
+                    0xF,
+                    vec![
+                        WordSpec::Value(1.0),
+                        WordSpec::Value(1.0),
+                        WordSpec::Value(1.0),
+                        WordSpec::Value(1.0),
+                    ],
+                ),
+                skin(13, 6, 1, vec![WordSpec::Value(1.0)]),
+            ],
+        },
+        AnimSpec {
+            slot: 10,
+            name: "blink".into(),
+            frames: 4.0,
+            elements: vec![ElementSpec {
+                name: "body".into(),
+                target: 0x32,
+                kind: 8,
+                flags: 0,
+                words: vec![WordSpec::Zero; 4],
+            }],
+        },
+        AnimSpec {
+            slot: 11,
+            name: "lamp".into(),
+            frames: 1.0,
+            elements: vec![],
+        },
+        AnimSpec {
+            slot: 12,
+            name: "eye".into(),
+            frames: 1.0,
+            elements: vec![],
+        },
+        AnimSpec {
+            slot: 13,
+            name: "haze".into(),
+            frames: 1.0,
+            elements: vec![],
+        },
+    ];
+    scene
+}
+
+/// [`animated_scene`] as a 0x22 BCH with its texture "tex".
+pub fn bch_animated() -> Vec<u8> {
+    scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &animated_scene())
 }

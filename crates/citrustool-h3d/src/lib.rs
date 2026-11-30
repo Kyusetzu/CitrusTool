@@ -2,14 +2,16 @@
 //! crate reads a BCH's header, its sections, its relocation table, its content header (the
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
 //! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
-//! Models, materials, the skeleton, lookup tables, lights, fog and shader items are read for
-//! compat 0x22 (survey B); cameras and the scene slot stay unread.
+//! Models, materials, the skeleton, lookup tables, lights, fog, shader items and the skeletal
+//! and material animations are read for compat 0x22 (survey B); cameras, the scene slot, the
+//! visibility animations' payloads and slots 11–13 stay unread.
 //!
 //! A BCH is bounded by its header: it may sit in front of bytes that are not its own (a tail),
 //! and only its extent is read. Every offset and count is checked against that extent with
 //! checked arithmetic, and counts are bounded by the bytes they need before anything is
 //! allocated for them.
 
+pub mod anim;
 pub mod error;
 pub mod fog;
 pub mod header;
@@ -26,6 +28,10 @@ pub mod skeleton;
 pub mod testing;
 pub mod texture;
 
+pub use anim::{
+    Channel, H3dAnimation, H3dBaked, H3dCurve, H3dElement, H3dKey, H3dValue, Part, Track,
+    animations,
+};
 pub use error::H3dError;
 pub use fog::{H3dFog, fogs};
 pub use header::{Header, Span, head_count, header, header_len, is_bch};
@@ -919,6 +925,253 @@ mod tests {
             // nothing else is in the fixture
             assert!(bch.entries(Slot::Models).unwrap().is_empty());
             assert!(bch.entries(Slot::Raw(14)).unwrap().is_empty());
+        }
+    }
+
+    /// The animations of slot `slot` that read.
+    fn read_slot(bch: &Bch, slot: u8) -> Vec<H3dAnimation> {
+        animations(bch, Slot::Raw(slot))
+            .unwrap()
+            .into_iter()
+            .map(|(name, a)| a.unwrap_or_else(|e| panic!("{name}: {e}")))
+            .collect()
+    }
+
+    fn curve_of(c: &Channel) -> &H3dCurve {
+        match c {
+            Channel::Curve(c) => c,
+            other => panic!("not a curve: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn animation_items_elements_and_curves_read_back() {
+        let b = testing::bch_animated();
+        let bch = Bch::parse(&b).unwrap();
+        for slot in [8, 9] {
+            assert_eq!(support(0x22, Slot::Raw(slot)), Support::Read);
+            assert_eq!(support(0x21, Slot::Raw(slot)), Support::NotReadYet);
+        }
+        let wave = read_slot(&bch, 8);
+        assert_eq!(wave.len(), 1);
+        assert_eq!((wave[0].name.as_str(), wave[0].frames), ("wave", 20.0));
+        let [arm, root] = &wave[0].elements[..] else {
+            panic!("{:?}", wave[0].elements)
+        };
+        assert_eq!((arm.name.as_str(), arm.target, arm.kind), ("arm", 0, 4));
+        let H3dValue::Transform(t) = &arm.value else {
+            panic!("{:?}", arm.value)
+        };
+        assert!(t[..3].iter().all(|c| *c == Channel::Absent));
+        assert_eq!(t[3], Channel::Constant(0.0));
+        assert_eq!(t[7], Channel::Constant(2.0));
+        let turn = curve_of(&t[5]);
+        assert_eq!((turn.start, turn.end, turn.interpolation), (0.0, 20.0, 1));
+        assert_eq!(turn.keys.len(), 2);
+        assert_eq!(turn.keys[1].frame, 20.0);
+        assert_eq!(turn.keys[1].value, std::f32::consts::FRAC_PI_2);
+        let H3dValue::Baked(baked) = &root.value else {
+            panic!("{:?}", root.value)
+        };
+        assert_eq!(baked.scale, None);
+        assert_eq!(baked.translation, Some(Part::Constant(vec![0.0; 3])));
+        let Some(Part::Track(track)) = &baked.rotation else {
+            panic!("{:?}", baked.rotation)
+        };
+        assert_eq!((track.start, track.end, track.width), (0.0, 2.0, 4));
+        assert_eq!(track.values.len(), 12);
+        assert_eq!(&track.values[..4], &[0.0, 0.0, 0.0, 1.0]);
+
+        let glow = read_slot(&bch, 9);
+        assert_eq!(glow.len(), 1);
+        assert_eq!((glow[0].name.as_str(), glow[0].frames), ("glow", 10.0));
+        let targets: Vec<(u16, u16)> = glow[0]
+            .elements
+            .iter()
+            .map(|e| (e.target, e.kind))
+            .collect();
+        assert_eq!(targets, [(1, 5), (19, 2), (20, 0), (18, 5), (13, 6)]);
+        assert!(glow[0].elements.iter().all(|e| e.name == "skin"));
+        let H3dValue::Channels(red) = &glow[0].elements[0].value else {
+            panic!()
+        };
+        assert_eq!(red.len(), 4);
+        assert_eq!(curve_of(&red[0]).keys.len(), 2);
+        assert!(red[1..].iter().all(|c| *c == Channel::Absent));
+        assert_eq!(
+            glow[0].elements[1].value,
+            H3dValue::Channels(vec![Channel::Constant(2.0), Channel::Constant(3.0)])
+        );
+    }
+
+    /// A 0x22 file with one skeletal animation whose only element holds `curve` as its
+    /// rotation z.
+    fn one_curve(curve: testing::CurveSpec) -> Vec<u8> {
+        use testing::{AnimSpec, ElementSpec, WordSpec};
+        let mut words = vec![WordSpec::Zero; 9];
+        words[5] = WordSpec::Curve(curve);
+        let scene = testing::Scene {
+            animations: vec![AnimSpec {
+                slot: 8,
+                name: "a".into(),
+                frames: 30.0,
+                elements: vec![ElementSpec {
+                    name: "bone".into(),
+                    target: 0,
+                    kind: 4,
+                    flags: 0x70000 | 0x1C00000 | 3 << 9,
+                    words,
+                }],
+            }],
+            ..testing::Scene::default()
+        };
+        testing::scene(0x22, 15, &[], &scene)
+    }
+
+    fn keys_of(curve: testing::CurveSpec) -> Vec<H3dKey> {
+        let b = one_curve(curve);
+        let bch = Bch::parse(&b).unwrap();
+        let a = read_slot(&bch, 8);
+        let H3dValue::Transform(t) = &a[0].elements[0].value else {
+            panic!()
+        };
+        curve_of(&t[5]).keys.clone()
+    }
+
+    #[test]
+    fn every_bch_key_format_decodes_as_the_survey_says() {
+        let key = |frame, value, in_slope, out_slope| H3dKey {
+            frame,
+            value,
+            in_slope,
+            out_slope,
+        };
+        let quantised = |format: u8, keys: Vec<[u32; 4]>| testing::CurveSpec {
+            start: 1.0,
+            end: 30.0,
+            repeat: [0, 0],
+            index: 0,
+            interpolation: 2,
+            format,
+            scale: 0.5,
+            offset: 1.0,
+            frame_scale: 2.0,
+            keys,
+        };
+        let f = f32::to_bits;
+        // format 0: f32 frame, value, in, out; the start is added to the frame
+        let mut c = quantised(0, vec![[f(2.0), f(3.0), f(0.5), f(-0.25)]]);
+        c.frame_scale = 9.0;
+        assert_eq!(keys_of(c), [key(3.0, 3.0, 0.5, -0.25)]);
+        // format 1: 12-bit frame, 20-bit value; s16 slopes / 256
+        let c = quantised(
+            1,
+            vec![[4, 100, 256, (-512i16) as u16 as u32], [5, 0xFFFFF, 0, 0]],
+        );
+        assert_eq!(
+            keys_of(c),
+            [
+                key(9.0, 51.0, 1.0, -2.0),
+                key(11.0, 0xFFFFF as f32 * 0.5 + 1.0, 0.0, 0.0)
+            ]
+        );
+        // format 2: u8 frame, u16 value, 12-bit signed slopes / 32
+        let c = quantised(2, vec![[3, 7, 0xFE0, 64]]);
+        assert_eq!(keys_of(c), [key(7.0, 4.5, -1.0, 2.0)]);
+        // format 3: f32 frame, value, one slope
+        let c = quantised(3, vec![[f(2.0), f(5.0), f(0.5), 0]]);
+        assert_eq!(keys_of(c), [key(3.0, 5.0, 0.5, 0.5)]);
+        // format 4: u16 frame / 32, u16 value, s16 slope / 256
+        let c = quantised(4, vec![[64, 9, 128, 0]]);
+        assert_eq!(keys_of(c), [key(5.0, 5.5, 0.5, 0.5)]);
+        // format 5: 8-bit frame, 12-bit value, 12-bit signed slope / 32
+        let c = quantised(5, vec![[6, 0x123, 0xFC0, 0]]);
+        assert_eq!(
+            keys_of(c),
+            [key(13.0, 0x123 as f32 * 0.5 + 1.0, -2.0, -2.0)]
+        );
+        // format 6: f32 frame and value, no slope
+        let c = quantised(6, vec![[f(4.0), f(-1.0), 0, 0]]);
+        assert_eq!(keys_of(c), [key(5.0, -1.0, 0.0, 0.0)]);
+        // format 7: 12-bit frame and 20-bit value, no slope
+        let c = quantised(7, vec![[0xFFF, 2, 0, 0]]);
+        assert_eq!(keys_of(c), [key(0xFFF as f32 * 2.0 + 1.0, 2.0, 0.0, 0.0)]);
+    }
+
+    #[test]
+    fn an_animation_of_90000_frames_reads() {
+        let mut b = testing::bch_animated();
+        let item = slot_item(&b, 8, 0);
+        put_u32(&mut b, item + 8, 90000f32.to_bits());
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(read_slot(&bch, 8)[0].frames, 90000.0);
+    }
+
+    #[test]
+    fn animation_slots_10_to_13_are_not_read() {
+        let b = testing::bch_animated();
+        let bch = Bch::parse(&b).unwrap();
+        for slot in [10, 11, 12, 13] {
+            assert_eq!(support(0x22, Slot::Raw(slot)), Support::NotReadYet);
+            assert!(
+                matches!(
+                    animations(&bch, Slot::Raw(slot)),
+                    Err(H3dError::NotReadYet { .. })
+                ),
+                "slot {slot}"
+            );
+            // their names are in the content header
+            assert_eq!(bch.entries(Slot::Raw(slot)).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn hostile_animation_counts_fail_without_allocating() {
+        let b = testing::bch_animated();
+        let main = header(&b).unwrap().main.offset as usize;
+        let item = slot_item(&b, 8, 0);
+        let table = main + u32_at(&b, item + 12) as usize;
+        let arm = main + u32_at(&b, table) as usize;
+        let root = main + u32_at(&b, table + 4) as usize;
+        let curve = main + u32_at(&b, arm + 12 + 5 * 4) as usize;
+        let track = main + u32_at(&b, root + 12 + 4) as usize;
+        let fails = |bad: &[u8], what: &str| {
+            let bch = Bch::parse(bad).unwrap();
+            let (r, peak) = peak_of(|| {
+                animations(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+            });
+            assert_ne!(r, Ok(false), "{what}");
+            assert!(peak < 64 << 10, "{what}: {peak} bytes allocated");
+        };
+        // an element count of 0xFFFFFFFF
+        let mut bad = b.clone();
+        put_u32(&mut bad, item + 16, u32::MAX);
+        fails(&bad, "element count");
+        // a key count of 0xFFFF (the field is a u16) whose keys run past main
+        let mut bad = b.clone();
+        bad[curve + 14..curve + 16].copy_from_slice(&u16::MAX.to_le_bytes());
+        fails(&bad, "key count");
+        // frame counts that are not numbers, negative or past any animation
+        for frames in [f32::NAN, -1.0, f32::INFINITY, 1e30, 2e6] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, item + 8, frames.to_bits());
+            fails(&bad, &format!("frames {frames}"));
+        }
+        // a track that ends far away, or before it starts
+        for end in [1e30, f32::NAN, -5.0, 70000.0] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, track + 4, end.to_bits());
+            fails(&bad, &format!("track end {end}"));
+        }
+        // a value type no layout is known for
+        let mut bad = b.clone();
+        bad[arm + 6..arm + 8].copy_from_slice(&9u16.to_le_bytes());
+        fails(&bad, "type 9");
+        // a key format past 7 and an interpolation past 2
+        for (at, v) in [(curve + 13, 8u8), (curve + 12, 3)] {
+            let mut bad = b.clone();
+            bad[at] = v;
+            fails(&bad, &format!("byte {v}"));
         }
     }
 }

@@ -280,8 +280,9 @@ const VERDICT_TOOL: &str = "model";
 /// read as far as its deflate tables take ([`wrap::read_head`]). 3: a container's members with
 /// models kept under its path and [`MEMBERS_KEY`]. 4: BCH files and members with 0x22 models
 /// ([`bch::may_hold_models`]), and [`Facts::bch`]. 5: the gate table reads 0x22 lights, fog and
-/// shaders.
-const VERDICT_JUDGE: u32 = 5;
+/// shaders. 6: it reads 0x22 skeletal and material animations, and a BCH of them alone is a
+/// support file.
+const VERDICT_JUDGE: u32 = 6;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -403,6 +404,40 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
         return lz11::decompress(&bytes).ok().and_then(kind);
     }
     None
+}
+
+/// The animations of a model file's plain bytes that play, CGFX or BCH.
+pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::animations(bytes),
+        _ => anim::animations(bytes),
+    }
+}
+
+/// The names of a model file's animations: those that play, and in a BCH those listed only
+/// ([`bch::read_animations`]), each once with what keeps it from playing.
+fn animation_names(bytes: &[u8]) -> Vec<String> {
+    if SceneKind::of(bytes) != Some(SceneKind::Bch) {
+        return anim::animations(bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+    }
+    let Ok(read) = bch::read_animations(bytes) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = read.animations.into_iter().map(|a| a.name).collect();
+    for (name, what) in read.listed {
+        // only what keeps a whole animation from playing
+        let why = match what.as_str() {
+            "visibility: not played yet" => "not played yet",
+            w if w.ends_with(": not read yet") => "not read yet",
+            _ => continue,
+        };
+        out.push(format!("{name} ({why})"));
+    }
+    out
 }
 
 /// The models of a model file's plain bytes, CGFX or BCH.
@@ -780,11 +815,16 @@ impl ModelProject {
                     return false;
                 };
                 if facts.bch {
-                    // a BCH without models that holds light tables
+                    // a BCH without models that holds light tables or animations it reads
+                    let compat = head.get(4).copied().unwrap_or(0);
+                    let holds = |slot: h3d::Slot| {
+                        h3d::support(compat, slot) == h3d::Support::Read
+                            && h3d::head_count(&head, slot).is_some_and(|n| n > 0)
+                    };
                     let support = !facts.models
-                        && h3d::support(head.get(4).copied().unwrap_or(0), h3d::Slot::Luts)
-                            == h3d::Support::Read
-                        && h3d::head_count(&head, h3d::Slot::Luts).is_some_and(|n| n > 0);
+                        && [h3d::Slot::Luts, h3d::Slot::Raw(8), h3d::Slot::Raw(9)]
+                            .into_iter()
+                            .any(holds);
                     self.learn_support(p, &full, support);
                     return support;
                 }
@@ -852,11 +892,7 @@ impl ModelProject {
     pub fn support(&self, path: &str) -> Result<Support, ModelError> {
         let bytes = self.read(path)?;
         Ok(Support {
-            animations: crate::anim::animations(&bytes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| a.name)
-                .collect(),
+            animations: animation_names(&bytes),
             light_tables: luts_of(&bytes)
                 .unwrap_or_default()
                 .into_iter()
@@ -1276,7 +1312,7 @@ impl ModelProject {
                     fov,
                 });
             }
-            let Ok(animations) = anim::animations(&bytes) else {
+            let Ok(animations) = animations_of(&bytes) else {
                 continue;
             };
             let first = list.len();
@@ -1329,11 +1365,7 @@ impl ModelProject {
     /// What plays together under this name in the file at `path`.
     pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
         let bytes = self.read(path)?;
-        // BCH animations are not read yet
-        if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
-            return Ok(Vec::new());
-        }
-        let mut list = anim::animations(&bytes)?;
+        let mut list = animations_of(&bytes)?;
         let names: Vec<String> = list.iter().map(|a| a.name.clone()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         list.retain(|a| {
@@ -1884,6 +1916,55 @@ mod tests {
     }
 
     #[test]
+    fn matching_bch_animations_are_found_for_a_model() {
+        use citrustool_h3d::testing::{animated_scene, bch_model, scene};
+        // the animations in a BCH of their own, the model in another
+        let mut only = animated_scene();
+        only.models.clear();
+        only.luts.clear();
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/m/thing.bch", bch_model()),
+            ("0000/romfs/m/anim/moves.bch", scene(0x22, 15, &[], &only)),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        // a BCH of animations alone is a support file, told from its head
+        assert_eq!(p.support_files(), ["0000/romfs/m/anim/moves.bch"]);
+        let support = p.support("0000/romfs/m/anim/moves.bch").unwrap();
+        assert_eq!(
+            support.animations,
+            [
+                "wave",
+                "glow",
+                "blink (not played yet)",
+                "lamp (not read yet)",
+                "eye (not read yet)",
+                "haze (not read yet)"
+            ]
+        );
+        let index = p.animation_index();
+        assert_eq!(index.len(), 2, "visibility is listed, not offered");
+        let model = p.models("0000/romfs/m/thing.bch").unwrap().remove(0);
+        let found = index.for_model(&model, "0000/romfs/m/thing.bch");
+        let names: Vec<(&str, &str)> = found
+            .iter()
+            .map(|a| (a.file.as_str(), a.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("0000/romfs/m/anim/moves.bch", "glow"),
+                ("0000/romfs/m/anim/moves.bch", "wave")
+            ]
+        );
+        let list = p.animations("0000/romfs/m/anim/moves.bch", "wave").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, Kind::Skeletal);
+        let clips = p.clips(&found).unwrap();
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().all(|c| c.animations.len() == 1));
+    }
+
+    #[test]
     fn the_index_finds_lights_and_cameras_nearest_first() {
         let dir = project(&BTreeMap::from([
             ("0000/romfs/far/lit.bcres", testing::cgfx_lit()),
@@ -2362,8 +2443,8 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                5,
-                "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:2 22:3 22:4 22:5 22:7"
+                6,
+                "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );

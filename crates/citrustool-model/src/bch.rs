@@ -21,6 +21,10 @@ use citrustool_h3d::{
 };
 
 use crate::ModelError;
+use crate::anim::{
+    Animation, Axes, Baked, Curve, Element, Interpolation, Key, Kind, Repeat, Segment, Transform,
+    Value,
+};
 use crate::cgfx::{self, Lut};
 use crate::light::Light;
 use crate::render::Camera;
@@ -262,6 +266,277 @@ pub fn read_shaders(bytes: &[u8]) -> Result<BchShaders, ModelError> {
 /// The shaders of a BCH file that read ([`read_shaders`] says which do not).
 pub fn shaders(bytes: &[u8]) -> Result<Vec<H3dShader>, ModelError> {
     Ok(read_shaders(bytes)?.shaders)
+}
+
+/// What one file's animations may unpack to in keys and baked values once each element has
+/// its own copy of the curves it shares: as [`crate::anim`] allows a CGFX file.
+const MAX_UNPACKED: usize = 1 << 24;
+
+/// The animations of a BCH file that play, what is only listed, and what fails.
+#[derive(Debug, Clone, Default)]
+pub struct BchAnimations {
+    /// The skeletal (slot 8) and material (slot 9) animations, as [`crate::anim`] holds them.
+    pub animations: Vec<Animation>,
+    /// (animation, what) for what is listed and not played: the visibility animations
+    /// (slot 10) and what the `anim` types cannot hold or the survey leaves `raw` ("not played
+    /// yet"), and the items of slots 11–13 ("not read yet").
+    pub listed: Vec<(String, String)>,
+    /// The animations that do not read, with why.
+    pub failed: Vec<(String, String)>,
+}
+
+/// The animations of a BCH file (survey §9), mapped onto [`crate::anim`] as CGFX animations
+/// are, so that they play and export the same way:
+/// - **skeletal** (slot 8): an element names its bone; type 4 gives the scale, Euler rotation
+///   (radians) and translation curves, type 7 the baked frames (quaternions x, y, z, w);
+/// - **material** (slot 9): an element names its material; the colour targets 1–6 are the
+///   constant colours 0–5 (a stage follows the one its +192 selector nibble names), 7–11 the
+///   emission, ambient, diffuse, specular 0 and specular 1 colours, 19–27 the scale, rotation
+///   and translation of texture coordinates 0–2. The border colours (12, 14, 16), the texture
+///   swaps (13, 15, 17) and the blend colour (18) are listed as not played yet.
+///
+/// Curves keep their keys as stored, those past the end frame included; they play within
+/// their frame range, held at its ends. Pre- and post-repeat mode 2 mirrors; modes 0 and 1
+/// are `raw` and do not repeat. The item's flags (+4) are `raw`, so no animation loops by
+/// itself. Only compat 0x22 is read; another compat value with animations is refused.
+pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    let mut out = BchAnimations::default();
+    let mut budget = MAX_UNPACKED;
+    for (slot, kind) in [(8, Kind::Skeletal), (9, Kind::Material)] {
+        if !slot_read(&bch, Slot::Raw(slot))? {
+            continue;
+        }
+        for (name, a) in h3d::animations(&bch, Slot::Raw(slot)).map_err(err)? {
+            let mapped = a
+                .map_err(err)
+                .and_then(|a| animation(a, kind, &mut out.listed, &mut budget));
+            match mapped {
+                Ok(a) => out.animations.push(a),
+                Err(e) => out.failed.push((name, e.to_string())),
+            }
+        }
+    }
+    // in 0x22 (15 slots) the places of the rest are known; elsewhere a slot may be missing
+    if bch.header().compat == 0x22 && !bch.header().relocated() {
+        for slot in 10..14 {
+            let what = if slot == 10 {
+                "visibility: not played yet".to_string()
+            } else {
+                format!("slot {slot}: not read yet")
+            };
+            for e in bch.entries(Slot::Raw(slot)).map_err(err)? {
+                out.listed.push((e.name, what.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The animations of a BCH file that play ([`read_animations`] says what else there is).
+pub fn animations(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+    Ok(read_animations(bytes)?.animations)
+}
+
+/// Takes `n` from what is left to unpack.
+fn spend(budget: &mut usize, n: usize) -> Result<(), ModelError> {
+    *budget = budget
+        .checked_sub(n)
+        .ok_or_else(|| bad("the animations unpack to more keys than any real file"))?;
+    Ok(())
+}
+
+fn repeat(mode: u8) -> Repeat {
+    // 2 is proven (mirror); 0 and 1 are raw
+    if mode == 2 {
+        Repeat::Mirror
+    } else {
+        Repeat::None
+    }
+}
+
+/// A channel as a curve; none when absent, unmatched or without keys (a curve of no keys
+/// would play 0).
+fn channel(c: &h3d::Channel, budget: &mut usize) -> Result<Option<Curve>, ModelError> {
+    Ok(match c {
+        h3d::Channel::Absent | h3d::Channel::Unmatched(_) => None,
+        h3d::Channel::Constant(v) => Some(Curve {
+            segments: vec![Segment {
+                start: f32::MIN,
+                interpolation: Interpolation::Step,
+                keys: vec![Key {
+                    value: *v,
+                    ..Key::default()
+                }],
+            }],
+            ..Curve::default()
+        }),
+        h3d::Channel::Curve(c) if c.keys.is_empty() => None,
+        h3d::Channel::Curve(c) => {
+            spend(budget, c.keys.len())?;
+            Some(Curve {
+                start: c.start,
+                end: c.end,
+                before: repeat(c.before),
+                after: repeat(c.after),
+                segments: vec![Segment {
+                    // the one stretch covers every frame: its keys hold before the first
+                    start: f32::MIN,
+                    interpolation: match c.interpolation {
+                        0 => Interpolation::Step,
+                        1 => Interpolation::Linear,
+                        _ => Interpolation::Hermite,
+                    },
+                    keys: c
+                        .keys
+                        .iter()
+                        .map(|k| Key {
+                            frame: k.frame,
+                            value: k.value,
+                            in_slope: k.in_slope,
+                            out_slope: k.out_slope,
+                        })
+                        .collect(),
+                }],
+            })
+        }
+    })
+}
+
+fn channels(list: &[h3d::Channel], budget: &mut usize) -> Result<Vec<Option<Curve>>, ModelError> {
+    list.iter().map(|c| channel(c, budget)).collect()
+}
+
+/// A type-7 part as [`Baked`] frames counted from frame 0: a track that starts later holds
+/// its first value until then. None for a track that starts before 0 or between frames.
+fn baked_part<const N: usize>(
+    part: &Option<h3d::Part>,
+    budget: &mut usize,
+) -> Result<Option<Vec<[f32; N]>>, ModelError> {
+    let rows = |values: &[f32]| -> Vec<[f32; N]> {
+        values
+            .chunks_exact(N)
+            .map(|c| std::array::from_fn(|i| c[i]))
+            .collect()
+    };
+    Ok(Some(match part {
+        None => Vec::new(),
+        Some(h3d::Part::Constant(v)) => rows(v),
+        Some(h3d::Part::Track(t)) => {
+            if t.start < 0.0 || t.start.fract() != 0.0 || t.width != N {
+                return Ok(None);
+            }
+            let lead = t.start as usize;
+            spend(budget, lead + t.values.len() / N)?;
+            let mut out = rows(&t.values);
+            if let Some(&first) = out.first() {
+                out.splice(0..0, std::iter::repeat_n(first, lead));
+            }
+            out
+        }
+    }))
+}
+
+/// The `anim` path of material target `target` of value type `kind`, or why it is not played.
+fn material_target(material: &str, target: u16, kind: u16) -> Result<String, String> {
+    let colours = ["Emission", "Ambient", "Diffuse", "Specular0", "Specular1"];
+    let rest = match (kind, target) {
+        (5, 1..=6) => format!("MaterialColor.Constant{}", target - 1),
+        (5, 7..=11) => format!("MaterialColor.{}", colours[usize::from(target - 7)]),
+        (2, 19 | 22 | 25) => format!("TextureCoordinators[{}].Scale", (target - 19) / 3),
+        (0, 20 | 23 | 26) => format!("TextureCoordinators[{}].Rotate", (target - 19) / 3),
+        (2, 21 | 24 | 27) => format!("TextureCoordinators[{}].Translate", (target - 19) / 3),
+        (5, 12 | 14 | 16) => {
+            return Err(format!(
+                "border colour of unit {} (target {target})",
+                (target - 12) / 2
+            ));
+        }
+        (6, 13 | 15 | 17) => {
+            return Err(format!(
+                "texture of unit {} (target {target})",
+                (target - 13) / 2
+            ));
+        }
+        (5, 18) => return Err("blend colour (target 18)".into()),
+        _ => return Err(format!("target {target} of value type {kind}")),
+    };
+    Ok(format!("Materials[\"{material}\"].{rest}"))
+}
+
+/// One animation of slot 8 or 9 as `anim` holds it; what it cannot hold goes to `listed`.
+fn animation(
+    a: h3d::H3dAnimation,
+    kind: Kind,
+    listed: &mut Vec<(String, String)>,
+    budget: &mut usize,
+) -> Result<Animation, ModelError> {
+    let mut elements = Vec::new();
+    let mut skip = |what: String| listed.push((a.name.clone(), format!("{what}: not played yet")));
+    for e in &a.elements {
+        let value = match (kind, &e.value) {
+            (Kind::Skeletal, h3d::H3dValue::Transform(c)) => {
+                let mut axes = |from: usize| -> Result<Axes, ModelError> {
+                    Ok([
+                        channel(&c[from], budget)?,
+                        channel(&c[from + 1], budget)?,
+                        channel(&c[from + 2], budget)?,
+                    ])
+                };
+                Value::Transform(Box::new(Transform {
+                    scale: axes(0)?,
+                    rotation: axes(3)?,
+                    translation: axes(6)?,
+                }))
+            }
+            (Kind::Skeletal, h3d::H3dValue::Baked(b)) => {
+                let parts = (
+                    baked_part::<3>(&b.scale, budget)?,
+                    baked_part::<4>(&b.rotation, budget)?,
+                    baked_part::<3>(&b.translation, budget)?,
+                );
+                let (Some(scale), Some(rotation), Some(translation)) = parts else {
+                    skip(format!("{}: a baked track off whole frames", e.name));
+                    continue;
+                };
+                Value::Baked(Baked {
+                    scale,
+                    rotation,
+                    translation,
+                })
+            }
+            (Kind::Material, h3d::H3dValue::Channels(c)) => {
+                match material_target(&e.name, e.target, e.kind) {
+                    Ok(path) => {
+                        elements.push(Element {
+                            name: path,
+                            value: Value::Numbers(channels(c, budget)?),
+                        });
+                        continue;
+                    }
+                    Err(what) => {
+                        skip(format!("{}: {what}", e.name));
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                skip(format!("{}: value type {}", e.name, e.kind));
+                continue;
+            }
+        };
+        elements.push(Element {
+            name: e.name.clone(),
+            value,
+        });
+    }
+    Ok(Animation {
+        name: a.name,
+        kind,
+        frames: a.frames,
+        looping: false,
+        elements,
+    })
 }
 
 /// How many models the first bytes `head` of a BCH say it holds that this crate reads: 0 for
@@ -1131,5 +1406,233 @@ mod tests {
         // a BCH is not changed through this crate yet
         assert!(p.save("0000/romfs/a.bch", &bch_model()).is_ok());
         assert!(p.save("0000/romfs/a.bch", b"BCH\0other").is_err());
+    }
+
+    fn element<'a>(a: &'a crate::anim::Animation, name: &str) -> &'a crate::anim::Element {
+        a.elements
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("no {name} in {:?}", a.elements))
+    }
+
+    fn keys(c: &Option<crate::anim::Curve>) -> usize {
+        c.as_ref()
+            .map_or(0, |c| c.segments.iter().map(|s| s.keys.len()).sum())
+    }
+
+    #[test]
+    fn skeletal_and_material_bch_animations_read() {
+        use crate::anim::{Kind, Value};
+        let read = read_animations(&citrustool_h3d::testing::bch_animated()).unwrap();
+        assert!(read.failed.is_empty(), "{:?}", read.failed);
+        let kinds: Vec<(&str, Kind)> = read
+            .animations
+            .iter()
+            .map(|a| (a.name.as_str(), a.kind))
+            .collect();
+        assert_eq!(kinds, [("wave", Kind::Skeletal), ("glow", Kind::Material)]);
+        let wave = &read.animations[0];
+        assert_eq!((wave.frames, wave.looping), (20.0, false));
+        let Value::Transform(arm) = &element(wave, "arm").value else {
+            panic!()
+        };
+        assert!(arm.scale.iter().all(Option::is_none));
+        assert_eq!(keys(&arm.rotation[2]), 2);
+        assert_eq!(keys(&arm.rotation[0]), 1);
+        assert_eq!(arm.translation[1].as_ref().unwrap().at(7.0), 2.0);
+        let Value::Baked(root) = &element(wave, "root").value else {
+            panic!()
+        };
+        assert!(root.scale.is_empty());
+        assert_eq!(root.rotation, vec![[0.0, 0.0, 0.0, 1.0]; 3]);
+        assert_eq!(root.translation, vec![[0.0; 3]]);
+
+        let glow = &read.animations[1];
+        assert_eq!(glow.frames, 10.0);
+        let names: Vec<&str> = glow.elements.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Materials[\"skin\"].MaterialColor.Constant0",
+                "Materials[\"skin\"].TextureCoordinators[0].Scale",
+                "Materials[\"skin\"].TextureCoordinators[0].Rotate",
+            ]
+        );
+        let Value::Numbers(red) = &glow.elements[0].value else {
+            panic!()
+        };
+        assert_eq!(red.len(), 4);
+        assert_eq!(keys(&red[0]), 2);
+        assert!(red[1..].iter().all(Option::is_none));
+        let Value::Numbers(rotate) = &glow.elements[2].value else {
+            panic!()
+        };
+        assert_eq!(keys(&rotate[0]), 2);
+        // what `anim` cannot hold is listed
+        for what in [
+            "skin: blend colour (target 18): not played yet",
+            "skin: texture of unit 0 (target 13): not played yet",
+        ] {
+            assert!(
+                read.listed
+                    .contains(&("glow".to_string(), what.to_string())),
+                "{:?}",
+                read.listed
+            );
+        }
+        assert_eq!(
+            animations(&citrustool_h3d::testing::bch_animated()).unwrap(),
+            read.animations
+        );
+    }
+
+    #[test]
+    fn visibility_bch_animations_list_as_not_played_yet() {
+        let read = read_animations(&citrustool_h3d::testing::bch_animated()).unwrap();
+        assert!(
+            read.listed.contains(&(
+                "blink".to_string(),
+                "visibility: not played yet".to_string()
+            )),
+            "{:?}",
+            read.listed
+        );
+        assert!(read.animations.iter().all(|a| a.name != "blink"));
+    }
+
+    #[test]
+    fn light_camera_fog_bch_animation_slots_are_not_read_yet() {
+        let b = citrustool_h3d::testing::bch_animated();
+        let read = read_animations(&b).unwrap();
+        for (name, slot) in [("lamp", 11), ("eye", 12), ("haze", 13)] {
+            let what = format!("slot {slot}: not read yet");
+            assert!(
+                read.listed.contains(&(name.to_string(), what)),
+                "{:?}",
+                read.listed
+            );
+            let bch = Bch::parse(&b).unwrap();
+            assert!(matches!(
+                citrustool_h3d::animations(&bch, citrustool_h3d::Slot::Raw(slot)),
+                Err(H3dError::NotReadYet { .. })
+            ));
+        }
+        // the skeletal and material animations of the same file still read
+        assert_eq!(read.animations.len(), 2);
+        // a compat value whose animations are not read is refused, not guessed
+        let s = citrustool_h3d::testing::animated_scene();
+        let b21 = citrustool_h3d::testing::scene(0x21, 15, &[], &s);
+        assert!(read_animations(&b21).is_err());
+    }
+
+    #[test]
+    fn a_skeletal_bch_animation_poses_the_model() {
+        let b = citrustool_h3d::testing::bch_animated();
+        let model = models(&b).unwrap().remove(0);
+        let wave = animations(&b).unwrap().remove(0);
+        let posed = crate::pose::apply(&model, &[&wave], 10.0);
+        let arm = posed.bones.iter().find(|b| b.name == "arm").unwrap();
+        assert!(
+            (arm.rotation[2] - std::f32::consts::FRAC_PI_4).abs() < 1e-6,
+            "{arm:?}"
+        );
+        assert_eq!(arm.translation, [0.0, 2.0, 0.0]);
+        // the rigid mesh on the arm turns with it: its vertex at (1, 0, 0) of the bone goes to
+        // (cos 45°, 2 + sin 45°, 0)
+        let rest = &model.meshes[0].positions;
+        let now = &posed.meshes[0].positions;
+        assert_ne!(rest, now);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(near(now[1], [h, 2.0 + h, 0.0]), "{:?}", now[1]);
+    }
+
+    /// The anim curve of a one-curve skeletal BCH: `interpolation`, repeat bytes `repeat`, keys
+    /// (0, 0) and (10, 10) with out-slope 2 on the first key and in-slope 0 on the second.
+    fn bch_curve(interpolation: u8, repeat: [u8; 2]) -> crate::anim::Curve {
+        use citrustool_h3d::testing::{AnimSpec, CurveSpec, ElementSpec, Scene, WordSpec};
+        let mut curve = CurveSpec::floats(
+            0.0,
+            10.0,
+            interpolation,
+            &[[0.0, 0.0, 0.0, 2.0], [10.0, 10.0, 0.0, 0.0]],
+        );
+        curve.repeat = repeat;
+        let mut words = vec![WordSpec::Zero; 9];
+        words[5] = WordSpec::Curve(curve);
+        let scene = Scene {
+            animations: vec![AnimSpec {
+                slot: 8,
+                name: "a".into(),
+                frames: 10.0,
+                elements: vec![ElementSpec {
+                    name: "bone".into(),
+                    target: 0,
+                    kind: 4,
+                    flags: 0x70000 | 0x1C00000 | 3 << 9,
+                    words,
+                }],
+            }],
+            ..Scene::default()
+        };
+        let b = citrustool_h3d::testing::scene(0x22, 15, &[], &scene);
+        let mut a = animations(&b).unwrap();
+        let crate::anim::Value::Transform(t) = a.remove(0).elements.remove(0).value else {
+            panic!()
+        };
+        t.rotation[2].clone().unwrap()
+    }
+
+    #[test]
+    fn bch_keys_keep_their_interpolation() {
+        use crate::anim::{Interpolation, Repeat};
+        for (code, interpolation, at_5) in [
+            (0, Interpolation::Step, 0.0),
+            (1, Interpolation::Linear, 5.0),
+            // key 0's out-slope 2 and key 1's in-slope 0: 5 + 10 × 2 × 0.125
+            (2, Interpolation::Hermite, 7.5),
+        ] {
+            let c = bch_curve(code, [0, 0]);
+            assert_eq!(c.segments[0].interpolation, interpolation);
+            assert!((c.at(5.0) - at_5).abs() < 1e-5, "{code}: {}", c.at(5.0));
+            // within the range only: the curve holds outside it
+            assert_eq!((c.before, c.after), (Repeat::None, Repeat::None));
+            assert_eq!(c.at(25.0), c.at(10.0));
+        }
+        // mode 2 mirrors; modes 0 and 1 are raw and do not repeat
+        let c = bch_curve(1, [2, 2]);
+        assert_eq!((c.before, c.after), (Repeat::Mirror, Repeat::Mirror));
+        assert!((c.at(13.0) - 7.0).abs() < 1e-5);
+        let c = bch_curve(1, [1, 1]);
+        assert_eq!((c.before, c.after), (Repeat::None, Repeat::None));
+    }
+
+    #[test]
+    fn a_material_bch_animation_reaches_its_stage_and_map() {
+        use citrustool_h3d::testing::{animated_scene, scene};
+        // stage 1's constant follows constant colour 2 (selector nibble 2); the animation
+        // changes constant colour 2 (target 3)
+        let mut s = animated_scene();
+        s.models[0].materials[0].selector = 0x20;
+        s.animations[1].elements[0].target = 3;
+        let b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        let model = models(&b).unwrap().remove(0);
+        let glow = animations(&b).unwrap().remove(1);
+        assert_eq!(
+            glow.elements[0].name,
+            "Materials[\"skin\"].MaterialColor.Constant2"
+        );
+        let posed = crate::pose::apply(&model, &[&glow], 5.0);
+        let m = &posed.materials[0];
+        assert!(
+            (m.stages[1].constant[0] - 0.5).abs() < 1e-6,
+            "{:?}",
+            m.stages[1]
+        );
+        // stage 0 follows constant colour 0: as stored
+        assert_eq!(m.stages[0].constant, model.materials[0].stages[0].constant);
+        let map = m.maps[0].as_ref().unwrap();
+        assert_eq!(map.scale, [2.0, 3.0]);
+        assert_eq!(map.rotation, 1.0);
     }
 }

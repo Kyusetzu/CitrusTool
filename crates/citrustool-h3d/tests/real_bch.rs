@@ -165,6 +165,7 @@ fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
 
 fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tally) {
     count_scene(b, bch, t);
+    count_animations(b, bch, t, once);
     match bch.entries(Slot::Luts) {
         Ok(e) if !e.is_empty() => {
             t.add("lut files 0x22");
@@ -882,6 +883,49 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     );
     assert!(t.get("models exported to GLB") > 0);
 
+    // survey B table 2: the animation items of slots 8–13, per occurrence
+    for (slot, files, items) in [
+        (8, 132_963, 177_174),
+        (9, 91_299, 127_298),
+        (10, 1_636, 14_609),
+        (11, 528, 1_841),
+        (12, 2_074, 4_106),
+        (13, 7, 7),
+    ] {
+        assert_eq!(
+            t.get(&format!("anim files 0x22 slot {slot}")),
+            files,
+            "slot {slot}"
+        );
+        assert_eq!(
+            t.get(&format!("anim items 0x22 slot {slot}")),
+            items,
+            "slot {slot}"
+        );
+    }
+    // every skeletal and material animation reads and maps; its keys are sorted and finite
+    assert_eq!(t.get("anim read slot 8"), 177_174);
+    assert_eq!(t.get("anim read slot 9"), 127_298);
+    assert_eq!(t.get("neutral animations"), 177_174 + 127_298);
+    assert_eq!(t.get("anim keys sorted false"), 0);
+    assert_eq!(t.get("anim keys finite false"), 0);
+    assert_eq!(t.get("neutral curve plays false"), 0);
+    assert_eq!(t.get("neutral curve holds past its end false"), 0);
+    assert_eq!(t.get("anim posed model finite false"), 0);
+    // what is listed and not played: slot 10 and slots 11–13 item by item
+    assert_eq!(t.get("neutral listed visibility: not played yet"), 14_609);
+    for (slot, n) in [(11, 1_841), (12, 4_106), (13, 7)] {
+        assert_eq!(
+            t.get(&format!("neutral listed slot {slot}: not read yet")),
+            n
+        );
+    }
+    for (k, v) in &t.counts {
+        if k.starts_with("anim ") || k.starts_with("neutral ") {
+            println!("{k}: {v}");
+        }
+    }
+
     // width and height in register 0x082: the PICA's order wins by far (a wrong order would
     // win about half); the rate is printed above
     let (win, loss, _, _, dims) = rate(&t, "stat dims");
@@ -889,6 +933,173 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         win >= 20 * loss,
         "dims: {win} wins, {loss} losses, rate {dims:.4}"
     );
+}
+
+/// The animation items of slots 8–13 (survey table 2) and, for slots 8 and 9, every element,
+/// curve and key (survey §9), one file's worth; then the neutral form: every animation maps
+/// onto `citrustool-model`'s `anim`, its curves play within their frame range, and (once per
+/// distinct file) a skeletal animation poses the file's first model.
+fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
+    for slot in 8..14u8 {
+        match bch.entries(Slot::Raw(slot)) {
+            Ok(e) if !e.is_empty() => {
+                t.add(format!("anim files 0x22 slot {slot}"));
+                t.add_n(format!("anim items 0x22 slot {slot}"), e.len());
+            }
+            Ok(_) => {}
+            Err(e) => t.fail(format!("anim slot {slot} entries: {e}")),
+        }
+    }
+    let mut curves: HashSet<*const h3d::H3dCurve> = HashSet::new();
+    let mut check_curve = |c: &std::sync::Arc<h3d::H3dCurve>, t: &mut Tally| {
+        if !curves.insert(std::sync::Arc::as_ptr(c)) {
+            t.add("anim curve shared");
+            return;
+        }
+        t.add(format!("anim curve format {}", c.format));
+        t.add(format!("anim curve interpolation {}", c.interpolation));
+        t.add(format!("anim curve repeat {}/{}", c.before, c.after));
+        let sorted = c.keys.windows(2).all(|w| w[0].frame <= w[1].frame);
+        t.add(format!("anim keys sorted {sorted}"));
+        if c.keys.is_empty() {
+            t.add("anim curve without keys");
+        }
+        let past = c.keys.iter().any(|k| k.frame > c.end + 1e-3);
+        if past {
+            t.add(format!("anim keys past the end format {}", c.format));
+        }
+        let finite = c
+            .keys
+            .iter()
+            .all(|k| k.frame.is_finite() && k.value.is_finite() && k.in_slope.is_finite());
+        t.add(format!("anim keys finite {finite}"));
+    };
+    for slot in [8u8, 9] {
+        let list = match h3d::animations(bch, Slot::Raw(slot)) {
+            Ok(list) => list,
+            Err(e) => {
+                t.fail(format!("anim slot {slot}: {e}"));
+                continue;
+            }
+        };
+        for (_, a) in list {
+            let a = match a {
+                Ok(a) => a,
+                Err(e) => {
+                    t.fail(format!("anim slot {slot}: {e}"));
+                    continue;
+                }
+            };
+            t.add(format!("anim read slot {slot}"));
+            for e in &a.elements {
+                t.add(format!("anim element slot {slot} type {}", e.kind));
+                if slot == 9 {
+                    t.add(format!("anim material target {} type {}", e.target, e.kind));
+                }
+                let channels: Vec<&h3d::Channel> = match &e.value {
+                    h3d::H3dValue::Transform(c) => c.iter().collect(),
+                    h3d::H3dValue::Channels(c) => c.iter().collect(),
+                    h3d::H3dValue::Baked(baked) => {
+                        for part in [&baked.scale, &baked.rotation, &baked.translation]
+                            .into_iter()
+                            .flatten()
+                        {
+                            match part {
+                                h3d::Part::Track(tr) => {
+                                    t.add(format!("anim track starts at 0 {}", tr.start == 0.0));
+                                }
+                                h3d::Part::Constant(_) => t.add("anim baked constant"),
+                            }
+                        }
+                        Vec::new()
+                    }
+                };
+                for c in channels {
+                    match c {
+                        h3d::Channel::Curve(c) => check_curve(c, t),
+                        h3d::Channel::Unmatched(_) => {
+                            t.add(format!("anim unmatched type {}", e.kind))
+                        }
+                        h3d::Channel::Constant(_) => t.add("anim constant"),
+                        h3d::Channel::Absent => t.add("anim absent"),
+                    }
+                }
+            }
+        }
+    }
+    // the neutral form
+    let read = match citrustool_model::bch::read_animations(b) {
+        Ok(read) => read,
+        Err(e) => {
+            t.fail(format!("neutral animations: {e}"));
+            return;
+        }
+    };
+    for (_, why) in &read.failed {
+        t.fail(format!("neutral animation: {why}"));
+    }
+    t.add_n("neutral animations", read.animations.len());
+    for (_, what) in &read.listed {
+        let what = match what.split_once(": ") {
+            Some(_) if what.starts_with("slot ") || what.starts_with("visibility") => what.clone(),
+            Some((_, rest)) => rest.to_string(),
+            None => what.clone(),
+        };
+        t.add(format!("neutral listed {what}"));
+    }
+    for a in &read.animations {
+        for e in &a.elements {
+            let curves: Vec<&citrustool_model::anim::Curve> = match &e.value {
+                citrustool_model::anim::Value::Transform(x) => x
+                    .scale
+                    .iter()
+                    .chain(&x.rotation)
+                    .chain(&x.translation)
+                    .flatten()
+                    .collect(),
+                citrustool_model::anim::Value::Numbers(n) => n.iter().flatten().collect(),
+                _ => Vec::new(),
+            };
+            for c in curves {
+                // within the range every key plays its value; the frame range bounds playback
+                let keys = c.segments.iter().flat_map(|s| &s.keys);
+                let plays = keys
+                    .filter(|k| (c.start..=c.end).contains(&k.frame))
+                    .all(|k| c.at(k.frame).is_finite());
+                let held = c.end <= c.start || (c.at(c.end + 100.0) - c.at(c.end)).abs() <= 1e-4;
+                t.add(format!("neutral curve plays {plays}"));
+                if c.after == citrustool_model::anim::Repeat::None {
+                    t.add(format!("neutral curve holds past its end {held}"));
+                }
+            }
+        }
+    }
+    // pose the file's first model with its first skeletal animation (once per distinct file)
+    let Some(skeletal) = read
+        .animations
+        .iter()
+        .find(|a| a.kind == citrustool_model::anim::Kind::Skeletal)
+    else {
+        return;
+    };
+    let Some(model) = citrustool_model::bch::models(b)
+        .ok()
+        .and_then(|m| m.into_iter().next())
+    else {
+        return;
+    };
+    let fit = citrustool_model::pose::fit(&model, skeletal);
+    if fit <= 0.0 {
+        once.add("anim pose: no bone of the model");
+        return;
+    }
+    let posed = citrustool_model::pose::apply(&model, &[skeletal], skeletal.frames / 2.0);
+    let finite = posed
+        .meshes
+        .iter()
+        .flat_map(|m| &m.positions)
+        .all(|p| p.iter().all(|v| v.is_finite()));
+    once.add(format!("anim posed model finite {finite}"));
 }
 
 /// Lights, fog and shader items (survey §8, table 2), one file's worth.
