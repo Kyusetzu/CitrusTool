@@ -375,12 +375,8 @@ impl Writer<'_> {
                 self.done.members += 1;
                 self.done.in_packs += usize::from(level.kind == Kind::Pack);
             }
-            let inner = container::detect_at(
-                &bytes,
-                bytes.len() as u64,
-                Some(&m.segment),
-                Some(level.kind),
-            );
+            let inner =
+                container::detect_whole(&bytes, Some(&m.segment), Some(level.kind)).map(|(k, _)| k);
             let Some(kind) = inner.filter(|_| self.nested && depth + 1 < MAX_DEPTH) else {
                 continue;
             };
@@ -724,7 +720,7 @@ fn import(
             ));
             continue;
         }
-        let inner = container::detect_at(&now, now.len() as u64, Some(name), Some(level.kind));
+        let inner = container::detect_whole(&now, Some(name), Some(level.kind)).map(|(k, _)| k);
         let Some((kind, mut below_level)) =
             inner.and_then(|k| Level::of(k, &now).ok().map(|l| (k, l)))
         else {
@@ -856,9 +852,8 @@ fn import(
             } else if !changed_below.contains(name)
                 && !g.report.refused.iter().any(|(n, _)| *n == file_name)
             {
-                let inner =
-                    container::detect_at(&now, now.len() as u64, Some(name), Some(level.kind))
-                        .map_or("container", |k| k.name());
+                let inner = container::detect_whole(&now, Some(name), Some(level.kind))
+                    .map_or("container", |(k, _)| k.name());
                 g.report.refused.push((file_name, differs(name, inner)));
             }
         } else if new == now {

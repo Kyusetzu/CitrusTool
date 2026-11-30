@@ -332,7 +332,8 @@ impl Rounds<'_> {
 /// The first `base` bytes of `r`, a file of `len` bytes (`usize::MAX` when not known), for a
 /// probe by [`head`], more when they start as a plausible CX LH stream: then as many as
 /// [`lh::head_need`] asks for its trees (at most [`crate::container::HEAD`]), which come before
-/// any data and may take more than `base`. A file of at most [`BLZ_HEAD_MAX`] bytes whose footer
+/// any data and may take more than `base`; as many as an NDCF stream's first `base` plain bytes
+/// may take ([`stored_for`]), its deflate code tables coming first. A file of at most [`BLZ_HEAD_MAX`] bytes whose footer
 /// says BLZ ([`by_footer`], its last bytes read first) is read whole, unless its first
 /// [`container::HEAD`] bytes tell what it is ([`may_read_whole`], with `name`, the file's name or
 /// path when known); those are then given. `r` starts at the file's start and is left after the
@@ -360,6 +361,14 @@ pub fn read_head(
             }
             return Ok(head);
         }
+    }
+    // deflate's code tables come before any data: an NDCF head is read on as far as
+    // [`stored_for`] says the first `base` plain bytes may take
+    if head.len() == base && ndcf::is_ndcf(&head, whole) {
+        let need = stored_for(&head, len, base).min(len);
+        r.take(need.saturating_sub(head.len()) as u64)
+            .read_to_end(&mut head)?;
+        return Ok(head);
     }
     // the header tells the offset tree's field, that field the rest
     for _ in 0..2 {

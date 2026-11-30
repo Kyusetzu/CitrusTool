@@ -272,8 +272,9 @@ const VERDICT_TOOL: &str = "model";
 
 /// The version of the model lists' judging code ([`head_of`], [`cgfx::may_hold_models`], what
 /// a support file is) the kept verdicts are made by: bumped with any change to it, so verdicts
-/// of the version before are dropped.
-const VERDICT_JUDGE: u32 = 1;
+/// of the version before are dropped. 2: an NDCF file's head is
+/// read as far as its deflate tables take ([`wrap::read_head`]).
+const VERDICT_JUDGE: u32 = 2;
 
 /// The largest head [`ModelProject::heads`] keeps: what [`head_of`] unpacks of a packed file.
 const HEAD_KEPT: usize = 4096;

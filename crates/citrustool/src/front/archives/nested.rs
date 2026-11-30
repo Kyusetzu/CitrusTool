@@ -13,7 +13,7 @@ use citrus_core::output::Cancel;
 use citrustool_archive::container::{self, Kind, MAX_DEPTH, Member, Stated};
 use citrustool_archive::members::Step;
 use citrustool_archive::wrap::Wrap;
-use citrustool_archive::{Garc, address, members, narc, pack_head};
+use citrustool_archive::{Garc, address, members, pack_head};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -21,8 +21,8 @@ use super::{
     member_kind, member_line, pack_file_kind, sub_kind,
 };
 use crate::front::kinds::{
-    Category, FileKind, container_kind, count_empty, detect_bytes, known_format, packed, settled,
-    sound_inside,
+    Category, FileKind, chain_kind, container_kind, count_empty, crilayla_kind, detect_bytes,
+    known_format, packed, settled, sound_inside,
 };
 
 /// A member of a container other than a top GARC's own sub-files: its segment, its stored size
@@ -32,6 +32,27 @@ pub struct Slot {
     pub segment: String,
     pub size: u64,
     pub kind: Option<FileKind>,
+    /// Its name where the segment is its number (an RZPK member sharing its name with another).
+    pub name: Option<String>,
+    /// The hash a hashed table keys it by (a hashed FARC's), shown in 8 hex digits; its name is
+    /// shown where the project's name set knows the hash.
+    pub hash: Option<u32>,
+}
+
+impl Slot {
+    /// The slot of `m`, a member of `size` stored bytes, with `kind`.
+    pub fn of(m: &Member, kind: Option<FileKind>) -> Slot {
+        Slot {
+            segment: m.segment.clone(),
+            size: m.len(),
+            kind,
+            name: m
+                .name
+                .clone()
+                .filter(|n| *n != m.segment && m.hash.is_none()),
+            hash: m.hash,
+        }
+    }
 }
 
 /// The members of one container, as the kind pass read them.
@@ -86,7 +107,18 @@ pub(super) fn repack_kinds(
 fn is_container_kind(kind: &FileKind) -> bool {
     matches!(
         kind.format,
-        "GARC" | "SARC" | "NARC" | "DARC" | "OBT" | "BG4" | "Pack"
+        "GARC"
+            | "SARC"
+            | "NARC"
+            | "DARC"
+            | "OBT"
+            | "BG4"
+            | "Pack"
+            | "RZPK"
+            | "FARC"
+            | "CPK"
+            | "LZ10 chain"
+            | "LZ11 chain"
     )
 }
 
@@ -226,7 +258,7 @@ fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
         Some("BG4") => Kind::Bg4,
         Some("RZPK") => Kind::Rzpk,
         Some("FARC") => Kind::Farc,
-        Some("LZ chain" | "LZ10 chain" | "LZ11 chain") => Kind::LzChain,
+        Some("LZ10 chain" | "LZ11 chain") => Kind::LzChain,
         Some("CPK") => Kind::Cpk,
         _ => Kind::Pack,
     };
@@ -336,7 +368,7 @@ fn walked_pass(
     let mut failed = None;
     // a packed top file, unpacked above, is not unpacked again by the walk
     let shared = pass.top.shared_top();
-    if pass.open(kind, padding, list, file, 0, 0, None, None) {
+    if pass.open(kind, padding, list, file, 0, 0, None) {
         let pass = std::cell::RefCell::new(&mut pass);
         let walked = members::walk_shared(
             root,
@@ -389,9 +421,6 @@ struct Frame {
     /// Whether the walk goes in: the members of a container it does not go into (the levels
     /// above hold too much) count as left unknown past a limit.
     walked: bool,
-    /// Of a NARC below the top file, which of `shown` are Camelot members (by their stored
-    /// bytes, told before any unpack).
-    camelot: Option<Vec<bool>>,
 }
 
 /// A container member the kind pass asked the walk to go into, until the walk lists it.
@@ -404,7 +433,6 @@ struct Pending {
     kind: Option<FileKind>,
     level: usize,
     held: u64,
-    camelot: Option<Vec<bool>>,
 }
 
 /// The member being told: its address, its frame and index, and whether it is told yet.
@@ -447,7 +475,6 @@ impl WalkPass<'_> {
         level: usize,
         held: u64,
         holder: Option<(usize, Option<FileKind>)>,
-        camelot: Option<Vec<bool>>,
     ) -> bool {
         let total = list.len();
         let shown: Vec<Member> = list.into_iter().filter(Member::is_addressable).collect();
@@ -475,7 +502,6 @@ impl WalkPass<'_> {
             limited: 0,
             holder,
             walked: true,
-            camelot,
         });
         true
     }
@@ -500,7 +526,6 @@ impl WalkPass<'_> {
             p.level,
             p.held,
             Some((p.index, p.kind)),
-            p.camelot,
         ) {
             if let Some(frame) = self.frames.last_mut() {
                 frame.walked = entered;
@@ -558,23 +583,6 @@ impl WalkPass<'_> {
         frame.next = frame.next.max(to);
     }
 
-    /// Whether member `i` of frame `f` is a NARC's Camelot member, by its stored bytes.
-    fn is_camelot(&mut self, f: usize, i: usize) -> bool {
-        let frame = &self.frames[f];
-        if frame.kind != Kind::Narc {
-            return false;
-        }
-        if let Some(flags) = &frame.camelot {
-            return flags.get(i).copied().unwrap_or(false);
-        }
-        let m = frame.shown[i].clone();
-        f == 0
-            && self
-                .top
-                .stored_part(&m, 0, 4)
-                .is_ok_and(|head| narc::is_camelot_head(&head, m.len()))
-    }
-
     /// Comes to the member at `address`: one the walk is about to read (`fresh`, even when it
     /// is named as the one before), or one it shows (the member being told, again, unless it is
     /// told already: then another named alike, shown from the walk cache). Spends the limits on
@@ -607,14 +615,24 @@ impl WalkPass<'_> {
             self.frames[f].limited += 1;
             return false;
         }
-        // a Camelot member is of an unknown codec: never unpacked
-        if self.is_camelot(f, i) {
-            if self.r.spend(m.len()) {
-                self.frames[f].kinds[i] = Some(FileKind::unknown_codec());
-            } else {
-                self.frames[f].limited += 1;
+        // a CRILAYLA member of the top file is told by the plain prefix at its end, unpacked
+        // (by the walk) only when that holds a container
+        if f == 0 && m.stated == Stated::Packed(Wrap::Crilayla) {
+            let len = m.len();
+            let n = citrustool_archive::crilayla::PREFIX.min(len as usize);
+            if let (Ok(head), Ok(tail)) = (
+                self.top
+                    .stored_part(&m, 0, citrustool_archive::crilayla::HEADER),
+                self.top.stored_part(&m, len - n as u64, n),
+            ) && let Some(kind) = crilayla_told(&head, &tail, len, self.frames[f].kind)
+            {
+                if self.r.spend((head.len() + n) as u64) {
+                    self.frames[f].kinds[i] = Some(kind);
+                } else {
+                    self.frames[f].limited += 1;
+                }
+                return false;
             }
-            return false;
         }
         // a member the top file's table states plain (a BG4's) is told by its head and tail, as
         // a GARC's sub-files are, and read whole only when its head holds a container
@@ -675,22 +693,6 @@ impl WalkPass<'_> {
         match inner {
             Some(inner) if level + 1 < MAX_DEPTH => {
                 let n = m.head.len() as u64;
-                // a NARC's Camelot members are told by their stored bytes, which only this
-                // view holds
-                let camelot = (inner == Kind::Narc).then(|| {
-                    container::list(inner, &mut Cursor::new(m.head), n)
-                        .map(|list| {
-                            list.iter()
-                                .filter(|x| x.is_addressable())
-                                .map(|x| {
-                                    m.head
-                                        .get(x.range.start as usize..x.range.end as usize)
-                                        .is_some_and(narc::is_camelot)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
                 self.pending = Some(Pending {
                     at: m.address.to_string(),
                     frame: f,
@@ -699,7 +701,6 @@ impl WalkPass<'_> {
                     kind,
                     level: level + 1,
                     held: held + n,
-                    camelot,
                 });
                 Step::Enter
             }
@@ -725,11 +726,7 @@ impl WalkPass<'_> {
             .shown
             .iter()
             .zip(frame.kinds)
-            .map(|(m, kind)| Slot {
-                segment: m.segment.clone(),
-                size: m.len(),
-                kind: settled(kind, m.len()),
-            })
+            .map(|(m, kind)| Slot::of(m, settled(kind, m.len())))
             .collect();
         let empty = slots
             .iter()
@@ -788,9 +785,10 @@ pub(super) struct Inside {
 
 /// What the member stored as `stored` in a `holder` container (whose members carry `padding`
 /// bytes, its table saying `stated` of it) holds: unpacked by [`container::unwrap_member`]'s rule (no more than 64 MiB, nor more
-/// than leaves the levels above, holding `held` bytes, within 128 MiB), a NARC's Camelot member
-/// of an unknown codec, a container by [`container::detect`], else by [`detect_bytes`] (a pack
-/// member's texture footer before its padding).
+/// than leaves the levels above, holding `held` bytes, within 128 MiB), a container by
+/// [`container::detect_whole`], else by [`detect_bytes`] (a pack member's texture footer before
+/// its padding). A CRILAYLA member is told by its plain prefix ([`crilayla_told`]), unpacked only
+/// when that holds a container.
 pub(super) fn stored_kind(
     holder: Kind,
     padding: usize,
@@ -804,9 +802,11 @@ pub(super) fn stored_kind(
             inner: None,
         };
     }
-    if holder == Kind::Narc && narc::is_camelot(&stored) {
+    if stated == Stated::Packed(Wrap::Crilayla)
+        && let Some(kind) = crilayla_told(&stored, &stored, stored.len() as u64, holder)
+    {
         return Inside {
-            kind: Some(FileKind::unknown_codec()),
+            kind: Some(kind),
             inner: None,
         };
     }
@@ -847,10 +847,13 @@ fn judged(
         }),
         (k, None) => k,
     };
-    if let Some(inner) = container::detect_at(plain, len as u64, None, Some(holder)) {
-        let kind = match inner {
-            Kind::Pack => pack_head(plain, len).map(|p| pack_file_kind(&p)),
-            Kind::Obt | Kind::Bg4 => container_kind(inner, plain, len as u64),
+    if let Some((inner, chain)) = container::detect_whole(plain, None, Some(holder)) {
+        let kind = match (inner, chain) {
+            (Kind::Pack, _) => pack_head(plain, len).map(|p| pack_file_kind(&p)),
+            (Kind::LzChain, Some(c)) => Some(chain_kind(c.codec, Some(c.streams.len()))),
+            (Kind::Obt | Kind::Bg4 | Kind::Rzpk | Kind::Farc | Kind::Cpk, _) => {
+                container_kind(inner, plain, len as u64)
+            }
             _ => detect_bytes("", head, tail, len as u64),
         }
         .unwrap_or(FileKind {
@@ -871,6 +874,16 @@ fn judged(
     (mark(kind), None)
 }
 
+/// The kind of a CRILAYLA member (in a `holder` container) of `len` stored bytes, from its first
+/// stored bytes `head` and its last ones `tail` ([`crilayla_kind`], nothing decoded); none when it
+/// is no sound CRILAYLA header or its plain prefix may hold a container (then it is unpacked).
+fn crilayla_told(head: &[u8], tail: &[u8], len: u64, holder: Kind) -> Option<FileKind> {
+    let kind = crilayla_kind(head, tail, len)?;
+    let plain_len = citrustool_archive::crilayla::plain_len(head)?;
+    let prefix = citrustool_archive::crilayla::prefix_of(tail)?;
+    (!holds_container(prefix, plain_len, holder)).then_some(kind)
+}
+
 /// What the kind pass read of a member: its stored bytes, or its kind told from its head and
 /// tail alone.
 enum Got {
@@ -879,12 +892,13 @@ enum Got {
 }
 
 /// Whether a member of `len` bytes in a `holder` container, whose first stored bytes are `head`,
-/// may hold a container: its head says so, or starts a BG4, OBT, RZPK or FARC whose table runs past
-/// it.
+/// may hold a container: its head says so, starts a BG4, OBT, RZPK, FARC or CPK whose table runs
+/// past it, or starts an LZ chain by the head probe ([`citrustool_archive::wrap::chain_by_head`]).
 fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
-    use citrustool_archive::{bg4, cpk, farc, obt, rzpk};
+    use citrustool_archive::{bg4, cpk, farc, obt, rzpk, wrap};
     let past = |t: usize| t > head.len() && t as u64 <= len;
     container::detect_at(head, len, None, Some(holder)).is_some()
+        || wrap::chain_by_head(head, len).is_some()
         || bg4::head_len(head).is_some_and(past)
         || obt::head_len(head).is_some_and(past)
         || rzpk::head_len(head).is_some_and(past)
@@ -985,11 +999,7 @@ impl Pass<'_> {
                     }
                 }
             };
-            slots.push(Slot {
-                segment: m.segment.clone(),
-                size: m.len(),
-                kind: settled(kind_here, m.len()),
-            });
+            slots.push(Slot::of(m, settled(kind_here, m.len())));
         }
         let empty = slots
             .iter()
@@ -1028,6 +1038,14 @@ pub(super) struct CachedContainer {
     segment: Vec<String>,
     #[serde(default)]
     member: Vec<String>,
+    /// Per member, its name where the segment is its number ("" for none); left out when no
+    /// member has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    name: Vec<String>,
+    /// Per member, the hash a hashed table keys it by in 8 hex digits ("" for none); left out
+    /// when no member has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hash: Vec<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1054,6 +1072,22 @@ pub(super) fn records(nested: &Nested) -> Vec<CachedContainer> {
                     })
                 })
                 .collect(),
+            name: if c.members.iter().any(|m| m.name.is_some()) {
+                c.members
+                    .iter()
+                    .map(|m| m.name.clone().unwrap_or_default())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            hash: if c.members.iter().any(|m| m.hash.is_some()) {
+                c.members
+                    .iter()
+                    .map(|m| m.hash.map_or_else(String::new, |h| format!("{h:08x}")))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
         .collect()
 }
@@ -1091,19 +1125,26 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
         ]
         .into_iter()
         .find(|k| k.name() == c.container)?;
-        if c.segment.len() != c.member.len() {
+        let n = c.segment.len();
+        if c.member.len() != n || ![0, n].contains(&c.name.len()) || ![0, n].contains(&c.hash.len())
+        {
             return None;
         }
-        let members = c
-            .segment
-            .iter()
-            .zip(&c.member)
-            .map(|(segment, line)| {
-                let m = member_back(line)?;
+        let members = (0..n)
+            .map(|i| {
+                let m = member_back(&c.member[i])?;
+                let name = c.name.get(i).filter(|n| !n.is_empty()).cloned();
+                let hash = match c.hash.get(i).map(String::as_str) {
+                    None | Some("") => None,
+                    Some(h) if h.len() == 8 => Some(u32::from_str_radix(h, 16).ok()?),
+                    Some(_) => return None,
+                };
                 Some(Slot {
-                    segment: segment.clone(),
+                    segment: c.segment[i].clone(),
                     size: m.size,
                     kind: settled(m.kind, m.size),
+                    name,
+                    hash,
                 })
             })
             .collect::<Option<Vec<_>>>()?;

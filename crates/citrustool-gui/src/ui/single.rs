@@ -197,11 +197,14 @@ fn simple(
             wants_text = true;
         }
     }
-    // a BG4 whose name hashes do not all match says so, whatever pane shows it
-    if let Some(note) = node
-        .as_ref()
-        .and_then(|n| n.kind.as_ref())
-        .and_then(citrustool::front::kinds::bg4_hash_note)
+    // a BG4 whose name hashes do not all match, and an RZPK, say so, whatever pane shows them
+    let kind = node.as_ref().and_then(|n| n.kind.as_ref());
+    for note in [
+        kind.and_then(citrustool::front::kinds::bg4_hash_note),
+        kind.and_then(citrustool::front::kinds::rzpk_note),
+    ]
+    .into_iter()
+    .flatten()
     {
         widgets::info_card(ui, &t, &note);
         ui.add_space(4.0);

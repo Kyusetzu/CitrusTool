@@ -1,5 +1,6 @@
 //! `citrustool decompress`: BLZ-compressed code (`.code`, ctrtool's "LZSS") to plain code, and
-//! loose LZ10- or LZ11-packed files to their plain bytes.
+//! loose packed files (LZ10, LZ11, Yaz0, CX LH, NDCF, CRILAYLA, Camelot 0x60) to their plain
+//! bytes.
 
 use std::io::Write;
 use std::path::Path;
@@ -32,8 +33,11 @@ pub(crate) fn decompress_text(input: &Path, output: &Path, force: bool) -> Resul
         "compressed file",
     )?;
     // LZ first: a packed file's last bytes may look like a BLZ footer, BLZ has no header
-    let (codec, code) = match wrap::detect(&compressed) {
-        Some(found) => (found.name(), wrap::unwrap(&compressed)?.1),
+    // CRILAYLA has a magic, but only a CPK's table says it elsewhere: a loose file by its header
+    let crilayla = citrustool_archive::crilayla::is_crilayla(&compressed, compressed.len() as u64)
+        .then_some(wrap::Wrap::Crilayla);
+    let (codec, code) = match wrap::detect(&compressed).or(crilayla) {
+        Some(found) => (found.name(), wrap::unpack(found, &compressed)?),
         None if compressed.len() as u64 <= MAX_COMPRESSED_CODE => {
             let code = blz_decompress(&compressed, MAX_CODE).map_err(|err| {
                 anyhow!(
@@ -117,6 +121,21 @@ mod tests {
         let (text, out) = run(&citrustool_archive::lh::compress(&plain));
         assert!(text.contains("CX LH"), "{text}");
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn decompress_ndcf_crilayla_camelot() {
+        use citrustool_archive::{camelot, ndcf, testing::crilayla_literals};
+        let plain = b"a model, a model, a model and its data ".repeat(40);
+        for (name, packed) in [
+            ("NDCF", ndcf::compress(&plain).unwrap()),
+            ("CRILAYLA", crilayla_literals(&plain)),
+            ("Camelot 0x60", camelot::compress(&plain).unwrap()),
+        ] {
+            let (text, out) = run(&packed);
+            assert!(text.contains(&format!("({name}, ")), "{text}");
+            assert_eq!(out, plain, "{name}");
+        }
     }
 
     #[test]

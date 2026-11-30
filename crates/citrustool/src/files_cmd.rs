@@ -216,6 +216,166 @@ mod tests {
         assert!(all.contains(", 4 archive entries\n"), "{all}");
     }
 
+    /// A project with an RZPK, a hashed FARC, a CPK, an LZ chain, a NARC with a Camelot member,
+    /// a DARC holding a chain and a stream with data after it, in its romfs.
+    pub(crate) fn new_kinds_project() -> (crate::front::testing::Fixture, std::path::PathBuf) {
+        use citrustool_archive::testing::{
+            cpk_bytes, crilayla_literals, darc_bytes, farc_bytes, narc_bytes, rzpk_bytes,
+        };
+        use citrustool_archive::{camelot, lz11};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let r = project.join("0000/romfs");
+        let c = citrustool_model::testing::cgfx_model();
+        let w = |name: &str, b: &[u8]| std::fs::write(r.join(name), b).unwrap();
+        w("b.ndcf", &citrustool_archive::ndcf::compress(&c).unwrap());
+        w("c.cam", &camelot::compress(&c).unwrap());
+        w(
+            "d.rzpk",
+            &rzpk_bytes(true, (1, 2), &[("m.bcres", &c), ("n.bin", b"blob")]),
+        );
+        w(
+            "e.farc",
+            &farc_bytes(5, true, &[("x.bcres", &c), ("y.bin", b"blob")]),
+        );
+        // a loose file of the name a hashed member has: the name set knows it
+        w("x.bcres", b"not a model");
+        let cri = crilayla_literals(&c);
+        let acb = b"AFS2\x01\x04\x02\x00 and a wave bank".to_vec();
+        w(
+            "f.cpk",
+            &cpk_bytes(
+                0x20,
+                &[
+                    (&cri, c.len() as u64),
+                    (&c, c.len() as u64),
+                    (&acb, acb.len() as u64),
+                ],
+            ),
+        );
+        let chain = |parts: &[&[u8]]| {
+            let mut b = Vec::new();
+            for p in parts {
+                b.extend(lz11::compress(p));
+                b.resize(b.len().div_ceil(4) * 4, 0);
+            }
+            b
+        };
+        w("g.bin", &chain(&[&c, b"just some bytes"]));
+        let mut junk = lz11::compress(&c);
+        junk.resize(junk.len().div_ceil(4) * 4, 0);
+        junk.extend([0x11, 0x20, 0, 0, 0x55, 0x55, 0x55, 0x55]);
+        w("j.bin", &junk);
+        let cam = camelot::compress(&c).unwrap();
+        w("h.narc", &narc_bytes(false, true, 4, &[("p.bcres", &cam)]));
+        w("i.arc", &darc_bytes(&[("k.bin", chain(&[&c, &c]))]));
+        (f, project)
+    }
+
+    #[test]
+    fn rzpk_farc_cpk_chain_in_the_tree() {
+        let (_f, project) = new_kinds_project();
+        let run = || {
+            let all = list_files(&project, None, false, true).unwrap();
+            all.lines()
+                .filter(|l| l.contains("romfs/") && !l.contains("romfs/x.bcres"))
+                .filter(|l| {
+                    ["b.", "c.", "d.", "e.", "f.", "g.", "h.", "i.", "j."]
+                        .iter()
+                        .any(|p| l.contains(&format!("romfs/{p}")))
+                })
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        let cold = run();
+        let m = "CGFX, 2 models, 1 texture";
+        assert_eq!(
+            cold,
+            format!(
+                "Model        0000/romfs/b.ndcf  {m}, NDCF, new\n\
+                 Model        0000/romfs/c.cam  {m}, Camelot 0x60, new\n\
+                 Archive      0000/romfs/d.rzpk  RZPK, 2 members, new\n\
+                 Model        0000/romfs/d.rzpk::m.bcres  {m}, zlib\n\
+                 Compressed   0000/romfs/d.rzpk::n.bin  zlib\n\
+                 Archive      0000/romfs/e.farc  FARC, 2 members, new\n\
+                 Model        0000/romfs/e.farc::0  {m}\n\
+                 -            0000/romfs/e.farc::1\n\
+                 Archive      0000/romfs/f.cpk  CPK, 3 members, new\n\
+                 Model        0000/romfs/f.cpk::0  {m}, CRILAYLA\n\
+                 Model        0000/romfs/f.cpk::1  {m}\n\
+                 Sound        0000/romfs/f.cpk::2  CRI audio\n\
+                 Archive      0000/romfs/g.bin  LZ11 chain, 2 streams, new\n\
+                 Model        0000/romfs/g.bin::0  {m}, LZ11\n\
+                 Compressed   0000/romfs/g.bin::1  LZ11\n\
+                 Archive      0000/romfs/h.narc  NARC, new\n\
+                 Model        0000/romfs/h.narc::p.bcres  {m}, Camelot 0x60\n\
+                 Archive      0000/romfs/i.arc  DARC, 1 file, new\n\
+                 Archive      0000/romfs/i.arc::k.bin  LZ11 chain, 2 streams\n\
+                 Model        0000/romfs/i.arc::k.bin::0  {m}, LZ11\n\
+                 Model        0000/romfs/i.arc::k.bin::1  {m}, LZ11\n\
+                 -            0000/romfs/j.bin  new\n"
+            )
+        );
+        // from the caches, the same
+        assert_eq!(run(), cold);
+        // the hashed member is shown by its number, its name and its hash
+        let loaded = LoadedProject::load(&project, &Cancel::default()).unwrap();
+        let tree = file_tree(&loaded);
+        let farc = flatten_all(&tree)
+            .into_iter()
+            .map(|(n, _)| n)
+            .find(|n| n.path == "0000/romfs/e.farc::0")
+            .unwrap();
+        let hash =
+            citrustool_archive::farc::farc_hash(&citrustool_archive::farc::utf16le("x.bcres"));
+        assert_eq!(farc.name, format!("0 x.bcres {hash:08x}"));
+        // listing and opening agree: a tagged chain opens as one, the stream with data after it
+        // opens as none
+        use citrustool_archive::{container::Kind, members};
+        assert_eq!(
+            members::list(&project, "0000/romfs/g.bin").unwrap().0,
+            Kind::LzChain
+        );
+        assert_eq!(
+            members::list(&project, "0000/romfs/i.arc::k.bin")
+                .unwrap()
+                .0,
+            Kind::LzChain
+        );
+        assert!(members::list(&project, "0000/romfs/j.bin").is_err());
+    }
+
+    #[test]
+    fn new_kinds_open_in_their_tools() {
+        let (_f, project) = new_kinds_project();
+        let models = crate::model_cmd::list_models(&project, None).unwrap();
+        let files: Vec<&str> = models
+            .lines()
+            .filter_map(|l| l.split_once(": ").map(|(f, _)| f))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "0000/romfs/b.ndcf",
+                "0000/romfs/c.cam",
+                "0000/romfs/d.rzpk::m.bcres",
+                "0000/romfs/e.farc::0",
+                "0000/romfs/f.cpk::0",
+                "0000/romfs/f.cpk::1",
+                "0000/romfs/g.bin::0",
+                "0000/romfs/h.narc::p.bcres",
+                "0000/romfs/i.arc::k.bin::0",
+                "0000/romfs/i.arc::k.bin::1",
+            ],
+            "{models}"
+        );
+        // each opens in Model
+        let project_m = citrustool_model::project::ModelProject::open(&project).unwrap();
+        for f in &files {
+            assert!(!project_m.models(f).unwrap().is_empty(), "{f}");
+        }
+    }
+
     #[test]
     fn a_chain_of_packed_darcs_lists_without_a_problem() {
         use citrustool_archive::{lz11, testing::darc_bytes};
@@ -225,11 +385,16 @@ mod tests {
         let mut chain = lz11::compress(&darc);
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         chain.extend(lz11::compress(&darc));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
         std::fs::write(project.join("0000/romfs/UI_bin.bin"), chain).unwrap();
         std::fs::write(project.join("0000/romfs/one.bin"), lz11::compress(&darc)).unwrap();
         let all = list_files(&project, None, false, true).unwrap();
         assert!(
-            all.contains("Compressed   0000/romfs/UI_bin.bin  LZ11 chain, 2 streams, new\n"),
+            all.contains("Archive      0000/romfs/UI_bin.bin  LZ11 chain, 2 streams, new\n"),
+            "{all}"
+        );
+        assert!(
+            all.contains("Archive      0000/romfs/UI_bin.bin::1  DARC, 1 file, LZ11\n"),
             "{all}"
         );
         assert!(!all.contains("not read"), "{all}");

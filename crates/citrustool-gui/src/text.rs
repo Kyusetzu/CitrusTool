@@ -2604,6 +2604,7 @@ mod tests {
             size: None,
             kind: None,
             children,
+            hash: None,
         }
     }
 

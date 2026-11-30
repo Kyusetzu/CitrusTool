@@ -30,6 +30,9 @@ pub struct FileNode {
     /// What the file is, read when the tree was built; None for folders and unknown files.
     pub kind: Option<FileKind>,
     pub children: Vec<FileNode>,
+    /// The hash a hashed container table keys this member by (a hashed FARC's), shown with its
+    /// name ([`crate::front::farc_names::show_in`]).
+    pub hash: Option<u32>,
 }
 
 /// The project's editable files per content (ExHeader, logo, plain region, ExeFS, RomFS) and its
@@ -123,6 +126,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
     verdicts.save_listing();
     let mut tree = tree_from(flat);
     attach_archives(root, &mut tree, cancel);
+    crate::front::farc_names::show_in(root, &mut tree);
     tree
 }
 
@@ -186,7 +190,18 @@ pub fn is_container(node: &FileNode) -> bool {
         && node.kind.as_ref().is_some_and(|k| {
             matches!(
                 k.format,
-                "GARC" | "Pack" | "SARC" | "NARC" | "DARC" | "OBT" | "BG4"
+                "GARC"
+                    | "Pack"
+                    | "SARC"
+                    | "NARC"
+                    | "DARC"
+                    | "OBT"
+                    | "BG4"
+                    | "RZPK"
+                    | "FARC"
+                    | "CPK"
+                    | "LZ10 chain"
+                    | "LZ11 chain"
             )
         })
 }
@@ -229,6 +244,7 @@ fn tree_from(flat: Vec<Flat>) -> Vec<FileNode> {
                     size: None,
                     kind: None,
                     children: Vec::new(),
+                    hash: None,
                 });
                 level.below.push(Level::default());
                 level.index.insert(head.to_string(), level.nodes.len() - 1);
@@ -435,6 +451,7 @@ mod tests {
                 detail: None,
             }),
             children: vec![],
+            hash: None,
         }
     }
 
@@ -447,6 +464,7 @@ mod tests {
             size: None,
             kind: None,
             children,
+            hash: None,
         }
     }
 

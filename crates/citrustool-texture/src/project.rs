@@ -448,8 +448,9 @@ const VERDICT_TOOL: &str = "texture";
 
 /// The version of the texture lists' judging code ([`Holder::of_file`], what holds textures,
 /// the layouts an archive names) the kept verdicts are made by: bumped with any change to it, so
-/// verdicts of the version before are dropped.
-const VERDICT_JUDGE: u32 = 1;
+/// verdicts of the version before are dropped. 2: an NDCF file's head is
+/// read as far as its deflate tables take ([`wrap::read_head`]).
+const VERDICT_JUDGE: u32 = 2;
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {

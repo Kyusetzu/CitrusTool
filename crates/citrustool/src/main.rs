@@ -141,7 +141,8 @@ enum Command {
         no_archives: bool,
     },
     /// Decompress BLZ-compressed code (an ExeFS `.code`, ctrtool's "LZSS") into plain code, or a
-    /// loose LZ10-, LZ11-, Yaz0-, CX LH- or BLZ-packed file into its plain bytes
+    /// loose LZ10-, LZ11-, Yaz0-, CX LH-, BLZ-, NDCF-, CRILAYLA- or Camelot-0x60-packed file
+    /// into its plain bytes
     Decompress {
         /// The compressed code or packed file
         #[arg(value_name = "INPUT")]

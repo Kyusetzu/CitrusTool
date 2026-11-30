@@ -589,17 +589,27 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 }
 
 /// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
-/// NARC or BG4; a GARC's come from the file tree), plain or packed: a look at its magic in its
-/// first bytes only, cheap enough for every file of a project; an OBT, which has no magic, by its
-/// table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its first bytes say
-/// how long it is). Whether it is one is for [`top_plain`] to tell. A walk unpacks a packed
+/// NARC, BG4, RZPK, FARC or CPK; a GARC's come from the file tree), plain or packed: a look at
+/// its magic in its first bytes only, cheap enough for every file of a project; an OBT, which has
+/// no magic, by its table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its
+/// first bytes say how long it is); an LZ chain by the head probe a listing uses
+/// ([`chain_probe`]: read only for a file that starts as an LZ10 or LZ11 stream, only as far as
+/// its first stream runs). Whether it is one is for [`top_plain`] to tell. A walk unpacks a packed
 /// member (a BG4's BLZ ones: BLZ gives a member's first bytes last) once, then shows it from the
 /// walk cache ([`WALKS`]) until the file changes.
 pub fn may_walk(path: &Path) -> bool {
     let magic = |b: &[u8]| {
-        [&b"darc"[..], b"SARC", b"NARC", bg4::MAGIC]
-            .iter()
-            .any(|m| b.starts_with(m))
+        [
+            &b"darc"[..],
+            b"SARC",
+            b"NARC",
+            bg4::MAGIC,
+            b"RZPK",
+            farc::MAGIC,
+            cpk::MAGIC,
+        ]
+        .iter()
+        .any(|m| b.starts_with(m))
     };
     let Ok(mut f) = File::open(path) else {
         return false;
@@ -614,6 +624,9 @@ pub fn may_walk(path: &Path) -> bool {
             .is_some_and(|(_, b)| magic(&b))
     {
         return true;
+    }
+    if wrap::by_type(&head).is_some_and(wrap::may_chain) && len <= container::MAX_CHAIN {
+        return chain_probe(&mut f, &head, len).is_ok_and(|p| p.is_some());
     }
     let Some(t) = obt::head_len(&head).filter(|&t| t as u64 <= len) else {
         return false;

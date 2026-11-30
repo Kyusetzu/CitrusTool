@@ -34,12 +34,14 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
 /// packed files by their inner kind, details with commas. 4: NARC by its chunk chain. 5: the
-/// note on a BFLIM CitrusTool-Texture cannot read. 6: CX LH, OBT, BLZ and BG4.
-const RULES: u32 = 6;
+/// note on a BFLIM CitrusTool-Texture cannot read. 6: CX LH, OBT, BLZ and BG4. 7: RZPK, FARC,
+/// CPK and LZ chains as containers, zlib, NDCF, CRILAYLA and Camelot 0x60 marks.
+const RULES: u32 = 7;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
-/// header size 0x1C. 4: CX LH, OBT, BLZ and BG4.
-const NESTED_RULES: u32 = 4;
+/// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
+/// Camelot members unpacked, members' names and hashes.
+const NESTED_RULES: u32 = 5;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -203,6 +205,7 @@ pub fn nodes(path: &str, g: &Garc, kinds: Option<&ArchiveKinds>) -> Vec<FileNode
                 size: Some(sub.length),
                 kind,
                 children,
+                hash: None,
             });
         }
     }
@@ -218,6 +221,7 @@ fn leaf(path: String, name: String, member: &MemberKind) -> FileNode {
         size: Some(member.size),
         kind: settled(member.kind.clone(), member.size),
         children: Vec::new(),
+        hash: None,
     }
 }
 
@@ -262,17 +266,7 @@ pub fn children(root: &Path, path: &str) -> Vec<FileNode> {
             Some(r) => member_nodes(path, r),
             None => member_nodes(
                 path,
-                &ContainerKinds::new(
-                    kind,
-                    shown
-                        .iter()
-                        .map(|m| Slot {
-                            segment: m.segment.clone(),
-                            size: m.len(),
-                            kind: None,
-                        })
-                        .collect(),
-                ),
+                &ContainerKinds::new(kind, shown.iter().map(|m| Slot::of(m, None)).collect()),
             ),
         }
     };
@@ -290,8 +284,9 @@ fn member_nodes(at: &str, c: &ContainerKinds) -> Vec<FileNode> {
             name: if c.kind == Kind::Pack {
                 format!("{}{}", address::JOIN, m.segment)
             } else {
-                m.segment.clone()
+                label(&m.segment, m.name.as_deref(), m.hash)
             },
+            hash: m.hash,
             dir: false,
             state: FileState::Unchanged,
             size: Some(m.size),
@@ -299,6 +294,27 @@ fn member_nodes(at: &str, c: &ContainerKinds) -> Vec<FileNode> {
             children: Vec::new(),
         })
         .collect()
+}
+
+/// What a front end notes of a container of `kind` whenever it shows one: an RZPK keeps fields
+/// it does not understand ([`citrustool_archive::rzpk::NOTE`]).
+pub fn container_note(kind: Kind) -> Option<&'static str> {
+    (kind == Kind::Rzpk).then_some(citrustool_archive::rzpk::NOTE)
+}
+
+/// How a front end names a member whose segment is `segment`: by it, followed by its `name`
+/// where the segment is its number, and its `hash` in 8 hex digits where a hashed table keys it
+/// ("3 model.bcres 1a2b3c4d", "3 1a2b3c4d").
+pub fn label(segment: &str, name: Option<&str>, hash: Option<u32>) -> String {
+    let mut out = segment.to_string();
+    if let Some(name) = name {
+        out.push(' ');
+        out.push_str(name);
+    }
+    if let Some(hash) = hash {
+        out.push_str(&format!(" {hash:08x}"));
+    }
+    out
 }
 
 /// Puts the members of every container `nested` knows below its node in `nodes`, at any depth
@@ -688,19 +704,30 @@ fn detect_with(r: &mut Reader, g: &Garc, cancel: &Cancel, limits: Limits) -> Res
 /// be a stream of it ([`wrap::stored_for`]): LZ10 and LZ11 store at most 9 bytes per 8 they
 /// make, plus their header and a slot's padding; CX LH its trees and up to 21 bits a byte. LZ10
 /// has to pass [`lz10::looks_lz10`] and CX LH [`citrustool_archive::lh::looks_lh`] (type 0x40
-/// alone never makes CX LH): no trial decode beyond the head.
-fn lz_size(b: &[u8], len: usize) -> Option<Claim> {
+/// alone never makes CX LH): no trial decode beyond the head. NDCF claims by its header; a
+/// Camelot 0x60 start only when its last stored bytes `last` (2 are enough) and its length may
+/// make a whole stream ([`citrustool_archive::camelot::may_be_whole_at`]).
+fn lz_size(b: &[u8], len: usize, last: &[u8]) -> Option<Claim> {
+    use citrustool_archive::{camelot, ndcf};
     let wrap = match b.first() {
         Some(0x11) => Wrap::Lz11,
         Some(0x10) if lz10::looks_lz10(b, len) => Wrap::Lz10,
         Some(0x40) if citrustool_archive::lh::looks_lh(b, len) => Wrap::Lh,
+        Some(b'N') if ndcf::is_ndcf(b, len as u64) => Wrap::Ndcf,
+        Some(&camelot::TYPE) if camelot::may_be_whole_at(b, last, len as u64) => Wrap::Camelot,
         _ => return None,
     };
-    let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
-    let size = if short == 0 {
-        u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)
-    } else {
-        short
+    let size = match wrap {
+        Wrap::Ndcf => u64::from(ndcf::plain_len(b)?),
+        Wrap::Camelot => camelot::plain_len(b)?,
+        _ => {
+            let short = u32::from_le_bytes([*b.get(1)?, *b.get(2)?, *b.get(3)?, 0]);
+            u64::from(if short == 0 {
+                u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)
+            } else {
+                short
+            })
+        }
     };
     let size = usize::try_from(size).ok().filter(|&s| s > 0)?;
     // what the first `want` plain bytes take stored, from this start
@@ -790,8 +817,14 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
     let at = base + sub.start;
     let len = usize::try_from(sub.length).map_err(std::io::Error::other)?;
     let head = r.read(at, len.min(PROBE))?;
+    // a Camelot 0x60 start is told by its last bytes too: no magic of its own
+    let last = if head.first() == Some(&citrustool_archive::camelot::TYPE) && len > head.len() {
+        r.read(at + (len - 2) as u64, 2)?
+    } else {
+        head[len.min(head.len()).saturating_sub(2)..len.min(head.len())].to_vec()
+    };
     // LZ first: a packed file's last stored bytes may look like a texture's footer
-    if let Some(claim) = lz_size(&head, len)
+    if let Some(claim) = lz_size(&head, len, &last)
         && let Some(kind) = lz_kind(r, at, len, claim)?
     {
         return Ok(kind);
@@ -2329,19 +2362,54 @@ mod tests {
                 msbt()
             );
         }
-        // a NARC member with the Camelot header is of an unknown codec, nowhere else
-        let mut camelot = vec![0x60, 0x40, 0, 0];
-        camelot.extend([0x33; 0x20]);
-        let narc = narc_bytes(false, false, 4, &[("a", &camelot)]);
+        // a NARC's Camelot member is told by what it holds, as a loose Camelot file is; a
+        // 0x60 start that is no Camelot stream stays unknown
+        let mut text = msbt();
+        text.extend(b"some text, some more text ".repeat(20));
+        let camelot = citrustool_archive::camelot::compress(&text).unwrap();
+        let mut junk = vec![0x60, 0x40, 0, 0];
+        junk.extend([0x33; 0x20]);
+        let narc = narc_bytes(false, false, 4, &[("a", &camelot), ("b", &junk)]);
         let n = "0000/romfs/c.narc";
         std::fs::write(project.join(n), &narc).unwrap();
         archive_kinds(&project, n, &Cancel::default()).unwrap();
         let t = tree(&project);
         assert_eq!(
-            find(&t, &format!("{n}::0")).unwrap().kind,
-            Some(FileKind::unknown_codec())
+            describe(&t, &format!("{n}::0")).unwrap(),
+            "MSBT, Camelot 0x60"
         );
-        assert_eq!(detect_bytes("", &camelot, &[], camelot.len() as u64), None);
+        assert_eq!(describe(&t, &format!("{n}::1")), None);
+        assert_eq!(detect_bytes("", &junk, &[], junk.len() as u64), None);
+    }
+
+    #[test]
+    fn garc_sub_files_packed_by_the_new_codecs() {
+        use citrustool_archive::{camelot, ndcf};
+        let mut text = msbt();
+        text.extend(b"some text, some more text ".repeat(20));
+        let mut junk = vec![0x60, 0x40, 0, 0];
+        junk.extend([0x33; 0x20]);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                one(camelot::compress(&text).unwrap()),
+                one(ndcf::compress(&text).unwrap()),
+                one(junk),
+            ],
+        );
+        let (_f, project) = project_with(&garc);
+        archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+        let t = tree(&project);
+        assert_eq!(
+            describe(&t, &format!("{GARC}::0000")).unwrap(),
+            "MSBT, Camelot 0x60"
+        );
+        assert_eq!(
+            describe(&t, &format!("{GARC}::0001")).unwrap(),
+            "MSBT, NDCF"
+        );
+        assert_eq!(describe(&t, &format!("{GARC}::0002")), None);
     }
 
     #[test]
@@ -2864,21 +2932,35 @@ mod tests {
     }
 
     #[test]
-    fn a_camelot_member_is_told_before_any_unpack() {
-        use citrustool_archive::testing::{blz_bytes, narc_bytes};
-        use citrustool_archive::{blz, narc, wrap};
-        // a Camelot header before a sound BLZ stream: the stored bytes are both
-        let mut camelot = vec![0x60, 0xFF, 0xFF, 0x00];
-        camelot.extend([0x33; 0x1C]);
-        camelot.extend(blz_bytes(&b"some text, some more text ".repeat(40)));
-        assert!(narc::is_camelot(&camelot) && blz::is_blz(&camelot));
-        let narc = narc_bytes(false, false, 4, &[("a", &camelot)]);
+    fn a_camelot_member_is_unpacked_as_a_loose_camelot_file() {
+        use citrustool_archive::testing::{narc_bytes, sarc_bytes};
+        use citrustool_archive::{camelot, wrap};
+        // a Camelot member holding a SARC is gone into, below the top file and deeper down
+        let sarc = sarc_bytes(false, 4, &[("in.msbt", &msbt())]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", &camelot::compress(&sarc).unwrap())],
+        );
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("c.narc"), narc).unwrap();
+        std::fs::write(dir.path().join("c.narc"), &narc).unwrap();
         let (before, _) = wrap::unpacked_so_far();
         let read = kinds_uncached(dir.path(), "c.narc", &Cancel::default()).unwrap();
-        assert_eq!(wrap::unpacked_so_far().0 - before, 0);
-        assert_eq!(kinds_in(&read.nested, "c.narc"), ["unknown codec"]);
+        assert_eq!(wrap::unpacked_so_far().0 - before, 1);
+        assert_eq!(
+            kinds_in(&read.nested, "c.narc"),
+            ["SARC, 1 file, Camelot 0x60"]
+        );
+        assert_eq!(kinds_in(&read.nested, "c.narc::0"), ["MSBT"]);
+        let outer = sarc_bytes(false, 4, &[("n.narc", &narc)]);
+        std::fs::write(dir.path().join("o.sarc"), outer).unwrap();
+        let read = kinds_uncached(dir.path(), "o.sarc", &Cancel::default()).unwrap();
+        assert_eq!(
+            kinds_in(&read.nested, "o.sarc::n.narc"),
+            ["SARC, 1 file, Camelot 0x60"]
+        );
+        assert_eq!(kinds_in(&read.nested, "o.sarc::n.narc::0"), ["MSBT"]);
     }
 
     #[test]

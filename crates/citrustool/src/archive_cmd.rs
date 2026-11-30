@@ -328,7 +328,8 @@ fn list_inner(target: &Target) -> Result<String> {
         (None, None) => return Err(citrustool_archive::container::none_found(&at).into()),
     };
     let mut out = format!("Container: {}\n", kind.name());
-    let nodes = nodes_of(&at, &read);
+    let mut nodes = nodes_of(&at, &read);
+    crate::front::farc_names::show_in(&target.root, &mut nodes);
     // the plain-or-packed mark of a top GARC's sub-files whose kind is not known
     let garc = read.garc.as_ref().filter(|_| target.segments.is_empty());
     let mut file = std::io::BufReader::new(std::fs::File::open(target.root.join(&target.path))?);
@@ -354,7 +355,10 @@ fn list_inner(target: &Target) -> Result<String> {
             .path
             .strip_prefix(&format!("{at}{}", address::JOIN))
             .unwrap_or(&node.name);
-        out.push_str(&format!("{name:<10} {size:>10} bytes  {what}{packed}\n"));
+        out.push_str(&format!(
+            "{name:<10} {size:>10} bytes  {what}{packed}{}\n",
+            shown_as(node, name)
+        ));
         member_lines(&node.path, &node.children, 1, &mut out);
         if crate::front::archives::is_empty(node) {
             empty += 1;
@@ -377,6 +381,9 @@ fn list_inner(target: &Target) -> Result<String> {
     out.push_str(&left_out(hidden));
     if kind == Kind::Bg4 {
         out.push_str(&bg4_note(target, &at));
+    }
+    if let Some(note) = crate::front::archives::container_note(kind) {
+        out.push_str(&format!("note: {note}\n"));
     }
     if let Some(problem) = read.problem(&at) {
         out.push_str(&format!("{problem}\n"));
@@ -432,6 +439,28 @@ fn bg4_note(target: &Target, at: &str) -> String {
     }
 }
 
+/// What a member line says of `node` (whose segment is `segment`) beyond its segment: its name
+/// where the segment is its number, its hash where a hashed table keys it ("  (x.bcres, hash
+/// 1a2b3c4d)"); nothing for any other member.
+fn shown_as(node: &FileNode, segment: &str) -> String {
+    let hash = node.hash.map(|h| format!("{h:08x}"));
+    let name = node
+        .name
+        .strip_prefix(segment)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .map(|rest| match &hash {
+            Some(h) => rest.strip_suffix(h.as_str()).unwrap_or(rest).trim_end(),
+            None => rest,
+        })
+        .filter(|n| !n.is_empty());
+    match (name, hash) {
+        (Some(n), Some(h)) => format!("  ({n}, hash {h})"),
+        (None, Some(h)) => format!("  (hash {h})"),
+        (Some(n), None) => format!("  ({n})"),
+        (None, None) => String::new(),
+    }
+}
+
 /// The lines of a nested container's members (below the node `up`), `depth` levels in: the
 /// segment, the stored size and the format.
 fn member_lines(up: &str, nodes: &[FileNode], depth: usize, out: &mut String) {
@@ -446,8 +475,9 @@ fn member_lines(up: &str, nodes: &[FileNode], depth: usize, out: &mut String) {
             .map_or_else(|| "-".to_string(), |k| k.format.to_string());
         let indent = "  ".repeat(depth);
         out.push_str(&format!(
-            "{indent}::{segment:<7} {:>10} bytes  {what}\n",
-            node.size.unwrap_or(0)
+            "{indent}::{segment:<7} {:>10} bytes  {what}{}\n",
+            node.size.unwrap_or(0),
+            shown_as(node, segment)
         ));
         member_lines(&node.path, &node.children, depth + 1, out);
     }
@@ -747,6 +777,125 @@ mod tests {
         let target = Target::open(&file, None, None).unwrap();
         let text = replace_member(&target, "a.bin", &new, None, true).unwrap();
         assert!(!text.contains("unpacked"), "{text}");
+    }
+
+    /// A loose `file` of `bytes` in a fresh folder, and its target.
+    fn loose_new(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn archive_cli_takes_new_kinds() {
+        use citrustool_archive::testing::{cpk_bytes, crilayla_literals, farc_bytes, rzpk_bytes};
+        use citrustool_archive::{lz11, members};
+        let text = b"MsgStdBn and some text, some more text, the end".repeat(8);
+        let mut chain = lz11::compress(&text);
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(b"a second stream, a second stream"));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        let cri = crilayla_literals(&text);
+        let cases: [(&str, Vec<u8>, &str, &str); 4] = [
+            (
+                "a.rzpk",
+                rzpk_bytes(false, (7, 9), &[("t.msbt", &text), ("u.bin", b"blob")]),
+                "RZPK",
+                "t.msbt",
+            ),
+            (
+                "b.farc",
+                farc_bytes(4, false, &[("t.msbt", &text), ("u.bin", b"blob")]),
+                "FARC",
+                "t.msbt",
+            ),
+            (
+                "c.cpk",
+                cpk_bytes(0x20, &[(&cri, text.len() as u64), (b"blob", 4)]),
+                "CPK",
+                "0",
+            ),
+            ("d.bin", chain, "LZ chain", "0"),
+        ];
+        for (name, bytes, kind, first) in cases {
+            let (dir, file) = loose_new(name, &bytes);
+            let target = Target::open(&file, None, None).unwrap();
+            let list = list_archive(&target).unwrap();
+            assert!(list.starts_with(&format!("Container: {kind}\n")), "{list}");
+            assert!(
+                list.contains(&format!("{first:<10}")) && list.contains("MSBT"),
+                "{list}"
+            );
+            assert!(list.contains("2 files\n"), "{list}");
+            // extract, change the first member, build back
+            let out = dir.path().join("out");
+            let target = Target::open(&file, None, None).unwrap();
+            let done = extract_archive(&target, &out, false).unwrap();
+            assert!(done.starts_with("Extracted 2 files"), "{done}");
+            assert_eq!(std::fs::read(out.join(first)).unwrap(), text, "{name}");
+            let mut changed = text.clone();
+            changed[20] = b'X';
+            std::fs::write(out.join(first), &changed).unwrap();
+            let target = Target::open(&file, None, None).unwrap();
+            let built = build_archive(&target, &out, true, None, true).unwrap();
+            assert!(built.contains('1'), "{name}: {built}");
+            let at = format!("{name}::{first}");
+            assert_eq!(members::read(dir.path(), &at).unwrap(), changed, "{name}");
+            // and replace it back
+            let new = dir.path().join("new.bin");
+            std::fs::write(&new, &text).unwrap();
+            let target = Target::open(&file, None, None).unwrap();
+            replace_member(&target, first, &new, None, true).unwrap();
+            assert_eq!(members::read(dir.path(), &at).unwrap(), text, "{name}");
+        }
+    }
+
+    #[test]
+    fn rzpk_note_shown() {
+        use citrustool_archive::testing::rzpk_bytes;
+        let (_dir, file) = loose_new("a.rzpk", &rzpk_bytes(true, (7, 9), &[("a.bin", b"ab")]));
+        let list = list_archive(&Target::open(&file, None, None).unwrap()).unwrap();
+        assert!(
+            list.contains(&format!("note: {}\n", citrustool_archive::rzpk::NOTE)),
+            "{list}"
+        );
+        assert_eq!(
+            crate::front::archives::container_note(citrustool_archive::container::Kind::Rzpk),
+            Some(citrustool_archive::rzpk::NOTE)
+        );
+        // no other container has it
+        let (_dir, file) = loose();
+        let list = list_archive(&Target::open(&file, None, None).unwrap()).unwrap();
+        assert!(!list.contains("note:"), "{list}");
+    }
+
+    #[test]
+    fn farc_hash_and_name_in_list() {
+        use citrustool_archive::farc::{farc_hash, utf16le};
+        use citrustool_archive::testing::farc_bytes;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let farc = farc_bytes(5, true, &[("x.bcres", b"model one"), ("y.bin", b"blob")]);
+        let file = project.join("0000/romfs/e.farc");
+        std::fs::write(&file, farc).unwrap();
+        // the project holds a file named as one of the hashed members
+        std::fs::write(project.join("0000/romfs/x.bcres"), b"loose").unwrap();
+        let target = Target::open(Path::new("0000/romfs/e.farc"), Some(&project), None).unwrap();
+        let list = list_archive(&target).unwrap();
+        let (x, y) = (farc_hash(&utf16le("x.bcres")), farc_hash(&utf16le("y.bin")));
+        // the table is sorted by hash: which number each has
+        let (nx, ny) = if x < y { (0, 1) } else { (1, 0) };
+        let line = |n: usize| {
+            list.lines()
+                .find(|l| l.starts_with(&format!("{n:<10}")))
+                .unwrap()
+        };
+        assert!(
+            line(nx).ends_with(&format!("(x.bcres, hash {x:08x})")),
+            "{list}"
+        );
+        assert!(line(ny).ends_with(&format!("(hash {y:08x})")), "{list}");
     }
 
     fn loose() -> (tempfile::TempDir, PathBuf) {

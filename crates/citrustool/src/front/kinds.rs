@@ -123,8 +123,6 @@ impl FileKind {
         FileKind::new(Category::Empty, "Empty")
     }
 
-    /// A NARC member with the Camelot 0x60 header (`citrustool_archive::narc::is_camelot`):
-    /// packed by a codec CitrusTool does not know, so it opens in hex.
     pub fn unknown_codec() -> FileKind {
         FileKind::new(Category::Compressed, "unknown codec")
     }
@@ -155,9 +153,14 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
-    // a BG4's names may run past the head: its header is read in full, never its data
-    if let Some(h) =
-        citrustool_archive::bg4::head_len(&head).filter(|&h| h as u64 <= len && h > head.len())
+    // a BG4's names, an RZPK's, FARC's or CPK's tables may run past the head: they are read in
+    // full, never the data
+    use citrustool_archive::{bg4, cpk, farc, rzpk};
+    if let Some(h) = bg4::head_len(&head)
+        .or_else(|| rzpk::head_len(&head))
+        .or_else(|| farc::head_len(&head))
+        .or_else(|| cpk::head_len(&head))
+        .filter(|&h| h as u64 <= len && h > head.len())
     {
         file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
         (&mut file)
@@ -166,10 +169,20 @@ pub fn detect(path: &Path) -> Option<FileKind> {
             .ok()?;
     }
     use citrustool_archive::Kind;
-    if let Some(kind @ (Kind::Obt | Kind::Bg4)) =
+    if let Some(kind @ (Kind::Obt | Kind::Bg4 | Kind::Rzpk | Kind::Farc | Kind::Cpk)) =
         citrustool_archive::container::detect_file(&head, len, Some(name), None, &tail)
     {
         return container_kind(kind, &head, len);
+    }
+    // CRILAYLA keeps its first plain bytes at its end: they tell, nothing is decoded
+    if head.starts_with(citrustool_archive::crilayla::MAGIC) {
+        let n = citrustool_archive::crilayla::PREFIX as u64;
+        if len >= n && citrustool_archive::crilayla::is_crilayla(&head, len) {
+            let mut last = Vec::new();
+            file.seek(SeekFrom::Start(len - n)).ok()?;
+            (&mut file).take(n).read_to_end(&mut last).ok()?;
+            return crilayla_kind(&head, &last, len);
+        }
     }
     // BLZ is read from the end: a file whose footer says so is read whole, as an open does,
     // unless its head tells what it is already (listing's one exception to reading heads only)
@@ -215,8 +228,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 
 /// The version of [`detect`] the kept kinds are made by: bumped with any change to what
 /// `detect` finds of a file (a new format, a rule fixed), so verdicts of the version before are
-/// dropped ([`citrustool_archive::verdicts`]).
-pub const VERDICT_JUDGE: u32 = 1;
+/// dropped ([`citrustool_archive::verdicts`]). 2: RZPK, FARC, CPK, CRILAYLA, CRI audio, LZ
+/// chains as archives by their full check.
+pub const VERDICT_JUDGE: u32 = 2;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -302,14 +316,21 @@ fn whole_stream(b: &[u8], kind: FileKind) -> Option<FileKind> {
     if wrap::detect(b).is_some() {
         return Some(kind);
     }
-    let (codec, n) = wrap::chain_len(b)?;
-    Some(chain_kind(codec, Some(n)))
+    // a chain only by its full check, as an open checks it: one stream with data after it is
+    // no container
+    let (codec, _) = wrap::chain_len(b)?;
+    let chain = citrustool_archive::lzchain::whole(b)?;
+    Some(chain_kind(codec, Some(chain.streams.len())))
 }
 
-/// A chain of LZ streams of `codec`, with how many when that is known (the whole file was read).
-fn chain_kind(codec: citrustool_archive::wrap::Wrap, streams: Option<usize>) -> FileKind {
+/// A chain of LZ streams of `codec` (a container of its streams), with how many when that is
+/// known (the whole file was read).
+pub(crate) fn chain_kind(
+    codec: citrustool_archive::wrap::Wrap,
+    streams: Option<usize>,
+) -> FileKind {
     let mut chain = FileKind::new(
-        Category::Compressed,
+        Category::Archive,
         match codec {
             citrustool_archive::wrap::Wrap::Lz10 => "LZ10 chain",
             _ => "LZ11 chain",
@@ -353,6 +374,27 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
         None if wrap == Wrap::Blz => Some(FileKind::new(Category::Compressed, wrap.name())),
         None => None,
     }
+}
+
+/// The kind of a CRILAYLA file or member of `len` stored bytes starting as `head`, whose last
+/// bytes are `tail` (at least its 0x100-byte plain prefix): what its first plain bytes are,
+/// marked CRILAYLA ("CGFX, CRILAYLA"), from [`citrustool_archive::crilayla::prefix_of`], nothing
+/// decoded. A kind only a footer tells (BCLIM, BFLIM) is not seen in the prefix: such a file is
+/// "CRILAYLA". None when `head` is no CRILAYLA header.
+pub(crate) fn crilayla_kind(head: &[u8], tail: &[u8], len: u64) -> Option<FileKind> {
+    use citrustool_archive::crilayla;
+    use citrustool_archive::wrap::Wrap;
+    if !crilayla::is_crilayla(head, len) {
+        return None;
+    }
+    let plain_len = crilayla::plain_len(head)?;
+    let prefix = crilayla::prefix_of(tail)?;
+    Some(
+        match sound_inside(detect_bytes("", prefix, &[], plain_len), prefix, plain_len) {
+            Some(kind) => packed(kind, Wrap::Crilayla),
+            None => FileKind::new(Category::Compressed, Wrap::Crilayla.name()),
+        },
+    )
 }
 
 /// How many plain bytes a first round of [`staged_head`] makes: a CGFX header names where its
@@ -438,6 +480,10 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
             container_kind(citrustool_archive::Kind::Bg4, head, len)?
         }
         _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
+        // an ACB cue sheet or AWB wave bank (CPK members): opens in hex
+        _ if citrustool_archive::cpk::is_cri_audio(head) => {
+            FileKind::new(Category::Sound, "CRI audio")
+        }
         _ => match (footer(tail, len), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
             (Some(b"FLIM"), _) => bflim(tail, len),
@@ -473,8 +519,9 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     let count = format!("{empty} empty");
     kind.detail = Some(match kind.detail {
         None => count,
-        Some(detail) => match ["LZ10", "LZ11", "Yaz0", "CX LH", "BLZ"]
+        Some(detail) => match CODECS
             .into_iter()
+            .map(citrustool_archive::wrap::Wrap::name)
             .find_map(|lz| Some((detail.strip_suffix(lz)?, lz)))
         {
             Some(("", lz)) => format!("{count}, {lz}"),
@@ -484,6 +531,22 @@ pub fn count_empty(mut kind: FileKind, empty: usize) -> FileKind {
     });
     kind
 }
+
+/// Every codec a kind's detail may end with ([`packed`]).
+const CODECS: [citrustool_archive::wrap::Wrap; 9] = {
+    use citrustool_archive::wrap::Wrap;
+    [
+        Wrap::Lz10,
+        Wrap::Lz11,
+        Wrap::Yaz0,
+        Wrap::Lh,
+        Wrap::Blz,
+        Wrap::Zlib,
+        Wrap::Ndcf,
+        Wrap::Crilayla,
+        Wrap::Camelot,
+    ]
+};
 
 /// What a slot of `size` bytes is, from its `kind` as read or cached: Empty when it holds
 /// nothing, else the kind with this version's notes.
@@ -515,11 +578,22 @@ pub fn bg4_hash_note(kind: &FileKind) -> Option<String> {
     })
 }
 
+/// What a front end says of an RZPK whenever it shows one (none when `kind` is no RZPK): the
+/// field it keeps without knowing it ([`citrustool_archive::rzpk::NOTE`]).
+pub fn rzpk_note(kind: &FileKind) -> Option<String> {
+    (kind.format == "RZPK").then(|| {
+        format!(
+            "RZPK: {}. CitrusTool does not know what it means and leaves it as it is.",
+            citrustool_archive::rzpk::NOTE
+        )
+    })
+}
+
 /// How a BG4's detail counts the name hashes that do not match ("1 name hash differs").
 const HASH_DIFFERS: &str = " name hash differs";
 const HASHES_DIFFER: &str = " name hashes differ";
 
-/// The kind of an OBT or a BG4 container (`kind`) whose first bytes are `head` (holding its
+/// The kind of an OBT, BG4, RZPK, FARC or CPK container (`kind`) whose first bytes are `head` (holding its
 /// table, a BG4's names too) and whose length is `len`: its member count, for a BG4 also how
 /// many name hashes do not match; a BG4 index (version 0x0004, its data in another file) is no
 /// container to open but a "BG4 index". None for any other kind, or a table that does not read.
@@ -556,8 +630,37 @@ pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> 
                 .or(Some("empty".into()));
             Some(k)
         }
+        Kind::Rzpk => {
+            let n = citrustool_archive::rzpk::read_head(head, len)
+                .ok()?
+                .entries
+                .len();
+            Some(members_kind("RZPK", n))
+        }
+        Kind::Farc => {
+            let n = citrustool_archive::farc::read_head(head, len)
+                .ok()?
+                .entries
+                .len();
+            Some(members_kind("FARC", n))
+        }
+        Kind::Cpk => {
+            let n = citrustool_archive::cpk::read_head(head, len)
+                .ok()?
+                .entries
+                .len();
+            Some(members_kind("CPK", n))
+        }
         _ => None,
     }
+}
+
+/// An archive of `format` with `n` members ("RZPK, 2 members"; "RZPK, empty" for none).
+fn members_kind(format: &'static str, n: usize) -> FileKind {
+    let mut k = FileKind::new(Category::Archive, format);
+    k.detail = counts(&[(u32::try_from(n).unwrap_or(u32::MAX), "member", "members")])
+        .or(Some("empty".into()));
+    k
 }
 
 /// Why a BFLIM opens in hex: CitrusTool-Texture refuses its footer.
@@ -658,13 +761,20 @@ pub const FORMATS: &[&str] = &[
     "LZ11",
     "LZ10 chain",
     "LZ11 chain",
-    "unknown codec",
     "Pack",
     "CX LH",
     "BLZ",
     "OBT",
     "BG4",
     "BG4 index",
+    "RZPK",
+    "FARC",
+    "CPK",
+    "CRI audio",
+    "zlib",
+    "NDCF",
+    "CRILAYLA",
+    "Camelot 0x60",
 ];
 
 /// The format named `name` as [`FileKind::format`] holds it, if this knows it.
@@ -981,7 +1091,7 @@ mod tests {
         let k = detect(&path).unwrap();
         assert_eq!(
             (k.category, k.describe()),
-            (Category::Compressed, "LZ11 chain".to_string())
+            (Category::Archive, "LZ11 chain".to_string())
         );
     }
 
@@ -1002,10 +1112,12 @@ mod tests {
             let mut chain = lz11::compress(&first);
             chain.resize(chain.len().div_ceil(4) * 4, 0);
             chain.extend(lz11::compress(&small));
+            // a chain ends at its last stream's fill
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
             let k = at("UI_bin.bin", chain).unwrap();
             assert_eq!(
                 (k.category, k.describe()),
-                (Category::Compressed, "LZ11 chain, 2 streams".to_string())
+                (Category::Archive, "LZ11 chain, 2 streams".to_string())
             );
         }
         // one stream stays what it holds
@@ -1091,7 +1203,7 @@ mod tests {
         kinds.push(kind("x", &sarc_bytes(&[])).unwrap());
         let narc = citrustool_archive::testing::narc_bytes(false, false, 4, &[]);
         kinds.push(kind("x", &narc).unwrap());
-        kinds.push(FileKind::unknown_codec());
+        kinds.push(kind("x", b"AFS2\x01\x04\x02\x00").unwrap());
         kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
@@ -1103,6 +1215,7 @@ mod tests {
             let mut chain = codec(b"darc one");
             chain.resize(chain.len().div_ceil(4) * 4, 0);
             chain.extend(codec(b"darc two"));
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
             kinds.push(whole_stream(&chain, FileKind::empty()).unwrap());
         }
         let bg4 = bg4_file();
@@ -1111,18 +1224,30 @@ mod tests {
         index[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
         index.truncate(u32::from_le_bytes(index[8..12].try_into().unwrap()) as usize);
         use citrustool_archive::Kind;
-        for (k, b) in [(Kind::Bg4, &bg4), (Kind::Obt, &obt), (Kind::Bg4, &index)] {
+        use citrustool_archive::testing::{cpk_bytes, farc_bytes, rzpk_bytes};
+        let rzpk = rzpk_bytes(true, (0, 0), &[("a", b"ab")]);
+        let farc = farc_bytes(1, false, &[("a", b"ab")]);
+        let cpk = cpk_bytes(0x20, &[(b"ab", 2)]);
+        for (k, b) in [
+            (Kind::Bg4, &bg4),
+            (Kind::Obt, &obt),
+            (Kind::Bg4, &index),
+            (Kind::Rzpk, &rzpk),
+            (Kind::Farc, &farc),
+            (Kind::Cpk, &cpk),
+        ] {
             kinds.push(container_kind(k, b, b.len() as u64).unwrap());
         }
         for k in &kinds {
             assert_eq!(known_format(k.format), Some(k.format));
         }
         // every listed format is one detection or the archives (LZ10, LZ11, Pack) and the
-        // codecs (CX LH, BLZ) name
+        // codecs name
         let seen: std::collections::BTreeSet<&str> = kinds
             .iter()
             .map(|k| k.format)
-            .chain(["LZ10", "LZ11", "Pack", "CX LH", "BLZ"])
+            .chain(["Pack"])
+            .chain(CODECS.map(citrustool_archive::wrap::Wrap::name))
             .collect();
         assert_eq!(seen, FORMATS.iter().copied().collect());
         assert_eq!(known_format("nope"), None);
@@ -1391,16 +1516,6 @@ mod tests {
     }
 
     #[test]
-    fn a_camelot_member_is_compressed_with_an_unknown_codec() {
-        let k = FileKind::unknown_codec();
-        assert_eq!(
-            (k.category, k.format),
-            (Category::Compressed, "unknown codec")
-        );
-        assert_eq!(known_format(k.format), Some("unknown codec"));
-    }
-
-    #[test]
     fn raw_icon_not_tagged() {
         // a headerless 48x48 RGB565 icon named .ctpk
         let icon: Vec<u8> = (0..48 * 48 * 2).map(|i| (i * 7 % 251) as u8).collect();
@@ -1499,6 +1614,84 @@ mod tests {
         for format in ["CX LH", "BLZ", "OBT", "BG4", "BG4 index"] {
             assert_eq!(known_format(format), Some(format));
         }
+    }
+
+    #[test]
+    fn camelot_file_tagged_by_inner_kind() {
+        use citrustool_archive::testing::{cpk_bytes, crilayla_literals, farc_bytes, rzpk_bytes};
+        use citrustool_archive::{camelot, lz11, ndcf};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path).map(|k| (k.category, k.describe()))
+        };
+        let cgfx = sound_cgfx();
+        let mut bch = b"BCH\0".to_vec();
+        bch.extend(b"a model in a BCH ".repeat(30));
+        let model = |d: &str| Some((Category::Model, d.to_string()));
+        assert_eq!(
+            at("a.cam", camelot::compress(&bch).unwrap()),
+            model("BCH, not readable yet, Camelot 0x60")
+        );
+        assert_eq!(
+            at("b.bin", ndcf::compress(&cgfx).unwrap()),
+            model("CGFX, NDCF")
+        );
+        // CRILAYLA keeps its first 0x100 plain bytes at its end: they tell
+        assert_eq!(
+            at("c.bin", crilayla_literals(&cgfx)),
+            model("CGFX, CRILAYLA")
+        );
+        // the containers name their members
+        let archive = |d: &str| Some((Category::Archive, d.to_string()));
+        let rzpk = rzpk_bytes(true, (1, 2), &[("m.bcres", &cgfx), ("n.bin", b"blob")]);
+        assert_eq!(at("d.bin", rzpk), archive("RZPK, 2 members"));
+        let farc = farc_bytes(5, true, &[("x.bcres", &cgfx)]);
+        assert_eq!(at("e.bin", farc), archive("FARC, 1 member"));
+        let cpk = cpk_bytes(0x20, &[(&cgfx, cgfx.len() as u64), (b"ab", 2)]);
+        assert_eq!(at("f.cpk", cpk), archive("CPK, 2 members"));
+        let mut chain = lz11::compress(&cgfx);
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(&cgfx));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        assert_eq!(at("g.bin", chain.clone()), archive("LZ11 chain, 2 streams"));
+        // one stream and data after it is no chain: no container to open
+        let mut junk = lz11::compress(&cgfx);
+        junk.resize(junk.len().div_ceil(4) * 4, 0);
+        junk.extend([0x11, 0x20, 0, 0, 0x55, 0x55, 0x55, 0x55]);
+        let k = at("h.bin", junk);
+        assert!(
+            k.as_ref().is_none_or(|(c, _)| *c != Category::Archive),
+            "{k:?}"
+        );
+        // ACB/AWB inside a CPK and the codec marks read back from a cache
+        assert_eq!(
+            detect_bytes("", b"AFS2\x01\x04\x02\x00", &[], 8).map(|k| k.describe()),
+            Some("CRI audio".into())
+        );
+        for format in [
+            "RZPK",
+            "FARC",
+            "CPK",
+            "CRI audio",
+            "zlib",
+            "NDCF",
+            "CRILAYLA",
+            "Camelot 0x60",
+        ] {
+            assert_eq!(known_format(format), Some(format));
+        }
+        // an empty-slot count goes before every codec's mark
+        let k = FileKind {
+            category: Category::Archive,
+            format: "DARC",
+            detail: Some("2 files, Camelot 0x60".into()),
+        };
+        assert_eq!(
+            count_empty(k, 1).describe(),
+            "DARC, 2 files, 1 empty, Camelot 0x60"
+        );
     }
 
     #[test]

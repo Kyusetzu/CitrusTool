@@ -330,6 +330,31 @@ fn kept() -> &'static Mutex<Kept> {
     &KEPT_SETS
 }
 
+/// Shows the names the name set of the project `root` knows for the hashed members among
+/// `nodes`, at any depth ("3 model.bcres 1a2b3c4d", by [`crate::front::archives::label`]): the
+/// set is taken once ([`project_names`]), and only when a hashed member is there.
+pub fn show_in(root: &Path, nodes: &mut [crate::front::files::FileNode]) {
+    use crate::front::files::FileNode;
+    fn any(nodes: &[FileNode]) -> bool {
+        nodes.iter().any(|n| n.hash.is_some() || any(&n.children))
+    }
+    fn set(nodes: &mut [FileNode], names: &FarcNames) {
+        for n in nodes {
+            if let Some(h) = n.hash {
+                let segment = n
+                    .path
+                    .rsplit_once(citrustool_archive::address::JOIN)
+                    .map_or(n.path.as_str(), |(_, s)| s);
+                n.name = crate::front::archives::label(segment, names.name_of(h), Some(h));
+            }
+            set(&mut n.children, names);
+        }
+    }
+    if any(nodes) {
+        set(nodes, &project_names(root));
+    }
+}
+
 /// The name set of the project `root`, the same for the CLI and the GUI: kept in memory while
 /// its file list stays, else read from [`CACHE`] when it was made for this file list, else
 /// collected from the files and cached (a cache that cannot be written is only not cached). Each

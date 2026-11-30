@@ -2271,6 +2271,119 @@ mod tests {
         garc_bytes(0x0400, 4, &[one(nested_sarc())])
     }
 
+    /// Whether the model pane has the model at `path` open, its model read.
+    fn model_open_at(h: &H, path: &str) -> bool {
+        h.state().model_panes.iter().any(|m| {
+            m.open.as_ref().is_some_and(|o| {
+                o.path == path && o.models.first().is_some_and(|m| m.name == "thing")
+            })
+        })
+    }
+
+    #[test]
+    fn camelot_cgfx_opens_in_model() {
+        use citrustool_archive::camelot;
+        let cam = camelot::compress(&citrustool_model::testing::cgfx_model()).unwrap();
+        let narc = citrustool_archive::testing::narc_bytes(
+            false,
+            true,
+            4,
+            &[("m.bcres", &cam), ("b.bin", b"other")],
+        );
+        for light in [false, true] {
+            let f = fixture_with(&narc, &[("arc/c.cam", cam.clone())]);
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            // a loose Camelot file
+            assert!(beside(&h, "c.cam", "Model"), "its tag");
+            get(&h, "c.cam").click();
+            settle(&mut h);
+            assert!(
+                model_open_at(&h, "0000/romfs/arc/c.cam"),
+                "the loose file opens"
+            );
+            // a NARC's Camelot member, as the loose file
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            assert!(beside(&h, "m.bcres", "Model"), "the member's tag");
+            get(&h, "m.bcres").click();
+            settle(&mut h);
+            assert!(model_open_at(&h, &at("m.bcres")), "the member opens");
+        }
+    }
+
+    #[test]
+    fn rzpk_member_model_two_levels_marks_parents() {
+        use citrustool_archive::testing::{darc_bytes, rzpk_bytes};
+        let darc = darc_bytes(&[
+            ("m.bcres", citrustool_model::testing::cgfx_model()),
+            ("a.bin", b"other".to_vec()),
+        ]);
+        let rzpk = rzpk_bytes(true, (7, 9), &[("in.darc", &darc), ("b.bin", b"sibling")]);
+        for light in [false, true] {
+            let f = garc_fixture(&rzpk);
+            let root = f.dir.path().join("project");
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            assert!(beside(&h, "7", "Archive"), "the RZPK's tag");
+            get(&h, "7").click();
+            settle(&mut h);
+            // the RZPK's note, as an info card
+            assert!(
+                h.query_all_by_label_contains(citrustool_archive::rzpk::NOTE)
+                    .next()
+                    .is_some(),
+                "the note"
+            );
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            press(&mut h, "in.darc", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "m.bcres").click();
+            settle(&mut h);
+            let member = at("in.darc::m.bcres");
+            assert!(model_open_at(&h, &member));
+            {
+                let pane = h
+                    .state_mut()
+                    .model_panes
+                    .iter_mut()
+                    .find(|m| m.open.is_some())
+                    .unwrap();
+                use citrustool_model::patch::{ColorEdit, ColorSlot};
+                pane.change(|e| {
+                    e.colors.push(ColorEdit {
+                        material: "skin_material".into(),
+                        slot: ColorSlot::Diffuse,
+                        rgba: [1.0, 0.0, 0.0, 1.0],
+                    })
+                });
+                pane.save_edits(false);
+            }
+            settle(&mut h);
+            let before = citrustool_model::testing::cgfx_model();
+            assert_ne!(
+                citrustool_archive::members::read(&root, &member).unwrap(),
+                before
+            );
+            // every level on the way says so, the siblings do not
+            for name in ["7", "in.darc", "m.bcres"] {
+                assert!(beside(&h, name, "changed"), "{name} is changed");
+            }
+            assert!(!beside(&h, "a.bin", "changed"));
+            assert!(!beside(&h, "b.bin", "changed"));
+            // the sibling keeps its bytes
+            assert_eq!(
+                citrustool_archive::members::read(&root, &at("b.bin")).unwrap(),
+                b"sibling"
+            );
+        }
+    }
+
     #[test]
     fn hex_edit_two_levels_deep_marks_parents() {
         let f = garc_fixture(&garc_of_nested());
