@@ -185,6 +185,7 @@ pub(super) fn garc_nested(
         let below = format!("{at}{}", address::JOIN);
         have.retain(|a, _| *a != at && !a.starts_with(&below));
         let k = &kinds.entries[e][s];
+        r.unpacked_within();
         let read = g
             .sub(e, s)
             .filter(|sub| sub.length <= members::MAX_MEMBER)
@@ -286,6 +287,9 @@ pub(super) fn top_pass(
         f: File::open(&full).with_context(|| format!("{}", full.display()))?,
         left: limits.read,
         members: limits.members,
+        decoded: limits.decoded,
+        base: citrustool_archive::wrap::unpacked_so_far().1,
+        prefixes: 0,
         hit: false,
     };
     let mut nested = Nested::new();
@@ -350,6 +354,9 @@ fn walked_pass(
         f: File::open(&full).with_context(|| format!("{}", full.display()))?,
         left: limits.read,
         members: limits.members,
+        decoded: limits.decoded,
+        base: citrustool_archive::wrap::unpacked_so_far().1,
+        prefixes: 0,
         hit: false,
     };
     let list = std::mem::take(&mut c.members);
@@ -611,7 +618,7 @@ impl WalkPass<'_> {
             self.frames[f].kinds[i] = Some(FileKind::empty());
             return false;
         }
-        if self.r.hit || m.len() > members::MAX_MEMBER {
+        if !self.r.unpacked_within() || m.len() > members::MAX_MEMBER {
             self.frames[f].limited += 1;
             return false;
         }
@@ -988,7 +995,7 @@ impl Pass<'_> {
             let here = format!("{at}{}{}", address::JOIN, m.segment);
             let kind_here = if m.is_empty() {
                 Some(FileKind::empty())
-            } else if self.r.hit || m.len() > members::MAX_MEMBER {
+            } else if !self.r.unpacked_within() || m.len() > members::MAX_MEMBER {
                 limited += 1;
                 None
             } else {
@@ -1180,6 +1187,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
             limits: Limits {
                 read: cache.read_limit,
                 members: cache.member_limit,
+                decoded: cache.decoded_limit,
             },
         },
     })

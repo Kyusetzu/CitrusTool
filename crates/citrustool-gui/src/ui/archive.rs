@@ -881,6 +881,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unfold_is_stopped_when_its_view_goes() {
+        let f = garc_fixture(&sample_garc());
+        let mut state = state_at(&f, "project/");
+        state.archive_threads = true;
+        state
+            .archive_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut h = files(state);
+        get(&h, "7").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(2);
+        let cancel = h.state().archive_reads[GARC].cancel.clone();
+        assert!(!cancel.is_cancelled());
+        // the files view closes: the read on its way is told to stop
+        h.state_mut().files = None;
+        h.state_mut().poll_archives();
+        assert!(cancel.is_cancelled());
+        assert!(h.state().archive_reads.is_empty());
+        h.state()
+            .archive_pause
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
     fn kinds_fill_in_from_the_background() {
         let f = garc_fixture(&sample_garc());
         let mut state = state_at(&f, "project/");
@@ -1925,7 +1950,12 @@ mod tests {
         };
         h.state_mut().archive_reads.insert(
             GARC.into(),
-            crate::archive::PendingRead { project, stamp, rx },
+            crate::archive::PendingRead {
+                project,
+                stamp,
+                rx,
+                cancel: citrus_core::output::Cancel::default(),
+            },
         );
         h.state_mut().poll_archives();
         let v = h.state().files.as_ref().unwrap();

@@ -322,6 +322,44 @@ impl Table {
         })
     }
 
+    /// The integer column `name` when it stores a value in each row: a size table's cells must
+    /// be its own per row (a constant would be shared by all rows, and rows of no length could
+    /// claim a million rows in a few bytes). Looked up once, for [`Self::row_uint`].
+    pub fn per_row(&self, name: &str) -> Option<&Column> {
+        self.column(name)
+            .filter(|c| c.storage == Storage::PerRow && c.ty.integer())
+    }
+
+    /// The integer column `name`, of any storage: for a table of one row, where a constant is
+    /// that row's own.
+    pub fn integer(&self, name: &str) -> Option<&Column> {
+        self.column(name).filter(|c| c.ty.integer())
+    }
+
+    /// Where the value of the column `c` (found once, by [`Self::per_row`] or [`Self::integer`])
+    /// in `row` lies: a per-row cell or a constant's value; none for zero storage or no such row.
+    pub fn row_cell(&self, c: &Column, row: usize) -> Option<Range<usize>> {
+        if row >= self.rows as usize {
+            return None;
+        }
+        let at = match c.storage {
+            Storage::Zero => return None,
+            Storage::Constant => c.at,
+            Storage::PerRow => self.rows_at + row * self.row_len + c.at,
+        };
+        Some(at..at + c.ty.width())
+    }
+
+    /// The integer of the column `c` in `row` of the table bytes `b`, as its bits (zero storage
+    /// reads 0).
+    pub fn row_uint(&self, b: &[u8], c: &Column, row: usize) -> Option<u64> {
+        if c.storage == Storage::Zero {
+            return (row < self.rows as usize).then_some(0);
+        }
+        let r = self.row_cell(c, row)?;
+        be(b, r.start, c.ty.width())
+    }
+
     /// An integer value of `name` in `row` (a zero column reads 0; a signed one as its bits).
     pub fn uint(&self, b: &[u8], row: usize, name: &str) -> Option<u64> {
         match self.get(b, row, name)? {

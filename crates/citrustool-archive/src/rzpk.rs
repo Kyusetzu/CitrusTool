@@ -196,7 +196,8 @@ pub fn is_rzpk(head: &[u8], len: u64) -> bool {
 
 /// Whether the member `e` is addressed by its name: a name no other member of the table has
 /// (`shared` counts each name's bytes) that is valid UTF-8, not empty, all digits (it would read
-/// as a number), nor holding `::` or `/`. Any other member is addressed by its table index.
+/// as a number), nor holding `::` or `/`, nor `.` or `..` (a folder's name when written out). Any
+/// other member is addressed by its table index.
 fn by_name(e: &Entry, shared: &BTreeMap<&[u8], usize>) -> bool {
     let raw = &e.raw_name[..];
     shared.get(raw) == Some(&1)
@@ -205,6 +206,7 @@ fn by_name(e: &Entry, shared: &BTreeMap<&[u8], usize>) -> bool {
         && !raw.is_empty()
         && !e.name.contains(address::JOIN)
         && !raw.contains(&b'/')
+        && !matches!(raw, b"." | b"..")
 }
 
 /// The members of `r` as [`container::list`] gives them, each stated zlib: the segment is the

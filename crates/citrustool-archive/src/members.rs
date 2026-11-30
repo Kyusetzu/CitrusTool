@@ -488,8 +488,8 @@ fn top_kind(file: &str, top: &[u8]) -> Option<(Kind, Option<lzchain::Chain>)> {
 }
 
 /// The first bytes of the top file `f` (`len` bytes) that tell whether it is a container: the first
-/// [`container::HEAD`], or a FARC's whole table or a CPK's tables when they run past them (a FAT
-/// reaches 398 KiB).
+/// [`container::HEAD`], or a FARC's, RZPK's or BG4's whole table or a CPK's tables when they run
+/// past them (a FAT reaches 398 KiB).
 fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveError> {
     f.seek(SeekFrom::Start(0))?;
     let mut head = Vec::new();
@@ -498,7 +498,10 @@ fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveErro
         .read_to_end(&mut head)?;
     // a CPK's header tells where its ITOC ends: two rounds at most
     for _ in 0..2 {
-        let more = farc::head_len(&head).or_else(|| cpk::head_len(&head));
+        let more = farc::head_len(&head)
+            .or_else(|| cpk::head_len(&head))
+            .or_else(|| rzpk::head_len(&head))
+            .or_else(|| bg4::head_len(&head));
         let Some(n) = more.filter(|&n| n > head.len() && n as u64 <= len) else {
             break;
         };
@@ -557,6 +560,8 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     }
     let need = farc::head_len(&bytes)
         .or_else(|| cpk::head_len(&bytes))
+        .or_else(|| rzpk::head_len(&bytes))
+        .or_else(|| bg4::head_len(&bytes))
         .map_or(0, |n| n.min(bytes.len()));
     let head = &bytes[..bytes.len().min(container::HEAD.max(need))];
     let tail = &bytes[bytes.len().saturating_sub(crate::blz::TAIL)..];
@@ -813,11 +818,13 @@ pub fn walk_shared(
             open_top_with(&full, file, streams.as_deref())?
         }
     };
-    // a chain's streams are kept with its members: a later walk finds them without decoding
+    // a chain's streams are kept with its members: a later walk finds them without decoding.
+    // Only for a chain stored as it is: a packed one's streams lie in its plain bytes, past what
+    // the record's stored length allows, and `open_top_with` reads them for no packed top
     let streams: Option<Vec<(u64, u64)>> = top
         .listed
         .as_ref()
-        .filter(|_| top.kind == Kind::LzChain)
+        .filter(|_| top.kind == Kind::LzChain && top.packed.is_none())
         .map(|m| m.iter().map(|m| (m.range.start, m.range.end)).collect());
     let packed = top.packed.is_some() || streams.is_some();
     let listed = top.listed.take();
@@ -4406,6 +4413,81 @@ mod tests {
     }
 
     #[test]
+    fn an_rzpk_whose_table_runs_past_the_head_opens() {
+        // 7,000 inline entries of 44 bytes: a table of about 300 KiB
+        let names: Vec<String> = (0..7000).map(|i| format!("m{i:04}.bin")).collect();
+        let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"ab"[..])).collect();
+        let b = crate::testing::rzpk_bytes(true, (0, 0), &members);
+        assert!(crate::rzpk::head_len(&b).unwrap() > container::HEAD);
+        let (dir, file) = loose("a.rzpk", &b);
+        let (kind, listed) = list(dir.path(), &file).unwrap();
+        assert_eq!((kind, listed.len()), (Kind::Rzpk, 7000));
+        assert_eq!(
+            read(dir.path(), &format!("{file}::m6999.bin")).unwrap(),
+            b"ab"
+        );
+        assert_eq!(
+            read_in(&format!("{file}::m0001.bin"), &top_plain(&file, b).unwrap()).unwrap(),
+            b"ab"
+        );
+    }
+
+    #[test]
+    fn a_packed_chain_top_is_walked_warm_from_the_cache() {
+        // the same stream 40 times: the chain packs far below its plain length, so its streams'
+        // ends lie past the stored bytes
+        let text: Vec<u8> = (0..4000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let one = crate::lz11::compress(&text);
+        let mut chain = Vec::new();
+        for _ in 0..40 {
+            chain.extend(&one);
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
+        }
+        let packed = crate::yaz0::compress(&chain);
+        assert!(packed.len() * 4 < chain.len());
+        let (dir, file) = loose("c.szs", &packed);
+        let root = dir.path();
+        let walked = || {
+            let (before, _) = wrap::unpacked_so_far();
+            let mut seen = Vec::new();
+            walk(root, &file, &mut |m| {
+                seen.push(m.address.to_string());
+                Step::Skip
+            })
+            .unwrap();
+            (seen, wrap::unpacked_so_far().0 - before)
+        };
+        let (cold, unpacked) = walked();
+        assert_eq!(cold.len(), 40);
+        assert!(unpacked > 0);
+        assert_eq!(walked(), (cold, 0), "the second walk from the cache");
+    }
+
+    #[test]
+    fn dot_names_are_numbered_and_extract() {
+        let named = [
+            (".", &b"one"[..]),
+            ("..", &b"two"[..]),
+            ("a.bin", &b"three"[..]),
+        ];
+        for (name, b) in [
+            ("a.rzpk", crate::testing::rzpk_bytes(true, (0, 0), &named)),
+            ("b.farc", crate::testing::farc_bytes(1, false, &named)),
+        ] {
+            let (dir, file) = loose(name, &b);
+            let (_, listed) = list(dir.path(), &file).unwrap();
+            let segments: Vec<&str> = listed.iter().map(|m| m.segment.as_str()).collect();
+            assert_eq!(segments, ["0", "1", "a.bin"], "{name}");
+            assert_eq!(
+                listed[1].name.as_deref(),
+                Some(".."),
+                "{name}: the name is shown"
+            );
+            assert_eq!(read(dir.path(), &format!("{file}::1")).unwrap(), b"two");
+        }
+    }
+
+    #[test]
     fn an_obt_whose_table_starts_like_lz10_is_walked() {
         // 44 entries: a table of 0x210 bytes, so the file starts 10 02 00 00
         let members: Vec<(u32, Vec<u8>)> = (0..44u8).map(|i| (0, vec![i; 8])).collect();
@@ -4877,6 +4959,7 @@ mod tests {
             let (dir, file) = loose("t.arc", &top);
             let root = dir.path();
             let at = |s: &str| format!("{file}::{s}");
+            crate::lzchain::forget_recent();
             let before = crate::lzchain::scans_so_far();
             assert_eq!(read(root, &at("c.bin::1")).unwrap(), plains[1]);
             assert_eq!(
@@ -5309,6 +5392,7 @@ mod tests {
             }
             let walk_all = || {
                 let mut seen = Vec::new();
+                crate::lzchain::forget_recent();
                 let counts = (
                     wrap::decoded_so_far().0,
                     wrap::unpacked_so_far().0,

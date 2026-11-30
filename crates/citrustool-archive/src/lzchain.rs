@@ -48,6 +48,13 @@ pub fn scans_so_far() -> u64 {
 /// byte (0x00 or 0xFF) throughout, and the file ending at the last stream's fill. Costs a walk
 /// over every stream, no output.
 pub fn scan(b: &[u8]) -> Option<Chain> {
+    let found = scan_walk(b)?;
+    remember(b, &found);
+    Some(found)
+}
+
+/// [`scan`] without keeping what it found.
+fn scan_walk(b: &[u8]) -> Option<Chain> {
     SCANS.with(|n| n.set(n.get() + 1));
     let codec = codec_of(b.first()?)?;
     let mut streams = Vec::new();
@@ -207,7 +214,7 @@ pub fn from_streams_at(
 thread_local! {
     /// Chains found by a full check ([`scan`]) of a top file that an operation goes on reading:
     /// [`find`] takes them instead of scanning the same bytes again.
-    static KNOWN: std::cell::RefCell<Vec<Chain>> = const { std::cell::RefCell::new(Vec::new()) };
+    static KNOWN: std::cell::RefCell<Vec<(Chain, Option<u64>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// While it lives, [`find`] knows a chain found by [`scan`] (see [`known`]).
@@ -223,7 +230,15 @@ impl Drop for Known {
 /// one full check per operation on that file (a read, a write and its rebuild).
 pub(crate) fn known(c: Option<&Chain>) -> Option<Known> {
     let c = c?.clone();
-    KNOWN.with(|k| k.borrow_mut().push(c));
+    // the bytes it was found in, by the hash [`scan`] kept of them: only those take it
+    let d = RECENT.with(|r| {
+        r.borrow()
+            .iter()
+            .rev()
+            .find(|(_, _, rc)| *rc == c)
+            .map(|(_, h, _)| *h)
+    });
+    KNOWN.with(|k| k.borrow_mut().push((c, d)));
     Some(Known(()))
 }
 
@@ -257,17 +272,21 @@ fn digest(b: &[u8]) -> u64 {
 /// its layout checked again), else the full check.
 pub(crate) fn find(b: &[u8]) -> Option<Chain> {
     let len = b.len() as u64;
+    let d = digest(b);
+    // a known chain only for the very bytes it was found in: another buffer of the same length
+    // and layout (a member like its top file) is checked in full
     let hit = KNOWN.with(|k| {
         k.borrow()
             .iter()
             .rev()
-            .filter(|c| c.streams.last().map(|s| s.end.div_ceil(4) * 4) == Some(len))
-            .find_map(|c| from_streams(b, &c.streams))
+            .filter(|(c, h)| {
+                *h == Some(d) && c.streams.last().map(|s| s.end.div_ceil(4) * 4) == Some(len)
+            })
+            .find_map(|(c, _)| from_streams(b, &c.streams))
     });
     if hit.is_some() {
         return hit;
     }
-    let d = digest(b);
     let recent = RECENT.with(|r| {
         r.borrow()
             .iter()
@@ -277,7 +296,17 @@ pub(crate) fn find(b: &[u8]) -> Option<Chain> {
     if recent.is_some() {
         return recent;
     }
-    let found = scan(b)?;
+    let found = scan_walk(b)?;
+    keep(len, d, &found);
+    Some(found)
+}
+
+/// Keeps `found`, the chain [`scan`] found in `b`, in [`RECENT`].
+fn remember(b: &[u8], found: &Chain) {
+    keep(b.len() as u64, digest(b), found);
+}
+
+fn keep(len: u64, d: u64, found: &Chain) {
     RECENT.with(|r| {
         let mut r = r.borrow_mut();
         if r.len() == RECENT_MAX {
@@ -285,7 +314,6 @@ pub(crate) fn find(b: &[u8]) -> Option<Chain> {
         }
         r.push((len, d, found.clone()));
     });
-    Some(found)
 }
 
 /// The members of `c`: numbered, each its stream's bytes.
@@ -908,6 +936,31 @@ mod tests {
         .unwrap();
         assert_eq!((fourth, scans_so_far() - scans), (third, 0));
         assert_eq!(third, 6, "three streams and a file in each");
+    }
+
+    #[test]
+    fn a_known_chain_is_taken_only_for_its_own_bytes() {
+        let chain = |seed: u8| {
+            let mut b = Vec::new();
+            for i in 0..3u8 {
+                let plain: Vec<u8> = (0..500u32).map(|k| (k as u8) ^ seed ^ i).collect();
+                b.extend(crate::lz11::compress(&plain));
+                b.resize(b.len().div_ceil(4) * 4, 0);
+            }
+            b
+        };
+        let (a, other) = (chain(1), chain(0x80));
+        let found = scan(&a).unwrap();
+        // the same layout and headers, other bytes
+        assert_eq!(a.len(), other.len());
+        assert!(from_streams(&other, &found.streams).is_some());
+        let _known = known(Some(&found));
+        forget_recent();
+        let before = scans_so_far();
+        assert_eq!(find(&a).as_ref(), Some(&found));
+        assert_eq!(scans_so_far() - before, 0, "its own bytes: taken");
+        assert!(find(&other).is_some());
+        assert_eq!(scans_so_far() - before, 1, "other bytes: checked in full");
     }
 
     #[test]

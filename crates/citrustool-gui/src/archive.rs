@@ -26,11 +26,19 @@ pub struct Arrived {
     pub key: Option<KindsKey>,
 }
 
-/// A read of an archive's kinds on its way, for the files view it was asked for.
+/// A read of an archive's kinds on its way, for the files view it was asked for. Dropping it
+/// (the view closed or read again, the app gone) stops the read.
 pub struct PendingRead {
     pub project: PathBuf,
     pub stamp: Option<std::time::SystemTime>,
     pub rx: mpsc::Receiver<Result<Arrived, String>>,
+    pub cancel: Cancel,
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// The entries of the GARC `path` with their kinds (from the cache, or read now), with the change
@@ -45,7 +53,7 @@ pub fn read_entries(
 }
 
 /// [`read_entries`], stopping once `cancel` says so.
-fn read_entries_until(
+pub fn read_entries_until(
     project: &std::path::Path,
     path: &str,
     old: &[FileNode],
@@ -414,6 +422,8 @@ impl GuiState {
             .unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let path_owned = path.to_string();
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
         #[cfg(test)]
         let pause = self.archive_pause.clone();
         let work = {
@@ -423,7 +433,7 @@ impl GuiState {
                 while pause.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let _ = tx.send(read_entries(&project, &path_owned, &old));
+                let _ = tx.send(read_entries_until(&project, &path_owned, &old, &stop));
             }
         };
         if self.archive_threads {
@@ -431,8 +441,15 @@ impl GuiState {
         } else {
             work();
         }
-        self.archive_reads
-            .insert(path.to_string(), PendingRead { project, stamp, rx });
+        self.archive_reads.insert(
+            path.to_string(),
+            PendingRead {
+                project,
+                stamp,
+                rx,
+                cancel,
+            },
+        );
         self.poll_archives();
     }
 
@@ -445,6 +462,12 @@ impl GuiState {
     /// stopped without an answer counts as read, with its problem, so it is not asked again.
     pub fn poll_archives(&mut self) -> bool {
         let mut arrived = Vec::new();
+        // a read for a view closed or read again since is stopped
+        let view = self.files.as_ref().map(|v| (v.project.clone(), v.stamp));
+        self.archive_reads.retain(|_, read| {
+            view.as_ref()
+                .is_some_and(|(p, s)| *p == read.project && *s == read.stamp)
+        });
         self.archive_reads
             .retain(|path, read| match read.rx.try_recv() {
                 Ok(result) => {

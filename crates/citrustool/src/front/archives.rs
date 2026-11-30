@@ -36,13 +36,14 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// packed files by their inner kind, details with commas. 4: NARC by its chunk chain. 5: the
 /// note on a BFLIM CitrusTool-Texture cannot read. 6: CX LH, OBT, BLZ and BG4. 7: RZPK, FARC,
 /// CPK and LZ chains as containers, zlib, NDCF, CRILAYLA and Camelot 0x60 marks. 8: a CGFX's
-/// particle sets apart from its models, CRI audio only in a CPK.
-const RULES: u32 = 8;
+/// particle sets apart from its models, CRI audio only in a CPK. 9: a limit on the bytes
+/// unpacked per archive ([`Limits::decoded`]).
+const RULES: u32 = 9;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
-/// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8.
-const NESTED_RULES: u32 = 6;
+/// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8. 7: as `RULES` 9.
+const NESTED_RULES: u32 = 7;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -65,15 +66,30 @@ pub struct Limits {
     pub read: u64,
     /// Pack members listed.
     pub members: usize,
+    /// Plain bytes unpacked: a member's stored bytes may make 1,000 times as many (zlib) or more
+    /// (an LZ chain of streams of zeros), and levels below multiply it.
+    pub decoded: u64,
 }
+
+/// The least of [`Limits::decoded`] for any archive: 1 GiB, above the largest sample top file
+/// (276 MB stored).
+pub const DECODED_MIN: u64 = 1 << 30;
+/// [`Limits::decoded`] for an archive of `n` stored bytes, past [`DECODED_MIN`]: 64 times as many.
+pub const DECODED_RATIO: u64 = 64;
 
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
             read: 256 << 20,
             members: 1_000_000,
+            decoded: DECODED_MIN,
         }
     }
+}
+
+/// [`Limits::decoded`] for an archive of `n` stored bytes.
+fn decoded_for(n: u64) -> u64 {
+    DECODED_MIN.max(n.saturating_mul(DECODED_RATIO))
 }
 
 impl Limits {
@@ -84,6 +100,7 @@ impl Limits {
         let l = Limits::default();
         Limits {
             read: l.read.max(len.saturating_mul(2)),
+            decoded: decoded_for(len),
             ..l
         }
     }
@@ -101,6 +118,7 @@ impl Limits {
         let l = Limits::default();
         Limits {
             read: l.read.max(data.saturating_mul(2)),
+            decoded: decoded_for(data),
             ..l
         }
     }
@@ -596,6 +614,9 @@ pub fn kinds_after_write(
         f: File::open(&file).with_context(|| format!("{}", file.display()))?,
         left: kinds.limits.read,
         members: kinds.limits.members,
+        decoded: kinds.limits.decoded,
+        base: wrap::unpacked_so_far().1,
+        prefixes: 0,
         hit: false,
     };
     for &(e, s) in written {
@@ -622,6 +643,12 @@ struct Reader {
     f: File,
     left: u64,
     members: usize,
+    /// Plain bytes that may be unpacked ([`Limits::decoded`]): every whole unpack this thread
+    /// makes ([`wrap::unpacked_so_far`], from `base`) and the prefixes this pass asks for
+    /// (`prefixes`).
+    decoded: u64,
+    base: u64,
+    prefixes: u64,
     hit: bool,
 }
 
@@ -632,6 +659,9 @@ impl Reader {
             f: File::open(file).with_context(|| format!("{}", file.display()))?,
             left: limits.read,
             members: limits.members,
+            decoded: limits.decoded,
+            base: wrap::unpacked_so_far().1,
+            prefixes: 0,
             hit: false,
         })
     }
@@ -646,6 +676,22 @@ impl Reader {
         let mut out = vec![0; n];
         self.f.read_exact(&mut out)?;
         Ok(out)
+    }
+
+    /// Counts `n` plain bytes of a prefix unpacked against the decoded limit.
+    fn spend_prefix(&mut self, n: usize) {
+        self.prefixes = self.prefixes.saturating_add(n as u64);
+        self.unpacked_within();
+    }
+
+    /// Whether what this pass unpacked so far is within the decoded limit; past it `hit` is set:
+    /// what is unpacked is not read again, but no member after it is unpacked.
+    fn unpacked_within(&mut self) -> bool {
+        let whole = wrap::unpacked_so_far().1.saturating_sub(self.base);
+        if whole.saturating_add(self.prefixes) > self.decoded {
+            self.hit = true;
+        }
+        !self.hit
     }
 
     /// Takes `n` bytes read from elsewhere off the read limit; false (and `hit` set) past it.
@@ -776,7 +822,9 @@ fn unpacked(
 ) -> std::io::Result<Option<Vec<u8>>> {
     let want = limit.min(claim.size);
     let stored = r.read(at, len.min((claim.stored)(want)))?;
-    Ok(prefix(claim.wrap, &stored, want))
+    let plain = prefix(claim.wrap, &stored, want);
+    r.spend_prefix(plain.as_ref().map_or(0, Vec::len));
+    Ok(plain)
 }
 
 fn known(kind: FileKind) -> SubKind {
@@ -855,7 +903,9 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, claim: Claim) -> std::io::Result
         if wrap::detect(&whole) != Some(wrap) {
             return Ok(None);
         }
-        prefix(wrap, &whole, size.min(HEAD))
+        let plain = prefix(wrap, &whole, size.min(HEAD));
+        r.spend_prefix(plain.as_ref().map_or(0, Vec::len));
+        plain
     } else {
         // read in part, its start must unpack
         match unpacked(r, at, len, &claim, PROBE)? {
@@ -1080,6 +1130,11 @@ struct Cache {
     read_limit: u64,
     #[serde(default = "default_members")]
     member_limit: usize,
+    #[serde(
+        default = "default_decoded",
+        skip_serializing_if = "is_default_decoded"
+    )]
+    decoded_limit: u64,
     /// The rules of the nested records ([`NESTED_RULES`]); none in a cache from before them.
     #[serde(default, skip_serializing_if = "is_zero")]
     nested_rules: u32,
@@ -1100,6 +1155,14 @@ fn default_read() -> u64 {
 
 fn default_members() -> usize {
     Limits::default().members
+}
+
+fn default_decoded() -> u64 {
+    Limits::default().decoded
+}
+
+fn is_default_decoded(n: &u64) -> bool {
+    *n == default_decoded()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1241,6 +1304,7 @@ fn decode_cache(cache: &Cache, key: Key, g: &Garc) -> Option<ArchiveKinds> {
         limits: Limits {
             read: cache.read_limit,
             members: cache.member_limit,
+            decoded: cache.decoded_limit,
         },
     };
     (records.next().is_none() && kinds.fits(g)).then_some(kinds)
@@ -1267,6 +1331,7 @@ fn encode(key: Key, kinds: &ArchiveKinds, nested: &Nested) -> Result<String> {
         limited: kinds.limited,
         read_limit: kinds.limits.read,
         member_limit: kinds.limits.members,
+        decoded_limit: kinds.limits.decoded,
         nested_rules: NESTED_RULES,
         sub,
         nested: records(nested),
@@ -1810,6 +1875,7 @@ mod tests {
         let few_members = Limits {
             read: u64::MAX,
             members: 1000,
+            ..Limits::default()
         };
         let k = detect_kinds(&file, &g, &cancel, few_members).unwrap();
         let listed: Vec<usize> = k.entries.iter().map(|e| e[0].members.len()).collect();
@@ -1828,6 +1894,7 @@ mod tests {
         let little_read = Limits {
             read: 20 * pack.len() as u64,
             members: usize::MAX,
+            ..Limits::default()
         };
         let k = detect_kinds(&file, &g, &cancel, little_read).unwrap();
         assert!(k.limited > 0 && k.limited < 50, "{}", k.limited);
@@ -2162,6 +2229,7 @@ mod tests {
         let tiny = Limits {
             read: 8,
             members: usize::MAX,
+            ..Limits::default()
         };
         let k = detect_kinds(&file, &g, &Cancel::default(), tiny).unwrap();
         assert_eq!(k.entries[1][0].kind, Some(FileKind::empty()));
@@ -2821,6 +2889,7 @@ mod tests {
         let limits = Limits {
             read: packed.len() as u64 + a.len() as u64 * 3 / 2,
             members: 1_000_000,
+            ..Limits::default()
         };
         let (kinds, nested, _) =
             nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
@@ -2897,8 +2966,38 @@ mod tests {
     fn read_limit_of(read: u64) -> Limits {
         Limits {
             read,
-            members: 1_000_000,
+            ..Limits::default()
         }
+    }
+
+    #[test]
+    fn a_chain_of_max_ratio_streams_stops_at_the_decoded_limit() {
+        use citrustool_archive::wrap;
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let file = "0000/romfs/z.bin";
+        // 40 streams, each a few hundred bytes making 1 MiB
+        let mut chain = Vec::new();
+        for _ in 0..40 {
+            chain.extend(lz11::compress(&vec![0; 1 << 20]));
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
+        }
+        assert!(chain.len() < 64 << 10, "{}", chain.len());
+        std::fs::write(project.join(file), &chain).unwrap();
+        let limits = Limits {
+            decoded: 8 << 20,
+            ..Limits::default()
+        };
+        let (_, before) = wrap::unpacked_so_far();
+        let (kinds, nested) = pass_of(&project, file, limits);
+        let unpacked = wrap::unpacked_so_far().1 - before;
+        assert!(unpacked <= 10 << 20, "{unpacked} bytes unpacked");
+        assert!(kinds.limited >= 30, "{} left unknown", kinds.limited);
+        assert_eq!(nested[file].members.len(), 40);
+        // within the default limit every stream is told
+        let (kinds, _) = pass_of(&project, file, Limits::default());
+        assert_eq!(kinds.limited, 0);
+        assert_eq!(DECODED_MIN, 1 << 30);
     }
 
     #[test]
@@ -3031,6 +3130,7 @@ mod tests {
         let limits = Limits {
             read: inner.len() as u64 + 1500,
             members: 1_000_000,
+            ..Limits::default()
         };
         let (_, nested, _) =
             nested::top_pass(&project, file, &Cancel::default(), limits, true).unwrap();
@@ -3050,6 +3150,7 @@ mod tests {
         let limits = Limits {
             read: u64::MAX,
             members: 4,
+            ..Limits::default()
         };
         let mut r = Reader::open(&file, limits).unwrap();
         let kinds = detect_with(&mut r, &g, &Cancel::default(), limits).unwrap();

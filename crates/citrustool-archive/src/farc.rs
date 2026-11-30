@@ -444,13 +444,15 @@ pub(crate) fn members(f: &Farc) -> Vec<Member> {
 }
 
 /// Whether the named entry `e` (shown as `name`) is addressed by its name: valid UTF-16 no other
-/// entry has (`shared` counts each name's bytes), not all digits, holding neither `::` nor `/`.
+/// entry has (`shared` counts each name's bytes), not all digits, holding neither `::` nor `/`,
+/// nor `.` or `..` (a folder's name when written out).
 fn by_name(e: &Entry, name: &str, shared: &BTreeMap<&[u8], usize>) -> bool {
     e.valid
         && shared.get(&e.raw_name[..]) == Some(&1)
         && address::number(name).is_none()
         && !name.contains(address::JOIN)
         && !name.contains('/')
+        && !matches!(name, "." | "..")
 }
 
 /// The names `names` knows for the hashed members of `members` (as [`container::list`] gave them

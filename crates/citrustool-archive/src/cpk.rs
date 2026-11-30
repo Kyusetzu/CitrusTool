@@ -68,6 +68,9 @@ pub struct Entry {
     /// Where its FileSize and ExtractSize cells lie in the file.
     pub file_cell: Range<usize>,
     pub extract_cell: Range<usize>,
+    /// Whether those cells are constants its table's other rows share (every member of the
+    /// same size): a rebuild then keeps each size as it is or refuses.
+    pub shared: bool,
 }
 
 /// A CPK's tables, read by [`read_head`].
@@ -214,6 +217,7 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Cpk, ArchiveError> {
     let itoc_at = io + HEADER;
     let mut subs = Vec::new();
     let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for name in ["DataL", "DataH"] {
         let Some(range) = itoc.data(&head[itoc_at..], 0, name) else {
             continue;
@@ -224,24 +228,46 @@ pub fn read_head(head: &[u8], len: u64) -> Result<Cpk, ArchiveError> {
         let at = itoc_at + range.start;
         let sub = &head[at..itoc_at + range.end];
         let t = utf::read(sub)?;
-        for r in 0..t.rows as usize {
-            let get = |n: &str| {
-                t.uint(sub, r, n)
+        // columns found once. Past one row the ID is stored per row (each member its own), so
+        // rows are of at least its width and no more rows than the table's bytes hold; the sizes
+        // may be constants all rows share (members of one size), which a rebuild keeps
+        let rows = t.rows as usize;
+        let integer = |n: &str| t.integer(n).ok_or_else(|| bad("a size cell not stored"));
+        let idc = if rows > 1 {
+            t.per_row("ID")
+                .ok_or_else(|| bad("an ID not stored per row"))?
+        } else {
+            integer("ID")?
+        };
+        let (fcc, ecc) = (integer("FileSize")?, integer("ExtractSize")?);
+        let shared = rows > 1 && [fcc, ecc].iter().any(|c| c.storage != utf::Storage::PerRow);
+        if rows > sub.len() || entries.len() + rows > MAX_MEMBERS {
+            return Err(bad("too many members"));
+        }
+        for r in 0..rows {
+            let get = |c: &utf::Column| {
+                t.row_uint(sub, c, r)
                     .ok_or_else(|| bad("a size row without its cells"))
             };
-            let cell = |n: &str| t.cell(r, n).ok_or_else(|| bad("a size cell not stored"));
-            let (fc, ec) = (cell("FileSize")?, cell("ExtractSize")?);
-            if entries.len() == MAX_MEMBERS {
-                return Err(bad("too many members"));
+            let cell = |c: &utf::Column| {
+                t.row_cell(c, r)
+                    .ok_or_else(|| bad("a size cell not stored"))
+            };
+            let (fc, ec) = (cell(fcc)?, cell(ecc)?);
+            let id = u32::try_from(get(idc)?).map_err(|_| bad("an ID past 32 bits"))?;
+            // IDs are 0 to n-1: one past the members a CPK may have, or seen before, stops here
+            if id as usize >= MAX_MEMBERS || !seen.insert(id) {
+                return Err(bad("the IDs are not 0 to n-1"));
             }
             entries.push(Entry {
-                id: u32::try_from(get("ID")?).map_err(|_| bad("an ID past 32 bits"))?,
-                file_size: get("FileSize")?,
-                extract_size: get("ExtractSize")?,
+                id,
+                file_size: get(fcc)?,
+                extract_size: get(ecc)?,
                 range: 0..0,
                 wide: name == "DataH",
                 file_cell: at + fc.start..at + fc.end,
                 extract_cell: at + ec.start..at + ec.end,
+                shared,
             });
         }
         subs.push((name.to_string(), t, at));
@@ -417,6 +443,16 @@ pub fn rewrite(
             Some(&(b, x)) => (b.len() as u64, x),
             None => (e.file_size, e.extract_size),
         };
+        // a size every member of its table shares stays: one member cannot change it alone
+        if e.shared && (size, extract) != (e.file_size, e.extract_size) {
+            return Err(ArchiveError::format(
+                WHAT,
+                format!(
+                    "member {} would change a size its table keeps as one constant for all its members",
+                    e.id
+                ),
+            ));
+        }
         // each cell by its own width, FileSize and ExtractSize apart
         for (what, v, cell) in [
             ("FileSize", size, &e.file_cell),
@@ -446,7 +482,16 @@ pub fn rewrite(
         }
         placed.push((start, size, extract));
     }
-    let tail = len - c.content_end();
+    // the bytes after the last member: kept as they are while the content ends where it did;
+    // a file padded after it is padded again, with zeros to the alignment, so it ends where
+    // ContentSize says (one that ended at its last member still does)
+    let old_tail = len - c.content_end();
+    let moved = at != c.content_end();
+    let tail = match (moved, old_tail) {
+        (false, _) => old_tail,
+        (true, 0) => 0,
+        (true, _) => at.next_multiple_of(c.align) - at,
+    };
     if at + tail > max {
         return Err(too_large(max));
     }
@@ -477,7 +522,11 @@ pub fn rewrite(
         prev_old = e.range.end;
         prev_new = start + placed[i].1;
     }
-    copy(src, prev_old..len, out)
+    if moved {
+        fill(tail, out)
+    } else {
+        copy(src, prev_old..len, out)
+    }
 }
 
 /// `v` written big-endian into the cell `at` of `head` (its width checked by [`rewrite`] before
@@ -565,6 +614,23 @@ pub fn build_with(
     members: &[Spec],
     types: [(utf::Type, utf::Type); 2],
 ) -> Vec<u8> {
+    build_parts(align, toc, members, types, None)
+}
+
+/// A CPK of `members` (aligned to 0x20) whose `DataL` is the table `data_l` as it is: for tests
+/// of hostile or unusual size tables.
+pub fn build_with_data_l(members: &[Spec], data_l: Vec<u8>) -> Vec<u8> {
+    use utf::Type::{U16, U32};
+    build_parts(0x20, 0, members, [(U16, U16), (U32, U32)], Some(data_l))
+}
+
+fn build_parts(
+    align: u16,
+    toc: u64,
+    members: &[Spec],
+    types: [(utf::Type, utf::Type); 2],
+    data_l: Option<Vec<u8>>,
+) -> Vec<u8> {
     use utf::{Cell, Col, Storage::*, Type::*};
     let sub = |name: &str, wide: bool| -> Vec<u8> {
         let rows: Vec<(usize, &Spec)> = members
@@ -593,7 +659,10 @@ pub fn build_with(
             utf::build(name, &cols, rows.len())
         }
     };
-    let (l, h) = (sub("CpkItocL", false), sub("CpkItocH", true));
+    let (l, h) = (
+        data_l.unwrap_or_else(|| sub("CpkItocL", false)),
+        sub("CpkItocH", true),
+    );
     let count = |wide: bool| members.iter().filter(|m| m.wide == wide).count() as u64;
     let info = utf::build(
         "CpkItocInfo",
@@ -705,6 +774,26 @@ mod tests {
         let mut out = Vec::new();
         container::rebuild(Kind::Cpk, &mut Cursor::new(b), &replace, &mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn a_grown_last_member_ends_on_the_alignment_not_on_the_old_tail() {
+        let mut b = cpk_bytes(0x20, &[(b"first", 5), (b"abcde", 5)]);
+        // the file padded to its alignment after the last member, as CRI's tools write it
+        b.resize(b.len().next_multiple_of(0x20), 0);
+        let c = read_head(&b, b.len() as u64).unwrap();
+        assert!(b.len() as u64 > c.content_end());
+        // unchanged: byte for byte
+        assert_eq!(rebuilt(&b, &[]).unwrap(), b);
+        let out = rebuilt(&b, &[("1", b"abcdefghi")]).unwrap();
+        assert_eq!(out.len() % 0x20, 0, "{} bytes", out.len());
+        let again = read_head(&out, out.len() as u64).unwrap();
+        assert_eq!(again.entries[1].file_size, 9);
+        assert_eq!(
+            &out[again.entries[1].range.start as usize..][..9],
+            b"abcdefghi"
+        );
+        assert!(out[again.content_end() as usize..].iter().all(|&x| x == 0));
     }
 
     fn bounds(budget: &Budget) -> Bounds<'_> {

@@ -28,6 +28,14 @@ fn too_deep(at: &str) -> ArchiveError {
 }
 
 /// The bytes the levels of a walk may hold at once.
+///
+/// The top file is held outside it, so an operation's peak memory is a constant above the
+/// budget, whatever the input: a write holds the top's stored bytes (at most 64 MiB, a larger one
+/// is refused), its plain bytes when it is packed (64 MiB), a copy of an LZ chain, RZPK, OBT, SARC
+/// or NARC top for its rebuild (64 MiB) and the rebuilt output (64 MiB) besides the levels'
+/// 2 × `HELD` (256 MiB, `members`): about 512 MiB. A walk holds the top's stored and plain
+/// bytes (64 + 64 MiB) besides its levels (at most `HELD`, 128 MiB): about
+/// 256 MiB, plus what one member's decode holds for a moment.
 #[derive(Debug)]
 pub struct Budget {
     left: Cell<u64>,

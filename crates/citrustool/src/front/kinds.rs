@@ -123,10 +123,6 @@ impl FileKind {
         FileKind::new(Category::Empty, "Empty")
     }
 
-    pub fn unknown_codec() -> FileKind {
-        FileKind::new(Category::Compressed, "unknown codec")
-    }
-
     /// "CGFX, 2 models, 5 textures".
     pub fn describe(&self) -> String {
         match &self.detail {
@@ -174,15 +170,13 @@ pub fn detect(path: &Path) -> Option<FileKind> {
     {
         return container_kind(kind, &head, len);
     }
-    // CRILAYLA keeps its first plain bytes at its end: they tell, nothing is decoded
-    if head.starts_with(citrustool_archive::crilayla::MAGIC) {
-        let n = citrustool_archive::crilayla::PREFIX as u64;
-        if len >= n && citrustool_archive::crilayla::is_crilayla(&head, len) {
-            let mut last = Vec::new();
-            file.seek(SeekFrom::Start(len - n)).ok()?;
-            (&mut file).take(n).read_to_end(&mut last).ok()?;
-            return crilayla_kind(&head, &last, len);
-        }
+    // a loose CRILAYLA file is only that: no tool unpacks one in place (only a CPK's table says
+    // CRILAYLA; its members are told by their plain prefix), `decompress` does
+    if citrustool_archive::crilayla::is_crilayla(&head, len) {
+        return Some(FileKind::new(
+            Category::Compressed,
+            citrustool_archive::wrap::Wrap::Crilayla.name(),
+        ));
     }
     // BLZ is read from the end: a file whose footer says so is read whole, as an open does,
     // unless its head tells what it is already (listing's one exception to reading heads only)
@@ -223,7 +217,14 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         if !citrustool_archive::wrap::ends_early(&probe, len) {
             return inner;
         }
-        citrustool_archive::wrap::chain_by_head(&probe, len).map(|codec| chain_kind(codec, None))
+        // the head shows a chain: the whole file (at most the 64 MiB an open takes) tells by the
+        // full check, so listing and opening agree; past that it opens as no chain
+        citrustool_archive::wrap::chain_by_head(&probe, len)?;
+        if len > citrustool_archive::container::MAX_CHAIN {
+            return None;
+        }
+        f.read_to_end(&mut probe).ok()?;
+        whole_stream(&probe, None)
     });
     packed
         .flatten()
@@ -237,7 +238,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// `detect` finds of a file (a new format, a rule fixed), so verdicts of the version before are
 /// dropped ([`citrustool_archive::verdicts`]). 2: RZPK, FARC, CPK, CRILAYLA, CRI audio, LZ
 /// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
-pub const VERDICT_JUDGE: u32 = 3;
+/// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA".
+pub const VERDICT_JUDGE: u32 = 4;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -1095,15 +1097,17 @@ mod tests {
         let k = detect(&path).unwrap();
         assert_eq!(k.format, "DARC", "{}", k.describe());
         assert!(k.describe().ends_with("LZ11"), "{}", k.describe());
-        // a chain whose first stream ends inside the head is told by it, without a count
+        // a chain whose first stream ends inside the head is read whole and told by its full
+        // check
         let mut chain = lz11::compress(&darc_bytes(&[("a.bin", false)]));
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         chain.extend(lz11::compress(&big));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
         std::fs::write(&path, chain).unwrap();
         let k = detect(&path).unwrap();
         assert_eq!(
             (k.category, k.describe()),
-            (Category::Archive, "LZ11 chain".to_string())
+            (Category::Archive, "LZ11 chain, 2 streams".to_string())
         );
     }
 
@@ -1629,6 +1633,46 @@ mod tests {
     }
 
     #[test]
+    fn a_large_file_is_a_chain_only_by_its_full_check() {
+        use citrustool_archive::{lz11, wrap::CHAIN_PROBE};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path).map(|k| (k.category, k.describe()))
+        };
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..1_300_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        // a first stream inside the probe, then data past it that starts like a stream
+        let mut junk = lz11::compress(b"a first stream, a first stream");
+        junk.resize(junk.len().div_ceil(4) * 4, 0);
+        junk.push(0x11);
+        junk.extend(&noise);
+        assert!(junk.len() as u64 > CHAIN_PROBE);
+        let k = at("j.bin", &junk);
+        assert!(
+            k.as_ref().is_none_or(|(c, _)| *c != Category::Archive),
+            "{k:?}"
+        );
+        // a real chain past the probe: told by its full check, with its count
+        let mut chain = lz11::compress(b"a first stream, a first stream");
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        chain.extend(lz11::compress(&noise));
+        chain.resize(chain.len().div_ceil(4) * 4, 0);
+        assert_eq!(
+            at("c.bin", &chain),
+            Some((Category::Archive, "LZ11 chain, 2 streams".to_string()))
+        );
+    }
+
+    #[test]
     fn a_particle_set_is_no_model() {
         // a model with meshes and a particle set, as Model counts them
         let both = citrustool_model::testing::cgfx_model();
@@ -1666,10 +1710,11 @@ mod tests {
             at("b.bin", ndcf::compress(&cgfx).unwrap()),
             model("CGFX, NDCF")
         );
-        // CRILAYLA keeps its first 0x100 plain bytes at its end: they tell
+        // a loose CRILAYLA file: no tool unpacks it in place (only a CPK's table says
+        // CRILAYLA), so it is no model to them; `decompress` unpacks it
         assert_eq!(
             at("c.bin", crilayla_literals(&cgfx)),
-            model("CGFX, CRILAYLA")
+            Some((Category::Compressed, "CRILAYLA".to_string()))
         );
         // the containers name their members
         let archive = |d: &str| Some((Category::Archive, d.to_string()));
