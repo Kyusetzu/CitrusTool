@@ -58,13 +58,20 @@ pub fn has_textures(head: &[u8]) -> Option<bool> {
     if head.len() < len as usize + 3 * 12 + 8 {
         return None;
     }
+    // header flag bit 1: relocated by a loader, its items cannot be read
+    if len >= 0x3C && head[len as usize - 4] & 2 != 0 {
+        return Some(false);
+    }
     Some(h3d::head_count(head, Slot::Textures).is_some_and(|n| n > 0))
 }
 
 /// Whether `bytes` are a whole plain BCH by its own header: no BLZ, whatever its last bytes
-/// look like.
+/// look like. When they also end in a BLZ footer, the BCH must lie within its raw prefix:
+/// a BCH reaching into the packed stream is packed.
 pub fn plain_sound(bytes: &[u8]) -> bool {
-    h3d::header(bytes).is_ok()
+    h3d::header(bytes).is_ok_and(|h| {
+        citrustool_archive::blz::footer_of(bytes).is_none_or(|f| h.extent() as usize <= f.prefix)
+    })
 }
 
 #[cfg(test)]
@@ -205,6 +212,44 @@ mod tests {
             .unwrap();
             assert_eq!(images[2].1, direct);
         }
+    }
+
+    #[test]
+    fn a_bch_reaching_into_a_blz_stream_is_no_plain_bch() {
+        // a BLZ footer after the BCH whose raw prefix ends 16 bytes before the BCH's extent
+        let b = fixture(0x22);
+        let n = b.len() + 8;
+        let prefix = b.len() - 16;
+        let mut packed = b.clone();
+        packed.extend((8u32 << 24 | (n - prefix) as u32).to_le_bytes());
+        packed.extend(4u32.to_le_bytes());
+        assert!(citrustool_archive::blz::footer_of(&packed).is_some());
+        assert!(!plain_sound(&packed));
+        // a footer whose raw prefix holds the whole BCH leaves it plain
+        let mut b = fixture(0x22);
+        b.extend(citrustool_archive::blz::compress(&[0; 0x400]).unwrap());
+        assert!(plain_sound(&b));
+    }
+
+    #[test]
+    fn a_relocated_bch_is_not_listed() {
+        let mut b = fixture(0x22);
+        b[0x40] |= 2;
+        assert_eq!(has_textures(&b[..HEAD]), Some(false));
+        let dir = project_with(&[("0000/romfs/m.bch", b)]);
+        assert!(TextureProject::open(dir.path()).unwrap().files().is_empty());
+    }
+
+    #[test]
+    fn restoring_reads_only_a_head() {
+        let big = crate::testing::cgfx_bytes(&[("big", 512, 512, Format::Rgba8, 1)], &[]);
+        assert!(big.len() > 1 << 20);
+        let dir = project_with(&[("0000/romfs/m.bcres", big)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (before, _) = crate::project::read_so_far();
+        assert!(!p.restore("0000/romfs/m.bcres").unwrap());
+        let (after, _) = crate::project::read_so_far();
+        assert!(after - before < 64 << 10, "{} bytes read", after - before);
     }
 
     #[test]

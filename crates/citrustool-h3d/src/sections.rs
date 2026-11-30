@@ -204,8 +204,11 @@ impl<'a> Bch<'a> {
             Section::DataExtended => match h.extended.filter(|e| e.len > 0) {
                 Some(e) => Span {
                     offset: h.data.offset,
-                    // the header checked that the extended data follows the data
-                    len: e.offset + e.len - h.data.offset,
+                    // nothing when an empty data section lies past the extended data's end
+                    len: e
+                        .end()
+                        .and_then(|end| end.checked_sub(h.data.offset))
+                        .unwrap_or(0),
                 },
                 None => h.stored_data(),
             },
@@ -246,7 +249,9 @@ impl<'a> Bch<'a> {
             return Err(bad("its name tree lies outside main"));
         }
         let strings = self.section(Section::Strings);
-        let mut out = Vec::with_capacity(count as usize);
+        let mut names = Names::new(self.body());
+        // bounded by main as well as by the count
+        let mut out = Vec::with_capacity((count as usize).min(main.len() / 32));
         for i in 0..count as usize {
             let offset = word(table as usize + i * 4);
             if offset as usize >= main.len() {
@@ -254,7 +259,7 @@ impl<'a> Bch<'a> {
             }
             let name = word(tree as usize + (i + 1) * 12 + 8);
             out.push(Entry {
-                name: string_at(strings, name)?,
+                name: names.take(strings, name)?,
                 offset,
             });
         }
@@ -270,14 +275,35 @@ fn slice(body: &[u8], span: Span) -> &[u8] {
     &body[start..end.max(start)]
 }
 
-/// The NUL-terminated string at `at` in the strings section.
-pub(crate) fn string_at(strings: &[u8], at: u32) -> Result<String, H3dError> {
-    let rest = strings
-        .get(at as usize..)
-        .ok_or_else(|| H3dError::format("name", "it lies outside the strings"))?;
-    let end = rest
-        .iter()
-        .position(|&c| c == 0)
-        .ok_or_else(|| H3dError::format("name", "it runs past the strings"))?;
-    Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
+/// The longest name read (real names are short).
+pub const MAX_NAME: usize = 1024;
+
+/// The names one read of a file decodes, charged against a budget of the file's size: names
+/// may share one string, and are not copied more often than the file has bytes.
+pub(crate) struct Names {
+    budget: usize,
+}
+
+impl Names {
+    pub(crate) fn new(body: &[u8]) -> Names {
+        Names { budget: body.len() }
+    }
+
+    /// The NUL-terminated string at `at` in the strings section, at most [`MAX_NAME`] bytes.
+    pub(crate) fn take(&mut self, strings: &[u8], at: u32) -> Result<String, H3dError> {
+        let rest = strings
+            .get(at as usize..)
+            .ok_or_else(|| H3dError::format("name", "it lies outside the strings"))?;
+        let end = rest[..rest.len().min(MAX_NAME + 1)]
+            .iter()
+            .position(|&c| c == 0)
+            .ok_or_else(|| {
+                H3dError::format("name", "it runs past the strings or is longer than 1 KiB")
+            })?;
+        self.budget = self
+            .budget
+            .checked_sub(end + 1)
+            .ok_or_else(|| H3dError::format("name", "the names add up to more than the file"))?;
+        Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
+    }
 }

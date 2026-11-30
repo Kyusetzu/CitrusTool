@@ -2072,8 +2072,16 @@ impl TextureProject {
     /// Puts the file at `path` back as unpacked; false when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
         // whatever has become of the file: only the way there counts
-        self.checked_path(path)?;
-        if self.read(path).is_ok_and(|(holder, _)| holder.is_bch()) {
+        let full = self.checked_path(path)?;
+        // a BCH is read only: told by the listing's judgement (memo, kept verdict or head) of a
+        // loose file; a member only when it was changed, which a restore reads anyway
+        let bch = if members::is_member(&self.root, path) {
+            members::changed(&self.root, path).unwrap_or(false)
+                && self.read(path).is_ok_and(|(holder, _)| holder.is_bch())
+        } else {
+            self.holder_of(path, &full).is_some_and(Holder::is_bch)
+        };
+        if bch {
             return Err(TextureError::ReadOnly("BCH"));
         }
         if members::is_member(&self.root, path) {

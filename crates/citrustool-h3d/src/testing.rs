@@ -15,6 +15,13 @@ fn put(b: &mut [u8], at: usize, v: u32) {
 /// A BCH of `compat` (0x07, 0x21 or 0x22) holding `textures`: (name, width, height, PICA format,
 /// levels). Every texture's pixels are a pattern of its index, so no two are alike.
 pub fn bch(compat: u8, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
+    bch_with(compat, 15, textures)
+}
+
+/// [`bch`] with a content header of `slots` entries (15, or 14 as one family of 0x04 files has;
+/// a test may ask for others).
+pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
+    assert!(slots > 3, "the texture slot is the fourth");
     let len = crate::header_len(compat).expect("a known compat") as usize;
     assert!(matches!(compat, 0x07 | 0x21 | 0x22), "compat {compat:#x}");
     let modern = compat >= 0x21;
@@ -33,8 +40,8 @@ pub fn bch(compat: u8, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
 
     // main: the content header, a name tree per slot (slot 0's right after it), the texture
     // slot's pointer table and its items
-    let mut main = vec![0u8; 15 * 12];
-    let mut trees = [0u32; 15];
+    let mut main = vec![0u8; slots * 12];
+    let mut trees = vec![0u32; slots];
     for (k, tree) in trees.iter_mut().enumerate() {
         *tree = main.len() as u32;
         let count = if k == 3 { n } else { 0 };

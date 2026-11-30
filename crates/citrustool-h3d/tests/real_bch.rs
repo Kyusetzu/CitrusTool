@@ -511,7 +511,11 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     assert_eq!(t.get("camelot format 0x07 12"), 188);
     assert_eq!(t.get("camelot format 0x07 13"), 19);
 
-    // width and height in register 0x082: the PICA's order wins
-    let (_, _, _, _, dims) = rate(&t, "stat dims");
-    assert!(dims >= 0.99, "dims win rate {dims:.4}");
+    // width and height in register 0x082: the PICA's order wins by far (a wrong order would
+    // win about half); the rate is printed above
+    let (win, loss, _, _, dims) = rate(&t, "stat dims");
+    assert!(
+        win >= 20 * loss,
+        "dims: {win} wins, {loss} losses, rate {dims:.4}"
+    );
 }

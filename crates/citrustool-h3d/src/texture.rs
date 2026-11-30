@@ -7,8 +7,9 @@
 
 use crate::header::u32_at;
 use crate::reloc::{self, Reloc};
-use crate::sections::string_at;
+use crate::sections::Names;
 use crate::{Bch, H3dError, Section, Slot};
+use std::collections::HashMap;
 
 /// One texture of a BCH.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +48,24 @@ pub fn data_size(width: u16, height: u16, format: u8, levels: u8) -> Option<u32>
     u32::try_from(total).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many commands this thread's lists have read: the tests' counting hook.
+    static COMMANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many commands this thread has read from command lists so far.
+#[cfg(test)]
+pub(crate) fn commands_read() -> u64 {
+    COMMANDS.with(std::cell::Cell::get)
+}
+
+/// The longest command list read, in words (real texture lists have tens).
+const MAX_LIST: u32 = 0x100;
+
 /// What unit 0's command list sets: per register its value and the byte position of that
 /// value in the command section.
+#[derive(Clone, Copy)]
 struct Writes {
     dims: Option<(u32, u32)>,
     levels: Option<u32>,
@@ -65,6 +82,9 @@ fn writes(commands: &[u8], start: u32, words: u32) -> Result<Writes, H3dError> {
     if start % 4 != 0 || end > commands.len() as u64 {
         return Err(bad("it lies outside the command section"));
     }
+    if words > MAX_LIST {
+        return Err(bad("it is longer than any texture's"));
+    }
     let word = |i: u32| u32_at(commands, (start + i * 4) as usize).unwrap_or(0);
     let mut out = Writes {
         dims: None,
@@ -74,6 +94,8 @@ fn writes(commands: &[u8], start: u32, words: u32) -> Result<Writes, H3dError> {
     };
     let mut i = 0u32;
     while i + 2 <= words {
+        #[cfg(test)]
+        COMMANDS.with(|c| c.set(c.get() + 1));
         let head = word(i + 1);
         let register = (head & 0xFFFF) as u16;
         let extra = (head >> 20) & 0xFF;
@@ -99,6 +121,13 @@ fn writes(commands: &[u8], start: u32, words: u32) -> Result<Writes, H3dError> {
         }
         // commands are 8-byte aligned
         i += 2 + extra + (extra & 1);
+        if out.dims.is_some()
+            && out.levels.is_some()
+            && out.address.is_some()
+            && out.format.is_some()
+        {
+            break;
+        }
     }
     Ok(out)
 }
@@ -127,6 +156,9 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
         .map(|r: &Reloc| (r.position(), r.flag))
         .collect();
     gpu.sort_unstable();
+    let mut names = Names::new(bch.body());
+    // items may share their lists: each list is read once
+    let mut lists: HashMap<(u32, u32), Result<Writes, H3dError>> = HashMap::new();
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let bad = |why: String| H3dError::format("texture", why);
@@ -137,7 +169,10 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
             .ok_or_else(|| bad("its item runs past main".into()))?;
         let field = |k: usize| u32_at(item, k).unwrap_or(0);
         let (format, levels) = (item[24], item[25]);
-        let w = writes(commands, field(0), field(4))?;
+        let w = lists
+            .entry((field(0), field(4)))
+            .or_insert_with(|| writes(commands, field(0), field(4)))
+            .clone()?;
         let (dims, _) = w.dims.ok_or_else(|| bad("no dimensions".into()))?;
         let (width, height) = ((dims >> 16) as u16, dims as u16);
         let side = |v: u16| v >= 8 && v.is_power_of_two();
@@ -173,7 +208,7 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
             )));
         }
         out.push(BchTexture {
-            name: string_at(strings, field(28))?,
+            name: names.take(strings, field(28))?,
             width,
             height,
             format,
