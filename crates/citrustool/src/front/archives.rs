@@ -2603,6 +2603,52 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_record_with_unsound_names_or_hashes_is_no_cache() {
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let file = "0000/romfs/e.farc";
+        let farc = citrustool_archive::testing::farc_bytes(
+            5,
+            true,
+            &[("x.bin", &msbt()), ("y.bin", b"blob")],
+        );
+        std::fs::write(project.join(file), farc).unwrap();
+        archive_kinds(&project, file, &Cancel::default()).unwrap();
+        let kinds = |p: &Path| -> Vec<(Option<u32>, Option<String>)> {
+            children(p, file)
+                .iter()
+                .map(|n| (n.hash, n.kind.as_ref().map(FileKind::describe)))
+                .collect()
+        };
+        let fresh = kinds(&project);
+        assert!(fresh.iter().all(|(h, _)| h.is_some()), "{fresh:?}");
+        assert!(
+            fresh.iter().any(|(_, k)| k.as_deref() == Some("MSBT")),
+            "{fresh:?}"
+        );
+        let cache = project.join(KINDS).join(format!("{file}.toml"));
+        let text = std::fs::read_to_string(&cache).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("hash = "))
+            .unwrap()
+            .to_string();
+        let first = line.split('"').nth(1).unwrap().to_string();
+        for bad in [
+            text.replacen(&first, "zzzzzzzz", 1),
+            text.replacen(&first, "1234", 1),
+            text.replacen(&line, &format!("hash = [\"{first}\"]"), 1),
+        ] {
+            std::fs::write(&cache, &bad).unwrap();
+            // the record is not taken: the members show without kinds
+            assert!(kinds(&project).iter().all(|(_, k)| k.is_none()), "{bad}");
+            // and are read again
+            archive_kinds(&project, file, &Cancel::default()).unwrap();
+            assert_eq!(kinds(&project), fresh);
+        }
+    }
+
+    #[test]
     fn old_kind_cache_still_read() {
         use citrustool_archive::testing::sarc_bytes;
         let sarc = sarc_bytes(false, 4, &[("a.bcstm", &cstm())]);

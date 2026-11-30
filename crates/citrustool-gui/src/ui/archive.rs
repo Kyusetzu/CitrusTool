@@ -2315,6 +2315,30 @@ mod tests {
     }
 
     #[test]
+    fn a_hashed_farc_unfolds_with_names_and_hashes() {
+        use citrustool_archive::farc::{farc_hash, utf16le};
+        let farc = citrustool_archive::testing::farc_bytes(
+            5,
+            true,
+            &[("x.bcres", b"model one"), ("y.bin", b"blob")],
+        );
+        let (x, y) = (farc_hash(&utf16le("x.bcres")), farc_hash(&utf16le("y.bin")));
+        let (nx, ny) = if x < y { (0, 1) } else { (1, 0) };
+        for light in [false, true] {
+            // the project holds a file of the one name
+            let f = fixture_with(&farc, &[("arc/x.bcres", b"loose".to_vec())]);
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, &format!("{nx} x.bcres {x:08x}"));
+            get(&h, &format!("{ny} {y:08x}"));
+        }
+    }
+
+    #[test]
     fn rzpk_member_model_two_levels_marks_parents() {
         use citrustool_archive::testing::{darc_bytes, rzpk_bytes};
         let darc = darc_bytes(&[

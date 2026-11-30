@@ -53,6 +53,8 @@ fn read_entries_until(
 ) -> Result<Arrived, String> {
     let (mut nodes, read) =
         citrustool::front::archives::expand(project, path, cancel).map_err(|e| format!("{e:#}"))?;
+    // a hashed FARC's members show the names the project's name set knows
+    citrustool::front::farc_names::show_in(project, &mut nodes);
     let changed: BTreeSet<&str> = old
         .iter()
         .filter(|n| n.state != FileState::Unchanged)
