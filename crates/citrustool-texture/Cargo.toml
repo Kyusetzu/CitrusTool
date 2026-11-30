@@ -8,10 +8,11 @@ description = "CitrusTool-Texture: game textures (CGFX, BCLIM, DARC, LZ11) for C
 
 [features]
 # synthetic files for other crates' tests
-test-support = ["citrustool-archive/test-support"]
+test-support = ["citrustool-archive/test-support", "citrustool-h3d/test-support"]
 
 [dependencies]
 citrustool-archive.workspace = true
+citrustool-h3d.workspace = true
 citrus-core.workspace = true
 png.workspace = true
 serde.workspace = true
@@ -21,5 +22,6 @@ toml.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+citrustool-h3d = { workspace = true, features = ["test-support"] }
 citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-texture = { path = ".", features = ["test-support"] }

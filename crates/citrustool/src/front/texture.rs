@@ -30,6 +30,8 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Darc => "Layout images",
         Holder::PackedDarc => "Packed images",
         Holder::PackedCgfx => "Packed model textures",
+        Holder::Bch => "BCH",
+        Holder::PackedBch => "Packed BCH",
     }
 }
 

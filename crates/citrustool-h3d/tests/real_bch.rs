@@ -1,0 +1,517 @@
+//! Real check of `citrustool-h3d` against the sample projects (`$CITRUSTOOL_CIA_DIR/projects/`,
+//! read only; skipped without it). Run it in release with `--nocapture`.
+//!
+//! Every BCH at any depth is found as the BCH survey A found it: loose files, loose files behind
+//! a codec, and every member of every container through `members::walk_admitted` (whole views,
+//! no walk cache, so nothing is written). For each occurrence the header must parse, the extent
+//! must fit the entry and every relocation of a settled flag must lie inside its sections; for
+//! each texture the slot's name tree must name it as its item does. The counts per compat value,
+//! per place and per texture format must equal the survey's (tables 1, 2 and 4, §4.2).
+//!
+//! Every distinct texture (by format, size and pixels) decodes through `citrustool-texture`,
+//! every level. The smoothness statistic then compares level 0 as stored against the other
+//! readings: width and height swapped for textures that are not square, and every other format
+//! of the same bits per pixel. The statistic of an image is the mean over its distinct channels
+//! that are not constant of (mean absolute difference between neighbouring pixels) / (mean
+//! absolute deviation from the channel's mean); the reading with the lower value wins. Equal
+//! values are ties (formats with the same layout, such as L8 and A8, always tie), images with no
+//! channel that varies are flat. Only counts are printed: no names, paths or addresses.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use citrustool_archive::container::Kind;
+use citrustool_archive::members::{self, Hooks, MAX_MEMBER, Seen, Step};
+use citrustool_archive::wrap::{self, Wrap};
+use citrustool_h3d::{self as h3d, Bch, Section, Slot, Support};
+use citrustool_texture::pica::{self, Format, Rgba};
+
+fn files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.file_name().is_some_and(|n| n == ".citrus") {
+            continue;
+        }
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            files(&p, out);
+        } else if t.is_file() {
+            out.push((p, e.metadata().map_or(0, |m| m.len())));
+        }
+    }
+}
+
+/// What one worker counted.
+#[derive(Default)]
+struct Tally {
+    counts: BTreeMap<String, u64>,
+    errors: BTreeMap<String, u64>,
+}
+
+impl Tally {
+    fn add(&mut self, key: impl Into<String>) {
+        *self.counts.entry(key.into()).or_default() += 1;
+    }
+    fn fail(&mut self, why: impl Into<String>) {
+        *self.errors.entry(why.into()).or_default() += 1;
+    }
+    fn merge(&mut self, other: Tally) {
+        for (k, v) in other.counts {
+            *self.counts.entry(k).or_default() += v;
+        }
+        for (k, v) in other.errors {
+            *self.errors.entry(k).or_default() += v;
+        }
+    }
+    fn get(&self, key: &str) -> u64 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+}
+
+fn hash_of(b: &[u8]) -> (u64, usize) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    (h.finish(), b.len())
+}
+
+/// The statistic of an image; None when no channel varies.
+fn roughness(img: &Rgba) -> Option<f64> {
+    let (w, h) = (img.width, img.height);
+    let mut planes: Vec<Vec<u8>> = Vec::new();
+    for c in 0..4 {
+        let p: Vec<u8> = img.pixels.iter().map(|px| px[c]).collect();
+        if p.iter().all(|&v| v == p[0]) || planes.contains(&p) {
+            continue;
+        }
+        planes.push(p);
+    }
+    if planes.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for p in &planes {
+        let mean = p.iter().map(|&v| f64::from(v)).sum::<f64>() / p.len() as f64;
+        let dev = p.iter().map(|&v| (f64::from(v) - mean).abs()).sum::<f64>() / p.len() as f64;
+        let (mut n, mut pairs) = (0u64, 0u64);
+        for y in 0..h {
+            for x in 0..w {
+                let v = i32::from(p[y * w + x]);
+                if x + 1 < w {
+                    n += u64::from((v - i32::from(p[y * w + x + 1])).unsigned_abs());
+                    pairs += 1;
+                }
+                if y + 1 < h {
+                    n += u64::from((v - i32::from(p[(y + 1) * w + x])).unsigned_abs());
+                    pairs += 1;
+                }
+            }
+        }
+        sum += (n as f64 / pairs as f64) / dev;
+    }
+    Some(sum / planes.len() as f64)
+}
+
+fn compare(own: Option<f64>, other: Option<f64>) -> &'static str {
+    match (own, other) {
+        (Some(a), Some(b)) if (a - b).abs() <= 1e-9 * a.abs().max(b.abs()) => "tie",
+        (Some(a), Some(b)) if a < b => "win",
+        (Some(_), Some(_)) => "loss",
+        _ => "flat",
+    }
+}
+
+/// Shared between the workers: the distinct BCH and textures seen.
+struct Seen2 {
+    bch: Mutex<HashSet<(u64, usize)>>,
+    textures: Mutex<HashSet<(u64, usize)>>,
+}
+
+/// Checks one BCH occurrence `b`, found at `place` ("loose", "NARC>NARC [Camelot 0x60]", …).
+fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
+    let bch = match Bch::parse(b) {
+        Ok(bch) => bch,
+        Err(e) => {
+            t.fail(format!("parse: {e}"));
+            return;
+        }
+    };
+    let h = bch.header();
+    let c = h.compat;
+    t.add("bch");
+    t.add(format!("compat {c:#04x}"));
+    t.add(format!("place {c:#04x} {place}"));
+    if camelot {
+        t.add(format!("camelot {c:#04x}"));
+    }
+    if h.extent() as usize > b.len() {
+        t.fail("extent past the entry");
+    }
+    if h.relocated() {
+        t.add("relocated already");
+    }
+    if bch.tail_len() > 0 {
+        t.add("with a tail");
+    }
+    t.add(format!("slots {}", bch.slot_count()));
+    if h.stored_data() != h.data {
+        t.add(format!("data runs into the relocation table {c:#04x}"));
+    }
+    if h3d::support(c, Slot::Textures) != Support::Read {
+        t.add(format!("textures not read {c:#04x}"));
+        return;
+    }
+    let list = match h3d::textures(&bch) {
+        Ok(list) => list,
+        Err(e) => {
+            t.fail(format!("textures {c:#04x}: {e}"));
+            return;
+        }
+    };
+    match bch.entries(Slot::Textures) {
+        Ok(entries) => {
+            let same = entries.len() == list.len()
+                && entries.iter().zip(&list).all(|(e, x)| e.name == x.name);
+            if !same {
+                t.fail("the name tree names a texture otherwise than its item");
+            }
+        }
+        Err(e) => t.fail(format!("entries: {e}")),
+    }
+    for x in &list {
+        t.add(format!("textures {c:#04x}"));
+        t.add(format!("format {c:#04x} {}", x.format));
+        if camelot {
+            t.add(format!("camelot textures {c:#04x}"));
+            t.add(format!("camelot format {c:#04x} {}", x.format));
+        }
+        let ext = bch.span(Section::Extended);
+        if ext.len > 0 && x.offset >= ext.offset {
+            t.add("textures in the extended data");
+        }
+    }
+    if !seen.bch.lock().unwrap().insert(hash_of(b)) {
+        return;
+    }
+    // a distinct BCH: decode its distinct textures through citrustool-texture
+    let decoded = match citrustool_texture::bch::textures(b) {
+        Ok(d) => d,
+        Err(e) => {
+            t.fail(format!("texture crate: {e}"));
+            return;
+        }
+    };
+    for x in decoded {
+        let (w, hh, f) = (x.width, x.height, x.format);
+        let level0 = w * hh * f.bits() / 8;
+        let px = &b[x.offset..x.offset + level0];
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (f, w, hh, px).hash(&mut hs);
+        if !seen.textures.lock().unwrap().insert((hs.finish(), level0)) {
+            continue;
+        }
+        t.add("distinct textures");
+        let mut at = x.offset;
+        let mut own = None;
+        for level in 0..x.levels {
+            let (lw, lh) = pica::level_size(w, hh, level);
+            let size = lw * lh * f.bits() / 8;
+            match b.get(at..at + size).map(|d| pica::decode(f, d, lw, lh)) {
+                Some(Ok(img)) if level == 0 => own = Some(img),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => t.fail(format!("decode: {e}")),
+                None => t.fail("a level runs past the BCH"),
+            }
+            at += size;
+        }
+        if at > x.offset + x.size {
+            t.fail("levels run past the texture's size");
+        }
+        let Some(own) = own else { continue };
+        let own = roughness(&own);
+        if w != hh {
+            let swapped = pica::decode(f, px, hh, w).ok().and_then(|i| roughness(&i));
+            t.add(format!("stat dims {}", compare(own, swapped)));
+        }
+        for alt in (0..14).filter_map(Format::from_pica) {
+            if alt == f || alt.bits() != f.bits() {
+                continue;
+            }
+            let other = pica::decode(alt, px, w, hh)
+                .ok()
+                .and_then(|i| roughness(&i));
+            t.add(format!(
+                "stat format {} vs {} {}",
+                f.name(),
+                alt.name(),
+                compare(own, other)
+            ));
+        }
+    }
+}
+
+/// Every BCH of one project file: the file itself (plain or behind a codec) and every member.
+fn visit(root: &Path, rel: &str, path: &Path, len: u64, seen: &Seen2, t: &mut Tally) {
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..n];
+    // a plain BCH is read whatever its size (a few are near 280 MB); a packed one up to the
+    // unpack limit
+    let maybe = h3d::is_bch(head)
+        || (len <= MAX_MEMBER && (wrap::detect(head).is_some() || wrap::by_type(head).is_some()));
+    if maybe {
+        if let Ok(b) = std::fs::read(path) {
+            if h3d::is_bch(&b) {
+                check(&b, "loose", false, seen, t);
+            } else if let Some(w) = wrap::detect(&b)
+                && let Ok((Some(_), plain)) = wrap::unwrap(&b)
+                && h3d::is_bch(&plain)
+            {
+                check(
+                    &plain,
+                    &format!("loose [{}]", w.name()),
+                    w == Wrap::Camelot,
+                    seen,
+                    t,
+                );
+            }
+        }
+    }
+    let kinds: std::cell::RefCell<HashMap<String, Kind>> = Default::default();
+    let mut listed = |address: &str, k: Kind, _: &[citrustool_archive::Member], _: bool| {
+        kinds.borrow_mut().insert(address.to_string(), k);
+    };
+    let mut admit = |_: &str, _: u64| true;
+    let mut hooks = Hooks {
+        admit: &mut admit,
+        listed: &mut listed,
+        whole: true,
+    };
+    let _ = members::walk_admitted(root, rel, false, &mut hooks, &mut |s: &Seen| {
+        if !h3d::is_bch(s.head) {
+            return Step::Enter;
+        }
+        // the kinds of the containers on the way, outermost first
+        let mut chain = Vec::new();
+        let mut at = s.address.rsplit_once("::").map_or(rel, |x| x.0).to_string();
+        loop {
+            if let Some(k) = kinds.borrow().get(&at) {
+                chain.push(k.name().to_string());
+            }
+            match at.rsplit_once("::") {
+                Some((up, _)) => at = up.to_string(),
+                None => break,
+            }
+        }
+        chain.reverse();
+        let mut place = chain.join(">");
+        if let Some(w) = s.codec {
+            place.push_str(&format!(" [{}]", w.name()));
+        }
+        check(s.head, &place, s.codec == Some(Wrap::Camelot), seen, t);
+        Step::Skip
+    });
+}
+
+fn rate(t: &Tally, key: &str) -> (u64, u64, u64, u64, f64) {
+    let (w, l) = (t.get(&format!("{key} win")), t.get(&format!("{key} loss")));
+    let (tie, flat) = (t.get(&format!("{key} tie")), t.get(&format!("{key} flat")));
+    (w, l, tie, flat, w as f64 / (w + l).max(1) as f64)
+}
+
+#[test]
+fn every_bch_of_the_samples_reads_as_the_survey_says() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    let projects = Path::new(&dir).join("projects");
+    if !projects.is_dir() {
+        eprintln!("no projects in CITRUSTOOL_CIA_DIR; skipped");
+        return;
+    }
+    let mut roots: Vec<PathBuf> = std::fs::read_dir(&projects)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    let mut jobs = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        let mut found = Vec::new();
+        files(root, &mut found);
+        for (path, len) in found {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if rel != "citrus.toml" {
+                jobs.push((i, rel, path, len));
+            }
+        }
+    }
+    // the largest first, so no worker ends with one late
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.3));
+    let seen = Seen2 {
+        bch: Mutex::default(),
+        textures: Mutex::default(),
+    };
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut t = Tally::default();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut t = Tally::default();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((i, rel, path, len)) = jobs.get(k) else {
+                            break;
+                        };
+                        visit(&roots[*i], rel, path, *len, &seen, &mut t);
+                    }
+                    t
+                })
+            })
+            .collect();
+        for h in handles {
+            t.merge(h.join().unwrap());
+        }
+    });
+    println!("{} project files", jobs.len());
+    for (k, v) in &t.counts {
+        println!("{v:>10}  {k}");
+    }
+    let stats: Vec<String> = t
+        .counts
+        .keys()
+        .filter_map(|k| k.strip_prefix("stat "))
+        .filter_map(|k| k.rsplit_once(' ').map(|(key, _)| format!("stat {key}")))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for key in &stats {
+        let (w, l, tie, flat, r) = rate(&t, key);
+        println!("{key}: win {w}, loss {l}, tie {tie}, flat {flat}, win rate {r:.4}");
+    }
+    assert!(t.errors.is_empty(), "{:#?}", t.errors);
+
+    // survey A, table 1 and §1
+    assert_eq!(t.get("bch"), 1_571_639);
+    for (compat, n) in [
+        (0x04, 2_143),
+        (0x07, 632_726),
+        (0x08, 71_047),
+        (0x20, 48),
+        (0x21, 655_592),
+        (0x22, 210_083),
+    ] {
+        assert_eq!(t.get(&format!("compat {compat:#04x}")), n, "{compat:#x}");
+    }
+    assert_eq!(t.get("camelot 0x08"), 70_675);
+    assert_eq!(t.get("camelot 0x07"), 466);
+    // §4.2: where the 0x08 BCH lie
+    assert_eq!(t.get("place 0x08 NARC [Camelot 0x60]"), 60_755);
+    assert_eq!(t.get("place 0x08 loose [Camelot 0x60]"), 6_267);
+    assert_eq!(t.get("place 0x08 NARC>NARC [Camelot 0x60]"), 3_653);
+    assert_eq!(t.get("place 0x08 loose"), 372);
+    assert_eq!(t.get("place 0x07 NARC [Camelot 0x60]"), 466);
+    // the data runs into the relocation table: 458 + 63,879 + 48
+    assert_eq!(t.get("data runs into the relocation table 0x07"), 458);
+    assert_eq!(t.get("data runs into the relocation table 0x08"), 63_879);
+    assert_eq!(t.get("data runs into the relocation table 0x20"), 48);
+    // header flag bit 1 is never set in a file
+    assert_eq!(t.get("relocated already"), 0);
+    // table 2: the 14-entry content headers
+    assert_eq!(t.get("slots 14"), 13);
+    assert_eq!(t.get("slots 15"), 1_571_626);
+
+    // table 4 and §4.1: textures per compat value and per format
+    for (compat, n) in [
+        (0x04, 1_749),
+        (0x07, 389_907),
+        (0x08, 54_848),
+        (0x20, 267),
+        (0x21, 344_114),
+        (0x22, 253_872),
+    ] {
+        assert_eq!(t.get(&format!("textures {compat:#04x}")), n, "{compat:#x}");
+    }
+    assert_eq!(t.get("camelot textures 0x07"), 207);
+    assert_eq!(t.get("textures in the extended data"), 5_269);
+    // by PICA format number 0–13: the earlier survey's §2.4 (0x07 with the Camelot ones),
+    // survey A §4.1 for 0x08
+    let formats: [(u8, [u64; 14]); 4] = [
+        (
+            0x22,
+            [
+                385, 257, 4_783, 14_059, 33_049, 1_904, 2_118, 3_664, 1_431, 3_214, 2_751, 1_041,
+                57_294, 127_922,
+            ],
+        ),
+        (
+            0x21,
+            [
+                64_920, 92_160, 380, 17_390, 1_070, 7_550, 0, 49_150, 750, 90, 1_350, 140, 70_404,
+                38_760,
+            ],
+        ),
+        (
+            0x07,
+            [
+                64_280,
+                89_040,
+                2_210,
+                20_310,
+                4_690,
+                13_700,
+                0,
+                50_340,
+                1_800,
+                50,
+                2_520,
+                530,
+                81_460 + 188,
+                58_770 + 19,
+            ],
+        ),
+        (
+            0x08,
+            [
+                119, 34, 8, 480, 575, 125, 25, 44, 15, 0, 0, 15_448, 27_949, 10_026,
+            ],
+        ),
+    ];
+    for (compat, counts) in formats {
+        for (format, n) in counts.into_iter().enumerate() {
+            assert_eq!(
+                t.get(&format!("format {compat:#04x} {format}")),
+                n,
+                "{compat:#x} format {format}"
+            );
+        }
+    }
+    // 0x04 and 0x20 together: ETC1 1,161 and ETC1A4 855, nothing else
+    let both = |format: u8| {
+        t.get(&format!("format 0x04 {format}")) + t.get(&format!("format 0x20 {format}"))
+    };
+    assert_eq!((both(12), both(13)), (1_161, 855));
+    assert_eq!(t.get("textures 0x04") + t.get("textures 0x20"), 1_161 + 855);
+    assert_eq!(t.get("camelot format 0x07 12"), 188);
+    assert_eq!(t.get("camelot format 0x07 13"), 19);
+
+    // width and height in register 0x082: the PICA's order wins
+    let (_, _, _, _, dims) = rate(&t, "stat dims");
+    assert!(dims >= 0.99, "dims win rate {dims:.4}");
+}

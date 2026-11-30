@@ -6,6 +6,7 @@
 
 pub mod apng;
 pub mod bcfnt;
+pub mod bch;
 pub mod cbmd;
 pub mod cgfx;
 pub mod clim;
@@ -61,6 +62,15 @@ pub enum TextureError {
     /// The action was cancelled.
     #[error("cancelled")]
     Cancelled,
+    /// Files of a kind this crate reads but does not change yet.
+    #[error("{0} is read-only for now")]
+    ReadOnly(&'static str),
+}
+
+impl From<citrustool_h3d::H3dError> for TextureError {
+    fn from(e: citrustool_h3d::H3dError) -> TextureError {
+        TextureError::format("BCH", e.to_string())
+    }
 }
 
 impl From<citrustool_archive::lz10::LzError> for TextureError {

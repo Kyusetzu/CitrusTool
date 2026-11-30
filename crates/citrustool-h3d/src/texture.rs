@@ -1,0 +1,186 @@
+//! Textures (survey §4.1, table 4). A texture item is 32 bytes in main: three pairs of GPU
+//! command-list offset and word count (texture units 0, 1 and 2), u8 format at +24, u8 level
+//! count at +25, a raw u16 at +26 and the name's offset into strings at +28. Unit 0's list sets
+//! register 0x082 (dimensions: width in the high half, height in the low one, by the PICA's
+//! register map), 0x084 (highest level, 0x08 and later), 0x085 (the pixels' offset, relocated
+//! into the data or the extended data) and 0x08E (the format).
+
+use crate::header::u32_at;
+use crate::reloc::{self, Reloc};
+use crate::sections::string_at;
+use crate::{Bch, H3dError, Section, Slot};
+
+/// One texture of a BCH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BchTexture {
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    /// The PICA format number, 0–13.
+    pub format: u8,
+    pub levels: u8,
+    /// Where the pixels start in the BCH's body.
+    pub offset: u32,
+    /// The bytes of all its levels.
+    pub size: u32,
+}
+
+/// Bits per pixel of the format numbers 0–13 (proven by the size check of survey §4.1).
+const BITS: [u64; 14] = [32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8];
+
+/// The registers of texture unit 0.
+const DIMS: u16 = 0x082;
+const LEVELS: u16 = 0x084;
+const ADDRESS: u16 = 0x085;
+const FORMAT: u16 = 0x08E;
+
+/// The bytes of `levels` levels of a `width`×`height` texture of `format`, None for a format
+/// past 13 or more than fits in a u32.
+pub fn data_size(width: u16, height: u16, format: u8, levels: u8) -> Option<u32> {
+    let bits = *BITS.get(usize::from(format))?;
+    let mut total = 0u64;
+    for level in 0..u32::from(levels) {
+        let w = u64::from(width).checked_shr(level).unwrap_or(0);
+        let h = u64::from(height).checked_shr(level).unwrap_or(0);
+        total += w * h * bits / 8;
+    }
+    u32::try_from(total).ok()
+}
+
+/// What unit 0's command list sets: per register its value and the byte position of that
+/// value in the command section.
+struct Writes {
+    dims: Option<(u32, u32)>,
+    levels: Option<u32>,
+    address: Option<(u32, u32)>,
+    format: Option<u32>,
+}
+
+/// Reads the command list of `words` words at `start` in `commands`: per command its first
+/// parameter, a header (bits 0–15 register, bits 20–27 extra parameters, bit 31 consecutive
+/// registers), its extra parameters and a padding word when their count is odd.
+fn writes(commands: &[u8], start: u32, words: u32) -> Result<Writes, H3dError> {
+    let bad = |why: &str| H3dError::format("texture command list", why.to_string());
+    let end = u64::from(start) + u64::from(words) * 4;
+    if start % 4 != 0 || end > commands.len() as u64 {
+        return Err(bad("it lies outside the command section"));
+    }
+    let word = |i: u32| u32_at(commands, (start + i * 4) as usize).unwrap_or(0);
+    let mut out = Writes {
+        dims: None,
+        levels: None,
+        address: None,
+        format: None,
+    };
+    let mut i = 0u32;
+    while i + 2 <= words {
+        let head = word(i + 1);
+        let register = (head & 0xFFFF) as u16;
+        let extra = (head >> 20) & 0xFF;
+        let consecutive = head >> 31 == 1;
+        if i + 2 + extra > words {
+            return Err(bad("a command runs past the list"));
+        }
+        for k in 0..=extra {
+            let at = if k == 0 { i } else { i + 1 + k };
+            let reg = if consecutive {
+                register.wrapping_add(k as u16)
+            } else {
+                register
+            };
+            let value = (word(at), start + at * 4);
+            match reg {
+                DIMS => out.dims = out.dims.or(Some(value)),
+                LEVELS => out.levels = out.levels.or(Some(value.0)),
+                ADDRESS => out.address = out.address.or(Some(value)),
+                FORMAT => out.format = out.format.or(Some(value.0)),
+                _ => {}
+            }
+        }
+        // commands are 8-byte aligned
+        i += 2 + extra + (extra & 1);
+    }
+    Ok(out)
+}
+
+/// The textures of a BCH, in the order of the texture slot.
+pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
+    let entries = bch.entries(Slot::Textures)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bch.header().relocated() {
+        return Err(H3dError::format(
+            "texture",
+            "the file is relocated already: its addresses are no offsets",
+        ));
+    }
+    let compat = bch.header().compat;
+    let main = bch.section(Section::Main);
+    let strings = bch.section(Section::Strings);
+    let commands = bch.section(Section::Commands);
+    // the command-section words that relocations name, by position: bounded by the table
+    let mut gpu: Vec<(u32, u8)> = bch
+        .relocs()
+        .iter()
+        .filter(|r| r.source() == 2)
+        .map(|r: &Reloc| (r.position(), r.flag))
+        .collect();
+    gpu.sort_unstable();
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bad = |why: String| H3dError::format("texture", why);
+        let at = entry.offset as usize;
+        let item = main
+            .get(at..at.saturating_add(32))
+            .filter(|i| i.len() == 32)
+            .ok_or_else(|| bad("its item runs past main".into()))?;
+        let field = |k: usize| u32_at(item, k).unwrap_or(0);
+        let (format, levels) = (item[24], item[25]);
+        let w = writes(commands, field(0), field(4))?;
+        let (dims, _) = w.dims.ok_or_else(|| bad("no dimensions".into()))?;
+        let (width, height) = ((dims >> 16) as u16, dims as u16);
+        let side = |v: u16| v >= 8 && v.is_power_of_two();
+        if !side(width) || !side(height) {
+            return Err(bad(format!("{width}×{height} is no texture size")));
+        }
+        if w.format.is_some_and(|f| f != u32::from(format)) {
+            return Err(bad("its format differs from its command list's".into()));
+        }
+        if levels == 0
+            || w.levels
+                .is_some_and(|l| (l >> 16 & 0xF) + 1 != u32::from(levels))
+        {
+            return Err(bad("its level count differs from its command list's".into()));
+        }
+        let size = data_size(width, height, format, levels)
+            .ok_or_else(|| bad(format!("format {format} or its size is not known")))?;
+        let (value, place) = w.address.ok_or_else(|| bad("no address".into()))?;
+        let flag = gpu
+            .binary_search_by_key(&place, |&(p, _)| p)
+            .ok()
+            .map(|i| gpu[i].1)
+            .filter(|&f| reloc::texture_address(compat, f))
+            .ok_or_else(|| bad("its address is not relocated as a texture's".into()))?;
+        let section = match reloc::target(compat, flag) {
+            Some((_, to)) => to,
+            None => return Err(bad("its address has no target".into())),
+        };
+        let span = bch.span(section);
+        if u64::from(value) + u64::from(size) > u64::from(span.len) {
+            return Err(bad(format!(
+                "{size} bytes at {value:#x} run past the {section:?} section"
+            )));
+        }
+        out.push(BchTexture {
+            name: string_at(strings, field(28))?,
+            width,
+            height,
+            format,
+            levels,
+            offset: span.offset + value,
+            size,
+        });
+    }
+    Ok(out)
+}

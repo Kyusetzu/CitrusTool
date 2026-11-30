@@ -68,7 +68,7 @@ fn gpu_image(bytes: &[u8]) -> Result<Rgba, TextureError> {
 impl TextureProject {
     fn darc_of(&self, path: &str) -> Result<(Holder, Vec<u8>, Vec<u8>), TextureError> {
         let (holder, bytes) = self.read(path)?;
-        if holder.is_cgfx() {
+        if holder.by_name() {
             return Err(TextureError::NotTexture(format!("{path}: no layouts")));
         }
         let archive = Self::archive(holder, bytes.clone())?;
@@ -91,7 +91,7 @@ impl TextureProject {
                 let Some(holder) = self.holder_of(&path, &full) else {
                     continue;
                 };
-                if holder.is_cgfx() {
+                if holder.by_name() {
                     continue;
                 }
                 let Some(layouts) = self.layouts_judged(&path, &full) else {

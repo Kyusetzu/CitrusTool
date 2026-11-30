@@ -38,6 +38,7 @@ citrustool-texture = { path = "crates/citrustool-texture" }
 citrustool-audio = { path = "crates/citrustool-audio" }
 citrustool-model = { path = "crates/citrustool-model" }
 citrustool-archive = { path = "crates/citrustool-archive" }
+citrustool-h3d = { path = "crates/citrustool-h3d" }
 png = "0.18"
 regex = "1.13.1"
 similar = "2.7.0"

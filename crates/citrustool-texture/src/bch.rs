@@ -1,0 +1,194 @@
+//! BCH textures (read only): the textures of a BCH as CGFX textures, through `citrustool-h3d`.
+//! Only the compat values whose texture slot `citrustool-h3d` reads ([`h3d::support`]) give
+//! textures; changing them is not supported yet.
+
+use citrustool_h3d::{self as h3d, Bch, Slot, Support};
+
+use crate::TextureError;
+use crate::cgfx::CgfxTexture;
+use crate::pica::Format;
+
+/// The bytes of a BCH's start that tell whether it has textures: the longest header (0x44) and
+/// the content header up to the texture slot's count.
+pub const HEAD: usize = 0x80;
+
+/// The textures of the BCH that `bytes` start with, in the order of its texture slot; their
+/// offsets count from the start of `bytes`.
+pub fn textures(bytes: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
+    let bch = Bch::parse(bytes)?;
+    let compat = bch.header().compat;
+    if h3d::support(compat, Slot::Textures) != Support::Read {
+        return Err(TextureError::Unsupported(format!(
+            "textures of BCH compat {compat:#04x}"
+        )));
+    }
+    h3d::textures(&bch)?
+        .into_iter()
+        .map(|t| {
+            let format = Format::from_pica(u32::from(t.format)).ok_or_else(|| {
+                TextureError::format("BCH", format!("format {} is not known", t.format))
+            })?;
+            Ok(CgfxTexture {
+                name: t.name,
+                width: usize::from(t.width),
+                height: usize::from(t.height),
+                format,
+                levels: u32::from(t.levels),
+                offset: t.offset as usize,
+                size: t.size as usize,
+            })
+        })
+        .collect()
+}
+
+/// Whether a BCH has textures this crate reads, from its first bytes (at least [`HEAD`] of
+/// them tell): None when `head` is too short to tell.
+pub fn has_textures(head: &[u8]) -> Option<bool> {
+    if !h3d::is_bch(head) {
+        return Some(false);
+    }
+    let compat = *head.get(4)?;
+    let Some(len) = h3d::header_len(compat) else {
+        return Some(false);
+    };
+    if h3d::support(compat, Slot::Textures) != Support::Read {
+        return Some(false);
+    }
+    // the texture slot's count, at 3 × 12 + 4 into main
+    if head.len() < len as usize + 3 * 12 + 8 {
+        return None;
+    }
+    Some(h3d::head_count(head, Slot::Textures).is_some_and(|n| n > 0))
+}
+
+/// Whether `bytes` are a whole plain BCH by its own header: no BLZ, whatever its last bytes
+/// look like.
+pub fn plain_sound(bytes: &[u8]) -> bool {
+    h3d::header(bytes).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder::{self, Filter};
+    use crate::pica::{self, Format};
+    use crate::project::{Holder, TextureProject};
+    use crate::testing::project_with;
+    use citrus_core::output::Cancel;
+    use citrustool_h3d::testing::bch;
+
+    fn fixture(compat: u8) -> Vec<u8> {
+        bch(
+            compat,
+            &[
+                ("grass", 32, 16, 12, 2),
+                ("sky", 8, 64, 0, 1),
+                ("dirt", 16, 16, 4, 1),
+            ],
+        )
+    }
+
+    #[test]
+    fn bch_textures_decode_like_cgfx() {
+        for compat in [0x07, 0x21, 0x22] {
+            let b = fixture(compat);
+            let list = textures(&b).unwrap();
+            let names: Vec<_> = list.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["grass", "sky", "dirt"]);
+            let t = &list[0];
+            assert_eq!(
+                (t.width, t.height, t.format, t.levels),
+                (32, 16, Format::Etc1, 2)
+            );
+            assert_eq!(t.size, pica::data_size(Format::Etc1, 32, 16, 2));
+            let dir = project_with(&[("0000/romfs/m.bch", b.clone())]);
+            let p = TextureProject::open(dir.path()).unwrap();
+            let images = p.images("0000/romfs/m.bch").unwrap();
+            for ((entry, image), t) in images.iter().zip(&list) {
+                let level0 = t.width * t.height * t.format.bits() / 8;
+                let want =
+                    pica::decode(t.format, &b[t.offset..t.offset + level0], t.width, t.height)
+                        .unwrap();
+                assert_eq!((entry.name.as_str(), image), (t.name.as_str(), &want));
+            }
+            let levels = p.levels("0000/romfs/m.bch", "grass").unwrap();
+            assert_eq!(levels.len(), 2);
+            assert_eq!((levels[1].width, levels[1].height), (16, 8));
+        }
+    }
+
+    #[test]
+    fn import_into_a_bch_is_refused() {
+        let dir = project_with(&[("0000/romfs/m.bch", fixture(0x22))]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (entry, image) = p.images("0000/romfs/m.bch").unwrap().remove(1);
+        let err = p
+            .replace("0000/romfs/m.bch", &[(entry, image)])
+            .unwrap_err();
+        assert_eq!(err.to_string(), "BCH is read-only for now");
+        let err = p.restore("0000/romfs/m.bch").unwrap_err();
+        assert_eq!(err.to_string(), "BCH is read-only for now");
+        assert_eq!(
+            std::fs::read(dir.path().join("0000/romfs/m.bch")).unwrap(),
+            fixture(0x22)
+        );
+    }
+
+    #[test]
+    fn a_bch_texture_lists_and_exports_as_png() {
+        let plain = fixture(0x21);
+        let packed = citrustool_archive::lz11::compress(&plain);
+        let camelot = citrustool_archive::camelot::compress(&plain).unwrap();
+        let empty = bch(0x22, &[]);
+        let dir = project_with(&[
+            ("0000/romfs/a/m.bch", plain.clone()),
+            ("0000/romfs/a/p.bin", packed),
+            ("0000/romfs/a/c.bin", camelot),
+            ("0000/romfs/a/none.bch", empty),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files: Vec<_> = p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        assert_eq!(
+            files,
+            [
+                ("0000/romfs/a/c.bin".to_string(), Holder::PackedBch),
+                ("0000/romfs/a/m.bch".to_string(), Holder::Bch),
+                ("0000/romfs/a/p.bin".to_string(), Holder::PackedBch),
+            ]
+        );
+        for (path, _) in &files {
+            assert_eq!(p.entries(path).unwrap().len(), 3, "{path}");
+            let stored = p.stored(path).unwrap();
+            assert_eq!(stored.bytes, plain);
+            assert_eq!(
+                stored.images[1].unwrap().offset,
+                textures(&plain).unwrap()[1].offset
+            );
+        }
+        let out = tempfile::tempdir().unwrap();
+        let report =
+            folder::export(&p, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        assert_eq!((report.files, report.textures), (3, 9));
+        let mut pngs = Vec::new();
+        crate::project::walk(out.path(), "", &mut pngs);
+        assert_eq!(pngs.iter().filter(|p| p.ends_with(".png")).count(), 9);
+    }
+
+    #[test]
+    fn a_plain_bch_with_a_blz_looking_end_stays_a_bch() {
+        // a BCH in front of packed zeros: BLZ of the BCH and the zeros, the BCH its raw prefix
+        let plain = fixture(0x22);
+        let mut b = plain.clone();
+        b.extend(citrustool_archive::blz::compress(&[0; 0x400]).unwrap());
+        assert!(citrustool_archive::blz::is_blz(&b));
+        // the probe takes it for BLZ, the BCH's own header for a plain BCH: its bytes are the
+        // same either way
+        let probe = citrustool_archive::wrap::head(&b, b.len(), 16);
+        assert!(matches!(
+            probe,
+            Some((citrustool_archive::wrap::Wrap::Blz, _))
+        ));
+        assert_eq!(Holder::of("m.bch", &b), Some(Holder::Bch));
+        assert_eq!(textures(&b).unwrap(), textures(&plain).unwrap());
+    }
+}

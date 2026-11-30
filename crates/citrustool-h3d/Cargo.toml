@@ -1,0 +1,20 @@
+[package]
+name = "citrustool-h3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "CitrusTool-H3D: BCH files (header, sections, relocation, textures) for CitrusTool"
+
+[features]
+# synthetic BCH files for other crates' tests
+test-support = []
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+citrustool-h3d = { path = ".", features = ["test-support"] }
+# the real check walks the sample projects and decodes their textures
+citrustool-archive.workspace = true
+citrustool-texture.workspace = true

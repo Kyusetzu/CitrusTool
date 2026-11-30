@@ -864,6 +864,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "citrustool-h3d"
+version = "0.1.0"
+dependencies = [
+ "citrustool-archive",
+ "citrustool-h3d",
+ "citrustool-texture",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "citrustool-model"
 version = "0.1.0"
 dependencies = [
@@ -902,6 +912,7 @@ version = "0.1.0"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
+ "citrustool-h3d",
  "citrustool-texture",
  "png",
  "serde",
