@@ -1018,10 +1018,6 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
         return true;
     }
-    // an LZ chain shows only by its head here: its full check runs once it is read whole
-    if wrap::chain_by_head(head, m.len()).is_some() {
-        return true;
-    }
     let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
     let Some(t) = (obt::head_len(head).filter(past))
         .or_else(|| bg4::head_len(head).filter(past))
@@ -1096,7 +1092,13 @@ fn walk_level(
         // whatever it looks like, a packed one unpacked whole. A 0x60 start whose length and
         // last two bytes cannot make a Camelot stream is peeked too: nothing else starts so.
         let head = match m.stated {
-            Stated::Plain => head,
+            // a stored member that is an LZ chain is read whole, as a packed one is, so the walk
+            // cache keeps it: one a walk found before, else one whose head shows a chain
+            Stated::Plain => head.filter(|h| {
+                !(wrap::by_type(h).is_some_and(wrap::may_chain)
+                    && (cache.get(&here, m.len()).is_some_and(|u| !u.peeked)
+                        || wrap::chain_by_head(h, m.len()).is_some()))
+            }),
             Stated::Packed(_) => None,
             Stated::Unsaid => head.filter(|h| match wrap::by_type(h) {
                 None => true,
@@ -2041,7 +2043,7 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
     let p = address::split(address).ok_or_else(|| refuse(format!("{address} is no address")))?;
     let full = checked(root, &p.file)?;
     let mut shared = None;
-    let mut listed = None;
+    let listed;
     let (kind, len, mut src, streamed) = if p.segments.is_empty() {
         // the state of the file before it is read: a walk handed the unpacked top checks it
         let key = file_key(&full);
@@ -2065,8 +2067,9 @@ pub fn open_container(root: &Path, address: &str) -> Result<Opened, ArchiveError
         let parent = level.kind;
         let plain = level.into_plain();
         let len = plain.len() as u64;
-        let kind = container::detect_at(&plain, len, None, Some(parent))
+        let (kind, chain) = container::detect_whole(&plain, None, Some(parent))
             .ok_or_else(|| container::none_found(address))?;
+        listed = chain.as_ref().map(lzchain::members);
         (kind, len, Source::bytes(plain), false)
     };
     let members = match listed {
@@ -2426,16 +2429,20 @@ impl Diff<'_> {
         held: u64,
     ) -> Result<(), ArchiveError> {
         let (an, bn) = (now.len() as u64, then.len() as u64);
-        let detect = |b: &[u8], n| container::detect_at(b, n, None, Some(parent));
-        match (detect(now, an), detect(then, bn)) {
-            (Some(a), Some(b)) if a == b => self.members(
-                a,
-                (&mut Cursor::new(now), an),
-                (&mut Cursor::new(then), bn),
-                at,
-                depth,
-                held,
-            ),
+        let detect = |b: &[u8]| container::detect_whole(b, None, Some(parent));
+        match (detect(now), detect(then)) {
+            (Some((a, cn)), Some((b, cb))) if a == b => {
+                // each chain's full check serves its listing
+                let _known = (lzchain::known(cn.as_ref()), lzchain::known(cb.as_ref()));
+                self.members(
+                    a,
+                    (&mut Cursor::new(now), an),
+                    (&mut Cursor::new(then), bn),
+                    at,
+                    depth,
+                    held,
+                )
+            }
             _ => Ok(()),
         }
     }
@@ -4772,6 +4779,11 @@ mod tests {
                 [None, None, Some(Wrap::Lz11)]
             );
             assert!(read(root, &at("j.bin::0")).is_err());
+            let (kind, listed) = list(root, &at("c.bin")).unwrap();
+            assert_eq!((kind, listed.len()), (Kind::LzChain, 3));
+            let opened = open_container(root, &at("c.bin")).unwrap();
+            assert_eq!((opened.kind, opened.members.len()), (Kind::LzChain, 3));
+            assert!(list(root, &at("j.bin")).is_err());
             let mut seen = Vec::new();
             walk(root, &file, &mut |m| {
                 seen.push(m.address.to_string());
@@ -4789,6 +4801,11 @@ mod tests {
             grown.extend(text(500, 7));
             assert!(write(root, &at("c.bin::1"), &grown).unwrap());
             assert_eq!(read(root, &at("c.bin::1")).unwrap(), grown);
+            let marks = changed_addresses_until(root, &file, &|| false)
+                .unwrap()
+                .unwrap();
+            assert!(marks.contains(&at("c.bin::1")), "{marks:?}");
+            assert!(!marks.contains(&at("c.bin::0")), "{marks:?}");
             assert_eq!(read(root, &at("c.bin::2")).unwrap(), plains[2]);
             assert!(changed(root, &at("c.bin")).unwrap());
             assert!(!changed(root, &at("c.bin::0")).unwrap());
@@ -4807,6 +4824,8 @@ mod tests {
             let root = dir.path();
             let at = |s: &str| format!("{file}::{s}");
             assert_eq!(read(root, &at("y.bin::2")).unwrap(), plains[2]);
+            let (kind, listed) = list(root, &at("y.bin")).unwrap();
+            assert_eq!((kind, listed.len()), (Kind::LzChain, 3));
             assert_eq!(
                 wraps(root, &at("y.bin::2")).unwrap(),
                 [None, Some(Wrap::Ndcf), Some(Wrap::Lz11)]
@@ -4841,7 +4860,15 @@ mod tests {
             let mut junk = lz11::compress(&text(100, 4));
             junk.resize(junk.len().div_ceil(4) * 4, 0);
             junk.extend(noise(PEEK + TAIL, 5));
-            let top = cpk_bytes(32, &[(&c, c.len() as u64), (&junk, junk.len() as u64)]);
+            let other = text(5000, 6);
+            let top = cpk_bytes(
+                32,
+                &[
+                    (&c, c.len() as u64),
+                    (&junk, junk.len() as u64),
+                    (&other, other.len() as u64),
+                ],
+            );
             let (dir, file) = loose("s.cpk", &top);
             let root = dir.path();
             let at = |s: &str| format!("{file}::{s}");
@@ -4856,6 +4883,23 @@ mod tests {
             }
             assert!(!seen.iter().any(|a| a.starts_with(&at("1::"))), "{seen:?}");
             assert_eq!(read(root, &at("0::1")).unwrap(), plains[1]);
+            // kept in the walk cache: a second walk does not scan; the one decode left is the
+            // head probe of the stored stream plus junk, which is no chain and is not kept
+            let before = (wrap::decoded_so_far().0, crate::lzchain::scans_so_far());
+            let mut again = Vec::new();
+            walk(root, &file, &mut |m| {
+                again.push(m.address.to_string());
+                Step::Enter
+            })
+            .unwrap();
+            assert_eq!(again, seen);
+            assert_eq!(
+                (
+                    wrap::decoded_so_far().0 - before.0,
+                    crate::lzchain::scans_so_far() - before.1
+                ),
+                (1, 0)
+            );
         }
 
         #[test]

@@ -221,7 +221,8 @@ pub fn ends_early(head: &[u8], len: u64) -> bool {
 /// ends inside them ([`ends_early`]) and a second stream of that codec starts on the next 4-byte
 /// step, 0x00 or 0xFF between, as in a chain ([`chain_len`] tells a whole file).
 pub fn chain_by_head(head: &[u8], len: u64) -> Option<Wrap> {
-    let (wrap, used) = first_end(head).filter(|_| ends_early(head, len))?;
+    // one walk over the first stream: [`ends_early`] on what it found
+    let (wrap, used) = first_end(head).filter(|&(_, used)| len.saturating_sub(used as u64) > 3)?;
     let next = used.div_ceil(4) * 4;
     let gap = head.get(used..next)?;
     let filled = gap.iter().all(|&c| c == 0) || gap.iter().all(|&c| c == 0xFF);
