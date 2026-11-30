@@ -1091,14 +1091,43 @@ fn walk_level(
         // tail for BLZ. Where the table says (BG4), it decides: a plain member is peeked
         // whatever it looks like, a packed one unpacked whole. A 0x60 start whose length and
         // last two bytes cannot make a Camelot stream is peeked too: nothing else starts so.
+        // a stored member starting as LZ10 or LZ11 is told by the full check, as an address
+        // opens it ([`container::detect_whole`]), once: the walk cache keeps the verdict, a chain
+        // as a whole record (shown and gone into from there), anything else as a peeked one
+        let mut told = None;
+        let mut probed = false;
         let head = match m.stated {
-            // a stored member that is an LZ chain is read whole, as a packed one is, so the walk
-            // cache keeps it: one a walk found before, else one whose head shows a chain
-            Stated::Plain => head.filter(|h| {
-                !(wrap::by_type(h).is_some_and(wrap::may_chain)
-                    && (cache.get(&here, m.len()).is_some_and(|u| !u.peeked)
-                        || wrap::chain_by_head(h, m.len()).is_some()))
-            }),
+            Stated::Plain => match head {
+                Some(h) if wrap::by_type(&h).is_some_and(wrap::may_chain) => {
+                    match cache.get(&here, m.len()) {
+                        Some(u) if u.peeked || u.failed => Some(h),
+                        Some(_) => None,
+                        None => {
+                            let read = match once.take() {
+                                Some(b) => Ok(b),
+                                None => read_range(src, m.range.clone()),
+                            };
+                            probed = true;
+                            match read {
+                                Ok(b) => {
+                                    let found = container::detect_whole(&b, None, Some(kind));
+                                    once = Some(b);
+                                    match found {
+                                        Some((Kind::LzChain, c)) => {
+                                            told = Some(Some((Kind::LzChain, c)));
+                                            None
+                                        }
+                                        _ => Some(h),
+                                    }
+                                }
+                                // not read whole: shown by its head, as any stored member
+                                Err(_) => Some(h),
+                            }
+                        }
+                    }
+                }
+                h => h,
+            },
             Stated::Packed(_) => None,
             Stated::Unsaid => head.filter(|h| match wrap::by_type(h) {
                 None => true,
@@ -1144,7 +1173,7 @@ fn walk_level(
         let mut detected = None;
         let (plain, step) = match head.zip(tail) {
             Some((head, tail)) => {
-                let kept = keep.then(|| holds_container(src, m, &head, kind));
+                let kept = (keep || probed).then(|| holds_container(src, m, &head, kind));
                 if let Some(holds) = kept {
                     let r = record(m.len(), &head, m.len(), holds).with_tail(&tail);
                     cache.put(&here, Unpacked { peeked: true, ..r });
@@ -1276,7 +1305,10 @@ fn walk_level(
                     }
                     Some(Ok((w, plain))) => {
                         codec = w;
-                        let found = container::detect_whole(&plain, None, Some(kind));
+                        let found = match told.take() {
+                            Some(found) => found,
+                            None => container::detect_whole(&plain, None, Some(kind)),
+                        };
                         let chain = found.as_ref().is_some_and(|(_, c)| c.is_some());
                         if keep || codec.is_some() || chain {
                             let size = plain.len() as u64;
@@ -2385,10 +2417,6 @@ fn changed_within(
     let (Ok(mut now), Ok(mut then)) = (open_top(&full, file), open_top(&backup, file)) else {
         return Ok(Some(out));
     };
-    let _known = (
-        lzchain::known(now.chain.as_ref()),
-        lzchain::known(then.chain.as_ref()),
-    );
     if now.kind == then.kind {
         let (kind, an, bn) = (now.kind, now.len, then.len);
         // a packed top file is held in memory on both sides
@@ -2402,10 +2430,28 @@ fn changed_within(
             stop,
             cap,
         };
-        d.members(kind, (&mut now.src, an), (&mut then.src, bn), file, 1, held)?;
+        // a chain's streams as each side's own full check found them
+        let side = |t: &mut Top| {
+            t.listed
+                .take()
+                .or_else(|| t.chain.as_ref().map(lzchain::members))
+        };
+        let (ln, lb) = (side(&mut now), side(&mut then));
+        d.members(
+            kind,
+            (&mut now.src, an, ln),
+            (&mut then.src, bn, lb),
+            file,
+            1,
+            held,
+        )?;
     }
     Ok(Some(out))
 }
+
+/// One side of a compare ([`Diff::members`]): its container's reader and length, and its
+/// members when they are known already (an LZ chain's streams, found by that side's full check).
+type Side<'a, R> = (&'a mut R, u64, Option<Vec<Member>>);
 
 /// A compare of two sides member by member: the changed addresses, the stop asked between
 /// members, and what the levels of both sides may hold together.
@@ -2431,18 +2477,19 @@ impl Diff<'_> {
         let (an, bn) = (now.len() as u64, then.len() as u64);
         let detect = |b: &[u8]| container::detect_whole(b, None, Some(parent));
         match (detect(now), detect(then)) {
-            (Some((a, cn)), Some((b, cb))) if a == b => {
-                // each chain's full check serves its listing
-                let _known = (lzchain::known(cn.as_ref()), lzchain::known(cb.as_ref()));
-                self.members(
-                    a,
-                    (&mut Cursor::new(now), an),
-                    (&mut Cursor::new(then), bn),
-                    at,
-                    depth,
-                    held,
-                )
-            }
+            // each side's chain lists that side: its own full check, never the other's
+            (Some((a, cn)), Some((b, cb))) if a == b => self.members(
+                a,
+                (&mut Cursor::new(now), an, cn.as_ref().map(lzchain::members)),
+                (
+                    &mut Cursor::new(then),
+                    bn,
+                    cb.as_ref().map(lzchain::members),
+                ),
+                at,
+                depth,
+                held,
+            ),
             _ => Ok(()),
         }
     }
@@ -2455,8 +2502,8 @@ impl Diff<'_> {
     fn members(
         &mut self,
         kind: Kind,
-        now: (&mut (impl Read + Seek), u64),
-        then: (&mut (impl Read + Seek), u64),
+        now: Side<'_, impl Read + Seek>,
+        then: Side<'_, impl Read + Seek>,
         at: &str,
         depth: usize,
         held: u64,
@@ -2464,10 +2511,11 @@ impl Diff<'_> {
         if depth > container::MAX_DEPTH {
             return Ok(());
         }
-        let (rn, ln) = now;
-        let (rb, lb) = then;
-        let (Ok(mn), Ok(mb)) = (container::list(kind, rn, ln), container::list(kind, rb, lb))
-        else {
+        let (rn, ln, listed_n) = now;
+        let (rb, lb, listed_b) = then;
+        let mn = listed_n.map_or_else(|| container::list(kind, rn, ln), Ok);
+        let mb = listed_b.map_or_else(|| container::list(kind, rb, lb), Ok);
+        let (Ok(mn), Ok(mb)) = (mn, mb) else {
             return Ok(());
         };
         let (pn, pb) = (container::padding(kind, &mn), container::padding(kind, &mb));
@@ -4629,6 +4677,12 @@ mod tests {
             assert!(changed(root, &at("a.arc::model.bch")).unwrap());
             assert!(changed(root, &at("a.arc")).unwrap(), "the parent is marked");
             assert!(!changed(root, &at("a.arc::other.bin")).unwrap());
+            assert_eq!(read(root, &at("a.arc::other.bin")).unwrap(), text(500, 2));
+            // inside the rewritten DARC, the sibling's bytes are the very ones
+            let darc_now = read(root, &at("a.arc")).unwrap();
+            let (d_then, d_now) = (stored_members(&darc), stored_members(&darc_now));
+            assert_eq!(d_now[1], d_then[1]);
+            assert_eq!(d_now[1], text(500, 2));
             assert!(!changed(root, &at("b.bin")).unwrap());
             // the sibling member keeps its stored bytes; the changed one is zlib again
             let now = std::fs::read(root.join(&file)).unwrap();
@@ -4838,25 +4892,41 @@ mod tests {
             assert_eq!(std::fs::read(root.join(&file)).unwrap(), top);
         }
 
-        #[test]
-        fn a_large_stored_chain_member_is_told_by_its_head_then_checked_in_full() {
-            // a stored CPK member is peeked; its first stream ends inside the head
-            let noise = |n: usize, seed: u32| -> Vec<u8> {
-                let mut x = seed;
-                (0..n)
-                    .map(|_| {
-                        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                        (x >> 16) as u8
-                    })
-                    .collect()
-            };
-            let plains = [text(100, 1), noise(9000, 2), text(300, 3)];
+        /// Bytes that do not pack.
+        fn noise(n: usize, seed: u32) -> Vec<u8> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (x >> 16) as u8
+                })
+                .collect()
+        }
+
+        /// The LZ11 streams of `plains` joined with zero fill.
+        fn joined(plains: &[Vec<u8>]) -> Vec<u8> {
             let mut c = Vec::new();
-            for p in &plains {
+            for p in plains {
                 c.extend(lz11::compress(p));
                 c.resize(c.len().div_ceil(4) * 4, 0);
             }
-            assert!(c.len() > PEEK + TAIL && crate::lzchain::scan(&c).is_some());
+            assert!(crate::lzchain::scan(&c).is_some(), "the fixture is a chain");
+            c
+        }
+
+        #[test]
+        fn a_stored_chain_member_is_told_by_its_full_check_once() {
+            // stored CPK members larger than a peek: a chain whose first stream ends inside the
+            // head, one whose first stream runs past it, and one stream plus junk
+            let plains = [text(100, 1), noise(9000, 2), text(300, 3)];
+            let early = joined(&plains);
+            let late_plains = [noise(6000, 4), text(200, 5)];
+            let late = joined(&late_plains);
+            assert!(
+                lz11::compress(&late_plains[0]).len() > PEEK,
+                "runs past the head"
+            );
+            assert!(early.len() > PEEK + TAIL && late.len() > PEEK + TAIL);
             let mut junk = lz11::compress(&text(100, 4));
             junk.resize(junk.len().div_ceil(4) * 4, 0);
             junk.extend(noise(PEEK + TAIL, 5));
@@ -4864,42 +4934,223 @@ mod tests {
             let top = cpk_bytes(
                 32,
                 &[
-                    (&c, c.len() as u64),
+                    (&early, early.len() as u64),
                     (&junk, junk.len() as u64),
                     (&other, other.len() as u64),
+                    (&late, late.len() as u64),
                 ],
             );
             let (dir, file) = loose("s.cpk", &top);
             let root = dir.path();
             let at = |s: &str| format!("{file}::{s}");
-            let mut seen = Vec::new();
-            walk(root, &file, &mut |m| {
-                seen.push(m.address.to_string());
-                Step::Enter
-            })
-            .unwrap();
-            for i in 0..3 {
-                assert!(seen.contains(&at(&format!("0::{i}"))), "{seen:?}");
-            }
-            assert!(!seen.iter().any(|a| a.starts_with(&at("1::"))), "{seen:?}");
-            assert_eq!(read(root, &at("0::1")).unwrap(), plains[1]);
-            // kept in the walk cache: a second walk does not scan; the one decode left is the
-            // head probe of the stored stream plus junk, which is no chain and is not kept
-            let before = (wrap::decoded_so_far().0, crate::lzchain::scans_so_far());
-            let mut again = Vec::new();
-            walk(root, &file, &mut |m| {
-                again.push(m.address.to_string());
-                Step::Enter
-            })
-            .unwrap();
-            assert_eq!(again, seen);
-            assert_eq!(
-                (
+            let walked = || {
+                let mut seen = Vec::new();
+                let before = (wrap::decoded_so_far().0, crate::lzchain::scans_so_far());
+                walk(root, &file, &mut |m| {
+                    seen.push((m.address.to_string(), m.whole));
+                    Step::Enter
+                })
+                .unwrap();
+                let cost = (
                     wrap::decoded_so_far().0 - before.0,
-                    crate::lzchain::scans_so_far() - before.1
-                ),
-                (1, 0)
+                    crate::lzchain::scans_so_far() - before.1,
+                );
+                (seen, cost)
+            };
+            let (seen, _) = walked();
+            let has = |a: &str| seen.iter().any(|(s, _)| *s == at(a));
+            for i in 0..3 {
+                assert!(has(&format!("0::{i}")), "{seen:?}");
+            }
+            assert!(has("3::0") && has("3::1"), "{seen:?}");
+            assert!(has("1") && !seen.iter().any(|(a, _)| a.starts_with(&at("1::"))));
+            // the junk member is shown by its head, as any stored member
+            assert!(seen.contains(&(at("1"), false)), "{seen:?}");
+            // an address opens what the walk goes into, and nothing else
+            for (member, chain) in [("0", true), ("1", false), ("2", false), ("3", true)] {
+                let listed = list(root, &at(member)).map(|(k, _)| k).ok();
+                assert_eq!(listed == Some(Kind::LzChain), chain, "{member}");
+            }
+            assert_eq!(read(root, &at("0::1")).unwrap(), plains[1]);
+            assert_eq!(read(root, &at("3::0")).unwrap(), late_plains[0]);
+            // the verdicts are kept: a second walk neither decodes nor scans
+            let (again, cost) = walked();
+            let addresses =
+                |v: &[(String, bool)]| v.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>();
+            assert_eq!(addresses(&again), addresses(&seen));
+            assert_eq!(cost, (0, 0));
+        }
+
+        /// A reader whose reads touching `bad` fail.
+        struct Failing<'a> {
+            inner: Cursor<&'a [u8]>,
+            bad: std::ops::Range<u64>,
+        }
+
+        impl Read for Failing<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let at = self.inner.position();
+                let end = at + buf.len() as u64;
+                if at < self.bad.end && end > self.bad.start {
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for Failing<'_> {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(to)
+            }
+        }
+
+        #[test]
+        fn a_stored_member_that_cannot_be_read_whole_is_shown_by_its_head() {
+            let c = joined(&[text(100, 1), noise(9000, 2), text(300, 3)]);
+            let other = text(400, 6);
+            let top = cpk_bytes(32, &[(&c, c.len() as u64), (&other, other.len() as u64)]);
+            let len = top.len() as u64;
+            let m = &container::list(Kind::Cpk, &mut Cursor::new(&top[..]), len).unwrap()[0];
+            // the middle of the chain fails to read; its head and tail read
+            let mid = m.range.start + PEEK as u64 + 16;
+            let mut src = Failing {
+                inner: Cursor::new(&top[..]),
+                bad: mid..mid + 1,
+            };
+            let mut seen = Vec::new();
+            walk_level(
+                Kind::Cpk,
+                None,
+                &mut src,
+                len,
+                "f",
+                1,
+                0,
+                false,
+                &mut WalkCache::none(),
+                &mut Hooks {
+                    admit: &mut |_, _| true,
+                    listed: &mut |_, _, _, _| {},
+                    whole: false,
+                },
+                &mut |s| {
+                    seen.push((s.address.to_string(), s.whole));
+                    Step::Enter
+                },
             );
+            assert_eq!(
+                seen,
+                [("f::0".to_string(), false), ("f::1".to_string(), true)]
+            );
+        }
+
+        #[test]
+        fn changed_chain_streams_are_told_by_each_sides_own_streams() {
+            // then: three literal streams; now: one longer literal stream over the first two
+            // and the third, the same rounded length, the longer one holding then's second
+            // header at then's second offset, so then's streams fit now's headers
+            let lit = |plain: &[u8]| literal_lz11(plain);
+            let mut found = None;
+            for n in 40usize..200 {
+                let s = lit(&vec![b'a'; n]).len();
+                // no fill between streams: then's gaps would be now's bytes
+                if s % 4 != 0 {
+                    continue;
+                }
+                let step = s;
+                // a literal stream of 2 * step bytes, its plain byte at offset `step` free
+                let Some(l) = (1..4 * step).find(|&l| lit(&vec![0; l]).len() == 2 * step) else {
+                    continue;
+                };
+                let lane = |o: usize| {
+                    (o >= 4 && (o - 4) % 9 != 0).then(|| (o - 4) / 9 * 8 + (o - 4) % 9 - 1)
+                };
+                if (step..step + 4).all(|o| lane(o).is_some()) {
+                    found = Some((n, step, l, lane));
+                    break;
+                }
+            }
+            let (n, step, l, lane) = found.expect("a layout");
+            let streams: Vec<Vec<u8>> = (0..3u8).map(|i| lit(&vec![b'p' + i; n])).collect();
+            let chain = |parts: &[&[u8]]| {
+                let mut b = Vec::new();
+                for p in parts {
+                    b.extend(*p);
+                    b.resize(b.len().div_ceil(4) * 4, 0);
+                }
+                b
+            };
+            let then = chain(&[&streams[0], &streams[1], &streams[2]]);
+            let mut plain = text(l, 9);
+            for (k, o) in (step..step + 4).enumerate() {
+                plain[lane(o).unwrap()] = streams[1][k];
+            }
+            let long = lit(&plain);
+            let now = chain(&[&long, &streams[2]]);
+            assert_eq!((now.len(), then.len()), (3 * step, 3 * step));
+            assert_eq!(crate::lzchain::scan(&now).unwrap().streams.len(), 2);
+            let hazard = crate::lzchain::scan(&then).unwrap().streams;
+            assert!(
+                crate::lzchain::from_streams(&now, &hazard).is_some(),
+                "the trap is set"
+            );
+            let top = darc_bytes(&[("c.bin", then.clone()), ("s.bin", text(30, 1))]);
+            let (dir, file) = loose("t.arc", &top);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            assert!(write(root, &at("c.bin"), &now).unwrap());
+            let marks = changed_addresses_until(root, &file, &|| false)
+                .unwrap()
+                .unwrap();
+            // listed by then's streams, now's third range would be then's third stream and look
+            // unchanged; by its own, now has two members and then's third is gone
+            assert!(marks.contains(&at("c.bin::0")), "{marks:?}");
+            assert!(marks.contains(&at("c.bin::1")), "{marks:?}");
+            assert!(marks.contains(&at("c.bin::2")), "{marks:?}");
+        }
+
+        #[test]
+        fn a_walk_cache_of_the_old_format_or_with_streams_that_do_not_fit_is_not_used() {
+            let (c, plains) = chain();
+            let (dir, file) = loose("c.bin", &c);
+            let root = dir.path();
+            let cache = root
+                .join(crate::walk_cache::WALKS)
+                .join(format!("{file}.walk"));
+            let walked = || {
+                let mut seen = Vec::new();
+                let scans = crate::lzchain::scans_so_far();
+                walk(root, &file, &mut |m| {
+                    seen.push((m.address.to_string(), m.len));
+                    Step::Skip
+                })
+                .unwrap();
+                (seen, crate::lzchain::scans_so_far() - scans)
+            };
+            let want: Vec<(String, u64)> = (0..3)
+                .map(|i| (format!("{file}::{i}"), plains[i].len() as u64))
+                .collect();
+            assert_eq!(walked(), (want.clone(), 1));
+            assert_eq!(walked(), (want.clone(), 0), "from the cache");
+            // a v6 file is no cache: scanned again, written anew as v7
+            let mut b = std::fs::read(&cache).unwrap();
+            assert_eq!(&b[..8], b"CTWALK\x00\x07");
+            b[7] = 6;
+            std::fs::write(&cache, &b).unwrap();
+            assert_eq!(walked(), (want.clone(), 1));
+            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x07");
+            // a record whose streams are sound but do not fit the file: the chain is checked in
+            // full, its members as they are
+            let key = file_key(&root.join(&file)).unwrap();
+            let mut known =
+                crate::walk_cache::decode(&std::fs::read(&cache).unwrap(), key).unwrap();
+            let top = known.get_mut(&file).unwrap();
+            top.children = None;
+            let s = top.streams.as_mut().unwrap();
+            let last = s.last_mut().unwrap();
+            last.1 = c.len() as u64 + 40;
+            std::fs::write(&cache, crate::walk_cache::encode(key, &known)).unwrap();
+            assert_eq!(walked(), (want, 1));
         }
 
         #[test]

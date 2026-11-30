@@ -161,12 +161,14 @@ fn layout_by(
     })
 }
 
-/// The LZ chain the whole of `b` (a file's or a member's plain bytes) is, when it is no one
-/// packed stream ([`wrap::by_start`], which a walk sees through instead): the full check
-/// ([`scan`]), tried only on bytes that start as LZ10 or LZ11. One [`known`] chain whose layout
-/// `b` holds is taken instead of scanning again ([`find`]).
+/// The LZ chain the whole of `b` (a file's or a member's plain bytes) is: the full check
+/// ([`scan`]), tried only on bytes that start as LZ10 or LZ11. One packed stream (which a walk
+/// sees through instead) is no chain by that check itself, which wants two streams, so the first
+/// stream is decoded once. One [`known`] chain whose layout `b` holds is taken instead of
+/// scanning again ([`find`]).
 pub fn whole(b: &[u8]) -> Option<Chain> {
-    (wrap::by_type(b).is_some_and(wrap::may_chain) && wrap::by_start(b).is_none())
+    wrap::by_type(b)
+        .is_some_and(wrap::may_chain)
         .then(|| find(b))
         .flatten()
 }
