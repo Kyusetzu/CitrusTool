@@ -213,8 +213,14 @@ impl<'a> Bch<'a> {
     }
 
     /// The items of a slot, in the order of its pointer table; empty for a slot past the end
-    /// of the content header.
+    /// of the content header. A file relocated already has addresses for offsets: an error.
     pub fn entries(&self, slot: Slot) -> Result<Vec<Entry>, H3dError> {
+        if self.header.relocated() {
+            return Err(H3dError::format(
+                "content header",
+                "the file is relocated already: its pointers are addresses, not offsets",
+            ));
+        }
         let index = slot.index();
         if index >= self.slots as usize {
             return Ok(Vec::new());

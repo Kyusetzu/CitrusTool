@@ -211,6 +211,31 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_file_parses_but_gives_no_items() {
+        let mut b = fixture(0x22);
+        // header flag bit 1: the loader has relocated it, so its words are addresses
+        b[0x40] |= 2;
+        let h = header(&b).unwrap();
+        // a texture address as the loader writes it: no offset into the data
+        let address = Bch::parse(&fixture(0x22))
+            .unwrap()
+            .relocs()
+            .iter()
+            .find(|r| r.flag == 37)
+            .copied()
+            .unwrap();
+        put_u32(
+            &mut b,
+            (h.commands.offset + address.position()) as usize,
+            0x1F80_0000,
+        );
+        let bch = Bch::parse(&b).unwrap();
+        assert!(bch.header().relocated());
+        assert!(bch.entries(Slot::Textures).is_err());
+        assert!(textures(&bch).is_err());
+    }
+
+    #[test]
     fn every_prefix_of_a_bch_fails_cleanly() {
         for compat in [0x07, 0x21, 0x22] {
             let b = fixture(compat);

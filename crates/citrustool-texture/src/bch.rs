@@ -175,6 +175,39 @@ mod tests {
     }
 
     #[test]
+    fn bch_members_of_a_container_list_and_decode() {
+        let plain = fixture(0x21);
+        let camelot = citrustool_archive::camelot::compress(&plain).unwrap();
+        let narc = citrustool_archive::testing::narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", &plain), ("b", &camelot)],
+        );
+        let dir = project_with(&[("0000/romfs/m.narc", narc)]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let files = p.files();
+        // a container unpacks its members' codecs as it reads them: both are plain BCH here
+        let holders: Vec<_> = files.iter().map(|f| f.holder).collect();
+        assert_eq!(holders, [Holder::Bch, Holder::Bch]);
+        for f in &files {
+            assert!(f.path.starts_with("0000/romfs/m.narc::"), "{}", f.path);
+            let images = p.images(&f.path).unwrap();
+            assert_eq!(images.len(), 3);
+            let t = &textures(&plain).unwrap()[2];
+            let level0 = t.width * t.height * t.format.bits() / 8;
+            let direct = pica::decode(
+                t.format,
+                &plain[t.offset..t.offset + level0],
+                t.width,
+                t.height,
+            )
+            .unwrap();
+            assert_eq!(images[2].1, direct);
+        }
+    }
+
+    #[test]
     fn a_plain_bch_with_a_blz_looking_end_stays_a_bch() {
         // a BCH in front of packed zeros: BLZ of the BCH and the zeros, the BCH its raw prefix
         let plain = fixture(0x22);
