@@ -329,7 +329,10 @@ fn list_inner(target: &Target) -> Result<String> {
     };
     let mut out = format!("Container: {}\n", kind.name());
     let mut nodes = nodes_of(&at, &read);
-    crate::front::farc_names::show_in(&target.root, &mut nodes);
+    // a project's name set only: a loose file's folder is the user's, nothing is collected there
+    if target.loose.is_none() {
+        crate::front::farc_names::show_in(&target.root, &mut nodes);
+    }
     // the plain-or-packed mark of a top GARC's sub-files whose kind is not known
     let garc = read.garc.as_ref().filter(|_| target.segments.is_empty());
     let mut file = std::io::BufReader::new(std::fs::File::open(target.root.join(&target.path))?);
@@ -868,6 +871,24 @@ mod tests {
         let (_dir, file) = loose();
         let list = list_archive(&Target::open(&file, None, None).unwrap()).unwrap();
         assert!(!list.contains("note:"), "{list}");
+    }
+
+    #[test]
+    fn a_loose_hashed_farc_lists_without_writing_beside_it() {
+        use citrustool_archive::testing::farc_bytes;
+        let farc = farc_bytes(5, true, &[("x.bcres", b"model one"), ("y.bin", b"blob")]);
+        let (dir, file) = loose_new("e.farc", &farc);
+        std::fs::write(dir.path().join("x.bcres"), b"a neighbour").unwrap();
+        // as `archive list` reads it: in place
+        let list = list_archive(&Target::read(&file, None).unwrap()).unwrap();
+        // hashes only: the folder is not the user's project, nothing is collected or written
+        assert!(list.contains("(hash "), "{list}");
+        assert!(!list.contains("x.bcres"), "{list}");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(!left.iter().any(|n| n == ".citrus"), "{left:?}");
     }
 
     #[test]

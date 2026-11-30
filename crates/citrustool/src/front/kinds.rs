@@ -236,8 +236,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// The version of [`detect`] the kept kinds are made by: bumped with any change to what
 /// `detect` finds of a file (a new format, a rule fixed), so verdicts of the version before are
 /// dropped ([`citrustool_archive::verdicts`]). 2: RZPK, FARC, CPK, CRILAYLA, CRI audio, LZ
-/// chains as archives by their full check.
-pub const VERDICT_JUDGE: u32 = 2;
+/// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
+pub const VERDICT_JUDGE: u32 = 3;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -487,10 +487,6 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
             container_kind(citrustool_archive::Kind::Bg4, head, len)?
         }
         _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
-        // an ACB cue sheet or AWB wave bank (CPK members): opens in hex
-        _ if citrustool_archive::cpk::is_cri_audio(head) => {
-            FileKind::new(Category::Sound, "CRI audio")
-        }
         _ => match (footer(tail, len), ext) {
             (Some(b"CLIM"), _) => FileKind::new(Category::Texture, "BCLIM"),
             (Some(b"FLIM"), _) => bflim(tail, len),
@@ -660,6 +656,12 @@ pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> 
         }
         _ => None,
     }
+}
+
+/// An ACB cue sheet or an AWB wave bank inside a CPK ([`citrustool_archive::cpk::is_cri_audio`]):
+/// opens in hex.
+pub fn cri_audio() -> FileKind {
+    FileKind::new(Category::Sound, "CRI audio")
 }
 
 /// An archive of `format` with `n` members ("RZPK, 2 members"; "RZPK, empty" for none).
@@ -853,7 +855,9 @@ fn cgfx(head: &[u8]) -> FileKind {
         return kind;
     };
     let animations: u32 = dicts[9..15].iter().sum();
-    kind.category = if dicts[0] > 0 {
+    // a particle set has no meshes: Model lists it as no model, so neither does the tag
+    let (models, particles) = citrustool_model::cgfx::model_counts(head).unwrap_or((dicts[0], 0));
+    kind.category = if models > 0 {
         Category::Model
     } else if dicts[1] > 0 {
         Category::Texture
@@ -865,7 +869,8 @@ fn cgfx(head: &[u8]) -> FileKind {
         Category::Model
     };
     kind.detail = counts(&[
-        (dicts[0], "model", "models"),
+        (models, "model", "models"),
+        (particles, "particle set", "particle sets"),
         (dicts[1], TEXTURE.0, TEXTURE.1),
         (animations, "animation", "animations"),
     ]);
@@ -1210,7 +1215,7 @@ mod tests {
         kinds.push(kind("x", &sarc_bytes(&[])).unwrap());
         let narc = citrustool_archive::testing::narc_bytes(false, false, 4, &[]);
         kinds.push(kind("x", &narc).unwrap());
-        kinds.push(kind("x", b"AFS2\x01\x04\x02\x00").unwrap());
+        kinds.push(cri_audio());
         kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
@@ -1624,6 +1629,22 @@ mod tests {
     }
 
     #[test]
+    fn a_particle_set_is_no_model() {
+        // a model with meshes and a particle set, as Model counts them
+        let both = citrustool_model::testing::cgfx_model();
+        let k = kind("a.bcres", &both).unwrap();
+        assert_eq!(k.category, Category::Model);
+        assert_eq!(k.describe(), "CGFX, 1 model, 1 particle set, 1 texture");
+        // a dictionary past the head: counted as the header says
+        let mut c = [0; 16];
+        c[0] = 2;
+        assert_eq!(
+            kind("b.bcres", &cgfx_bytes(c)).unwrap().describe(),
+            "CGFX, 2 models"
+        );
+    }
+
+    #[test]
     fn camelot_file_tagged_by_inner_kind() {
         use citrustool_archive::testing::{cpk_bytes, crilayla_literals, farc_bytes, rzpk_bytes};
         use citrustool_archive::{camelot, lz11, ndcf};
@@ -1679,10 +1700,10 @@ mod tests {
             "{k:?}"
         );
         // ACB/AWB inside a CPK and the codec marks read back from a cache
-        assert_eq!(
-            detect_bytes("", b"AFS2\x01\x04\x02\x00", &[], 8).map(|k| k.describe()),
-            Some("CRI audio".into())
-        );
+        // only inside a CPK: elsewhere an @UTF or AFS2 start tells nothing
+        assert_eq!(detect_bytes("", b"AFS2\x01\x04\x02\x00", &[], 8), None);
+        assert_eq!(at("l.acb", b"@UTF\x00\x00\x00\x20 a table".to_vec()), None);
+        assert_eq!(cri_audio().describe(), "CRI audio");
         for format in [
             "RZPK",
             "FARC",

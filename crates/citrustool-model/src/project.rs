@@ -273,8 +273,48 @@ const VERDICT_TOOL: &str = "model";
 /// The version of the model lists' judging code ([`head_of`], [`cgfx::may_hold_models`], what
 /// a support file is) the kept verdicts are made by: bumped with any change to it, so verdicts
 /// of the version before are dropped. 2: an NDCF file's head is
-/// read as far as its deflate tables take ([`wrap::read_head`]).
-const VERDICT_JUDGE: u32 = 2;
+/// read as far as its deflate tables take ([`wrap::read_head`]). 3: a container's members with
+/// models kept under its path and [`MEMBERS_KEY`].
+const VERDICT_JUDGE: u32 = 3;
+
+/// What the verdict of a container's members with models is kept under: its path and this
+/// (no path holds a NUL byte).
+const MEMBERS_KEY: &str = "\u{0}members";
+
+/// The addresses `found` (each below the container `path`) as a verdict keeps them: a 0xFF tag,
+/// then per address its part after `path::` with its length (u16 LE). None when one is not below
+/// `path` or does not fit; [`Verdicts::put`] drops a value past its own bound.
+fn encode_members(found: &[String], path: &str) -> Option<Vec<u8>> {
+    let below = format!("{path}{}", citrustool_archive::address::JOIN);
+    let mut b = vec![0xFF];
+    for a in found {
+        let rest = a.strip_prefix(&below)?.as_bytes();
+        b.extend(u16::try_from(rest.len()).ok()?.to_le_bytes());
+        b.extend(rest);
+    }
+    Some(b)
+}
+
+/// The addresses a verdict of [`encode_members`] holds for the container `path`; None for bytes
+/// that are no such verdict.
+fn decode_members(b: &[u8], path: &str) -> Option<Vec<String>> {
+    let below = format!("{path}{}", citrustool_archive::address::JOIN);
+    let (&tag, mut rest) = b.split_first()?;
+    if tag != 0xFF {
+        return None;
+    }
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let n = usize::from(u16::from_le_bytes(rest.get(..2)?.try_into().ok()?));
+        let part = std::str::from_utf8(rest.get(2..2 + n)?).ok()?;
+        if part.is_empty() {
+            return None;
+        }
+        out.push(format!("{below}{part}"));
+        rest = &rest[2 + n..];
+    }
+    Some(out)
+}
 
 /// The largest head [`ModelProject::heads`] keeps: what [`head_of`] unpacks of a packed file.
 const HEAD_KEPT: usize = 4096;
@@ -828,10 +868,25 @@ impl ModelProject {
             if self.facts(&path, &full).models {
                 out.push(path.clone());
             }
-            if !inside || !members::may_walk(&full) {
+            if !inside {
                 continue;
             }
-            let _ = members::walk(&self.root, &path, &mut |m| {
+            // the members with models of a container walked before, in this state of the file
+            let key = format!("{path}{MEMBERS_KEY}");
+            let stamp = Stamp::of(&full);
+            if let Some(kept) = stamp
+                .as_ref()
+                .and_then(|s| self.with_verdicts(|v| v.get(&key, s).map(<[u8]>::to_vec)))
+                .and_then(|b| decode_members(&b, &path))
+            {
+                out.extend(kept);
+                continue;
+            }
+            if !members::may_walk(&full) {
+                continue;
+            }
+            let mut found = Vec::new();
+            let walked = members::walk(&self.root, &path, &mut |m| {
                 if !m.head.starts_with(b"CGFX") {
                     return members::Step::Enter;
                 }
@@ -842,10 +897,18 @@ impl ModelProject {
                 }
                 // the head settles it: a dictionary past it counts as models
                 if cgfx::may_hold_models(m.head) {
-                    out.push(m.address.to_string());
+                    found.push(m.address.to_string());
                 }
                 members::Step::Skip
             });
+            // kept for the state the walk began in, none passing too; not after a failed walk
+            if walked.is_ok()
+                && let Some(stamp) = stamp.filter(|s| Stamp::of(&full).as_ref() == Some(s))
+                && let Some(value) = encode_members(&found, &path)
+            {
+                self.with_verdicts(|v| v.put(&key, stamp, value));
+            }
+            out.extend(found);
         }
         self.save_verdicts();
         out
@@ -2114,6 +2177,57 @@ mod tests {
         assert!(
             after.1.contains(&"0000/romfs/m.cx".to_string()),
             "{after:?}"
+        );
+        verdicts::trust_fresh_files(false);
+    }
+
+    #[test]
+    fn a_warm_listing_of_a_container_unpacks_nothing() {
+        use citrustool_archive::{lz11, verdicts, wrap};
+        verdicts::trust_fresh_files(true);
+        // a chain of a model, a packed CGFX that needs more than its short head, and a blob;
+        // and one whose members hold no model
+        let chain = |parts: &[&[u8]]| {
+            let mut b = Vec::new();
+            for p in parts {
+                b.extend(lz11::compress(p));
+                b.resize(b.len().div_ceil(4) * 4, 0);
+            }
+            b
+        };
+        let dir = project(&BTreeMap::from([
+            (
+                "0000/romfs/g.bin",
+                chain(&[&cgfx_model(), &cgfx_textures_only(), b"just some bytes"]),
+            ),
+            (
+                "0000/romfs/n.bin",
+                chain(&[b"no model here", b"nor here, nor here"]),
+            ),
+        ]));
+        let cold = ModelProject::open(dir.path()).unwrap().files();
+        assert_eq!(cold, ["0000/romfs/g.bin::0"]);
+        let p = ModelProject::open(dir.path()).unwrap();
+        let (unpacks, decodes) = (wrap::unpacked_so_far().0, wrap::decoded_so_far().0);
+        assert_eq!(p.files(), cold, "warm equals cold");
+        assert_eq!(
+            (
+                wrap::unpacked_so_far().0 - unpacks,
+                wrap::decoded_so_far().0 - decodes
+            ),
+            (0, 0),
+            "unpacks and stream walks on a warm listing"
+        );
+        // a change of the file is seen
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            dir.path().join("0000/romfs/g.bin"),
+            chain(&[b"no model", &cgfx_model()]),
+        )
+        .unwrap();
+        assert_eq!(
+            ModelProject::open(dir.path()).unwrap().files(),
+            ["0000/romfs/g.bin::1"]
         );
         verdicts::trust_fresh_files(false);
     }

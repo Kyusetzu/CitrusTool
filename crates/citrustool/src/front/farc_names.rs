@@ -134,6 +134,7 @@ impl Listed {
 
 /// The files under `root`, sorted, without `.citrus` folders and links.
 fn file_list(root: &Path) -> Vec<Listed> {
+    LISTED.with(|c| c.set(c.get() + 1));
     let mut out = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
@@ -228,6 +229,8 @@ fn container_names(path: &Path, len: u64, out: &mut Vec<String>) {
 thread_local! {
     /// How often this thread collected a set from the files (for the tests).
     static COLLECTED: Cell<usize> = const { Cell::new(0) };
+    /// How often this thread listed a project's files for the key (for the tests).
+    static LISTED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The name set of the files `files` under `root`.
@@ -334,6 +337,11 @@ fn kept() -> &'static Mutex<Kept> {
 /// `nodes`, at any depth ("3 model.bcres 1a2b3c4d", by [`crate::front::archives::label`]): the
 /// set is taken once ([`project_names`]), and only when a hashed member is there.
 pub fn show_in(root: &Path, nodes: &mut [crate::front::files::FileNode]) {
+    show_with(nodes, || project_names(root));
+}
+
+/// [`show_in`] with the set `names` gives, taken only when a hashed member is there.
+fn show_with(nodes: &mut [crate::front::files::FileNode], names: impl FnOnce() -> Arc<FarcNames>) {
     use crate::front::files::FileNode;
     fn any(nodes: &[FileNode]) -> bool {
         nodes.iter().any(|n| n.hash.is_some() || any(&n.children))
@@ -351,8 +359,22 @@ pub fn show_in(root: &Path, nodes: &mut [crate::front::files::FileNode]) {
         }
     }
     if any(nodes) {
-        set(nodes, &project_names(root));
+        set(nodes, &names());
     }
+}
+
+/// [`show_in`] for a listing right after another of the same project (an unfold in a file tree
+/// that showed the names already): the set kept in memory is taken as it is, the project's files
+/// not listed again; with none kept, as [`show_in`].
+pub fn show_in_kept(root: &Path, nodes: &mut [crate::front::files::FileNode]) {
+    show_with(nodes, || {
+        let at = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let kept = kept()
+            .lock()
+            .ok()
+            .and_then(|k| k.get(&at).map(|(_, n)| n.clone()));
+        kept.unwrap_or_else(|| project_names(root))
+    });
 }
 
 /// The name set of the project `root`, the same for the CLI and the GUI: kept in memory while
@@ -405,6 +427,41 @@ mod tests {
 
     fn collected() -> usize {
         COLLECTED.with(Cell::get)
+    }
+
+    #[test]
+    fn an_unfold_after_the_tree_takes_the_kept_names_without_listing_again() {
+        use crate::front::files::FileNode;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.bcres"), b"loose").unwrap();
+        forget(dir.path());
+        let h = farc::farc_hash(&farc::utf16le("x.bcres"));
+        let node = || FileNode {
+            path: "a.farc::0".into(),
+            name: "0".into(),
+            dir: false,
+            state: crate::front::files::FileState::Unchanged,
+            size: None,
+            kind: None,
+            children: Vec::new(),
+            hash: Some(h),
+        };
+        // the tree's listing takes the set once
+        let mut tree = vec![node()];
+        show_in(dir.path(), &mut tree);
+        assert_eq!(tree[0].name, format!("0 x.bcres {h:08x}"));
+        // an unfold after it takes the set kept in memory: no listing of the files
+        let listed = LISTED.with(Cell::get);
+        let mut unfolded = vec![node()];
+        show_in_kept(dir.path(), &mut unfolded);
+        assert_eq!(unfolded[0].name, format!("0 x.bcres {h:08x}"));
+        assert_eq!(LISTED.with(Cell::get) - listed, 0);
+        // with nothing kept it lists once
+        forget(dir.path());
+        let mut fresh = vec![node()];
+        show_in_kept(dir.path(), &mut fresh);
+        assert_eq!(fresh[0].name, format!("0 x.bcres {h:08x}"));
+        assert_eq!(LISTED.with(Cell::get) - listed, 1);
     }
 
     fn forget(root: &Path) {

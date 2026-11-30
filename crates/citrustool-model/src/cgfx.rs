@@ -254,6 +254,26 @@ pub fn models_known(head: &[u8]) -> Option<bool> {
     (!unsure).then_some(false)
 }
 
+/// How many entries of a CGFX file's models' dictionary are models and how many particle sets
+/// (0x40000112, no meshes), as [`may_hold_models`] tells them apart, from its first bytes `head`:
+/// `None` when the dictionary, or a record it names, lies beyond `head`, and for a count without
+/// a dictionary.
+pub fn model_counts(head: &[u8]) -> Option<(u32, u32)> {
+    let r = Reader::new(head);
+    let data = data_block(&r).ok()?;
+    if r.u32(data + 8)? == 0 || r.i32(data + 12)? == 0 {
+        return None;
+    }
+    let (mut models, mut particles) = (0, 0);
+    for (_, at) in r.dict(data + 8)? {
+        match r.u32(at)? {
+            PARTICLES => particles += 1,
+            _ => models += 1,
+        }
+    }
+    Some((models, particles))
+}
+
 /// Whether the first bytes of a CGFX file say it holds models. When the dictionary lies beyond
 /// them the answer is yes, and reading the whole file settles it.
 pub fn may_hold_models(head: &[u8]) -> bool {

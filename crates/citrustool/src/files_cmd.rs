@@ -242,6 +242,9 @@ mod tests {
         w("x.bcres", b"not a model");
         let cri = crilayla_literals(&c);
         let acb = b"AFS2\x01\x04\x02\x00 and a wave bank".to_vec();
+        // a wave bank larger than the head the kind pass reads of a plain member
+        let mut awb = b"AFS2\x01\x04\x02\x00".to_vec();
+        awb.resize(70_000, 0x5A);
         w(
             "f.cpk",
             &cpk_bytes(
@@ -250,6 +253,7 @@ mod tests {
                     (&cri, c.len() as u64),
                     (&c, c.len() as u64),
                     (&acb, acb.len() as u64),
+                    (&awb, awb.len() as u64),
                 ],
             ),
         );
@@ -288,7 +292,8 @@ mod tests {
                 .collect::<String>()
         };
         let cold = run();
-        let m = "CGFX, 2 models, 1 texture";
+        // (a CRILAYLA member's 0x100 plain bytes hold no model records: its header counts)
+        let m = "CGFX, 1 model, 1 particle set, 1 texture";
         assert_eq!(
             cold,
             format!(
@@ -300,10 +305,11 @@ mod tests {
                  Archive      0000/romfs/e.farc  FARC, 2 members, new\n\
                  Model        0000/romfs/e.farc::0  {m}\n\
                  -            0000/romfs/e.farc::1\n\
-                 Archive      0000/romfs/f.cpk  CPK, 3 members, new\n\
-                 Model        0000/romfs/f.cpk::0  {m}, CRILAYLA\n\
+                 Archive      0000/romfs/f.cpk  CPK, 4 members, new\n\
+                 Model        0000/romfs/f.cpk::0  CGFX, 2 models, 1 texture, CRILAYLA\n\
                  Model        0000/romfs/f.cpk::1  {m}\n\
                  Sound        0000/romfs/f.cpk::2  CRI audio\n\
+                 Sound        0000/romfs/f.cpk::3  CRI audio\n\
                  Archive      0000/romfs/g.bin  LZ11 chain, 2 streams, new\n\
                  Model        0000/romfs/g.bin::0  {m}, LZ11\n\
                  Compressed   0000/romfs/g.bin::1  LZ11\n\

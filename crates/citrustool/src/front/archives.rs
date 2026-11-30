@@ -35,13 +35,14 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
 /// packed files by their inner kind, details with commas. 4: NARC by its chunk chain. 5: the
 /// note on a BFLIM CitrusTool-Texture cannot read. 6: CX LH, OBT, BLZ and BG4. 7: RZPK, FARC,
-/// CPK and LZ chains as containers, zlib, NDCF, CRILAYLA and Camelot 0x60 marks.
-const RULES: u32 = 7;
+/// CPK and LZ chains as containers, zlib, NDCF, CRILAYLA and Camelot 0x60 marks. 8: a CGFX's
+/// particle sets apart from its models, CRI audio only in a CPK.
+const RULES: u32 = 8;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
-/// Camelot members unpacked, members' names and hashes.
-const NESTED_RULES: u32 = 5;
+/// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8.
+const NESTED_RULES: u32 = 6;
 
 /// Where the kind cache lives, below the project.
 pub const KINDS: &str = citrustool_archive::members::KINDS;
@@ -2637,6 +2638,7 @@ mod tests {
         for bad in [
             text.replacen(&first, "zzzzzzzz", 1),
             text.replacen(&first, "1234", 1),
+            text.replacen(&first, &format!("+{}", &first[1..]), 1),
             text.replacen(&line, &format!("hash = [\"{first}\"]"), 1),
         ] {
             std::fs::write(&cache, &bad).unwrap();

@@ -21,8 +21,8 @@ use super::{
     member_kind, member_line, pack_file_kind, sub_kind,
 };
 use crate::front::kinds::{
-    Category, FileKind, chain_kind, container_kind, count_empty, crilayla_kind, detect_bytes,
-    known_format, packed, settled, sound_inside,
+    Category, FileKind, chain_kind, container_kind, count_empty, cri_audio, crilayla_kind,
+    detect_bytes, known_format, packed, settled, sound_inside,
 };
 
 /// A member of a container other than a top GARC's own sub-files: its segment, its stored size
@@ -308,7 +308,7 @@ pub(super) fn top_pass(
                 return None;
             }
             if !holds_container(&head, m.len(), kind) {
-                return Some(Got::Told(detect_bytes("", &head, &tail, m.len())));
+                return Some(Got::Told(told(kind, &head, &tail, m.len())));
             }
         }
         if !r.spend(m.len()) {
@@ -648,7 +648,7 @@ impl WalkPass<'_> {
                 return false;
             }
             if !holds_container(&head, m.len(), self.frames[f].kind) {
-                self.frames[f].kinds[i] = detect_bytes("", &head, &tail, m.len());
+                self.frames[f].kinds[i] = told(self.frames[f].kind, &head, &tail, m.len());
                 return false;
             }
         }
@@ -871,7 +871,19 @@ fn judged(
     } else {
         detect_bytes("", head, tail, len as u64)
     };
-    (mark(kind), None)
+    (mark(kind.or_else(|| cri_in(holder, head))), None)
+}
+
+/// A member of a `holder` container told by its head and tail alone (a large plain one):
+/// [`detect_bytes`], or CRI audio in a CPK ([`cri_in`]).
+fn told(holder: Kind, head: &[u8], tail: &[u8], len: u64) -> Option<FileKind> {
+    detect_bytes("", head, tail, len).or_else(|| cri_in(holder, head))
+}
+
+/// A CPK's ACB cue sheet or AWB wave bank, starting as `head`: only inside a CPK does an `@UTF`
+/// or `AFS2` start tell.
+fn cri_in(holder: Kind, head: &[u8]) -> Option<FileKind> {
+    (holder == Kind::Cpk && citrustool_archive::cpk::is_cri_audio(head)).then(cri_audio)
 }
 
 /// The kind of a CRILAYLA member (in a `holder` container) of `len` stored bytes, from its first
@@ -1136,7 +1148,9 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
                 let name = c.name.get(i).filter(|n| !n.is_empty()).cloned();
                 let hash = match c.hash.get(i).map(String::as_str) {
                     None | Some("") => None,
-                    Some(h) if h.len() == 8 => Some(u32::from_str_radix(h, 16).ok()?),
+                    Some(h) if h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        Some(u32::from_str_radix(h, 16).ok()?)
+                    }
                     Some(_) => return None,
                 };
                 Some(Slot {

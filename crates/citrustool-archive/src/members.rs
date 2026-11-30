@@ -625,8 +625,12 @@ pub fn may_walk(path: &Path) -> bool {
     {
         return true;
     }
-    if wrap::by_type(&head).is_some_and(wrap::may_chain) && len <= container::MAX_CHAIN {
-        return chain_probe(&mut f, &head, len).is_ok_and(|p| p.is_some());
+    // an OBT's table length may start like LZ10 (0x210 = 44 entries): no chain, the OBT test next
+    if wrap::by_type(&head).is_some_and(wrap::may_chain)
+        && len <= container::MAX_CHAIN
+        && chain_probe(&mut f, &head, len).is_ok_and(|p| p.is_some())
+    {
+        return true;
     }
     let Some(t) = obt::head_len(&head).filter(|&t| t as u64 <= len) else {
         return false;
@@ -4375,6 +4379,45 @@ mod tests {
     }
 
     #[test]
+    fn reading_each_member_of_a_chain_scans_it_once() {
+        let mut chain = Vec::new();
+        for i in 0..12u8 {
+            chain.extend(crate::lz11::compress(&vec![i; 400]));
+            chain.resize(chain.len().div_ceil(4) * 4, 0);
+        }
+        let before = lzchain::scans_so_far();
+        for i in 0..12u8 {
+            assert_eq!(
+                read_in(&format!("g.bin::{i}"), &chain).unwrap(),
+                vec![i; 400]
+            );
+        }
+        assert_eq!(
+            lzchain::scans_so_far() - before,
+            1,
+            "one full check for the same bytes"
+        );
+        // other bytes of the same length and headers are checked anew
+        let mut other = chain.clone();
+        let n = other.len();
+        other[n - 8] ^= 0x01;
+        let _ = read_in("g.bin::11", &other);
+        assert_eq!(lzchain::scans_so_far() - before, 2);
+    }
+
+    #[test]
+    fn an_obt_whose_table_starts_like_lz10_is_walked() {
+        // 44 entries: a table of 0x210 bytes, so the file starts 10 02 00 00
+        let members: Vec<(u32, Vec<u8>)> = (0..44u8).map(|i| (0, vec![i; 8])).collect();
+        let refs: Vec<(u32, &[u8])> = members.iter().map(|(f, b)| (*f, b.as_slice())).collect();
+        let obt = crate::testing::obt_bytes(&refs);
+        assert_eq!(obt[..4], [0x10, 0x02, 0, 0]);
+        let (dir, file) = loose("a.obt", &obt);
+        assert!(may_walk(&dir.path().join(&file)));
+        assert_eq!(list(dir.path(), &file).unwrap().1.len(), 44);
+    }
+
+    #[test]
     fn list_reads_a_packed_top_file_only_as_far_as_its_tables() {
         use crate::testing::sarc_bytes;
         let dir = tempfile::tempdir().unwrap();
@@ -5132,6 +5175,7 @@ mod tests {
                 .join(format!("{file}.walk"));
             let walked = || {
                 let mut seen = Vec::new();
+                crate::lzchain::forget_recent();
                 let scans = crate::lzchain::scans_so_far();
                 walk(root, &file, &mut |m| {
                     seen.push((m.address.to_string(), m.len));

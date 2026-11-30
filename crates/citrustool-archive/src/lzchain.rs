@@ -227,8 +227,34 @@ pub(crate) fn known(c: Option<&Chain>) -> Option<Known> {
     Some(Known(()))
 }
 
+thread_local! {
+    /// The last chains [`scan`] found, by the length and a hash of all their bytes: a tool that
+    /// reads one member after another of the same top file ([`crate::members::read_in`]) checks
+    /// its bytes once, not once per member.
+    static RECENT: std::cell::RefCell<Vec<(u64, u64, Chain)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forgets the chains [`RECENT`] holds: a test that counts the scans of one operation as if it
+/// came first.
+#[cfg(test)]
+pub(crate) fn forget_recent() {
+    RECENT.with(|r| r.borrow_mut().clear());
+}
+
+/// How many chains [`RECENT`] holds.
+const RECENT_MAX: usize = 4;
+
+/// A hash of all of `b` (no decode: the bytes are read once).
+fn digest(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
 /// The chain the whole of `b` is: one [`known`] whose layout and headers `b` holds
-/// ([`from_streams`]), else the full check ([`scan`]).
+/// ([`from_streams`]), else one [`scan`] found of the very same bytes lately (by length and hash,
+/// its layout checked again), else the full check.
 pub(crate) fn find(b: &[u8]) -> Option<Chain> {
     let len = b.len() as u64;
     let hit = KNOWN.with(|k| {
@@ -238,7 +264,28 @@ pub(crate) fn find(b: &[u8]) -> Option<Chain> {
             .filter(|c| c.streams.last().map(|s| s.end.div_ceil(4) * 4) == Some(len))
             .find_map(|c| from_streams(b, &c.streams))
     });
-    hit.or_else(|| scan(b))
+    if hit.is_some() {
+        return hit;
+    }
+    let d = digest(b);
+    let recent = RECENT.with(|r| {
+        r.borrow()
+            .iter()
+            .find(|(l, h, _)| *l == len && *h == d)
+            .and_then(|(_, _, c)| from_streams(b, &c.streams))
+    });
+    if recent.is_some() {
+        return recent;
+    }
+    let found = scan(b)?;
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.len() == RECENT_MAX {
+            r.remove(0);
+        }
+        r.push((len, d, found.clone()));
+    });
+    Some(found)
 }
 
 /// The members of `c`: numbered, each its stream's bytes.
@@ -869,6 +916,7 @@ mod tests {
         let (dir, plains, b) = chain_project();
         let root = dir.path();
         let scans = |f: &mut dyn FnMut()| {
+            forget_recent();
             let before = scans_so_far();
             f();
             scans_so_far() - before
