@@ -26,7 +26,9 @@ pub use error::H3dError;
 pub use header::{Header, Span, head_count, header, header_len, is_bch};
 pub use lut::{H3dLut, luts};
 pub use material::{H3dMaterial, H3dStage};
-pub use model::{H3dAttribute, H3dDraw, H3dMesh, H3dModel, H3dSubmesh, H3dVertexLayout, models};
+pub use model::{
+    H3dAttribute, H3dBox, H3dDraw, H3dMesh, H3dModel, H3dSubmesh, H3dVertexLayout, models,
+};
 pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Section, Slot, Support, support};
 pub use skeleton::H3dBone;
@@ -338,6 +340,132 @@ mod tests {
         let bch = Bch::parse(&b).unwrap();
         let list = models(&bch).unwrap();
         assert!(list[0].is_ok(), "{:?}", list[0]);
+    }
+
+    /// The scene of [`testing::model_scene`] with a second model "other" of its own material.
+    fn two_models() -> Vec<u8> {
+        let mut scene = testing::model_scene();
+        let mut second = scene.models[0].clone();
+        second.name = "other".into();
+        second.materials[0].name = "skin2".into();
+        scene.models.push(second);
+        testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene)
+    }
+
+    #[test]
+    fn an_item_shared_by_two_parents_is_refused() {
+        // the second model names the first one's model materials and bones
+        let b = two_models();
+        for field in [52, 112] {
+            let mut bad = b.clone();
+            let first = u32_at(&b, model_item(&b, 0) + field);
+            put_u32(&mut bad, model_item(&b, 1) + field, first);
+            let bch = Bch::parse(&bad).unwrap();
+            let list = models(&bch).unwrap();
+            assert!(list[0].is_ok(), "+{field}");
+            assert!(
+                matches!(&list[1], Err(H3dError::Format { why, .. }) if why.contains("shared")),
+                "+{field}: {:?}",
+                list[1]
+            );
+        }
+        // two lookup tables on one sampler array
+        let mut scene = testing::model_scene();
+        let mut second = scene.luts[0].clone();
+        second.name = "Other".into();
+        scene.luts.push(second);
+        let b = testing::scene(0x22, 15, &[], &scene);
+        let main = header(&b).unwrap().main.offset as usize;
+        let table = u32_at(&b, main + 4 * 12) as usize;
+        let items = [0, 1].map(|i| main + u32_at(&b, main + table + 4 * i) as usize);
+        let mut bad = b.clone();
+        put_u32(&mut bad, items[1], u32_at(&b, items[0]));
+        assert!(luts(&Bch::parse(&b).unwrap()).is_ok());
+        assert!(luts(&Bch::parse(&bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn raw_fields_are_kept_raw() {
+        let b = testing::bch_model();
+        let bch = Bch::parse(&b).unwrap();
+        let m = models(&bch).unwrap().remove(0).unwrap();
+        let mat = &m.materials[0];
+        let offsets: Vec<u32> = mat.item_raw.iter().map(|&(o, _)| o).collect();
+        assert_eq!(offsets, [4, 8, 12]);
+        let offsets: Vec<u32> = mat.records_raw.iter().map(|&(o, _)| o).collect();
+        assert_eq!(offsets, [0, 4, 8, 16, 20, 24, 32, 36, 40]);
+        let offsets: Vec<u32> = m.meshes[0].raw.iter().map(|&(o, _)| o).collect();
+        assert_eq!(offsets, [2, 6, 24, 28, 48, 52]);
+    }
+
+    #[test]
+    fn a_mesh_gives_its_box() {
+        let b = testing::bch_model();
+        let bch = Bch::parse(&b).unwrap();
+        let m = models(&bch).unwrap().remove(0).unwrap();
+        let rigid = m.meshes[0].bounds.unwrap();
+        // the fixture's box: around the scaled positions, axes the identity
+        assert_eq!(rigid.center, [0.5, 0.5, 0.0]);
+        assert_eq!(rigid.size, [1.0, 1.0, 0.0]);
+        assert_eq!(rigid.excess([1.0, 0.0, 0.0]), 0.0);
+        assert!(rigid.excess([2.0, 0.0, 0.0]) > 0.4);
+    }
+
+    #[test]
+    fn a_file_without_models_or_tables_builds_no_reading_context() {
+        let b = fixture(0x22);
+        let bch = Bch::parse(&b).unwrap();
+        let before = items::contexts_built();
+        assert!(models(&bch).unwrap().is_empty());
+        assert!(luts(&bch).unwrap().is_empty());
+        assert_eq!(items::contexts_built(), before);
+    }
+
+    #[test]
+    fn more_hostile_words_fail_that_model_only() {
+        let b = testing::bch_model();
+        let item = model_item(&b, 0);
+        let main = header(&b).unwrap().main.offset as usize;
+        let mesh0 = main + u32_at(&b, item + 64) as usize;
+        let bones = main + u32_at(&b, item + 112) as usize;
+        let lut_item = main + u32_at(&b, main + u32_at(&b, main + 4 * 12) as usize) as usize;
+        // material count, submesh count, visibility-name count: 0xFFFFFFFF, without allocating
+        for at in [item + 56, mesh0 + 20, item + 136] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, at, u32::MAX);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| models(&bch).map(|m| m.into_iter().all(|m| m.is_err())));
+            assert_eq!(r, Ok(true), "{at:#x}");
+            assert!(peak < 64 << 10, "{peak} bytes allocated");
+        }
+        let mut bad = b.clone();
+        put_u32(&mut bad, lut_item + 4, u32::MAX);
+        let bch = Bch::parse(&bad).unwrap();
+        let (r, peak) = peak_of(|| luts(&bch).is_err());
+        assert!(r);
+        assert!(peak < 64 << 10, "{peak} bytes allocated");
+        // a bone its own parent, a bone whose parent comes after it
+        for (at, parent) in [(bones + 100 + 4, 1u32), (bones + 4, 1)] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, at, parent);
+            let bch = Bch::parse(&bad).unwrap();
+            assert!(models(&bch).unwrap()[0].is_err(), "{at:#x}");
+        }
+        // an index past the vertex buffer; a stride of 0
+        let bch = Bch::parse(&b).unwrap();
+        let indices = {
+            let h = bch.header();
+            let at = command_value(&b, 0x227);
+            (h.data.offset + u32_at(&b, at)) as usize
+        };
+        let mut bad = b.clone();
+        bad[indices..indices + 2].copy_from_slice(&200u16.to_le_bytes());
+        assert!(models(&Bch::parse(&bad).unwrap()).unwrap()[0].is_err());
+        let mut bad = b.clone();
+        let config = command_value(&b, 0x205);
+        let v = u32_at(&b, config);
+        put_u32(&mut bad, config, v & !0x00FF_0000);
+        assert!(models(&Bch::parse(&bad).unwrap()).unwrap()[0].is_err());
     }
 
     #[test]

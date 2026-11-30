@@ -18,7 +18,7 @@ use citrustool_model::light;
 use citrustool_model::patch::{self, Edits};
 use citrustool_model::pose;
 use citrustool_model::project::{
-    AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, TextureIndex,
+    AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, SceneKind, TextureIndex,
 };
 use citrustool_model::render::{
     Background, Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
@@ -160,6 +160,9 @@ impl Painter {
 /// Why nothing changes while an import waits.
 pub const PENDING: &str = "Save or let go of the mesh import first.";
 
+/// Why a BCH's models cannot be changed or imported into.
+pub const READ_ONLY: &str = "BCH is read-only for now";
+
 /// The tabs of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -269,6 +272,8 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
+    /// A BCH: its models are shown, not changed ([`READ_ONLY`]).
+    pub read_only: bool,
     /// The file's blocks and dictionaries.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes.
@@ -509,6 +514,8 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
+    /// A BCH: no edit, no import ([`READ_ONLY`]).
+    pub read_only: bool,
     /// The file's blocks and dictionaries, as last read.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes, as last read.
@@ -837,8 +844,14 @@ fn load(
         })
         .collect();
     let animation_files = animations_files(&animations, path);
-    // a CGFX file: its shaders count in these bytes, as `shader_bytes` would give them
-    let shaders = citrustool_model::shader::programs(&bytes).len();
+    // a CGFX file: its shaders count in these bytes, as `shader_bytes` would give them; a BCH's
+    // are not read yet
+    let read_only = SceneKind::of(&bytes) == Some(SceneKind::Bch);
+    let shaders = if read_only {
+        0
+    } else {
+        citrustool_model::shader::programs(&bytes).len()
+    };
     let sections = citrustool_model::inspect::sections(&bytes);
     let head = bytes[..bytes.len().min(HEAD)].to_vec();
     let section_holds = holds(&sections, &head);
@@ -850,6 +863,7 @@ fn load(
         cameras: known.cameras(path),
         similar,
         shaders,
+        read_only,
         sections,
         head,
         texture_files,
@@ -1043,6 +1057,7 @@ impl ModelPane {
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
+            open.read_only = loaded.read_only;
             open.sections = loaded.sections;
             open.head = loaded.head;
             open.section_holds = loaded.section_holds;
@@ -1184,6 +1199,7 @@ impl ModelPane {
             sampled: 0,
             reads: 0,
             shaders: loaded.shaders,
+            read_only: loaded.read_only,
             sections: loaded.sections,
             head: loaded.head,
             section_holds: loaded.section_holds,
@@ -1262,6 +1278,10 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected).cloned() else {
             return;
         };
+        if open.read_only {
+            open.status = Some(Status::Error(READ_ONLY.to_string()));
+            return;
+        }
         if model.name == ALL_MODELS {
             open.status = Some(Status::Error(
                 "All models is only a view: choose one model to import into.".to_string(),
@@ -1354,6 +1374,10 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected) else {
             return;
         };
+        if open.read_only {
+            open.status = Some(Status::Error(READ_ONLY.to_string()));
+            return;
+        }
         if model.name == ALL_MODELS {
             open.status = Some(Status::Error(
                 "All models is only a view: choose one model to change it.".to_string(),
@@ -1898,6 +1922,29 @@ mod tests {
         std::fs::create_dir(&full).unwrap();
         let loaded = load(&models, &Mutex::default(), &Mutex::default(), path);
         assert!(loaded.is_err(), "no sections of a file that was not read");
+    }
+
+    #[test]
+    fn a_bch_is_shown_but_not_changed() {
+        use citrustool_model::testing::project;
+        let path = "0000/romfs/Model/thing.bch";
+        let bch = citrustool_h3d::testing::bch_model();
+        let dir = project(&std::collections::BTreeMap::from([(path, bch.clone())]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_mut().unwrap();
+        assert_eq!(open.models[0].name, "thing");
+        assert!(open.read_only);
+        // no DVLB scan over a BCH's bytes
+        assert_eq!(open.shaders, 0);
+        open.edits.shown.push(("arm".into(), false));
+        pane.save_edits(false);
+        let status = pane.open.as_ref().unwrap().status.clone();
+        assert!(matches!(status, Some(Status::Error(e)) if e == READ_ONLY));
+        pane.start_import(&dir.path().join("x.glb"));
+        let status = pane.open.as_ref().unwrap().status.clone();
+        assert!(matches!(status, Some(Status::Error(e)) if e == READ_ONLY));
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
     }
 
     #[test]

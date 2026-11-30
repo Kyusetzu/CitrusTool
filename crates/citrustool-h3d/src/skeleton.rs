@@ -30,6 +30,7 @@ pub const UNIFORM_SCALE: u32 = 1 << 23;
 /// Bone `index` of a model, at `at`.
 pub(crate) fn bone(ctx: &mut Ctx, at: u32, index: u32) -> Result<H3dBone, H3dError> {
     ctx.item(at, 100, "bone")?;
+    ctx.take(at, "bone")?;
     let parent = ctx.half(at + 4)?;
     let parent = (parent != 0xFFFF).then_some(parent);
     if parent.is_some_and(|p| u32::from(p) >= index) {

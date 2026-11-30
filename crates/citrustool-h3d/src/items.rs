@@ -2,7 +2,7 @@
 //! read through the relocation table, the GPU command lists those items name (each read once),
 //! and the data addresses that bound the buffers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::header::{Span, u32_at};
@@ -65,6 +65,17 @@ pub(crate) fn writes(commands: &[u8], start: u32, words: u32) -> Result<Vec<Writ
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONTEXTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many reading contexts this thread has built: the tests' counting hook.
+#[cfg(test)]
+pub(crate) fn contexts_built() -> u64 {
+    CONTEXTS.with(std::cell::Cell::get)
+}
+
 /// Refuses a slot the gate table does not read in the file's compat value.
 pub(crate) fn gate(bch: &Bch, slot: Slot) -> Result<(), H3dError> {
     let compat = bch.header().compat;
@@ -90,10 +101,14 @@ pub(crate) struct Ctx<'a> {
     spans: [Span; 2],
     names: Names,
     lists: HashMap<(u32, u32), Rc<Vec<Write>>>,
+    /// The items read so far, by offset: an item is read for one parent only.
+    taken: HashSet<u32>,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(bch: &Bch<'a>) -> Ctx<'a> {
+        #[cfg(test)]
+        CONTEXTS.with(|c| c.set(c.get() + 1));
         let compat = bch.header().compat;
         let commands = bch.section(Section::Commands);
         let main = bch.section(Section::Main);
@@ -137,7 +152,20 @@ impl<'a> Ctx<'a> {
             spans: [bch.span(Section::Data), bch.span(Section::Extended)],
             names: Names::new(bch.body()),
             lists: HashMap::new(),
+            taken: HashSet::new(),
         }
+    }
+
+    /// Marks the item at `at` read; an item that two parents name is refused, so that a file
+    /// cannot make one array of main read (and allocated) over and over.
+    pub(crate) fn take(&mut self, at: u32, what: &'static str) -> Result<(), H3dError> {
+        if !self.taken.insert(at) {
+            return Err(H3dError::format(
+                what,
+                format!("the item at {at:#x} is shared by two parents"),
+            ));
+        }
+        Ok(())
     }
 
     /// Checks that `size` bytes at `at` lie in main.

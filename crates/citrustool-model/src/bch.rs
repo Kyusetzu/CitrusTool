@@ -7,8 +7,9 @@
 //!   w, z, y, x): positions × W7 + (W3, W2, W1), normals × W6, colours × W4, texture
 //!   coordinates × W11 and W10, bone weights × W8; bone indices are taken as stored.
 //! - **Skinning** by the submesh's kind: 0, the whole submesh follows its first palette bone
-//!   (positions in that bone's space); 1, smooth (positions in model space, weighted bones);
-//!   2, rigid (positions in the space of their one bone).
+//!   (positions in model space, as the samples' boxes show); 1, smooth (positions in model
+//!   space, weighted bones); 2, rigid (positions in the space of their one bone, moved by its
+//!   world matrix; baked without bones where the bone's stored inverse does not undo it).
 //! - **Materials** render from the combiner and fragment registers their command list stores.
 //!   The constant-colour selector only says which colour a stage's constant follows when a
 //!   material animation changes it. What the survey leaves `raw` or `bounds-only` stays at the
@@ -52,31 +53,39 @@ fn gate(bch: &Bch) -> Result<bool, ModelError> {
     }))
 }
 
-/// The names of the models in a BCH file.
-pub fn model_names(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
-    let bch = Bch::parse(bytes).map_err(err)?;
-    if !gate(&bch)? {
-        return Ok(Vec::new());
-    }
-    Ok(bch
-        .entries(Slot::Models)
-        .map_err(err)?
-        .into_iter()
-        .map(|e| e.name)
-        .collect())
+/// The models of a BCH file that read, and those that do not (by name, with why): one broken
+/// model fails only itself.
+#[derive(Debug, Clone, Default)]
+pub struct BchModels {
+    pub models: Vec<Model>,
+    pub failed: Vec<(String, String)>,
 }
 
-/// Every model in a BCH file.
-pub fn models(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
+/// The models of a BCH file. An error means the file's model slot cannot be read at all.
+pub fn read(bytes: &[u8]) -> Result<BchModels, ModelError> {
     let bch = Bch::parse(bytes).map_err(err)?;
+    let mut out = BchModels::default();
     if !gate(&bch)? {
-        return Ok(Vec::new());
+        return Ok(out);
     }
-    h3d::models(&bch)
-        .map_err(err)?
-        .into_iter()
-        .map(|m| model(bch.body(), m.map_err(err)?))
-        .collect()
+    let names = bch.entries(Slot::Models).map_err(err)?;
+    for (entry, m) in names.into_iter().zip(h3d::models(&bch).map_err(err)?) {
+        match m.map_err(err).and_then(|m| model(bch.body(), m)) {
+            Ok(m) => out.models.push(m),
+            Err(e) => out.failed.push((entry.name, e.to_string())),
+        }
+    }
+    Ok(out)
+}
+
+/// The names of the models in a BCH file that read ([`read`]).
+pub fn model_names(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
+    Ok(read(bytes)?.models.into_iter().map(|m| m.name).collect())
+}
+
+/// Every model in a BCH file that reads ([`read`] says which do not).
+pub fn models(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
+    Ok(read(bytes)?.models)
 }
 
 /// The light tables of a BCH file, by "item/sampler". Whether a table's input is taken without
@@ -239,6 +248,7 @@ fn model(body: &[u8], m: H3dModel) -> Result<Model, ModelError> {
 }
 
 fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, ModelError> {
+    let mut baked = false;
     let l = &h.layout;
     let w = l.uniforms;
     let read = |input: u8, v: u32| -> Result<Option<[f32; 4]>, ModelError> {
@@ -299,15 +309,21 @@ fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, 
             let mut weights = [0.0f32; 4];
             if skinned {
                 let ids = read(7, index)?.unwrap_or_default();
+                // bone indices as stored (W9 is `raw`), below the palette's length
                 let bone = |e: usize| {
-                    let id = ids[e] as usize;
-                    palette.get(id).copied().unwrap_or(palette[0])
+                    let id = ids[e].round();
+                    (id >= 0.0)
+                        .then(|| palette.get(id as usize).copied())
+                        .flatten()
+                        .ok_or_else(|| {
+                            bad(format!("bone index {id} is past the submesh's palette"))
+                        })
                 };
                 match sub.skinning {
                     1 => {
                         let wt = read(8, index)?;
                         for e in 0..components(7).clamp(1, 4) {
-                            joints[e] = bone(e) as u16;
+                            joints[e] = bone(e)? as u16;
                             weights[e] = match wt {
                                 Some(wt) => wt[e] * w[8],
                                 None if e == 0 => 1.0,
@@ -315,11 +331,23 @@ fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, 
                             };
                         }
                     }
-                    kind => {
-                        // kind 0: the first palette bone; kind 2: the vertex's own one
-                        joints[0] = if kind == 0 { palette[0] } else { bone(0) } as u16;
+                    0 => {
+                        // the whole submesh on its first palette bone, positions in model
+                        // space (inside the mesh's box as stored: 125,038 of 125,077 meshes)
+                        joints[0] = palette[0] as u16;
                         weights[0] = 1.0;
-                        let world = &bones[usize::from(joints[0])].world;
+                    }
+                    _ => {
+                        // kind 2: positions in the space of the vertex's own bone
+                        joints[0] = bone(0)? as u16;
+                        weights[0] = 1.0;
+                        let on = &bones[usize::from(joints[0])];
+                        // the game draws these with the bare world matrix: where the stored
+                        // inverse does not undo it, the mesh is baked in place, unskinned
+                        if !inverse_agrees(on) {
+                            baked = true;
+                        }
+                        let world = &on.world;
                         if cgfx::determinant(world).abs() < 1e-12 {
                             mesh.collapsed.push(Collapsed {
                                 vertex: new,
@@ -359,12 +387,35 @@ fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, 
             }
         }
     }
+    if baked {
+        // in place as the game draws it at rest; no bone moves it
+        mesh.joints.clear();
+        mesh.weights.clear();
+        mesh.collapsed.clear();
+    }
     if !mesh.joints.is_empty() {
         mesh.joints.resize(mesh.positions.len(), [0; 4]);
         mesh.weights
             .resize(mesh.positions.len(), [1.0, 0.0, 0.0, 0.0]);
     }
     Ok(mesh)
+}
+
+/// Whether a bone's stored inverse undoes its world matrix, as the survey measured it (§7.1):
+/// within 1 % per entry, the translation column relative to the largest translation.
+fn inverse_agrees(bone: &Bone) -> bool {
+    let m = cgfx::multiply(&bone.world, &bone.inverse);
+    let reach = bone
+        .translation
+        .iter()
+        .chain(bone.inverse.iter().map(|r| &r[3]))
+        .fold(1.0f32, |a, v| a.max(v.abs()));
+    (0..3).all(|r| {
+        (0..4).all(|c| {
+            let d = (m[r][c] - if r == c { 1.0 } else { 0.0 }).abs();
+            (if c == 3 { d / reach } else { d }) < 1e-2
+        })
+    })
 }
 
 fn material(h: &H3dMaterial) -> Material {
@@ -514,6 +565,32 @@ mod tests {
     }
 
     #[test]
+    fn a_skinned_bch_model_renders_like_its_cgfx_twin() {
+        use crate::testing::cgfx_skinned_triangle;
+        use citrustool_h3d::testing::bch_skinned_triangle;
+        let bch = bch_skinned_triangle();
+        let t = textures(&Bch::parse(&bch).unwrap()).unwrap().remove(0);
+        let pixels = bch[t.offset as usize..(t.offset + t.size) as usize].to_vec();
+        let ours = models(&bch).unwrap();
+        let theirs = crate::cgfx::models(&cgfx_skinned_triangle(&pixels)).unwrap();
+        assert_eq!(ours, theirs);
+        assert_eq!(ours[0].meshes[0].weights[0], [0.5, 0.5, 0.0, 0.0]);
+        // posed: the arm moved, both bend the same way
+        let mut posed = ours[0].clone();
+        posed.bones[1].translation = [1.0, 2.0, 0.0];
+        posed.bones[1].world = crate::cgfx::world_matrices(&posed.bones).unwrap()[1];
+        let mut their_posed = theirs[0].clone();
+        their_posed.bones[1] = posed.bones[1].clone();
+        let camera = Camera::framing(&ours[0]);
+        let settings = Settings::default();
+        let none = crate::render::Textures::default();
+        assert_eq!(
+            render::render(&posed, &none, &camera, &settings, 64, 64),
+            render::render(&their_posed, &none, &camera, &settings, 64, 64)
+        );
+    }
+
+    #[test]
     fn bch_skinning_follows_the_survey() {
         let list = models(&bch_model()).unwrap();
         assert_eq!(list.len(), 1);
@@ -572,6 +649,94 @@ mod tests {
         assert_eq!(tables[0].0, "LutSet/glow");
         assert_eq!(tables[0].1.values[255], 1.0);
         assert!(!tables[0].1.absolute);
+    }
+
+    /// [`bch_model`] with a second model "other" of its own material.
+    fn two_models() -> Vec<u8> {
+        let mut scene = citrustool_h3d::testing::model_scene();
+        let mut second = scene.models[0].clone();
+        second.name = "other".into();
+        second.materials[0].name = "skin2".into();
+        scene.models.push(second);
+        citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene)
+    }
+
+    fn put(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn word(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn one_failing_model_fails_only_itself() {
+        let mut b = two_models();
+        let h = citrustool_h3d::header(&b).unwrap();
+        let main = h.main.offset as usize;
+        let table = word(&b, main) as usize;
+        let second = main + word(&b, main + table + 4) as usize;
+        // its mesh array at the end of main
+        put(&mut b, second + 64, h.main.len);
+        let read = read(&b).unwrap();
+        let names: Vec<_> = read.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["thing"]);
+        assert_eq!(read.failed.len(), 1);
+        assert_eq!(read.failed[0].0, "other");
+        assert_eq!(models(&b).unwrap().len(), 1);
+        assert_eq!(model_names(&b).unwrap(), ["thing"]);
+    }
+
+    /// Where the first byte of the rigid mesh's bone index (v7) of vertex `v` lies.
+    fn bone_index_at(b: &[u8], v: u32) -> usize {
+        let bch = Bch::parse(b).unwrap();
+        let m = citrustool_h3d::models(&bch).unwrap().remove(0).unwrap();
+        let l = &m.meshes[0].layout;
+        let citrustool_h3d::model::Source::Buffer(offset) = l.attribute(7).unwrap().source else {
+            panic!("a fixed bone index")
+        };
+        (l.start.unwrap() + v * l.stride + offset) as usize
+    }
+
+    #[test]
+    fn a_bone_index_past_the_palette_is_an_error() {
+        let mut b = bch_model();
+        let at = bone_index_at(&b, 1);
+        b[at] = 1;
+        let read = read(&b).unwrap();
+        assert!(read.models.is_empty());
+        assert!(read.failed[0].1.contains("palette"), "{:?}", read.failed);
+    }
+
+    #[test]
+    fn a_kind_0_submesh_stays_in_model_space_on_its_bone() {
+        // the rigid mesh as kind 0 on the arm (moved by (0, 2, 0)): its positions lie in its
+        // box as stored, which the samples show for kind 0 (125,038 of 125,077 meshes)
+        let mut scene = citrustool_h3d::testing::model_scene();
+        scene.models[0].meshes[0].skinning = 0;
+        let b = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene);
+        let m = models(&b).unwrap().remove(0);
+        let mesh = &m.meshes[0];
+        assert_eq!(
+            mesh.positions,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert_eq!(mesh.joints, [[1, 0, 0, 0]; 3]);
+        assert_eq!(mesh.weights, [[1.0, 0.0, 0.0, 0.0]; 3]);
+    }
+
+    #[test]
+    fn a_rigid_mesh_on_a_bone_whose_inverse_disagrees_is_baked() {
+        let mut scene = citrustool_h3d::testing::model_scene();
+        scene.models[0].bones[1].inverse[1][3] = -5.0;
+        let b = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene);
+        let m = models(&b).unwrap().remove(0);
+        let rigid = &m.meshes[0];
+        // where the game draws it at rest: in the arm's place, with no bone to follow
+        assert_eq!(rigid.positions[1], [1.0, 2.0, 0.0]);
+        assert!(rigid.joints.is_empty() && rigid.weights.is_empty());
+        // the smooth mesh keeps its bones
+        assert!(!m.meshes[1].joints.is_empty());
     }
 
     #[test]

@@ -19,9 +19,10 @@
 //!
 //! Every 0x22 BCH's models and lookup tables are read (survey B): per occurrence the counts of
 //! models, model materials, meshes, submeshes, bones and lookup tables must equal the survey's,
-//! with no model failing. Per distinct BCH the models go through `citrustool-model`: the
-//! normals' length and each bone's world × inverse matrix are checked against the survey's
-//! rates, each model renders one 64×64 frame, and one model in 100 exports to GLB in a
+//! with no model failing. Per occurrence the positions are checked against each mesh's type-4
+//! box and the weights' sums, at the survey's rates. Per distinct BCH the models go through
+//! `citrustool-model`: the normals' length and each bone's world × inverse matrix are checked
+//! against the survey's rates, each model renders one 64×64 frame, and one model in 100 exports to GLB in a
 //! temporary folder. Only counts are printed: no names, paths or addresses.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -191,6 +192,17 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
     if !list.is_empty() {
         t.add("model files 0x22");
     }
+    // the neutral form, whose bones' world matrices the box check uses
+    let neutral = match citrustool_model::bch::read(b) {
+        Ok(r) => r,
+        Err(e) => {
+            t.fail(format!("neutral: {e}"));
+            return;
+        }
+    };
+    for (_, why) in &neutral.failed {
+        t.fail(format!("neutral: {why}"));
+    }
     for m in &list {
         let m = match m {
             Ok(m) => m,
@@ -199,6 +211,15 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
                 continue;
             }
         };
+        let worlds: Vec<[[f32; 4]; 3]> = neutral
+            .models
+            .iter()
+            .find(|n| n.name == m.name)
+            .map(|n| n.bones.iter().map(|b| b.world).collect())
+            .unwrap_or_default();
+        for mesh in &m.meshes {
+            mesh_facts(b, mesh, &worlds, t);
+        }
         t.add("models 0x22");
         t.add_n("model materials 0x22", m.materials.len());
         t.add_n("meshes 0x22", m.meshes.len());
@@ -239,13 +260,7 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
         }
     }
     // the neutral form: bones, a frame, and every 100th model exported
-    let models = match citrustool_model::bch::models(b) {
-        Ok(m) => m,
-        Err(e) => {
-            t.fail(format!("neutral: {e}"));
-            return;
-        }
-    };
+    let models = neutral.models;
     for model in &models {
         for bone in &model.bones {
             // as the survey measured: the translation column relative to the largest translation
@@ -299,6 +314,87 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
             }
             Err(e) => once.fail(format!("export: {e}")),
         }
+    }
+}
+
+/// What the survey measured of a mesh's vertices (§5.2): positions against the type-4 box
+/// (as stored, and moved by the first palette bone's world matrix), weights × W8 summing to 1,
+/// and the scales colours and texture coordinates take.
+fn mesh_facts(b: &[u8], mesh: &h3d::H3dMesh, worlds: &[[[f32; 4]; 3]], t: &mut Tally) {
+    use h3d::model::Source;
+    let l = &mesh.layout;
+    let w = l.uniforms;
+    let n = mesh.vertices;
+    let kind = mesh.submeshes.first().map_or(0, |s| s.skinning);
+    let class = |worst: f32| match worst {
+        x if x <= 1e-3 => "in",
+        x if x < 0.05 => "near",
+        _ => "out",
+    };
+    if let (Some(bounds), Some(a)) = (mesh.bounds, l.attribute(0))
+        && n > 0
+        && matches!(a.source, Source::Buffer(_))
+    {
+        let points: Vec<[f32; 3]> = (0..n)
+            .filter_map(|v| l.get(b, a, v))
+            .map(|r| [r[0] * w[7] + w[3], r[1] * w[7] + w[2], r[2] * w[7] + w[1]])
+            .collect();
+        let worst = |ps: &mut dyn Iterator<Item = [f32; 3]>| {
+            ps.map(|p| bounds.excess(p)).fold(0.0f32, f32::max)
+        };
+        t.add(format!(
+            "box kind {kind} as stored {}",
+            class(worst(&mut points.iter().copied()))
+        ));
+        let first = mesh.submeshes.first().and_then(|s| s.bones.first());
+        if let Some(world) = first.and_then(|&i| worlds.get(usize::from(i))) {
+            let moved = worst(
+                &mut points
+                    .iter()
+                    .map(|&p| citrustool_model::cgfx::transform(world, p)),
+            );
+            t.add(format!("box kind {kind} by palette[0] {}", class(moved)));
+            let identity = (0..3).all(|r| {
+                (0..4).all(|c| (world[r][c] - if r == c { 1.0 } else { 0.0 }).abs() < 1e-4)
+            });
+            if identity {
+                t.add(format!("box kind {kind} palette[0] identity"));
+            }
+        }
+    }
+    // weights × W8 sum to 1 (±0.02) in every vertex
+    if let Some(a) = l
+        .attribute(8)
+        .filter(|a| matches!(a.source, Source::Buffer(_)))
+        && n > 0
+    {
+        let sums = (0..n).all(|v| {
+            l.get(b, a, v).is_some_and(|x| {
+                let sum: f32 = x.iter().take(usize::from(a.components)).sum();
+                (sum * w[8] - 1.0).abs() <= 0.02
+            })
+        });
+        t.add(if sums {
+            "weights sum to 1"
+        } else {
+            "weights do not sum to 1"
+        });
+    }
+    // the scales of colours and texture coordinates
+    if let Some(a) = l.attribute(3) {
+        let (what, want) = match a.source {
+            Source::Fixed(_) => ("fixed colour W4 = 1", 1.0),
+            Source::Buffer(_) if a.kind == 1 => ("ubyte colour W4 = 1/255", 1.0 / 255.0),
+            Source::Buffer(_) => ("other colour W4 = 1/255", 1.0 / 255.0),
+        };
+        t.add(format!("{what}: {}", (w[4] - want).abs() < 1e-6));
+    }
+    if let Some(a) = l.attribute(4).filter(|a| a.kind == 2) {
+        let _ = a;
+        t.add(format!(
+            "short uv0 W11 = 1/32768: {}",
+            (w[11] - 1.0 / 32768.0).abs() < 1e-9
+        ));
     }
 }
 
@@ -717,6 +813,20 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     ] {
         assert_eq!(t.get(key), n, "{key}");
     }
+    // §5.2: positions × W7 + (W3, W2, W1) inside the type-4 box. Kind 0 and kind 1 as stored
+    // (model space; the first palette bone's world matrix puts most kind-0 meshes out of their
+    // box), kind 2 in the space of its bone
+    assert_eq!(t.get("box kind 0 as stored in"), 125_038);
+    assert_eq!(t.get("box kind 0 as stored near"), 36);
+    assert_eq!(t.get("box kind 0 as stored out"), 3);
+    assert_eq!(t.get("box kind 1 as stored in"), 8_929);
+    assert!(t.get("box kind 0 by palette[0] in") < t.get("box kind 0 as stored in"));
+    assert!(t.get("box kind 2 by palette[0] in") > 8 * t.get("box kind 2 as stored in"));
+    // weights × W8 sum to 1 (±0.02): 10,461 of 10,461 meshes
+    assert_eq!(
+        (t.get("weights sum to 1"), t.get("weights do not sum to 1")),
+        (10_461, 0)
+    );
     // the readings the survey checked: normals × W6 of unit length (86,895 of 87,214 meshes),
     // world × inverse = identity (429,255 of 430,932 bones)
     let (unit, not) = (t.get("normals unit"), t.get("normals not unit"));

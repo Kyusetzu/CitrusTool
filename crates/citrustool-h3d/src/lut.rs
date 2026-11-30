@@ -18,6 +18,9 @@ pub struct H3dLut {
 pub fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
     gate(bch, Slot::Luts)?;
     let entries = bch.entries(Slot::Luts)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut ctx = Ctx::new(bch);
     let mut out = Vec::new();
     for e in entries {
@@ -35,6 +38,7 @@ pub fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
         ctx.array(base, count, 16, "lookup-table samplers")?;
         for i in 0..count {
             let s = base + 16 * i;
+            ctx.take(s, "lookup-table sampler")?;
             let list = ctx
                 .list(s + 4)?
                 .ok_or_else(|| bad("a sampler has no command list"))?;

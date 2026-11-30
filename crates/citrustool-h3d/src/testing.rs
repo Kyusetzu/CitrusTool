@@ -605,6 +605,35 @@ fn write_model(o: &mut Out, at: usize, model: &ModelSpec, params: &[usize]) {
 
 /// A 56-byte mesh with one 52-byte submesh, its vertex buffer and its index buffer.
 fn write_mesh(o: &mut Out, at: usize, model: usize, m: &MeshSpec) {
+    // the metadata dict: one type-4 entry, the box around the scaled positions as stored
+    if !m.positions.is_empty() {
+        let scaled: Vec<[f32; 3]> = m
+            .positions
+            .iter()
+            .map(|p| std::array::from_fn(|k| f32::from(p[k]) * m.scale + m.offset[k]))
+            .collect();
+        let lo: [f32; 3] =
+            std::array::from_fn(|k| scaled.iter().fold(f32::MAX, |a, p| a.min(p[k])));
+        let hi: [f32; 3] =
+            std::array::from_fn(|k| scaled.iter().fold(f32::MIN, |a, p| a.max(p[k])));
+        let values = o.alloc(60);
+        let mut box_ = Vec::new();
+        box_.extend((0..3).map(|k| (lo[k] + hi[k]) / 2.0));
+        box_.extend([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        box_.extend((0..3).map(|k| hi[k] - lo[k]));
+        o.floats(values, &box_);
+        let entry = o.alloc(12);
+        o.name(entry, "BoundingBox");
+        o.put16(entry + 4, 4);
+        o.put16(entry + 6, 15);
+        o.offset(entry + 8, values);
+        let dict = o.alloc(12);
+        o.offset(dict, entry);
+        o.put(dict + 4, 1);
+        let tree = o.tree(&["BoundingBox"]);
+        o.offset(dict + 8, tree);
+        o.offset(at + 52, dict);
+    }
     o.put16(at, m.material);
     o.put16(at + 4, m.group);
     o.main[at + 7] = m.layer;
@@ -870,4 +899,46 @@ pub fn triangle_scene() -> Scene {
 /// [`triangle_scene`] as a 0x22 BCH with its 8×8 RGBA8 texture "tex".
 pub fn bch_triangle() -> Vec<u8> {
     scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &triangle_scene())
+}
+
+/// [`triangle_scene`] smoothly skinned (kind 1) to two bones, root and arm (moved by (0, 2, 0)),
+/// each vertex with its two bones and weights. The twin of the CGFX fixture
+/// `citrustool_model::testing::cgfx_skinned_triangle`.
+pub fn skinned_triangle_scene() -> Scene {
+    let mut scene = triangle_scene();
+    let model = &mut scene.models[0];
+    let mesh = &mut model.meshes[0];
+    mesh.bones = vec![[0, 1]; 3];
+    mesh.weights = vec![[50, 50], [100, 0], [0, 100]];
+    mesh.skinning = 1;
+    mesh.palette = vec![0, 1];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let mut arm = identity;
+    arm[1][3] = -2.0;
+    model.bones = vec![
+        BoneSpec {
+            name: "root".into(),
+            scale: [1.0; 3],
+            inverse: identity,
+            ..BoneSpec::default()
+        },
+        BoneSpec {
+            name: "arm".into(),
+            parent: Some(0),
+            scale: [1.0; 3],
+            translation: [0.0, 2.0, 0.0],
+            inverse: arm,
+            ..BoneSpec::default()
+        },
+    ];
+    scene
+}
+
+/// [`skinned_triangle_scene`] as a 0x22 BCH with its texture "tex".
+pub fn bch_skinned_triangle() -> Vec<u8> {
+    scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &skinned_triangle_scene())
 }

@@ -51,8 +51,41 @@ pub struct H3dMesh {
     pub submeshes: Vec<H3dSubmesh>,
     /// How many vertices the submeshes use: the highest index + 1 (no count is stored).
     pub vertices: u32,
-    /// +0 high half, +4 byte 2, +48, as (offset, word).
+    /// The box of the metadata's type-4 entry, if it has one.
+    pub bounds: Option<H3dBox>,
+    /// +0 high half, +4 byte 2, the reset list and its word count (+24, +28), +48 and the
+    /// metadata dict's offset (+52), as (offset, word).
     pub raw: Vec<(u32, u32)>,
+}
+
+/// A mesh's box (survey §5.2, type-4 metadata): its centre, a 3×3 matrix whose columns are its
+/// axes, and its size along them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct H3dBox {
+    pub center: [f32; 3],
+    /// Row-major, as stored.
+    pub axes: [f32; 9],
+    pub size: [f32; 3],
+}
+
+impl H3dBox {
+    /// How far `p` lies outside the box, relative to its largest size: 0 inside (the survey's
+    /// measure: per axis |axis · (p − centre)| − size / 2).
+    pub fn excess(&self, p: [f32; 3]) -> f32 {
+        let q = [
+            p[0] - self.center[0],
+            p[1] - self.center[1],
+            p[2] - self.center[2],
+        ];
+        let largest = self.size.iter().fold(0.0f32, |a, v| a.max(*v)) + 1e-9;
+        (0..3)
+            .map(|ax| {
+                let a = [self.axes[ax], self.axes[ax + 3], self.axes[ax + 6]];
+                let d = (a[0] * q[0] + a[1] * q[1] + a[2] * q[2]).abs() - self.size[ax] / 2.0;
+                (d / largest).max(0.0)
+            })
+            .fold(0.0, f32::max)
+    }
 }
 
 /// A submesh: a bone palette and the draws that use it.
@@ -148,7 +181,8 @@ fn size_of(kind: u8) -> usize {
 /// A GPU 24-bit float (1 sign, 7 exponent, 16 mantissa bits) as an f32.
 pub(crate) fn f24(v: u32) -> f32 {
     let v = v & 0xFF_FFFF;
-    if v & 0x7F_FFFF == 0 {
+    // exponent 0 (zero and what would be subnormal) is 0 on the GPU
+    if v & 0x7F_0000 == 0 {
         return 0.0;
     }
     let sign = v >> 23;
@@ -178,6 +212,9 @@ fn unpack24(w: [u32; 3]) -> [f32; 4] {
 pub fn models(bch: &Bch) -> Result<Vec<Result<H3dModel, H3dError>>, H3dError> {
     gate(bch, Slot::Models)?;
     let entries = bch.entries(Slot::Models)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut ctx = Ctx::new(bch);
     let mut budget = MAX_INDICES;
     Ok(entries
@@ -268,6 +305,7 @@ fn model(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dModel, H3dError>
 }
 
 fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh, H3dError> {
+    ctx.take(at, "mesh")?;
     if ctx.offset(at + 44)? != Some(model) {
         return Err(bad("mesh", "it does not point back to its model"));
     }
@@ -322,12 +360,49 @@ fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh,
         layout,
         submeshes,
         vertices,
+        bounds: match ctx.offset(at + 52)? {
+            Some(dict) => bounds(ctx, dict)?,
+            None => None,
+        },
         raw: vec![
             (2, u32::from(ctx.half(at + 2)?)),
             (6, u32::from(ctx.byte(at + 6)?)),
+            (24, ctx.word(at + 24)?),
+            (28, ctx.word(at + 28)?),
             (48, ctx.word(at + 48)?),
+            (52, ctx.word(at + 52)?),
         ],
     })
+}
+
+/// The type-4 entry of a mesh's metadata dict (survey §5.2): an offset to 12-byte entries, their
+/// count and a name tree; each entry a name, a u16 type, a u16 count and an offset to its values.
+fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<H3dBox>, H3dError> {
+    ctx.item(dict, 12, "mesh metadata")?;
+    let count = ctx.word(dict + 4)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let entries = ctx
+        .offset(dict)?
+        .ok_or_else(|| bad("mesh metadata", "its entries have no offset"))?;
+    ctx.array(entries, count, 12, "mesh metadata")?;
+    for i in 0..count {
+        let e = entries + 12 * i;
+        if ctx.half(e + 4)? != 4 {
+            continue;
+        }
+        let values = ctx
+            .offset(e + 8)?
+            .ok_or_else(|| bad("mesh box", "its values have no offset"))?;
+        ctx.item(values, 60, "mesh box")?;
+        return Ok(Some(H3dBox {
+            center: ctx.floats(values)?,
+            axes: ctx.floats(values + 12)?,
+            size: ctx.floats(values + 48)?,
+        }));
+    }
+    Ok(None)
 }
 
 /// The section and offset of the vertex buffer the list's 0x203 sets.
@@ -461,6 +536,7 @@ fn layout(ctx: &Ctx, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
 }
 
 fn submesh(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dError> {
+    ctx.take(at, "submesh")?;
     let skinning = ctx.half(at)?;
     let n = ctx.half(at + 2)?;
     if n > 20 {
@@ -546,5 +622,13 @@ mod tests {
         for v in [0.0f32, 1.0, -2.5, 0.25, 1.0 / 256.0, 1000.0] {
             assert_eq!(f24(crate::testing::f24(v)), v);
         }
+    }
+
+    #[test]
+    fn a_24_bit_float_with_exponent_0_is_0() {
+        assert_eq!(f24(0x00_0001), 0.0);
+        assert_eq!(f24(0x80_FFFF), 0.0);
+        // the smallest normal one is not
+        assert_eq!(f24(0x01_0000), f32::from_bits((1 + 127 - 63) << 23));
     }
 }

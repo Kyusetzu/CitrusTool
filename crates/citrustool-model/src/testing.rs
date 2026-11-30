@@ -447,22 +447,52 @@ fn model_file() -> File {
 /// material "flat" (stage 0 takes texture "tex", the others hand it on; never culled, depth
 /// test and write, no blending, no lighting) and the 8×8 RGBA8 texture "tex" of `pixels`.
 pub fn cgfx_triangle(pixels: &[u8]) -> Vec<u8> {
+    triangle(pixels, false)
+}
+
+/// [`cgfx_triangle`] smoothly skinned to two bones, root and arm (moved by (0, 2, 0)): the twin
+/// of `citrustool_h3d::testing::bch_skinned_triangle`.
+pub fn cgfx_skinned_triangle(pixels: &[u8]) -> Vec<u8> {
+    triangle(pixels, true)
+}
+
+fn triangle(pixels: &[u8], skinned: bool) -> Vec<u8> {
     let mut f = File::default();
     f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
     f.b.resize(0x14, 0);
     f.b.extend_from_slice(b"DATA");
     f.b.resize(0x14 + 8 + 128, 0);
-    let raw = floats(&[
-        0.0, 0.0, 0.0, 0.0, 0.0, //
-        2.0, 0.0, 0.0, 1.0, 0.0, //
-        0.0, 2.0, 0.0, 0.0, 1.0,
-    ]);
-    let a = [
+    let mut raw = Vec::new();
+    let skin = [[50u8, 50], [100, 0], [0, 100]];
+    for (i, v) in [
+        [0.0, 0.0, 0.0, 0.0, 0.0f32],
+        [2.0, 0.0, 0.0, 1.0, 0.0],
+        [0.0, 2.0, 0.0, 0.0, 1.0],
+    ]
+    .iter()
+    .enumerate()
+    {
+        raw.extend(floats(v));
+        if skinned {
+            raw.extend([0, 1]);
+            raw.extend(skin[i]);
+        }
+    }
+    let mut a = vec![
         f.attribute(0, 0x1406, 3, 1.0, 0),
         f.attribute(4, 0x1406, 2, 1.0, 12),
     ];
-    let buffer = f.interleaved(20, &raw, &a);
-    let sub = f.sub_mesh(&[], 0, 0, &[0, 1, 2], false);
+    if skinned {
+        a.push(f.attribute(7, 0x1401, 2, 1.0, 20));
+        a.push(f.attribute(8, 0x1401, 2, 0.01, 22));
+    }
+    let buffer = f.interleaved(if skinned { 24 } else { 20 }, &raw, &a);
+    let (palette, skinning) = if skinned {
+        (&[0, 1][..], 2)
+    } else {
+        (&[][..], 0)
+    };
+    let sub = f.sub_mesh(palette, skinning, 0, &[0, 1, 2], false);
     let shape = f.shape([0.0, 0.0, 0.0], &[sub], &[buffer]);
     let mesh = f.mesh("tri", 0, 0, 1, 0);
     // the fragment stages: no light tables, no bump
@@ -504,10 +534,19 @@ pub fn cgfx_triangle(pixels: &[u8]) -> Vec<u8> {
     );
     f.link(material + 0x274, mapper);
     f.link(material + 0x288, shader);
-    let model = f.record(0xE4, 0x4000_0012, b"CMDL", "tri");
+    let kind = if skinned { 0x4000_0092 } else { 0x4000_0012 };
+    let model = f.record(0xE4, kind, b"CMDL", "tri");
     f.list(model + 0xB4, &[mesh]);
     f.dict(model + 0xBC, &[("flat", material)]);
     f.list(model + 0xC4, &[shape]);
+    if skinned {
+        let root = f.bone("root", 0, -1, [0.0, 0.0, 0.0]);
+        let arm = f.bone("arm", 1, 0, [0.0, 2.0, 0.0]);
+        let skeleton = f.record(0x2C, 0x0200_0000, b"SOBJ", "");
+        f.dict(skeleton + 0x18, &[("root", root), ("arm", arm)]);
+        f.link(skeleton + 0x20, root);
+        f.link(model + 0xE0, skeleton);
+    }
     let data = f.bytes(pixels);
     let image = f.alloc(0x14);
     f.u32(image + 8, pixels.len() as u32);

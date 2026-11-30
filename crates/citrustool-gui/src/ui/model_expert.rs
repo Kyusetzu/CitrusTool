@@ -229,8 +229,10 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
     }
     branch(ui, "meshes", "Meshes", model.meshes.len(), true, |ui| {
         let waiting = open.pending.is_some();
-        let editable = !joined && !waiting;
-        let why = if joined {
+        let editable = !joined && !waiting && !open.read_only;
+        let why = if open.read_only {
+            crate::model::READ_ONLY
+        } else if joined {
             "All models is only a view: choose one model to change it"
         } else {
             crate::model::PENDING
@@ -1088,7 +1090,10 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
             .wrap(),
         );
     }
-    let editable = !joined && !waiting;
+    let editable = !joined && !waiting && !open.read_only;
+    if open.read_only {
+        ui.label(RichText::new(crate::model::READ_ONLY).color(roles.on_surface_variant));
+    }
     group(ui, &format!("Texture combiner, {}", m.name));
     let cache = material_cache(open, model, i);
     combiner_table(ui, roles, m, &cache.rows);
@@ -1715,7 +1720,7 @@ fn map_picture(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
 fn save_row(ui: &mut Ui, roles: &Roles, open: &OpenModel, out: &mut EditAction) {
     let t = crate::look::of(ui);
     let unsaved = !open.edits.is_empty();
-    ui.add_enabled_ui(open.pending.is_none(), |ui| {
+    ui.add_enabled_ui(open.pending.is_none() && !open.read_only, |ui| {
         ui.horizontal_wrapped(|ui| {
             out.save = ui
                 .add_enabled(
@@ -2761,9 +2766,18 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     {
         o.flip_v = Some(flipped);
     }
+    let hover = if open.read_only {
+        crate::model::READ_ONLY
+    } else {
+        "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
+    };
     if ui
-        .add(widgets::tonal(&t, "Import mesh…").icon(Icon::Upload))
-        .on_hover_text("A glTF or GLB with this model's mesh and bone names: shown here before anything is saved")
+        .add_enabled(
+            !open.read_only,
+            widgets::tonal(&t, "Import mesh…").icon(Icon::Upload),
+        )
+        .on_hover_text(hover)
+        .on_disabled_hover_text(hover)
         .clicked()
     {
         out.import = rfd::FileDialog::new()

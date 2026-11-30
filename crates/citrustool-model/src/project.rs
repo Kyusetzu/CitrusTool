@@ -2287,6 +2287,60 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_bch_listing_reads_no_head() {
+        use citrustool_archive::{testing::sarc_bytes, verdicts, wrap};
+        verdicts::trust_fresh_files(true);
+        let model = citrustool_h3d::testing::bch_model();
+        let sarc = sarc_bytes(false, 0x80, &[("m.bch", &model)]);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a.bch", model.clone()),
+            ("0000/romfs/p_LZ.bin", lz11::compress(&model)),
+            ("0000/romfs/s.sarc", sarc),
+        ]));
+        let cold = ModelProject::open(dir.path()).unwrap().files();
+        assert_eq!(cold.len(), 3, "{cold:?}");
+        let p = ModelProject::open(dir.path()).unwrap();
+        // no head is read and nothing unpacked, so no BCH is parsed (the container probe of a
+        // packed file walks its stream as it does for CGFX)
+        let (heads, unpacks) = (heads_so_far(), wrap::unpacked_so_far().0);
+        assert_eq!(p.files(), cold, "warm equals cold");
+        assert_eq!(
+            (heads_so_far() - heads, wrap::unpacked_so_far().0 - unpacks),
+            (0, 0),
+            "heads read and unpacks on a warm listing"
+        );
+        verdicts::trust_fresh_files(false);
+    }
+
+    /// The kept verdicts judge BCH by the gate table of `citrustool-h3d`: a change to the table
+    /// changes what lists, so it must come with a bump of [`VERDICT_JUDGE`].
+    #[test]
+    fn the_verdict_version_pins_the_bch_gate_table() {
+        use h3d::{Slot, Support};
+        let mut read = Vec::new();
+        for compat in 0..=0xFFu8 {
+            for k in 0..16u8 {
+                let slot = match k {
+                    0 => Slot::Models,
+                    1 => Slot::Materials,
+                    2 => Slot::Shaders,
+                    3 => Slot::Textures,
+                    4 => Slot::Luts,
+                    n => Slot::Raw(n),
+                };
+                if h3d::support(compat, slot) == Support::Read {
+                    read.push(format!("{compat:02x}:{k}"));
+                }
+            }
+        }
+        assert_eq!(
+            (VERDICT_JUDGE, read.join(" ").as_str()),
+            (4, "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:3 22:4"),
+            "the gate table changed: bump VERDICT_JUDGE with it"
+        );
+    }
+
+    #[test]
     fn a_warm_listing_of_a_container_unpacks_nothing() {
         use citrustool_archive::{lz11, verdicts, wrap};
         verdicts::trust_fresh_files(true);

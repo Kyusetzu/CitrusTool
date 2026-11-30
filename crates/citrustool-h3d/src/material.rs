@@ -41,6 +41,10 @@ pub struct H3dMaterial {
     pub units: Vec<(u16, u32)>,
     /// The border colours of units 0–2 (sampler record +12).
     pub borders: [u32; 3],
+    /// The model material's +4–+12 (slots the runtime fills), as (offset, word).
+    pub item_raw: Vec<(u32, u32)>,
+    /// The sampler records' words +0, +4 and +8 (`raw`), as (offset in the 48 bytes, word).
+    pub records_raw: Vec<(u32, u32)>,
     /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte).
     pub colors: [u32; 5],
     pub constants: [u32; 6],
@@ -89,20 +93,27 @@ fn bad(why: impl Into<String>) -> H3dError {
 /// The model material at `at` and its parameters.
 pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
     ctx.item(at, 44, "model material")?;
+    ctx.take(at, "model material")?;
     let params = ctx
         .offset(at)?
         .ok_or_else(|| bad("it points at no parameters"))?;
     ctx.item(params, 272, "material parameters")?;
+    ctx.take(params, "material parameters")?;
     let name = ctx.name(at + 40)?.ok_or_else(|| bad("it has no name"))?;
     let units = match ctx.list(at + 16)? {
         Some(list) => list.iter().map(|w| (w.register, w.value)).collect(),
         None => Vec::new(),
     };
     let mut borders = [0; 3];
+    let mut records_raw = Vec::new();
     if let Some(records) = ctx.offset(at + 24)? {
         ctx.item(records, 48, "sampler records")?;
         for (i, b) in borders.iter_mut().enumerate() {
-            *b = ctx.word(records + 16 * i as u32 + 12)?;
+            let record = 16 * i as u32;
+            *b = ctx.word(records + record + 12)?;
+            for k in [0, 4, 8] {
+                records_raw.push((record + k, ctx.word(records + record + k)?));
+            }
         }
     }
     let mut textures: [Option<String>; 3] = Default::default();
@@ -143,6 +154,8 @@ pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
         .name(p + 264)?
         .ok_or_else(|| bad("its parameters have no name"))?;
     Ok(H3dMaterial {
+        item_raw: items::raw(ctx, at, &[(4, 16)])?,
+        records_raw,
         name,
         params: own,
         textures,
