@@ -1108,6 +1108,25 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_word_marked_constant_is_unmatched() {
+        // rotation z's word points to a curve, but its flags call it a constant
+        let mut c = testing::CurveSpec::floats(0.0, 1.0, 1, &[[0.0, 1.0, 0.0, 0.0]]);
+        c.index = 0;
+        let mut b = one_curve(c);
+        let item = slot_item(&b, 8, 0);
+        let main = header(&b).unwrap().main.offset as usize;
+        let element = main + u32_at(&b, main + u32_at(&b, item + 12) as usize) as usize;
+        let flags = u32_at(&b, element + 8);
+        put_u32(&mut b, element + 8, flags | 1 << 11);
+        let bch = Bch::parse(&b).unwrap();
+        let a = read_slot(&bch, 8);
+        let H3dValue::Transform(t) = &a[0].elements[0].value else {
+            panic!()
+        };
+        assert!(matches!(t[5], Channel::Unmatched(_)), "{:?}", t[5]);
+    }
+
+    #[test]
     fn animation_slots_10_to_13_are_not_read() {
         let b = testing::bch_animated();
         let bch = Bch::parse(&b).unwrap();

@@ -912,6 +912,8 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     assert_eq!(t.get("neutral curve plays false"), 0);
     assert_eq!(t.get("neutral curve holds past its end false"), 0);
     assert_eq!(t.get("anim posed model finite false"), 0);
+    // no real track starts past the bound the neutral form pads to
+    assert_eq!(t.get("anim track starts past the bound"), 0);
     // what is listed and not played: slot 10 and slots 11–13 item by item
     assert_eq!(t.get("neutral listed visibility: not played yet"), 14_609);
     for (slot, n) in [(11, 1_841), (12, 4_106), (13, 7)] {
@@ -1007,6 +1009,9 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
                             match part {
                                 h3d::Part::Track(tr) => {
                                     t.add(format!("anim track starts at 0 {}", tr.start == 0.0));
+                                    if tr.start > h3d::anim::MAX_TRACK {
+                                        t.add("anim track starts past the bound");
+                                    }
                                 }
                                 h3d::Part::Constant(_) => t.add("anim baked constant"),
                             }

@@ -82,8 +82,8 @@ pub enum Channel {
     Absent,
     Constant(f32),
     Curve(Arc<H3dCurve>),
-    /// A word whose state (relocated or not) disagrees with its flags: the survey's residual of
-    /// type 4. It is not played.
+    /// A word whose state disagrees with its flags (a curve that is not relocated, or a
+    /// constant that is): the survey's residual of type 4. It is not played.
     Unmatched(u32),
 }
 
@@ -335,10 +335,15 @@ impl Reader<'_> {
         if absent {
             return Ok(Channel::Absent);
         }
+        let offset = self.ctx.offset(at)?;
         if constant {
+            // a relocated word holds an offset, whatever the flags say: its bits are no number
+            if offset.is_some() {
+                return Ok(Channel::Unmatched(self.ctx.word(at)?));
+            }
             return Ok(Channel::Constant(self.ctx.float(at)?));
         }
-        match self.ctx.offset(at)? {
+        match offset {
             Some(curve) => Ok(Channel::Curve(self.curve(curve)?)),
             None => Ok(Channel::Unmatched(self.ctx.word(at)?)),
         }

@@ -408,7 +408,8 @@ fn channels(list: &[h3d::Channel], budget: &mut usize) -> Result<Vec<Option<Curv
 }
 
 /// A type-7 part as [`Baked`] frames counted from frame 0: a track that starts later holds
-/// its first value until then. None for a track that starts before 0 or between frames.
+/// its first value until then. None for a track that starts before 0, between frames or past
+/// [`h3d::anim::MAX_TRACK`].
 fn baked_part<const N: usize>(
     part: &Option<h3d::Part>,
     budget: &mut usize,
@@ -423,7 +424,11 @@ fn baked_part<const N: usize>(
         None => Vec::new(),
         Some(h3d::Part::Constant(v)) => rows(v),
         Some(h3d::Part::Track(t)) => {
-            if t.start < 0.0 || t.start.fract() != 0.0 || t.width != N {
+            if t.start < 0.0
+                || t.start.fract() != 0.0
+                || t.start > h3d::anim::MAX_TRACK
+                || t.width != N
+            {
                 return Ok(None);
             }
             let lead = t.start as usize;
@@ -1338,6 +1343,64 @@ mod tests {
         assert!(glb.bytes.starts_with(b"glTF"));
         let text = String::from_utf8_lossy(&glb.bytes);
         assert!(text.contains("\"joints\""), "the skeleton goes with it");
+    }
+
+    #[test]
+    fn a_bch_animation_exports_with_its_model() {
+        let b = citrustool_h3d::testing::bch_animated();
+        let model = models(&b).unwrap().remove(0);
+        let clips: Vec<export::Clip> = animations(&b)
+            .unwrap()
+            .into_iter()
+            .map(|a| export::Clip {
+                name: a.name.clone(),
+                frames: a.frames,
+                animations: vec![a],
+            })
+            .collect();
+        let options = Options {
+            format: Format::Glb,
+            ..Options::default()
+        };
+        let (out, _) = export::files_with(
+            &model,
+            &crate::render::Textures::default(),
+            &options,
+            &[],
+            &clips,
+        )
+        .unwrap();
+        let glb = out.iter().find(|o| o.path.ends_with(".glb")).unwrap();
+        let text = String::from_utf8_lossy(&glb.bytes);
+        assert!(text.contains("\"animations\""), "the clips go with it");
+        assert!(text.contains("\"wave\""));
+    }
+
+    #[test]
+    fn a_baked_track_that_starts_far_away_is_listed_not_padded() {
+        // the rotation track of `root` in `wave` starts at frame 10,000,000
+        let mut b = citrustool_h3d::testing::bch_animated();
+        let h = citrustool_h3d::header(&b).unwrap();
+        let main = h.main.offset as usize;
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let table = word(&b, main + 8 * 12) as usize;
+        let item = main + word(&b, main + table) as usize;
+        let elements = main + word(&b, item + 12) as usize;
+        let root = main + word(&b, elements + 4) as usize;
+        let track = main + word(&b, root + 16) as usize;
+        b[track..track + 4].copy_from_slice(&1e7f32.to_bits().to_le_bytes());
+        b[track + 4..track + 8].copy_from_slice(&(1e7f32 + 2.0).to_bits().to_le_bytes());
+        let read = read_animations(&b).unwrap();
+        assert!(read.failed.is_empty(), "{:?}", read.failed);
+        assert!(
+            read.listed.contains(&(
+                "wave".to_string(),
+                "root: a baked track off whole frames: not played yet".to_string()
+            )),
+            "{:?}",
+            read.listed
+        );
+        assert!(read.animations[0].elements.iter().all(|e| e.name != "root"));
     }
 
     #[test]
