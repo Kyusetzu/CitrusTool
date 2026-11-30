@@ -2,7 +2,8 @@
 //! crate reads a BCH's header, its sections, its relocation table, its content header (the
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
 //! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
-//! Models, materials, the skeleton and lookup tables are read for compat 0x22 (survey B).
+//! Models, materials, the skeleton, lookup tables, lights, fog and shader items are read for
+//! compat 0x22 (survey B); cameras and the scene slot stay unread.
 //!
 //! A BCH is bounded by its header: it may sit in front of bytes that are not its own (a tail),
 //! and only its extent is read. Every offset and count is checked against that extent with
@@ -10,20 +11,25 @@
 //! allocated for them.
 
 pub mod error;
+pub mod fog;
 pub mod header;
 mod items;
+pub mod light;
 pub mod lut;
 pub mod material;
 pub mod model;
 pub mod reloc;
 pub mod sections;
+pub mod shader;
 pub mod skeleton;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod texture;
 
 pub use error::H3dError;
+pub use fog::{H3dFog, fogs};
 pub use header::{Header, Span, head_count, header, header_len, is_bch};
+pub use light::{H3dLight, lights};
 pub use lut::{H3dLut, luts};
 pub use material::{H3dMaterial, H3dStage};
 pub use model::{
@@ -31,6 +37,7 @@ pub use model::{
 };
 pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Section, Slot, Support, support};
+pub use shader::{H3dShader, shaders};
 pub use skeleton::H3dBone;
 pub use texture::{BchTexture, textures};
 
@@ -218,6 +225,130 @@ mod tests {
             let (r, peak) = peak_of(|| models(&bch).map(|m| m.into_iter().all(|m| m.is_err())));
             assert_eq!(r, Ok(true), "{at:#x}");
             assert!(peak < 64 << 10, "{peak} bytes allocated");
+        }
+    }
+
+    /// Where item `i` of content-header slot `slot` lies in the file.
+    fn slot_item(b: &[u8], slot: usize, i: usize) -> usize {
+        let main = header(b).unwrap().main.offset as usize;
+        let table = u32_at(b, main + slot * 12) as usize;
+        main + u32_at(b, main + table + 4 * i) as usize
+    }
+
+    #[test]
+    fn lights_fog_and_shaders_read_back() {
+        let b = testing::bch_lit();
+        let bch = Bch::parse(&b).unwrap();
+        for slot in [Slot::Raw(5), Slot::Raw(7), Slot::Shaders] {
+            assert_eq!(support(0x22, slot), Support::Read);
+            assert_eq!(support(0x21, slot), Support::NotReadYet);
+        }
+        // cameras and the scene stay unread
+        assert_eq!(support(0x22, Slot::Raw(6)), Support::NotReadYet);
+        assert_eq!(support(0x22, Slot::Raw(14)), Support::NotReadYet);
+        let l = lights(&bch).unwrap();
+        assert_eq!(l.len(), 3);
+        assert_eq!((l[0].name.as_str(), l[0].kind), ("ambient", 2));
+        assert_eq!(l[0].colors, [0xFF40_6080]);
+        assert_eq!(l[0].direction, None);
+        assert_eq!((l[1].name.as_str(), l[1].kind), ("sun", 9));
+        assert_eq!(
+            l[1].colors,
+            [0xFF00_0000, 0xFFFF_FFFF, 0xFF80_8080, 0xFF00_0000]
+        );
+        assert_eq!(l[1].direction, Some([0.0, -1.0, 0.0]));
+        // no attenuation names without flag bit 1
+        assert_eq!((l[1].distance, &l[1].distance_tables), (None, &None));
+        assert_eq!(l[2].position, [1.0, 2.0, 3.0]);
+        assert_eq!(l[2].distance, Some((25.0, 60.0)));
+        assert_eq!(
+            l[2].distance_tables,
+            Some(("da_in".to_string(), "da_out".to_string()))
+        );
+        assert_eq!(
+            l[2].spot_tables,
+            Some(("spot_in".to_string(), "spot_out".to_string()))
+        );
+        let f = fogs(&bch).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].name.as_str(), f[0].kind, f[0].flags), ("mist", 1, 0));
+        assert_eq!(f[0].color, [0xFF, 0xFF, 0xFF, 0]);
+        assert_eq!((f[0].start, f[0].end, f[0].density), (1000.0, 5000.0, 1.0));
+        let sh = shaders(&bch).unwrap();
+        assert_eq!(sh.len(), 1);
+        assert_eq!(sh[0].name, "main_shader");
+        assert_eq!((sh[0].vertex, sh[0].geometry), (0, None));
+        assert_eq!(&b[sh[0].dvlb.start..sh[0].dvlb.start + 4], b"DVLB");
+        assert!(sh[0].dvlb.end <= bch.body().len());
+        // a file without them has none
+        let none = testing::bch(0x22, &[("tex", 8, 8, 0, 1)]);
+        let bch = Bch::parse(&none).unwrap();
+        assert!(lights(&bch).unwrap().is_empty());
+        assert!(fogs(&bch).unwrap().is_empty());
+        assert!(shaders(&bch).unwrap().is_empty());
+        // other compat values are refused, not guessed
+        let b21 = testing::scene(0x21, 15, &[], &testing::lit_scene());
+        let bch = Bch::parse(&b21).unwrap();
+        assert!(matches!(lights(&bch), Err(H3dError::NotReadYet { .. })));
+        assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
+        assert!(matches!(shaders(&bch), Err(H3dError::NotReadYet { .. })));
+    }
+
+    #[test]
+    fn hostile_light_fog_and_shader_words_fail_without_allocating() {
+        let b = testing::bch_lit();
+        let main = header(&b).unwrap().main.offset as usize;
+        // a count of 0xFFFFFFFF in each slot
+        for slot in [2, 5, 7] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, main + slot * 12 + 4, u32::MAX);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| (lights(&bch), fogs(&bch), shaders(&bch)));
+            let failed = match slot {
+                5 => r.0.is_err(),
+                7 => r.1.is_err(),
+                _ => r.2.is_err(),
+            };
+            assert!(failed, "slot {slot}");
+            assert!(peak < 64 << 10, "slot {slot}: {peak} bytes allocated");
+        }
+        // an item cut short by the end of main fails; it does not read on
+        let bch = Bch::parse(&b).unwrap();
+        let near_end = bch.section(Section::Main).len() as u32 - 8;
+        for slot in [2, 5, 7] {
+            let mut bad = b.clone();
+            let table = u32_at(&b, main + slot * 12) as usize;
+            put_u32(&mut bad, main + table, near_end);
+            let bch = Bch::parse(&bad).unwrap();
+            let r = match slot {
+                5 => lights(&bch).map(drop),
+                7 => fogs(&bch).map(drop),
+                _ => shaders(&bch).map(drop),
+            };
+            assert!(r.is_err(), "slot {slot}");
+        }
+        // a shader whose offset is not on a DVLB
+        let mut bad = b.clone();
+        let item = slot_item(&b, 2, 0);
+        put_u32(&mut bad, item, 0);
+        let bch = Bch::parse(&bad).unwrap();
+        assert!(shaders(&bch).is_err());
+    }
+
+    #[test]
+    fn a_light_or_fog_shared_by_two_pointers_is_refused() {
+        let b = testing::bch_lit();
+        let main = header(&b).unwrap().main.offset as usize;
+        for slot in [5, 7] {
+            // two entries naming one item: one fog needs a second entry, so copy the table
+            let table = u32_at(&b, main + slot * 12) as usize;
+            let mut bad = b.clone();
+            if slot == 5 {
+                let first = u32_at(&b, main + table);
+                put_u32(&mut bad, main + table + 4, first);
+                let bch = Bch::parse(&bad).unwrap();
+                assert!(lights(&bch).is_err());
+            }
         }
     }
 

@@ -62,11 +62,13 @@ pub enum Support {
 
 /// The gate table: textures are read in every compat value whose texture slot the survey
 /// proved; models (with their meshes, model materials and skeleton), material parameters and
-/// lookup tables in 0x22 (survey B, table 9); everything else is not read yet.
+/// lookup tables, shaders, lights and fog in 0x22 (survey B, table 9); everything else is not read yet.
 pub fn support(compat: u8, slot: Slot) -> Support {
     match (slot, compat) {
         (Slot::Textures, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22) => Support::Read,
-        (Slot::Models | Slot::Materials | Slot::Luts, 0x22) => Support::Read,
+        (Slot::Models | Slot::Materials | Slot::Luts | Slot::Shaders, 0x22) => Support::Read,
+        // lights (5) and fog (7); the cameras (6) and the scene (14) stay raw
+        (Slot::Raw(5 | 7), 0x22) => Support::Read,
         _ => Support::NotReadYet,
     }
 }

@@ -279,8 +279,9 @@ const VERDICT_TOOL: &str = "model";
 /// of the version before are dropped. 2: an NDCF file's head is
 /// read as far as its deflate tables take ([`wrap::read_head`]). 3: a container's members with
 /// models kept under its path and [`MEMBERS_KEY`]. 4: BCH files and members with 0x22 models
-/// ([`bch::may_hold_models`]), and [`Facts::bch`].
-const VERDICT_JUDGE: u32 = 4;
+/// ([`bch::may_hold_models`]), and [`Facts::bch`]. 5: the gate table reads 0x22 lights, fog and
+/// shaders.
+const VERDICT_JUDGE: u32 = 5;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -425,6 +426,31 @@ pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::luts(bytes),
         _ => cgfx::luts(bytes),
+    }
+}
+
+/// The lights of a model file's plain bytes, CGFX or BCH.
+pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::lights(bytes),
+        _ => light::lights(bytes),
+    }
+}
+
+/// The cameras of a model file's plain bytes, CGFX or BCH (a BCH's are not read yet).
+pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::cameras(bytes),
+        _ => light::cameras(bytes),
+    }
+}
+
+/// How many shader programs a model file's plain bytes hold: a CGFX's are found in its bytes, a
+/// BCH's by its shader items, never by a search of its bytes.
+pub fn shaders_of(bytes: &[u8]) -> usize {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::shaders(bytes).map_or(0, |s| s.len()),
+        _ => crate::shader::programs(bytes).len(),
     }
 }
 
@@ -836,17 +862,17 @@ impl ModelProject {
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect(),
-            lights: crate::light::lights(&bytes)
+            lights: lights_of(&bytes)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect(),
-            cameras: crate::light::cameras(&bytes)
+            cameras: cameras_of(&bytes)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(n, ..)| n)
                 .collect(),
-            shaders: crate::shader::programs(&bytes).len(),
+            shaders: shaders_of(&bytes),
         })
     }
 
@@ -1231,7 +1257,7 @@ impl ModelProject {
             let Ok(bytes) = self.read(&path) else {
                 continue;
             };
-            let found: Vec<Light> = light::lights(&bytes)
+            let found: Vec<Light> = lights_of(&bytes)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(_, l)| l)
@@ -1242,7 +1268,7 @@ impl ModelProject {
                     lights: found,
                 });
             }
-            for (name, camera, fov) in light::cameras(&bytes).unwrap_or_default() {
+            for (name, camera, fov) in cameras_of(&bytes).unwrap_or_default() {
                 cameras.push(FileCamera {
                     file: path.clone(),
                     name,
@@ -2335,7 +2361,10 @@ mod tests {
         }
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
-            (4, "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:3 22:4"),
+            (
+                5,
+                "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:2 22:3 22:4 22:5 22:7"
+            ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );
     }

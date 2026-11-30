@@ -30,6 +30,109 @@ pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)])
 pub struct Scene {
     pub models: Vec<ModelSpec>,
     pub luts: Vec<LutSpec>,
+    pub lights: Vec<LightSpec>,
+    pub fogs: Vec<FogSpec>,
+    pub shaders: Vec<ShaderSpec>,
+}
+
+/// A light (survey §8.1): the 52-byte type 2 holds `colors[0]` at +44; types 9 to 11 are 108
+/// bytes with four colours, a direction, and (with bit 1 of `flags[1]`) attenuation and names.
+#[derive(Debug, Clone)]
+pub struct LightSpec {
+    pub name: String,
+    pub kind: u8,
+    pub flags: [u8; 2],
+    pub position: [f32; 3],
+    pub colors: Vec<u32>,
+    pub direction: [f32; 3],
+    pub distance: (f32, f32),
+    /// The names at +92, +96 and, in type 11, +100, +104.
+    pub tables: Vec<String>,
+}
+
+/// A fog (survey §8.1), 64 bytes.
+#[derive(Debug, Clone)]
+pub struct FogSpec {
+    pub name: String,
+    pub kind: u8,
+    pub flags: u8,
+    pub color: [u8; 4],
+    pub start: f32,
+    pub end: f32,
+    pub density: f32,
+}
+
+/// A shader item (survey §8.3) and the `DVLB` it points to.
+#[derive(Debug, Clone)]
+pub struct ShaderSpec {
+    pub name: String,
+    pub vertex: u16,
+    pub geometry: i16,
+    pub dvlb: Vec<u8>,
+}
+
+/// A `DVLB` of one `DVLP` and one `DVLE`, with the given label and uniform names (the PICA
+/// shader binary that `citrustool-model` reads).
+pub fn dvlb(labels: &[&str], uniforms: &[&str]) -> Vec<u8> {
+    let mut symbols = Vec::new();
+    let mut at = |s: &str| {
+        let k = symbols.len() as u32;
+        symbols.extend(s.as_bytes());
+        symbols.push(0);
+        k
+    };
+    let label_names: Vec<u32> = labels.iter().map(|s| at(s)).collect();
+    let uniform_names: Vec<u32> = uniforms.iter().map(|s| at(s)).collect();
+    let mut b = Vec::new();
+    let w = |b: &mut Vec<u8>, v: u32| b.extend(v.to_le_bytes());
+    // DVLB: one DVLE, which follows the 0x30-byte DVLP
+    b.extend(b"DVLB");
+    w(&mut b, 1);
+    w(&mut b, 12 + 0x30);
+    // DVLP: the code (2 words) at +0x20, the descriptors (1) at +0x28
+    let mut dvlp = vec![0u8; 0x30];
+    dvlp[..4].copy_from_slice(b"DVLP");
+    for (at, v) in [(8, 0x20u32), (0xC, 2), (0x10, 0x28), (0x14, 1)] {
+        dvlp[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b.extend(dvlp);
+    let dvle = b.len();
+    let labels_at = 0x40u32;
+    let uniforms_at = labels_at + 16 * labels.len() as u32;
+    let symbols_at = uniforms_at + 8 * uniforms.len() as u32;
+    b.extend(b"DVLE");
+    for v in [
+        0x1002,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        labels_at,
+        labels.len() as u32,
+        0,
+        0,
+        uniforms_at,
+        uniforms.len() as u32,
+        symbols_at,
+        symbols.len() as u32,
+    ] {
+        w(&mut b, v);
+    }
+    b.resize(dvle + 0x40, 0);
+    for (i, n) in label_names.iter().enumerate() {
+        for v in [0x10000 + i as u32, 0, u32::MAX, *n] {
+            w(&mut b, v);
+        }
+    }
+    for (i, n) in uniform_names.iter().enumerate() {
+        w(&mut b, *n);
+        b.extend((i as u16).to_le_bytes());
+        b.extend((i as u16).to_le_bytes());
+    }
+    b.extend(&symbols);
+    b
 }
 
 /// A model (survey §5.1).
@@ -296,8 +399,17 @@ pub fn scene(
     assert!(matches!(compat, 0x07 | 0x21 | 0x22), "compat {compat:#x}");
     let modern = compat >= 0x21;
     assert!(
-        modern || (scene.models.is_empty() && scene.luts.is_empty()),
+        modern
+            || (scene.models.is_empty()
+                && scene.luts.is_empty()
+                && scene.lights.is_empty()
+                && scene.fogs.is_empty()
+                && scene.shaders.is_empty()),
         "models in 0x21 and 0x22 only"
+    );
+    assert!(
+        slots > 7 || (scene.lights.is_empty() && scene.fogs.is_empty()),
+        "lights and fog are the sixth and eighth slots"
     );
     let n = textures.len();
     let mut o = Out::default();
@@ -308,7 +420,12 @@ pub fn scene(
     let mut slot_names: Vec<Vec<&str>> = vec![Vec::new(); slots];
     slot_names[0] = scene.models.iter().map(|m| m.name.as_str()).collect();
     slot_names[1] = materials.iter().map(|m| m.name.as_str()).collect();
+    slot_names[2] = scene.shaders.iter().map(|l| l.name.as_str()).collect();
     slot_names[4] = scene.luts.iter().map(|l| l.name.as_str()).collect();
+    if slots > 7 {
+        slot_names[5] = scene.lights.iter().map(|l| l.name.as_str()).collect();
+        slot_names[7] = scene.fogs.iter().map(|l| l.name.as_str()).collect();
+    }
 
     // main: the content header, a name tree per slot (slot 0's right after it), the texture
     // slot's pointer table and its items
@@ -393,12 +510,20 @@ pub fn scene(
     }
 
     // models, material parameters and lookup tables
-    if !scene.models.is_empty() || !scene.luts.is_empty() {
+    if !scene.models.is_empty()
+        || !scene.luts.is_empty()
+        || !scene.lights.is_empty()
+        || !scene.fogs.is_empty()
+        || !scene.shaders.is_empty()
+    {
         let mut params = Vec::new();
         for (k, count) in [
             (0, scene.models.len()),
             (1, materials.len()),
+            (2, scene.shaders.len()),
             (4, scene.luts.len()),
+            (5, scene.lights.len()),
+            (7, scene.fogs.len()),
         ] {
             if count == 0 {
                 continue;
@@ -441,6 +566,27 @@ pub fn scene(
                 );
                 o.name(s + 12, name);
             }
+        }
+        for (i, light) in scene.lights.iter().enumerate() {
+            let at = o.alloc(if light.kind == 2 { 52 } else { 108 });
+            o.offset(tables[5] + 4 * i, at);
+            write_light(&mut o, at, light);
+        }
+        for (i, fog) in scene.fogs.iter().enumerate() {
+            let at = o.alloc(64);
+            o.offset(tables[7] + 4 * i, at);
+            write_fog(&mut o, at, fog);
+        }
+        for (i, shader) in scene.shaders.iter().enumerate() {
+            let at = o.alloc(44);
+            o.offset(tables[2] + 4 * i, at);
+            let binary = o.alloc(shader.dvlb.len());
+            o.main[binary..binary + shader.dvlb.len()].copy_from_slice(&shader.dvlb);
+            o.offset(at, binary);
+            o.put(at + 4, shader.dvlb.len() as u32);
+            o.put16(at + 32, shader.vertex);
+            o.put16(at + 34, shader.geometry as u16);
+            o.name(at + 40, &shader.name);
         }
     }
 
@@ -854,6 +1000,7 @@ pub fn model_scene() -> Scene {
             name: "LutSet".into(),
             samplers: vec![("glow".into(), (0..256u32).map(|i| i * 4095 / 255).collect())],
         }],
+        ..Scene::default()
     }
 }
 
@@ -892,7 +1039,7 @@ pub fn triangle_scene() -> Scene {
             bones: Vec::new(),
             groups: vec!["tri".into()],
         }],
-        luts: Vec::new(),
+        ..Scene::default()
     }
 }
 
@@ -941,4 +1088,100 @@ pub fn skinned_triangle_scene() -> Scene {
 /// [`skinned_triangle_scene`] as a 0x22 BCH with its texture "tex".
 pub fn bch_skinned_triangle() -> Vec<u8> {
     scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &skinned_triangle_scene())
+}
+
+/// A light item (survey §8.1).
+fn write_light(o: &mut Out, at: usize, l: &LightSpec) {
+    o.name(at, &l.name);
+    o.floats(at + 4, &[1.0; 3]);
+    o.floats(at + 28, &l.position);
+    o.main[at + 40] = l.kind;
+    o.main[at + 41] = l.flags[0];
+    o.main[at + 42] = l.flags[1];
+    if l.kind == 2 {
+        o.put(at + 44, l.colors[0]);
+        return;
+    }
+    for (i, c) in l.colors.iter().enumerate() {
+        o.put(at + 48 + 4 * i, *c);
+    }
+    o.floats(at + 64, &l.direction);
+    if l.flags[1] & 2 != 0 {
+        o.floats(at + 84, &[l.distance.0, l.distance.1]);
+        for (i, t) in l.tables.iter().enumerate() {
+            o.name(at + 92 + 4 * i, t);
+        }
+    }
+}
+
+/// A fog item (survey §8.1).
+fn write_fog(o: &mut Out, at: usize, f: &FogSpec) {
+    o.name(at, &f.name);
+    o.floats(at + 4, &[1.0; 3]);
+    o.main[at + 40] = f.kind;
+    o.main[at + 41] = f.flags;
+    o.main[at + 44..at + 48].copy_from_slice(&f.color);
+    o.floats(at + 48, &[f.start, f.end, f.density]);
+}
+
+/// A scene of two lights (a 52-byte colour light and a spot with all four table names), one
+/// fog and one shader.
+pub fn lit_scene() -> Scene {
+    Scene {
+        lights: vec![
+            LightSpec {
+                name: "ambient".into(),
+                kind: 2,
+                flags: [1, 0],
+                position: [0.0; 3],
+                colors: vec![0xFF40_6080],
+                direction: [0.0; 3],
+                distance: (0.0, 0.0),
+                tables: vec![],
+            },
+            LightSpec {
+                name: "sun".into(),
+                kind: 9,
+                flags: [1, 0],
+                position: [0.0; 3],
+                colors: vec![0xFF00_0000, 0xFFFF_FFFF, 0xFF80_8080, 0xFF00_0000],
+                direction: [0.0, -1.0, 0.0],
+                distance: (0.0, 0.0),
+                tables: vec![],
+            },
+            LightSpec {
+                name: "lamp".into(),
+                kind: 11,
+                flags: [1, 2],
+                position: [1.0, 2.0, 3.0],
+                colors: vec![0xFF00_0000, 0xFF00_00FF, 0xFFFF_FFFF, 0xFF00_0000],
+                direction: [0.0, 0.0, -1.0],
+                distance: (25.0, 60.0),
+                tables: ["da_in", "da_out", "spot_in", "spot_out"]
+                    .map(String::from)
+                    .to_vec(),
+            },
+        ],
+        fogs: vec![FogSpec {
+            name: "mist".into(),
+            kind: 1,
+            flags: 0,
+            color: [0xFF, 0xFF, 0xFF, 0],
+            start: 1000.0,
+            end: 5000.0,
+            density: 1.0,
+        }],
+        shaders: vec![ShaderSpec {
+            name: "main_shader".into(),
+            vertex: 0,
+            geometry: -1,
+            dvlb: dvlb(&["main", "endmain"], &["iPos.xyz", "cProj"]),
+        }],
+        ..Scene::default()
+    }
+}
+
+/// [`lit_scene`] as a 0x22 file with the full 15-slot content header.
+pub fn bch_lit() -> Vec<u8> {
+    scene(0x22, 15, &[], &lit_scene())
 }

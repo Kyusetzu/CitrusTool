@@ -558,7 +558,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     }
     let posed = pose::apply(&model, &playing, flags.frame);
     if let Some(lights) = &flags.light_from {
-        let found = light::lights(&project.read(lights)?)?;
+        let found = citrustool_model::project::lights_of(&project.read(lights)?)?;
         if found.is_empty() {
             bail!("{lights} holds no light that is on");
         }

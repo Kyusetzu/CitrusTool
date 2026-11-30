@@ -22,6 +22,8 @@ use citrustool_h3d::{
 
 use crate::ModelError;
 use crate::cgfx::{self, Lut};
+use crate::light::Light;
+use crate::render::Camera;
 use crate::scene::{
     Billboard, Blend, Bone, Collapsed, Cull, Factor, MapRole, Mapping, Material, Mesh, Model,
     Stage, TextureMap, Wrap,
@@ -114,6 +116,133 @@ pub fn luts(bytes: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
             )
         })
         .collect())
+}
+
+/// Whether the file's compat value has slot `slot` read; a file whose slot is empty has nothing
+/// to read in any compat value.
+fn slot_read(bch: &Bch, slot: Slot) -> Result<bool, ModelError> {
+    let compat = bch.header().compat;
+    if h3d::support(compat, slot) == Support::Read {
+        return Ok(!bch.header().relocated());
+    }
+    if h3d::head_count(bch.body(), slot).unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    Err(err(H3dError::NotReadYet { compat, slot }))
+}
+
+/// An RGBA colour word (R in the low byte) as red, green and blue.
+fn rgb(c: u32) -> [f32; 3] {
+    let [r, g, b, _] = rgba(c);
+    [r, g, b]
+}
+
+/// The lights a BCH file holds that the viewer can show, by name: the single-colour type 2 as
+/// an ambient light, and the types without a position or attenuation (type 9) as a light that
+/// shines one way. Types 10 and 11 (point and spot lights, with distance attenuation) are
+/// listed by [`light_names`] but have no place in the viewer's model of light.
+///
+/// Which of a light's four colours is the diffuse one (the second) and which the specular
+/// one (the third) is the samples' evidence, not the survey's: the survey leaves the order
+/// `raw`.
+pub fn lights(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    if !slot_read(&bch, Slot::Raw(5))? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for l in h3d::lights(&bch).map_err(err)? {
+        let light = match (l.kind, l.colors.as_slice(), l.direction) {
+            (h3d::light::KIND_COLOR, [c], _) => Some(Light::Ambient(rgb(*c))),
+            (h3d::light::KIND_FIRST_FULL, [_, diffuse, specular, _], Some(direction))
+                if l.distance.is_none() && direction.iter().all(|v| v.is_finite()) =>
+            {
+                Some(Light::Fragment {
+                    direction,
+                    diffuse: rgb(*diffuse),
+                    specular: rgb(*specular),
+                })
+            }
+            _ => None,
+        };
+        if let Some(light) = light {
+            out.push((l.name, light));
+        }
+    }
+    Ok(out)
+}
+
+/// Every light of a BCH file by name and type byte, those [`lights`] cannot show included.
+pub fn light_names(bytes: &[u8]) -> Result<Vec<(String, u8)>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    if !slot_read(&bch, Slot::Raw(5))? {
+        return Ok(Vec::new());
+    }
+    Ok(h3d::lights(&bch)
+        .map_err(err)?
+        .into_iter()
+        .map(|l| (l.name, l.kind))
+        .collect())
+}
+
+/// The cameras of a BCH file are not read yet: the survey leaves their slot `raw`.
+pub fn cameras(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    Err(err(H3dError::NotReadYet {
+        compat: bch.header().compat,
+        slot: Slot::Raw(6),
+    }))
+}
+
+/// The fogs of a BCH file, by name. The viewer has no fog, so they are listed only.
+pub fn fogs(bytes: &[u8]) -> Result<Vec<(String, h3d::H3dFog)>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    if !slot_read(&bch, Slot::Raw(7))? {
+        return Ok(Vec::new());
+    }
+    Ok(h3d::fogs(&bch)
+        .map_err(err)?
+        .into_iter()
+        .map(|f| (f.name.clone(), f))
+        .collect())
+}
+
+/// A shader item of a BCH file with the names its binary holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3dShader {
+    pub name: String,
+    /// The index of its vertex program, and of its geometry program if it has one.
+    pub vertex: u16,
+    pub geometry: Option<u16>,
+    /// The labels of its programs (`main`, `endmain`, …), each once.
+    pub programs: Vec<String>,
+    /// The uniforms of its programs, each once.
+    pub uniforms: Vec<String>,
+}
+
+/// The shaders of a BCH file. Each item's `DVLB` is read where the item points, bounded by the
+/// main section; the file's bytes are not searched for one.
+pub fn shaders(bytes: &[u8]) -> Result<Vec<H3dShader>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    if !slot_read(&bch, Slot::Shaders)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for s in h3d::shaders(&bch).map_err(err)? {
+        let names = bch
+            .body()
+            .get(s.dvlb.clone())
+            .and_then(|b| crate::shader::names(b, 0))
+            .ok_or_else(|| bad(format!("the shader {} cannot be read", s.name)))?;
+        out.push(H3dShader {
+            name: s.name,
+            vertex: s.vertex,
+            geometry: s.geometry,
+            programs: names.programs,
+            uniforms: names.uniforms,
+        });
+    }
+    Ok(out)
 }
 
 /// How many models the first bytes `head` of a BCH say it holds that this crate reads: 0 for
@@ -521,6 +650,7 @@ mod tests {
 
     use super::*;
     use crate::export::{self, Format, Options};
+    use crate::light;
     use crate::project::ModelProject;
     use crate::render::{self, Camera, Settings};
     use crate::scene::Model;
@@ -562,6 +692,130 @@ mod tests {
         // the triangle is drawn: not every pixel is the background
         let empty = render::background_image(&settings, 64, 64);
         assert_ne!(image, empty);
+    }
+
+    /// The triangle fixture with the lit scene's lights, fog and shader added.
+    fn lit_triangle() -> Vec<u8> {
+        use citrustool_h3d::testing::{lit_scene, scene, triangle_scene};
+        let mut sc = triangle_scene();
+        let lit = lit_scene();
+        (sc.lights, sc.fogs, sc.shaders) = (lit.lights, lit.fogs, lit.shaders);
+        scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &sc)
+    }
+
+    #[test]
+    fn a_lit_bch_applies_its_light() {
+        let bch = lit_triangle();
+        // the single-colour and the directional light show; the lamp has attenuation and no
+        // place in the viewer's model of light
+        let found = lights(&bch).unwrap();
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["ambient", "sun"]);
+        assert_eq!(
+            found[0].1,
+            Light::Ambient([128.0 / 255.0, 96.0 / 255.0, 64.0 / 255.0])
+        );
+        assert_eq!(
+            found[1].1,
+            Light::Fragment {
+                direction: [0.0, -1.0, 0.0],
+                diffuse: [1.0, 1.0, 1.0],
+                specular: [128.0 / 255.0; 3],
+            }
+        );
+        assert_eq!(
+            light_names(&bch).unwrap(),
+            [
+                ("ambient".to_string(), 2),
+                ("sun".to_string(), 9),
+                ("lamp".to_string(), 11)
+            ]
+        );
+        let all: Vec<Light> = found.into_iter().map(|(_, l)| l).collect();
+        let mut settings = Settings {
+            headlight: true,
+            shading: render::Shading::Clay,
+            ..Settings::default()
+        };
+        light::apply(&all, &mut settings);
+        assert!(!settings.headlight);
+        assert!((settings.light_pitch - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        // the light changes the picture of the model
+        let models = models(&bch).unwrap();
+        let dir = project(&BTreeMap::from([("0000/romfs/a.bch", bch.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let refs: Vec<&Model> = models.iter().collect();
+        let textures = p.textures("0000/romfs/a.bch", &refs, None).unwrap();
+        let camera = Camera::framing(&models[0]);
+        let plain = Settings {
+            shading: render::Shading::Clay,
+            ..Settings::default()
+        };
+        let lit = render::render(&models[0], &textures, &camera, &settings, 64, 64);
+        assert_ne!(
+            lit,
+            render::render(&models[0], &textures, &camera, &plain, 64, 64)
+        );
+        // the project lists them by name
+        assert_eq!(
+            p.support("0000/romfs/a.bch").unwrap().lights,
+            ["ambient", "sun"]
+        );
+    }
+
+    #[test]
+    fn bch_cameras_are_not_read_yet() {
+        let e = cameras(&lit_triangle()).unwrap_err().to_string();
+        assert!(e.contains("not read yet"), "{e}");
+    }
+
+    #[test]
+    fn bch_fog_reads_back() {
+        let list = fogs(&lit_triangle()).unwrap();
+        assert_eq!(list.len(), 1);
+        let (name, f) = &list[0];
+        assert_eq!(name, "mist");
+        assert_eq!(
+            (f.kind, f.start, f.end, f.density),
+            (1, 1000.0, 5000.0, 1.0)
+        );
+        // a file without fog has none; a compat value not read yet is refused
+        assert!(fogs(&bch_triangle()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bch_shader_names_list() {
+        let list = shaders(&lit_triangle()).unwrap();
+        assert_eq!(
+            list,
+            [H3dShader {
+                name: "main_shader".into(),
+                vertex: 0,
+                geometry: None,
+                programs: vec!["main".into(), "endmain".into()],
+                uniforms: vec!["iPos.xyz".into(), "cProj".into()],
+            }]
+        );
+        assert!(shaders(&bch_triangle()).unwrap().is_empty());
+        // the project counts them without scanning the file's bytes for a DVLB
+        let dir = project(&BTreeMap::from([("0000/romfs/a.bch", lit_triangle())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.support("0000/romfs/a.bch").unwrap().shaders, 1);
+    }
+
+    #[test]
+    fn a_dvlb_lying_in_the_data_is_not_a_shader() {
+        // the file's bytes are never searched for a DVLB: only the shader slot's items point
+        // to one
+        let mut b = bch_triangle();
+        let bch = Bch::parse(&b).unwrap();
+        let data = bch.header().data.offset as usize;
+        let planted = citrustool_h3d::testing::dvlb(&["x"], &["y"]);
+        b[data..data + planted.len()].copy_from_slice(&planted);
+        assert!(shaders(&b).unwrap().is_empty());
+        let dir = project(&BTreeMap::from([("0000/romfs/a.bch", b)]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.support("0000/romfs/a.bch").unwrap().shaders, 0);
     }
 
     #[test]
@@ -810,6 +1064,7 @@ mod tests {
         let tables = citrustool_h3d::testing::Scene {
             models: Vec::new(),
             luts: citrustool_h3d::testing::model_scene().luts,
+            ..Default::default()
         };
         let only = citrustool_h3d::testing::scene(0x22, 15, &[], &tables);
         std::fs::write(dir.path().join("0000/romfs/l.bch"), only).unwrap();

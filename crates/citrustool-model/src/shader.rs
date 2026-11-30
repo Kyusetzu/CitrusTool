@@ -79,6 +79,63 @@ pub fn programs(b: &[u8]) -> Vec<Program> {
     out
 }
 
+/// The names a `DVLB` holds, each once, in the order of their first appearance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// The labels of its programs (`main`, `endmain`, …).
+    pub programs: Vec<String>,
+    /// The uniforms its programs name (`cProj`, `iPos.xyz`, …).
+    pub uniforms: Vec<String>,
+}
+
+/// The most names one read follows: a hostile table cannot make it loop on for long.
+const MAX_NAMES: usize = 1 << 16;
+/// The longest name read.
+const MAX_NAME: usize = 256;
+
+/// The label and uniform names of the `DVLB` at `at` in `b`, which must hold the whole binary.
+/// Each `DVLE` has a header of 16 words: its label table (offset +0x20, count +0x24, entries
+/// of 16 bytes whose name is the fourth word), its uniform table (+0x30, +0x34, entries of 8
+/// bytes whose name is the first word) and its symbol table (+0x38, size +0x3C), all relative
+/// to the `DVLE`. None when `at` is no `DVLB` ([`programs`] checks) or a table runs outside `b`.
+pub fn names(b: &[u8], at: usize) -> Option<Names> {
+    let program = program_at(b, at)?;
+    let mut out = Names::default();
+    let mut budget = MAX_NAMES;
+    for i in 0..program.entries {
+        let dvle = at.checked_add(u32_at(b, at + 8 + 4 * i)? as usize)?;
+        if b.get(dvle..dvle.checked_add(4)?)? != b"DVLE" || dvle.checked_add(0x40)? > b.len() {
+            return None;
+        }
+        let symbols = dvle.checked_add(u32_at(b, dvle + 0x38)? as usize)?;
+        let size = (u32_at(b, dvle + 0x3C)? as usize).min(b.len().saturating_sub(symbols));
+        let table = |off: usize, count: usize, each: usize| -> Option<usize> {
+            let from = dvle.checked_add(u32_at(b, dvle + off)? as usize)?;
+            let n = u32_at(b, dvle + count)? as usize;
+            (n.checked_mul(each)?.checked_add(from)? <= b.len()).then_some(from)?;
+            Some(from)
+        };
+        for (off, count, each, word, list) in [
+            (0x20, 0x24, 16, 12, &mut out.programs),
+            (0x30, 0x34, 8, 0, &mut out.uniforms),
+        ] {
+            let from = table(off, count, each)?;
+            let n = u32_at(b, dvle + count)? as usize;
+            for k in 0..n {
+                budget = budget.checked_sub(1)?;
+                let name = u32_at(b, from + k * each + word)? as usize;
+                let text = b.get(symbols.checked_add(name)?..symbols.checked_add(size)?)?;
+                let end = text.iter().take(MAX_NAME).position(|&c| c == 0)?;
+                let name = String::from_utf8_lossy(&text[..end]).into_owned();
+                if !list.contains(&name) {
+                    list.push(name);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// A field of an instruction: its name, how it shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Show {
@@ -429,6 +486,40 @@ pub fn write_listing(b: &mut [u8], p: &Program, text: &str) -> Result<(), ModelE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dvlbs_names_read_and_hostile_tables_do_not() {
+        let b = citrustool_h3d::testing::dvlb(&["main", "endmain"], &["iPos.xyz", "cProj", "main"]);
+        let n = names(&b, 0).unwrap();
+        assert_eq!(n.programs, ["main", "endmain"]);
+        assert_eq!(n.uniforms, ["iPos.xyz", "cProj", "main"]);
+        // read at an offset of a larger buffer
+        let mut shifted = vec![0u8; 16];
+        shifted.extend(&b);
+        assert_eq!(names(&shifted, 16), Some(n));
+        // the DVLE's label count, uniform count, table offsets and symbol size of 0xFFFFFFFF
+        // read nothing and allocate nothing
+        let dvle = 12 + 0x30;
+        for at in [0x24, 0x34, 0x20, 0x30, 0x38] {
+            let mut bad = b.clone();
+            bad[dvle + at..dvle + at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(names(&bad, 0), None, "{at:#x}");
+        }
+        let mut bad = b.clone();
+        bad[dvle + 0x3C..dvle + 0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        // a symbol table larger than the file is cut at the file
+        assert_eq!(names(&bad, 0).map(|n| n.uniforms.len()), Some(3));
+        // a name with no end, and a file cut off inside its tables
+        let mut bad = b.clone();
+        let last = bad.len() - 1;
+        bad[last] = b'x';
+        assert_eq!(names(&bad, 0), None);
+        for cut in 0..b.len() {
+            let _ = names(&b[..cut], 0);
+        }
+        // not a DVLB at all
+        assert_eq!(names(&b, 4), None);
+    }
 
     /// A DVLB with one entry and these words and descriptors.
     pub(crate) fn dvlb(words: &[u32], descriptors: &[(u32, u32)]) -> Vec<u8> {

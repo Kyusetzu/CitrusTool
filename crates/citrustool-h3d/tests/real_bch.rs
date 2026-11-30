@@ -164,6 +164,7 @@ fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
 }
 
 fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tally) {
+    count_scene(b, bch, t);
     match bch.entries(Slot::Luts) {
         Ok(e) if !e.is_empty() => {
             t.add("lut files 0x22");
@@ -810,9 +811,48 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         ("lut items 0x22", 9_645),
         ("lut files 0x22", 6_866),
         ("lut samplers 0x22 with materials", 55_380),
+        // table 2: lights (slot 5), fog (slot 7) and shaders (slot 2)
+        ("lights 0x22", 15_266),
+        ("light files 0x22", 4_037),
+        ("fogs 0x22", 2_930),
+        ("fog files 0x22", 2_795),
+        ("shaders 0x22", 2_542),
+        ("shader files 0x22", 70),
+        // §8.1: fog types, start <= end and density; the lights' types, attenuation names
+        // (exactly with flag bit 1) and distances; the shaders' programs
+        ("fog type 0", 77),
+        ("fog type 1", 2_077),
+        ("fog type 2", 776),
+        ("fog start <= end", 2_923),
+        ("fog density > 0", 2_874),
+        ("light type 2", 3_678),
+        ("light type 9", 8_023),
+        ("light type 10", 2_464),
+        ("light type 11", 20),
+        ("light type 9 names false", 8_023),
+        ("light type 10 names true", 2_167),
+        ("light type 10 names false", 297),
+        ("light type 11 names true", 20),
+        ("light type 11 spot names true", 20),
+        ("light type 10 spot names false", 2_464),
+        ("light distance", 2_187),
+        ("light distance start < end", 2_187),
+        ("shader program at the pointer", 2_542),
+        ("shader vertex program below the count", 2_542),
+        ("shader names read true", 2_542),
+        ("shader uniforms read true", 2_542),
     ] {
         assert_eq!(t.get(key), n, "{key}");
     }
+    // the direction at +64 (measured, not in the survey): a unit vector in every light of
+    // types 9 to 11
+    assert_eq!(
+        (
+            t.get("light direction unit true"),
+            t.get("light direction unit false")
+        ),
+        (10_507, 0)
+    );
     // §5.2: positions × W7 + (W3, W2, W1) inside the type-4 box. Kind 0 and kind 1 as stored
     // (model space; the first palette bone's world matrix puts most kind-0 meshes out of their
     // box), kind 2 in the space of its bone
@@ -849,4 +889,115 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         win >= 20 * loss,
         "dims: {win} wins, {loss} losses, rate {dims:.4}"
     );
+}
+
+/// Lights, fog and shader items (survey §8, table 2), one file's worth.
+fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
+    let luts: HashSet<String> = bch
+        .entries(Slot::Luts)
+        .map(|e| e.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    match h3d::lights(bch) {
+        Ok(list) => {
+            if !list.is_empty() {
+                t.add("light files 0x22");
+            }
+            for l in &list {
+                t.add("lights 0x22");
+                t.add(format!("light type {}", l.kind));
+                if let Some(d) = l.direction {
+                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    t.add(format!("light direction unit {}", (len - 1.0).abs() < 0.01));
+                }
+                let names = l.flags[1] & h3d::light::FLAG_DISTANCE_NAMES != 0;
+                if l.kind >= h3d::light::KIND_FIRST_FULL {
+                    t.add(format!("light type {} names {names}", l.kind));
+                    t.add(format!(
+                        "light type {} spot names {}",
+                        l.kind,
+                        l.spot_tables.is_some()
+                    ));
+                }
+                if let Some((start, end)) = l.distance {
+                    t.add("light distance");
+                    if start < end {
+                        t.add("light distance start < end");
+                    }
+                }
+                for (a, b) in [&l.distance_tables, &l.spot_tables].into_iter().flatten() {
+                    t.add("light table pairs");
+                    if luts.contains(a) && luts.contains(b) {
+                        t.add("light table pairs resolve");
+                    }
+                    t.add_n("light table names", 2);
+                    t.add_n(
+                        "light table names resolve",
+                        usize::from(luts.contains(a)) + usize::from(luts.contains(b)),
+                    );
+                }
+            }
+        }
+        Err(e) => t.fail(format!("lights: {e}")),
+    }
+    match h3d::fogs(bch) {
+        Ok(list) => {
+            if !list.is_empty() {
+                t.add("fog files 0x22");
+            }
+            for f in &list {
+                t.add("fogs 0x22");
+                t.add(format!("fog type {}", f.kind));
+                if f.start <= f.end {
+                    t.add("fog start <= end");
+                }
+                if f.density > 0.0 {
+                    t.add("fog density > 0");
+                }
+            }
+        }
+        Err(e) => t.fail(format!("fogs: {e}")),
+    }
+    match h3d::shaders(bch) {
+        Ok(list) => {
+            if !list.is_empty() {
+                t.add("shader files 0x22");
+            }
+            for s in &list {
+                t.add("shaders 0x22");
+                match citrustool_model::shader::programs(&b[s.dvlb.start..s.dvlb.end]).first() {
+                    Some(p) if p.at == 0 => t.add("shader program at the pointer"),
+                    _ => t.fail("a shader's DVLB is not the first in its bytes"),
+                }
+                if usize::from(s.vertex) < dvlb_entries(&b[s.dvlb.clone()]) {
+                    t.add("shader vertex program below the count");
+                }
+                if s.geometry.is_none() {
+                    t.add("shader without a geometry program");
+                }
+            }
+        }
+        Err(e) => t.fail(format!("shaders: {e}")),
+    }
+    // the neutral form: every shader's names read
+    match citrustool_model::bch::shaders(b) {
+        Ok(list) => {
+            for s in &list {
+                t.add(format!("shader names read {}", !s.programs.is_empty()));
+                t.add(format!("shader uniforms read {}", !s.uniforms.is_empty()));
+            }
+        }
+        Err(e) => t.fail(format!("neutral shaders: {e}")),
+    }
+    if let Err(e) = citrustool_model::bch::lights(b) {
+        t.fail(format!("neutral lights: {e}"));
+    }
+    if let Err(e) = citrustool_model::bch::fogs(b) {
+        t.fail(format!("neutral fogs: {e}"));
+    }
+}
+
+/// How many DVLEs (entries) the DVLB at the start of `b` has.
+fn dvlb_entries(b: &[u8]) -> usize {
+    b.get(4..8)
+        .map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()) as usize)
 }
