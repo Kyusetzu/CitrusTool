@@ -478,18 +478,13 @@ fn open_top_with(
 /// The LZ chain the whole top file `b` is ([`lzchain::scan`]), when it is no one packed stream:
 /// tried after every other reading of a top file.
 fn chain_of(b: &[u8]) -> Option<lzchain::Chain> {
-    (wrap::by_type(b).is_some_and(wrap::may_chain) && wrap::by_start(b).is_none())
-        .then(|| lzchain::scan(b))
-        .flatten()
+    lzchain::whole(b)
 }
 
 /// The kind of the top file whose whole plain bytes are `top` (named `file`): its container
 /// ([`container::detect_at`]), else an LZ chain by its full check.
 fn top_kind(file: &str, top: &[u8]) -> Option<(Kind, Option<lzchain::Chain>)> {
-    if let Some(kind) = container::detect_at(top, top.len() as u64, Some(file), None) {
-        return Some((kind, None));
-    }
-    chain_of(top).map(|c| (Kind::LzChain, Some(c)))
+    container::detect_whole(top, Some(file), None)
 }
 
 /// The first bytes of the top file `f` (`len` bytes) that tell whether it is a container: the first
@@ -1023,6 +1018,10 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
         return true;
     }
+    // an LZ chain shows only by its head here: its full check runs once it is read whole
+    if wrap::chain_by_head(head, m.len()).is_some() {
+        return true;
+    }
     let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
     let Some(t) = (obt::head_len(head).filter(past))
         .or_else(|| bg4::head_len(head).filter(past))
@@ -1139,6 +1138,8 @@ fn walk_level(
         };
         // how the member's own bytes were packed: the members inside are kept when they were
         let mut codec = None;
+        // the container its plain bytes are, when told already ([`container::detect_whole`])
+        let mut detected = None;
         let (plain, step) = match head.zip(tail) {
             Some((head, tail)) => {
                 let kept = keep.then(|| holds_container(src, m, &head, kind));
@@ -1226,7 +1227,12 @@ fn walk_level(
                     if let (Some(need), Some(plain)) = (need, &plain) {
                         // the replay stopped inside: the members inside walked from here on
                         let size = plain.len() as u64;
-                        if let Some(inner) = container::detect_at(plain, size, None, Some(kind)) {
+                        if let Some((inner, chain)) =
+                            container::detect_whole(plain, None, Some(kind))
+                        {
+                            // a chain is kept as a packed member is: its full check is no
+                            // cheaper than an unpack
+                            let kept = keep || unpacked || chain.is_some();
                             let mut admits = admit_resumed(&done, &mut *hooks.admit);
                             let mut resumed = resume(&done, need, visit);
                             let hooks = &mut Hooks {
@@ -1236,18 +1242,18 @@ fn walk_level(
                             };
                             let inside = walk_level(
                                 inner,
-                                None,
+                                chain.as_ref().map(lzchain::members),
                                 &mut Cursor::new(plain),
                                 size,
                                 &here,
                                 depth + 1,
                                 held + size,
-                                keep || unpacked,
+                                kept,
                                 cache,
                                 hooks,
                                 &mut resumed,
                             );
-                            if keep || unpacked {
+                            if kept {
                                 cache.set_children(&here, inside);
                             }
                         }
@@ -1268,13 +1274,15 @@ fn walk_level(
                     }
                     Some(Ok((w, plain))) => {
                         codec = w;
-                        if keep || codec.is_some() {
+                        let found = container::detect_whole(&plain, None, Some(kind));
+                        let chain = found.as_ref().is_some_and(|(_, c)| c.is_some());
+                        if keep || codec.is_some() || chain {
                             let size = plain.len() as u64;
-                            let holds =
-                                container::detect_at(&plain, size, None, Some(kind)).is_some();
                             let tail = &plain[plain.len().saturating_sub(SHORT_TAIL)..];
-                            cache.put(&here, record(m.len(), &plain, size, holds).with_tail(tail));
+                            let r = record(m.len(), &plain, size, found.is_some());
+                            cache.put(&here, r.with_tail(tail));
                         }
+                        detected = Some(found);
                         (Some(plain), Step::Whole)
                     }
                 },
@@ -1300,32 +1308,43 @@ fn walk_level(
             step
         };
         let size = plain.len() as u64;
-        let nested = container::detect_at(&plain, size, None, Some(kind));
         let unpacked = codec.is_some();
-        if let (Step::Enter, Some(inner)) = (step, nested)
-            && depth < container::MAX_DEPTH
-        {
+        if step == Step::Enter && depth < container::MAX_DEPTH {
+            let nested = match detected {
+                Some(found) => found,
+                None => container::detect_whole(&plain, None, Some(kind)),
+            };
+            let Some((inner, chain)) = nested else {
+                continue;
+            };
+            let listed = chain.as_ref().map(lzchain::members);
             if held + size > HELD {
                 // not gone into: told, so a visitor that counts on its members knows
-                if let Ok(list) = container::list(inner, &mut Cursor::new(&plain), size) {
+                let list = listed.map_or_else(
+                    || container::list(inner, &mut Cursor::new(&plain), size),
+                    Ok,
+                );
+                if let Ok(list) = list {
                     (hooks.listed)(&here, inner, &list, false);
                 }
                 continue;
             }
+            // a chain is kept as a packed member is: its full check is no cheaper than an unpack
+            let kept = keep || unpacked || chain.is_some();
             let inside = walk_level(
                 inner,
-                None,
+                listed,
                 &mut Cursor::new(&plain),
                 size,
                 &here,
                 depth + 1,
                 held + size,
-                keep || unpacked,
+                kept,
                 cache,
                 hooks,
                 visit,
             );
-            if keep || unpacked {
+            if kept {
                 cache.set_children(&here, inside);
             }
         }
@@ -4537,5 +4556,449 @@ mod tests {
         let before = wrap::decoded_so_far();
         assert!(list(dir.path(), &file).is_err());
         assert_eq!(wrap::decoded_so_far().0, before.0, "no prefix decode");
+    }
+
+    /// Task 7: the new kinds and wrappers nest at any level.
+    mod nesting {
+        use super::*;
+        use crate::testing::{cpk_bytes, crilayla_literals, farc_bytes, rzpk_bytes};
+        use crate::{camelot, ndcf};
+
+        /// Compressible bytes that differ with `seed`.
+        fn text(n: usize, seed: u8) -> Vec<u8> {
+            (0..n)
+                .map(|i| b"abcdefgh nested text "[(i / 3 + seed as usize) % 21] ^ (i % 5) as u8)
+                .collect()
+        }
+
+        fn bch(n: usize, seed: u8) -> Vec<u8> {
+            [b"BCH\0\x22\x22\x90\x9b".to_vec(), text(n, seed)].concat()
+        }
+
+        /// Three LZ11 streams of small DARCs, one after another with 0xFF fill: an LZ chain.
+        fn chain() -> (Vec<u8>, Vec<Vec<u8>>) {
+            let plains: Vec<Vec<u8>> = (0..3u8)
+                .map(|i| {
+                    let mut p = darc_bytes(&[("m.bin", text(40 + i as usize, i))]);
+                    p.extend((0..(17 * i as usize + 9)).map(|k| (k * 7) as u8));
+                    p
+                })
+                .collect();
+            let mut b = Vec::new();
+            for p in &plains {
+                b.extend(lz11::compress(p));
+                b.resize(b.len().div_ceil(4) * 4, 0xFF);
+            }
+            assert!(crate::lzchain::scan(&b).is_some(), "the fixture is a chain");
+            (b, plains)
+        }
+
+        fn stored_members(b: &[u8]) -> Vec<Vec<u8>> {
+            let len = b.len() as u64;
+            let kind = container::detect(b, len).unwrap();
+            container::list(kind, &mut Cursor::new(b), len)
+                .unwrap()
+                .iter()
+                .map(|m| b[m.range.start as usize..m.range.end as usize].to_vec())
+                .collect()
+        }
+
+        #[test]
+        fn rzpk_member_bch_two_levels_deep_marks_parents() {
+            let model = bch(3000, 1);
+            let darc = darc_bytes(&[("model.bch", model.clone()), ("other.bin", text(500, 2))]);
+            let rzpk = rzpk_bytes(false, (7, 0), &[("a.arc", &darc), ("b.bin", &text(800, 3))]);
+            let (dir, file) = loose("m.rzpk", &rzpk);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            assert_eq!(read(root, &at("a.arc::model.bch")).unwrap(), model);
+            assert_eq!(
+                wraps(root, &at("a.arc::model.bch")).unwrap(),
+                [None, Some(Wrap::Zlib), None]
+            );
+            let new = bch(4200, 5);
+            assert!(write(root, &at("a.arc::model.bch"), &new).unwrap());
+            assert_eq!(read(root, &at("a.arc::model.bch")).unwrap(), new);
+            assert!(changed(root, &at("a.arc::model.bch")).unwrap());
+            assert!(changed(root, &at("a.arc")).unwrap(), "the parent is marked");
+            assert!(!changed(root, &at("a.arc::other.bin")).unwrap());
+            assert!(!changed(root, &at("b.bin")).unwrap());
+            // the sibling member keeps its stored bytes; the changed one is zlib again
+            let now = std::fs::read(root.join(&file)).unwrap();
+            let (then_m, now_m) = (stored_members(&rzpk), stored_members(&now));
+            assert_eq!(now_m[1], then_m[1]);
+            assert_eq!(&now_m[0][..2], &[0x78, 0x9C]);
+            assert!(restore(root, &at("a.arc::model.bch")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), rzpk);
+        }
+
+        #[test]
+        fn cpk_cpk_crilayla_write_three_levels() {
+            let plain = text(0x900, 4);
+            let cri = crilayla_literals(&plain);
+            let kept = text(300, 6);
+            let inner = cpk_bytes(
+                32,
+                &[(&cri, plain.len() as u64), (&kept, kept.len() as u64)],
+            );
+            let (first, last) = (text(200, 7), text(260, 8));
+            let outer = cpk_bytes(
+                128,
+                &[
+                    (&first, first.len() as u64),
+                    (&inner, inner.len() as u64),
+                    (&last, last.len() as u64),
+                ],
+            );
+            let (dir, file) = loose("x.cpk", &outer);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            assert_eq!(read(root, &at("1::0")).unwrap(), plain);
+            assert_eq!(
+                wraps(root, &at("1::0")).unwrap(),
+                [None, None, Some(Wrap::Crilayla)]
+            );
+            let new = text(0xA00, 9);
+            assert!(write(root, &at("1::0"), &new).unwrap());
+            assert_eq!(read(root, &at("1::0")).unwrap(), new);
+            assert_eq!(read(root, &at("1::1")).unwrap(), kept);
+            let now = std::fs::read(root.join(&file)).unwrap();
+            let (o_then, o_now) = (stored_members(&outer), stored_members(&now));
+            assert_eq!(
+                (&o_now[0], &o_now[2]),
+                (&o_then[0], &o_then[2]),
+                "outer kept"
+            );
+            let i_now = stored_members(&o_now[1]);
+            assert_eq!(i_now[0], new, "no CRILAYLA encoder: stored");
+            assert_eq!(i_now[1], kept);
+            let c = crate::cpk::read_head(&o_now[1], o_now[1].len() as u64).unwrap();
+            assert_eq!(c.entries[0].file_size, c.entries[0].extract_size);
+            assert!(changed(root, &at("1")).unwrap());
+            assert!(!changed(root, &at("0")).unwrap());
+            assert!(restore(root, &at("1::0")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), outer);
+        }
+
+        #[test]
+        fn farc_in_ndcf_in_rzpk_restore_exact() {
+            // RZPK members are always zlib: the NDCF sits in a DARC member (as the samples'
+            // RZPK DARCs and NDCF DARCs do), the FARC in the NDCF
+            let x = text(700, 1);
+            let farc = farc_bytes(4, false, &[("x.bin", &x), ("y.bin", &text(90, 2))]);
+            let nd = ndcf::compress(&farc).unwrap();
+            let darc = darc_bytes(&[("f.ndcf", nd), ("z.bin", text(50, 3))]);
+            let rzpk = rzpk_bytes(true, (1, 2), &[("a.arc", &darc), ("k.bin", &text(64, 4))]);
+            let (dir, file) = loose("r.rzpk", &rzpk);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            assert_eq!(read(root, &at("a.arc::f.ndcf::x.bin")).unwrap(), x);
+            assert_eq!(
+                wraps(root, &at("a.arc::f.ndcf::x.bin")).unwrap(),
+                [None, Some(Wrap::Zlib), Some(Wrap::Ndcf), None]
+            );
+            let new = text(1900, 5);
+            assert!(write(root, &at("a.arc::f.ndcf::x.bin"), &new).unwrap());
+            assert_eq!(read(root, &at("a.arc::f.ndcf::x.bin")).unwrap(), new);
+            assert_eq!(
+                read(root, &at("a.arc::f.ndcf::y.bin")).unwrap(),
+                text(90, 2)
+            );
+            assert_eq!(read(root, &at("a.arc::z.bin")).unwrap(), text(50, 3));
+            assert!(changed(root, &at("a.arc::f.ndcf")).unwrap());
+            assert!(!changed(root, &at("k.bin")).unwrap());
+            assert!(restore(root, &at("a.arc::f.ndcf::x.bin")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), rzpk);
+        }
+
+        #[test]
+        fn camelot_around_darc_nested() {
+            let a = text(900, 1);
+            let inner = darc_bytes(&[("a.bin", a.clone()), ("b.bin", text(80, 2))]);
+            let cam = camelot::compress(&inner).unwrap();
+            let sib = text(400, 3);
+            let top = darc_bytes(&[("c.bin", cam.clone()), ("s.bin", sib.clone())]);
+            let (dir, file) = loose("t.arc", &top);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            let mut seen = Vec::new();
+            walk(root, &file, &mut |m| {
+                seen.push((m.address.to_string(), m.codec));
+                Step::Enter
+            })
+            .unwrap();
+            assert!(
+                seen.contains(&(at("c.bin"), Some(Wrap::Camelot))),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter().any(|(a, _)| *a == at("c.bin::a.bin")),
+                "{seen:?}"
+            );
+            assert_eq!(read(root, &at("c.bin::a.bin")).unwrap(), a);
+            let new = text(2500, 4);
+            assert!(write(root, &at("c.bin::a.bin"), &new).unwrap());
+            assert_eq!(read(root, &at("c.bin::a.bin")).unwrap(), new);
+            let now = std::fs::read(root.join(&file)).unwrap();
+            let m = stored_members(&now);
+            assert_eq!(m[1], sib);
+            assert_eq!(m[0][0], camelot::TYPE, "packed again");
+            assert!(camelot::validate(&m[0]).is_ok());
+            assert!(changed(root, &at("c.bin")).unwrap());
+            assert!(restore(root, &at("c.bin::a.bin")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), top);
+        }
+
+        #[test]
+        fn a_chain_member_opens_as_a_chain() {
+            let (c, plains) = chain();
+            // one LZ11 stream plus junk is no chain
+            let mut junk = lz11::compress(&text(300, 1));
+            junk.resize(junk.len().div_ceil(4) * 4, 0);
+            junk.extend([0x11, 1, 2, 3, 4, 5, 6, 7]);
+            let top = darc_bytes(&[("c.bin", c.clone()), ("j.bin", junk)]);
+            let (dir, file) = loose("t.arc", &top);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            let before = crate::lzchain::scans_so_far();
+            assert_eq!(read(root, &at("c.bin::1")).unwrap(), plains[1]);
+            assert_eq!(
+                crate::lzchain::scans_so_far() - before,
+                1,
+                "one scan per read"
+            );
+            assert_eq!(
+                wraps(root, &at("c.bin::1")).unwrap(),
+                [None, None, Some(Wrap::Lz11)]
+            );
+            assert!(read(root, &at("j.bin::0")).is_err());
+            let mut seen = Vec::new();
+            walk(root, &file, &mut |m| {
+                seen.push(m.address.to_string());
+                Step::Enter
+            })
+            .unwrap();
+            for i in 0..3 {
+                assert!(seen.contains(&at(&format!("c.bin::{i}"))), "{seen:?}");
+            }
+            assert!(
+                !seen.iter().any(|a| a.starts_with(&at("j.bin::"))),
+                "{seen:?}"
+            );
+            let mut grown = plains[1].clone();
+            grown.extend(text(500, 7));
+            assert!(write(root, &at("c.bin::1"), &grown).unwrap());
+            assert_eq!(read(root, &at("c.bin::1")).unwrap(), grown);
+            assert_eq!(read(root, &at("c.bin::2")).unwrap(), plains[2]);
+            assert!(changed(root, &at("c.bin")).unwrap());
+            assert!(!changed(root, &at("c.bin::0")).unwrap());
+            assert!(restore(root, &at("c.bin::1")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), top);
+        }
+
+        #[test]
+        fn a_chain_inside_a_wrapper_opens_as_a_chain() {
+            let (c, plains) = chain();
+            let top = darc_bytes(&[
+                ("y.bin", ndcf::compress(&c).unwrap()),
+                ("s.bin", text(30, 1)),
+            ]);
+            let (dir, file) = loose("t.arc", &top);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            assert_eq!(read(root, &at("y.bin::2")).unwrap(), plains[2]);
+            assert_eq!(
+                wraps(root, &at("y.bin::2")).unwrap(),
+                [None, Some(Wrap::Ndcf), Some(Wrap::Lz11)]
+            );
+            let new = [plains[0].clone(), text(200, 2)].concat();
+            assert!(write(root, &at("y.bin::0"), &new).unwrap());
+            assert_eq!(read(root, &at("y.bin::0")).unwrap(), new);
+            assert_eq!(read(root, &at("y.bin::1")).unwrap(), plains[1]);
+            assert!(restore(root, &at("y.bin::0")).unwrap());
+            assert_eq!(std::fs::read(root.join(&file)).unwrap(), top);
+        }
+
+        #[test]
+        fn a_large_stored_chain_member_is_told_by_its_head_then_checked_in_full() {
+            // a stored CPK member is peeked; its first stream ends inside the head
+            let noise = |n: usize, seed: u32| -> Vec<u8> {
+                let mut x = seed;
+                (0..n)
+                    .map(|_| {
+                        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        (x >> 16) as u8
+                    })
+                    .collect()
+            };
+            let plains = [text(100, 1), noise(9000, 2), text(300, 3)];
+            let mut c = Vec::new();
+            for p in &plains {
+                c.extend(lz11::compress(p));
+                c.resize(c.len().div_ceil(4) * 4, 0);
+            }
+            assert!(c.len() > PEEK + TAIL && crate::lzchain::scan(&c).is_some());
+            let mut junk = lz11::compress(&text(100, 4));
+            junk.resize(junk.len().div_ceil(4) * 4, 0);
+            junk.extend(noise(PEEK + TAIL, 5));
+            let top = cpk_bytes(32, &[(&c, c.len() as u64), (&junk, junk.len() as u64)]);
+            let (dir, file) = loose("s.cpk", &top);
+            let root = dir.path();
+            let at = |s: &str| format!("{file}::{s}");
+            let mut seen = Vec::new();
+            walk(root, &file, &mut |m| {
+                seen.push(m.address.to_string());
+                Step::Enter
+            })
+            .unwrap();
+            for i in 0..3 {
+                assert!(seen.contains(&at(&format!("0::{i}"))), "{seen:?}");
+            }
+            assert!(!seen.iter().any(|a| a.starts_with(&at("1::"))), "{seen:?}");
+            assert_eq!(read(root, &at("0::1")).unwrap(), plains[1]);
+        }
+
+        #[test]
+        fn a_stated_zlib_member_is_decoded_once() {
+            let parts: Vec<Vec<u8>> = (0..3u8).map(|i| text(2000 + 100 * i as usize, i)).collect();
+            let named: Vec<(String, &[u8])> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (format!("m{i}.bin"), &p[..]))
+                .collect();
+            let refs: Vec<(&str, &[u8])> = named.iter().map(|(n, p)| (n.as_str(), *p)).collect();
+            let rzpk = rzpk_bytes(false, (0, 0), &refs);
+            let (dir, file) = loose("z.rzpk", &rzpk);
+            let root = dir.path();
+            let count = |f: &mut dyn FnMut()| {
+                let (d, u) = (wrap::decoded_so_far().0, wrap::unpacked_so_far().0);
+                f();
+                (wrap::decoded_so_far().0 - d, wrap::unpacked_so_far().0 - u)
+            };
+            let walked = count(&mut || {
+                let hooks = &mut Hooks {
+                    admit: &mut |_, _| true,
+                    listed: &mut |_, _, _, _| {},
+                    whole: false,
+                };
+                walk_admitted(root, &file, false, hooks, &mut |_| Step::Enter).unwrap();
+            });
+            assert_eq!(walked, (3, 3), "a walk: one decode per member");
+            let at = format!("{file}::m1.bin");
+            assert_eq!(count(&mut || drop(read(root, &at).unwrap())), (1, 1));
+            assert_eq!(count(&mut || drop(wraps(root, &at).unwrap())), (1, 1));
+            let top = top_plain(&file, rzpk.clone()).unwrap();
+            assert_eq!(count(&mut || drop(read_in(&at, &top).unwrap())), (1, 1));
+            let mut kinds = 0;
+            let pass = count(&mut || {
+                let len = rzpk.len() as u64;
+                let list = container::list(Kind::Rzpk, &mut Cursor::new(&rzpk), len).unwrap();
+                for m in &list {
+                    let s = rzpk[m.range.start as usize..m.range.end as usize].to_vec();
+                    let (w, _) = container::plain_member(0, m.stated, s, MAX_MEMBER).unwrap();
+                    kinds += usize::from(w == Some(Wrap::Zlib));
+                }
+            });
+            assert_eq!(
+                (pass, kinds),
+                ((3, 3), 3),
+                "the kind pass: one decode per member"
+            );
+        }
+
+        #[test]
+        fn walk_cache_keeps_new_codecs_second_walk_decodes_nothing() {
+            let small = |seed: u8| darc_bytes(&[("in.bin", text(600, seed))]);
+            let (c, _) = chain();
+            let cri_plain = small(5);
+            let cri = crilayla_literals(&cri_plain);
+            let files: Vec<(&str, Vec<u8>)> = vec![
+                (
+                    "r.rzpk",
+                    rzpk_bytes(
+                        false,
+                        (0, 0),
+                        &[("a.arc", &small(1)), ("b.bin", &text(700, 2))],
+                    ),
+                ),
+                (
+                    "f.farc",
+                    farc_bytes(
+                        4,
+                        false,
+                        &[
+                            ("n.ndcf", &ndcf::compress(&small(3)).unwrap()),
+                            ("c.cam", &camelot::compress(&small(4)).unwrap()),
+                            ("l.bin", &c),
+                            ("p.bin", &text(5000, 6)),
+                        ],
+                    ),
+                ),
+                (
+                    "x.cpk",
+                    cpk_bytes(
+                        32,
+                        &[
+                            (&cri, cri_plain.len() as u64),
+                            (&small(7), small(7).len() as u64),
+                        ],
+                    ),
+                ),
+                ("c.bin", c.clone()),
+                ("t.ndcf", ndcf::compress(&small(8)).unwrap()),
+                ("t.cam", camelot::compress(&small(9)).unwrap()),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for (name, b) in &files {
+                let full = root.join("0000/romfs").join(name);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, b).unwrap();
+            }
+            let walk_all = || {
+                let mut seen = Vec::new();
+                let counts = (
+                    wrap::decoded_so_far().0,
+                    wrap::unpacked_so_far().0,
+                    crate::lzchain::scans_so_far(),
+                );
+                for (name, _) in &files {
+                    walk(root, &format!("0000/romfs/{name}"), &mut |m| {
+                        seen.push((m.address.to_string(), m.len));
+                        Step::Enter
+                    })
+                    .unwrap();
+                }
+                let now = (
+                    wrap::decoded_so_far().0 - counts.0,
+                    wrap::unpacked_so_far().0 - counts.1,
+                    crate::lzchain::scans_so_far() - counts.2,
+                );
+                (seen, now)
+            };
+            let (first, cost) = walk_all();
+            assert!(cost.0 > 0 && cost.1 > 0 && cost.2 > 0, "{cost:?}");
+            // every new kind and wrapper was gone into
+            for inner in [
+                "r.rzpk::a.arc::in.bin",
+                "f.farc::n.ndcf::in.bin",
+                "f.farc::c.cam::in.bin",
+                "f.farc::l.bin::2::m.bin",
+                "x.cpk::0::in.bin",
+                "c.bin::1::m.bin",
+                "t.ndcf::in.bin",
+                "t.cam::in.bin",
+            ] {
+                let want = format!("0000/romfs/{inner}");
+                assert!(first.iter().any(|(a, _)| *a == want), "{want}: {first:?}");
+            }
+            let (second, cost) = walk_all();
+            assert_eq!(second, first);
+            assert_eq!(
+                cost,
+                (0, 0, 0),
+                "decodes, unpacks, scans on the second walk"
+            );
+        }
     }
 }

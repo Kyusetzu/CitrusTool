@@ -16,7 +16,7 @@ use std::io::{Cursor, Read, Seek};
 
 use crate::container::{self, Kind, MAX_DEPTH, Member, Stated, Unpacked, mib};
 use crate::wrap::{self, Progress, Wrap};
-use crate::{ArchiveError, address};
+use crate::{ArchiveError, address, lzchain};
 
 const WHAT: &str = "container";
 
@@ -243,9 +243,11 @@ fn walk(
                 Some(prev) => {
                     let plain = prev.plain();
                     let n = plain.len() as u64;
-                    match container::detect_at(plain, n, None, Some(prev.kind)) {
+                    match container::detect_whole(plain, None, Some(prev.kind)) {
                         None => Err(container::none_found(&up)),
-                        Some(inner) => {
+                        Some((inner, chain)) => {
+                            // a chain found by its full check is not scanned again to list it
+                            let _known = lzchain::known(chain.as_ref());
                             open_member(inner, &mut Cursor::new(plain), n, segment, b, &up)
                         }
                     }
@@ -462,8 +464,10 @@ fn apply(
     let mut _rebuilt_hold = None;
     if !edit.members.is_empty() {
         let len = new.len() as u64;
-        let kind = container::detect_at(&new, len, None, Some(parent))
+        let (kind, chain) = container::detect_whole(&new, None, Some(parent))
             .ok_or_else(|| container::none_found(at))?;
+        // the chain's full check serves its listing and its rebuild
+        let _known = lzchain::known(chain.as_ref());
         let mut replace = apply_members(
             kind,
             &mut Cursor::new(&new[..]),

@@ -18,8 +18,9 @@ use crate::address::JOIN;
 /// Where the walk cache lives, project-relative.
 pub const WALKS: &str = ".citrus/archive-walk";
 
-/// The first bytes of a cache file: its format and version.
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x06";
+/// The first bytes of a cache file: its format and version. Version 7: a member whose plain
+/// bytes are an LZ chain holds a container, and its members are kept.
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x07";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.

@@ -170,6 +170,21 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     pack::pack_head(head, len).map(|_| Kind::Pack)
 }
 
+/// The container the whole plain bytes `b` of a file or member are (named `name`, inside a
+/// container of kind `parent`, as for [`detect_at`]): one [`detect_at`] tells, else an LZ chain by
+/// its full check ([`lzchain::whole`]), which comes with its streams so they are not found again.
+/// Only for bytes at hand in full: a chain cannot be told from a head.
+pub fn detect_whole(
+    b: &[u8],
+    name: Option<&str>,
+    parent: Option<Kind>,
+) -> Option<(Kind, Option<lzchain::Chain>)> {
+    if let Some(kind) = detect_at(b, b.len() as u64, name, parent) {
+        return Some((kind, None));
+    }
+    lzchain::whole(b).map(|c| (Kind::LzChain, Some(c)))
+}
+
 /// The file size the header `head` of a `kind` container states, for the kinds that state one:
 /// DARC at 0x0C, SARC at 0x08 (in its byte order), BG4 by where its data ends
 /// ([`bg4::stated_len`]; `head` must hold its table).
