@@ -193,18 +193,23 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
         file.read_to_end(&mut head).ok()?;
     }
-    let packed = loose_packed(&head, len).and_then(|kind| {
-        // the head unpacked to something known: the file must be that one stream. A head that
-        // is the whole file tells it in full; else only a first stream ending inside the first
-        // MiB tells (no more is read while listing); opening the file checks the whole of it
+    // what the head unpacks to, if known; an LZ10 or LZ11 start may be a chain of streams
+    // whatever its streams hold
+    let inner = loose_packed(&head, len);
+    let lz =
+        citrustool_archive::wrap::by_type(&head).is_some_and(citrustool_archive::wrap::may_chain);
+    let packed = (inner.is_some() || lz).then(|| {
+        // the file must be that one stream, or a chain. A head that is the whole file tells it in
+        // full; else only a first stream ending inside the first MiB tells (no more is read
+        // while listing); opening the file checks the whole of it
         if head.len() as u64 >= len {
-            return whole_stream(&head, kind);
+            return whole_stream(&head, inner);
         }
         // CX LH comes in no chains (chain_len knows LZ10 and LZ11): its head and the inner
         // header's own size tell (sound_inside), as for a file past the probe; walking its whole
         // stream would cost as much as unpacking it, and opening the file checks it anyway
         if head.first() == Some(&0x40) {
-            return Some(kind);
+            return inner;
         }
         let mut probe = Vec::new();
         let mut f = std::fs::File::open(path).ok()?;
@@ -213,14 +218,16 @@ pub fn detect(path: &Path) -> Option<FileKind> {
             .read_to_end(&mut probe)
             .ok()?;
         if probe.len() as u64 >= len {
-            return whole_stream(&probe, kind);
+            return whole_stream(&probe, inner);
         }
         if !citrustool_archive::wrap::ends_early(&probe, len) {
-            return Some(kind);
+            return inner;
         }
         citrustool_archive::wrap::chain_by_head(&probe, len).map(|codec| chain_kind(codec, None))
     });
-    packed.or_else(|| detect_bytes(name, &head, &tail, len))
+    packed
+        .flatten()
+        .or_else(|| detect_bytes(name, &head, &tail, len))
 }
 
 /// The verdicts a listing of kinds keeps ([`citrustool_archive::verdicts`]).
@@ -308,13 +315,13 @@ fn decode_kind(b: &[u8]) -> Option<Option<FileKind>> {
     }
 }
 
-/// `kind` (what the start of the packed file `b` unpacks to) when `b` is one whole stream; a
-/// chain of LZ streams when the first stream ends early and more follow; else None (the name
-/// decides).
-fn whole_stream(b: &[u8], kind: FileKind) -> Option<FileKind> {
+/// `kind` (what the start of the packed file `b` unpacks to, if known) when `b` is one whole
+/// stream; a chain of LZ streams when the first stream ends early and more follow; else None
+/// (the name decides).
+fn whole_stream(b: &[u8], kind: Option<FileKind>) -> Option<FileKind> {
     use citrustool_archive::wrap;
     if wrap::detect(b).is_some() {
-        return Some(kind);
+        return kind;
     }
     // a chain only by its full check, as an open checks it: one stream with data after it is
     // no container
@@ -1216,7 +1223,7 @@ mod tests {
             chain.resize(chain.len().div_ceil(4) * 4, 0);
             chain.extend(codec(b"darc two"));
             chain.resize(chain.len().div_ceil(4) * 4, 0);
-            kinds.push(whole_stream(&chain, FileKind::empty()).unwrap());
+            kinds.push(whole_stream(&chain, None).unwrap());
         }
         let bg4 = bg4_file();
         let obt = citrustool_archive::testing::obt_bytes(&[(0, b"ab"), (0, b"cd")]);
@@ -1656,6 +1663,12 @@ mod tests {
         chain.extend(lz11::compress(&cgfx));
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         assert_eq!(at("g.bin", chain.clone()), archive("LZ11 chain, 2 streams"));
+        // a chain whose streams hold nothing known is a chain all the same
+        let mut blobs = lz11::compress(&[7; 300]);
+        blobs.resize(blobs.len().div_ceil(4) * 4, 0);
+        blobs.extend(lz11::compress(&[9; 200]));
+        blobs.resize(blobs.len().div_ceil(4) * 4, 0);
+        assert_eq!(at("k.bin", blobs), archive("LZ11 chain, 2 streams"));
         // one stream and data after it is no chain: no container to open
         let mut junk = lz11::compress(&cgfx);
         junk.resize(junk.len().div_ceil(4) * 4, 0);
