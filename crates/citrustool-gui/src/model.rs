@@ -784,7 +784,7 @@ fn load(
 ) -> Result<Loaded, ModelError> {
     // read once: the models, the sections and the bytes shown all come from the same bytes
     let bytes = models.read(path)?;
-    let list = citrustool_model::cgfx::models(&bytes)?;
+    let list = citrustool_model::project::models_of(&bytes)?;
     // the index outlives one file: the first model of a project pays for it
     let found = index.lock().ok().and_then(|i| i.clone());
     let found = found.unwrap_or_else(|| {

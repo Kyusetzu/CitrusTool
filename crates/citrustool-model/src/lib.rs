@@ -4,6 +4,7 @@
 //! format logic; they call this crate.
 
 pub mod anim;
+pub mod bch;
 pub mod bin;
 pub mod cgfx;
 pub mod export;

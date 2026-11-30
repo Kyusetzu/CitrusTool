@@ -1,7 +1,8 @@
 //! Synthetic BCH files for tests (here and in other crates), laid out as the survey measured:
 //! the header of the compat value's length, then main (a 15-entry content header, the name
-//! trees, the texture slot's pointer table and its 32-byte items), strings, the GPU command
-//! lists, the data and the relocation table, each section starting where the one before ends.
+//! trees, the texture slot's pointer table and its 32-byte items, then models, material
+//! parameters and lookup tables as survey B lays them out), strings, the GPU command lists, the
+//! data and the relocation table, each section starting where the one before ends.
 
 /// The bytes of `levels` levels of a texture (as [`crate::texture::data_size`] counts them).
 pub fn size_of(width: u16, height: u16, format: u8, levels: u8) -> u32 {
@@ -21,73 +22,351 @@ pub fn bch(compat: u8, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
 /// [`bch`] with a content header of `slots` entries (15, or 14 as one family of 0x04 files has;
 /// a test may ask for others).
 pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
-    assert!(slots > 3, "the texture slot is the fourth");
+    scene(compat, slots, textures, &Scene::default())
+}
+
+/// What [`scene`] puts into the model, material and lookup-table slots (compat 0x21 and 0x22).
+#[derive(Debug, Clone, Default)]
+pub struct Scene {
+    pub models: Vec<ModelSpec>,
+    pub luts: Vec<LutSpec>,
+}
+
+/// A model (survey §5.1).
+#[derive(Debug, Clone, Default)]
+pub struct ModelSpec {
+    pub name: String,
+    pub materials: Vec<MaterialSpec>,
+    /// Sorted by layer.
+    pub meshes: Vec<MeshSpec>,
+    pub bones: Vec<BoneSpec>,
+    /// The names of the visibility bits.
+    pub groups: Vec<String>,
+}
+
+/// A model material and its parameters (survey §5.1 and §6).
+#[derive(Debug, Clone)]
+pub struct MaterialSpec {
+    pub name: String,
+    /// The texture of unit 0.
+    pub texture: Option<String>,
+    /// Emission, ambient, diffuse, specular 0 and 1 (RGBA words, R in the low byte).
+    pub colors: [u32; 5],
+    pub constants: [u32; 6],
+    pub blend_color: u32,
+    /// The +192 selector.
+    pub selector: u32,
+    /// Per stage: sources, operands, combine, scale (registers 0x0C0 + 0, 1, 2, 4).
+    pub stages: [[u32; 4]; 6],
+    /// Register 0x0E0, 0x0FD, 0x100, 0x101, 0x104, 0x107 and 0x040.
+    pub update: u32,
+    pub buffer: u32,
+    pub color_op: u32,
+    pub blend: u32,
+    pub alpha_test: u32,
+    pub depth: u32,
+    pub cull: u32,
+    /// Register 0x083 of unit 0: wrap and filter.
+    pub sampling: u32,
+    /// The six (LUT set, sampler) name pairs.
+    pub luts: [Option<(String, String)>; 6],
+}
+
+impl Default for MaterialSpec {
+    fn default() -> MaterialSpec {
+        // a stage that hands on what it gets: sources previous, combine replace
+        let pass = [0x0FFF_0FFF, 0, 0, 0];
+        MaterialSpec {
+            name: "mat".into(),
+            texture: None,
+            colors: [0; 5],
+            constants: [0; 6],
+            blend_color: 0,
+            selector: 0,
+            stages: [pass; 6],
+            update: 0,
+            buffer: 0,
+            color_op: 0,
+            blend: 0,
+            alpha_test: 0,
+            depth: 0,
+            cull: 0,
+            sampling: 0,
+            luts: Default::default(),
+        }
+    }
+}
+
+/// A mesh with one submesh (survey §5.2). Positions are shorts × `scale` + `offset`.
+#[derive(Debug, Clone, Default)]
+pub struct MeshSpec {
+    pub material: u16,
+    pub group: u16,
+    pub layer: u8,
+    pub positions: Vec<[i16; 3]>,
+    pub scale: f32,
+    pub offset: [f32; 3],
+    /// Float texture coordinates (v4); empty for none.
+    pub uvs: Vec<[f32; 2]>,
+    /// Two bone indices per vertex (v7, ubyte); empty for none.
+    pub bones: Vec<[u8; 2]>,
+    /// Two weights per vertex (v8, ubyte × 0.01); empty for none.
+    pub weights: Vec<[u8; 2]>,
+    /// A fixed colour (v3).
+    pub color: Option<[f32; 4]>,
+    pub skinning: u16,
+    pub palette: Vec<u16>,
+    pub indices: Vec<u16>,
+    /// 16-bit indices (relocation flag 39) rather than 8-bit (flag 40).
+    pub wide: bool,
+    /// Primitive mode (register 0x25E bits 8–9).
+    pub mode: u8,
+}
+
+/// A bone (survey §7.1).
+#[derive(Debug, Clone, Default)]
+pub struct BoneSpec {
+    pub name: String,
+    pub parent: Option<u16>,
+    pub flags: u32,
+    pub scale: [f32; 3],
+    pub rotation: [f32; 3],
+    pub translation: [f32; 3],
+    pub inverse: [[f32; 4]; 3],
+}
+
+/// A lookup-table item (survey §7.2): samplers of 256 data words each.
+#[derive(Debug, Clone, Default)]
+pub struct LutSpec {
+    pub name: String,
+    pub samplers: Vec<(String, Vec<u32>)>,
+}
+
+/// A float as the GPU's 24-bit float (1 sign, 7 exponent, 16 mantissa bits).
+pub fn f24(v: f32) -> u32 {
+    if v == 0.0 {
+        return 0;
+    }
+    let b = v.to_bits();
+    let sign = b >> 31;
+    let exp = ((b >> 23) & 0xFF) as i32 - 127 + 63;
+    assert!((1..128).contains(&exp), "{v} has no 24-bit float");
+    sign << 23 | (exp as u32) << 16 | (b & 0x7F_FFFF) >> 7
+}
+
+/// The main section, the strings, the command lists and the data being built, with the
+/// relocations: (source, kind, byte position).
+#[derive(Default)]
+struct Out {
+    main: Vec<u8>,
+    strings: Vec<u8>,
+    commands: Vec<u32>,
+    data: Vec<u8>,
+    relocs: Vec<(u32, u32, u32)>,
+    addresses: u16,
+}
+
+impl Out {
+    fn text(&mut self, s: &str) -> u32 {
+        let at = self.strings.len() as u32;
+        self.strings.extend(s.as_bytes());
+        self.strings.push(0);
+        at
+    }
+
+    fn alloc(&mut self, n: usize) -> usize {
+        self.main.resize(self.main.len().next_multiple_of(4), 0);
+        let at = self.main.len();
+        self.main.resize(at + n, 0);
+        at
+    }
+
+    fn put(&mut self, at: usize, v: u32) {
+        put(&mut self.main, at, v);
+    }
+
+    fn put16(&mut self, at: usize, v: u16) {
+        self.main[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn floats(&mut self, at: usize, v: &[f32]) {
+        for (i, x) in v.iter().enumerate() {
+            self.put(at + 4 * i, x.to_bits());
+        }
+    }
+
+    /// A kind-0 offset into main at `at`.
+    fn offset(&mut self, at: usize, target: usize) {
+        self.put(at, target as u32);
+        self.relocs.push((0, 0, at as u32));
+    }
+
+    /// A kind-1 name at `at`.
+    fn name(&mut self, at: usize, s: &str) {
+        let t = self.text(s);
+        self.put(at, t);
+        self.relocs.push((0, 1, at as u32));
+    }
+
+    /// A name tree of `names.len() + 1` nodes; where it starts.
+    fn tree(&mut self, names: &[&str]) -> usize {
+        let at = self.alloc((names.len() + 1) * 12);
+        self.put(at, u32::MAX);
+        for (i, n) in names.iter().enumerate() {
+            let node = at + (i + 1) * 12;
+            self.put(node, i as u32);
+            self.name(node + 8, n);
+        }
+        at
+    }
+
+    /// A dict at `at`: kind-0 offset, count and tree (none when empty).
+    fn dict(&mut self, at: usize, items: usize, names: &[&str]) {
+        self.put(at + 4, names.len() as u32);
+        if !names.is_empty() {
+            self.offset(at, items);
+            let tree = self.tree(names);
+            self.offset(at + 8, tree);
+        }
+    }
+
+    /// A command list of (value, register, extra values) as a kind-2 list at `at` (with its
+    /// word count after it); `relocate` gives the GPU kind for the first value of a command.
+    fn list(&mut self, at: usize, cmds: &[Cmd]) {
+        let start = self.commands.len() as u32 * 4;
+        for c in cmds {
+            let extra = c.extra.len() as u32;
+            if let Some(kind) = c.relocate {
+                self.relocs.push((2, kind, self.commands.len() as u32 * 4));
+                self.addresses += 1;
+            }
+            self.commands.push(c.value);
+            self.commands
+                .push(u32::from(c.register) | 0xF << 16 | extra << 20 | u32::from(c.seq) << 31);
+            self.commands.extend(&c.extra);
+            if extra % 2 == 1 {
+                self.commands.push(0);
+            }
+        }
+        let words = self.commands.len() as u32 - start / 4;
+        self.put(at, start);
+        self.put(at + 4, words);
+        self.relocs.push((0, 2, at as u32));
+    }
+}
+
+struct Cmd {
+    value: u32,
+    register: u16,
+    extra: Vec<u32>,
+    seq: bool,
+    relocate: Option<u32>,
+}
+
+fn cmd(register: u16, value: u32) -> Cmd {
+    Cmd {
+        value,
+        register,
+        extra: Vec::new(),
+        seq: false,
+        relocate: None,
+    }
+}
+
+fn upload(index: u32, words: &[u32]) -> [Cmd; 2] {
+    [
+        cmd(0x2C0, 0x8000_0000 | index),
+        Cmd {
+            extra: words[1..].to_vec(),
+            ..cmd(0x2C1, words[0])
+        },
+    ]
+}
+
+/// A BCH of `compat` with `textures` (as [`bch_with`]) and the models and lookup tables of
+/// `scene` (compat 0x21 and 0x22 only).
+pub fn scene(
+    compat: u8,
+    slots: usize,
+    textures: &[(&str, u16, u16, u8, u8)],
+    scene: &Scene,
+) -> Vec<u8> {
+    assert!(slots > 4, "the lookup-table slot is the fifth");
     let len = crate::header_len(compat).expect("a known compat") as usize;
     assert!(matches!(compat, 0x07 | 0x21 | 0x22), "compat {compat:#x}");
     let modern = compat >= 0x21;
+    assert!(
+        modern || (scene.models.is_empty() && scene.luts.is_empty()),
+        "models in 0x21 and 0x22 only"
+    );
     let n = textures.len();
-    // relocations: (source, kind, byte position)
-    let mut relocs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut o = Out::default();
 
-    // strings: the names, each NUL-terminated
-    let mut strings = Vec::new();
-    let mut names = Vec::new();
-    for (name, ..) in textures {
-        names.push(strings.len() as u32);
-        strings.extend(name.as_bytes());
-        strings.push(0);
-    }
+    // strings: the texture names first, each NUL-terminated
+    let names: Vec<u32> = textures.iter().map(|(name, ..)| o.text(name)).collect();
+    let materials: Vec<&MaterialSpec> = scene.models.iter().flat_map(|m| &m.materials).collect();
+    let mut slot_names: Vec<Vec<&str>> = vec![Vec::new(); slots];
+    slot_names[0] = scene.models.iter().map(|m| m.name.as_str()).collect();
+    slot_names[1] = materials.iter().map(|m| m.name.as_str()).collect();
+    slot_names[4] = scene.luts.iter().map(|l| l.name.as_str()).collect();
 
     // main: the content header, a name tree per slot (slot 0's right after it), the texture
     // slot's pointer table and its items
-    let mut main = vec![0u8; slots * 12];
+    o.main = vec![0u8; slots * 12];
     let mut trees = vec![0u32; slots];
     for (k, tree) in trees.iter_mut().enumerate() {
-        *tree = main.len() as u32;
-        let count = if k == 3 { n } else { 0 };
-        let start = main.len();
-        main.resize(start + (count + 1) * 12, 0);
+        *tree = o.main.len() as u32;
+        let count = if k == 3 { n } else { slot_names[k].len() };
+        let start = o.main.len();
+        o.main.resize(start + (count + 1) * 12, 0);
         // the root: no name of its own
-        put(&mut main, start, u32::MAX);
-        for (i, &name) in names.iter().enumerate().take(count) {
+        put(&mut o.main, start, u32::MAX);
+        for i in 0..count {
             let node = start + (i + 1) * 12;
-            put(&mut main, node, i as u32);
-            put(&mut main, node + 8, name);
-            relocs.push((0, 1, (node + 8) as u32));
+            put(&mut o.main, node, i as u32);
+            if k == 3 {
+                put(&mut o.main, node + 8, names[i]);
+                o.relocs.push((0, 1, (node + 8) as u32));
+            } else {
+                let name = slot_names[k][i];
+                o.name(node + 8, name);
+            }
         }
     }
-    let table = main.len();
-    main.resize(table + n * 4, 0);
-    let items = main.len();
-    main.resize(items + n * 32, 0);
+    let table = o.main.len();
+    o.main.resize(table + n * 4, 0);
+    let items = o.main.len();
+    o.main.resize(items + n * 32, 0);
+    let mut tables = vec![0usize; slots];
+    tables[3] = table;
     for (k, &tree) in trees.iter().enumerate() {
         let at = k * 12;
-        let count = if k == 3 { n } else { 0 };
+        let count = if k == 3 { n } else { slot_names[k].len() };
         if count > 0 {
-            put(&mut main, at, table as u32);
-            put(&mut main, at + 4, count as u32);
+            put(&mut o.main, at + 4, count as u32);
+        }
+        if k == 3 && count > 0 {
+            put(&mut o.main, at, table as u32);
         }
         // 0x04, 0x07 and 0x08 relocate every pointer table, the later ones used ones only
-        if count > 0 || !modern {
-            relocs.push((0, 0, at as u32));
+        if (k == 3 && count > 0) || !modern {
+            o.relocs.push((0, 0, at as u32));
         }
-        put(&mut main, at + 8, tree);
-        relocs.push((0, 0, (at + 8) as u32));
+        put(&mut o.main, at + 8, tree);
+        o.relocs.push((0, 0, (at + 8) as u32));
     }
 
     // the data, each texture 0x80-aligned, and the command lists that name it
-    let mut data = Vec::new();
-    let mut commands: Vec<u32> = Vec::new();
     let address_kind = if modern { 5 } else { 4 };
-    let mut addresses = 0u16;
     for (i, &(_, width, height, format, levels)) in textures.iter().enumerate() {
-        data.resize(data.len().next_multiple_of(0x80), 0);
-        let address = data.len() as u32;
+        o.data.resize(o.data.len().next_multiple_of(0x80), 0);
+        let address = o.data.len() as u32;
         let size = size_of(width, height, format, levels) as usize;
-        data.extend((0..size).map(|j| (j * 31 + i * 7 + j / 64) as u8));
+        o.data
+            .extend((0..size).map(|j| (j * 31 + i * 7 + j / 64) as u8));
         let item = items + i * 32;
-        put(&mut main, table + i * 4, item as u32);
-        relocs.push((0, 0, (table + i * 4) as u32));
+        put(&mut o.main, table + i * 4, item as u32);
+        o.relocs.push((0, 0, (table + i * 4) as u32));
         for (unit, regs) in [
             [0x082, 0x084, 0x085, 0x08E],
             [0x092, 0x094, 0x095, 0x096],
@@ -96,35 +375,78 @@ pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)])
         .iter()
         .enumerate()
         {
-            let start = commands.len() as u32 * 4;
-            let write = |value: u32, register: u32, commands: &mut Vec<u32>| {
-                commands.push(value);
-                commands.push(register | 0xF << 16);
-            };
-            write(
-                u32::from(width) << 16 | u32::from(height),
-                regs[0],
-                &mut commands,
-            );
+            let mut cmds = vec![cmd(regs[0], u32::from(width) << 16 | u32::from(height))];
             if modern {
-                write(u32::from(levels - 1) << 16, regs[1], &mut commands);
+                cmds.push(cmd(regs[1], u32::from(levels - 1) << 16));
             }
-            relocs.push((2, address_kind, commands.len() as u32 * 4));
-            addresses += 1;
-            write(address, regs[2], &mut commands);
-            write(u32::from(format), regs[3], &mut commands);
-            let words = commands.len() as u32 - start / 4;
-            put(&mut main, item + unit * 8, start);
-            put(&mut main, item + unit * 8 + 4, words);
-            relocs.push((0, 2, (item + unit * 8) as u32));
+            cmds.push(Cmd {
+                relocate: Some(address_kind),
+                ..cmd(regs[2], address)
+            });
+            cmds.push(cmd(regs[3], u32::from(format)));
+            o.list(item + unit * 8, &cmds);
         }
-        main[item + 24] = format;
-        main[item + 25] = levels;
-        put(&mut main, item + 28, names[i]);
-        relocs.push((0, 1, (item + 28) as u32));
+        o.main[item + 24] = format;
+        o.main[item + 25] = levels;
+        put(&mut o.main, item + 28, names[i]);
+        o.relocs.push((0, 1, (item + 28) as u32));
     }
-    let commands: Vec<u8> = commands.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let reloc: Vec<u8> = relocs
+
+    // models, material parameters and lookup tables
+    if !scene.models.is_empty() || !scene.luts.is_empty() {
+        let mut params = Vec::new();
+        for (k, count) in [
+            (0, scene.models.len()),
+            (1, materials.len()),
+            (4, scene.luts.len()),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            tables[k] = o.alloc(count * 4);
+            o.offset(k * 12, tables[k]);
+        }
+        // the parameters first, so that model materials can point at them
+        for (i, m) in materials.iter().enumerate() {
+            let at = o.alloc(272);
+            o.offset(tables[1] + 4 * i, at);
+            write_params(&mut o, at, m);
+            params.push(at);
+        }
+        let mut next = 0;
+        for (i, model) in scene.models.iter().enumerate() {
+            let at = o.alloc(152);
+            o.offset(tables[0] + 4 * i, at);
+            let own = &params[next..next + model.materials.len()];
+            next += model.materials.len();
+            write_model(&mut o, at, model, own);
+        }
+        for (i, lut) in scene.luts.iter().enumerate() {
+            let at = o.alloc(12);
+            o.offset(tables[4] + 4 * i, at);
+            let samplers = o.alloc(16 * lut.samplers.len());
+            o.put(at + 4, lut.samplers.len() as u32);
+            if !lut.samplers.is_empty() {
+                o.offset(at, samplers);
+            }
+            o.name(at + 8, &lut.name);
+            for (j, (name, words)) in lut.samplers.iter().enumerate() {
+                let s = samplers + 16 * j;
+                o.list(
+                    s + 4,
+                    &[Cmd {
+                        extra: words[1..].to_vec(),
+                        ..cmd(0x1C8, words[0])
+                    }],
+                );
+                o.name(s + 12, name);
+            }
+        }
+    }
+
+    let commands: Vec<u8> = o.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let reloc: Vec<u8> = o
+        .relocs
         .iter()
         .map(|&(source, kind, at)| source << 29 | kind << 25 | if kind == 1 { at } else { at / 4 })
         .flat_map(|e| e.to_le_bytes())
@@ -138,10 +460,10 @@ pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)])
         out.extend(bytes);
         (at, bytes.len() as u32)
     };
-    let main_at = place(&mut out, &main, 1);
-    let strings_at = place(&mut out, &strings, 4);
+    let main_at = place(&mut out, &o.main, 1);
+    let strings_at = place(&mut out, &o.strings, 4);
     let commands_at = place(&mut out, &commands, 4);
-    let data_at = place(&mut out, &data, 0x80);
+    let data_at = place(&mut out, &o.data, 0x80);
     let ext_at = (out.len() as u32, 0);
     let reloc_at = place(&mut out, &reloc, 4);
     out[..8].copy_from_slice(&[b'B', b'C', b'H', 0, compat, compat, 0x34, 0x12]);
@@ -158,7 +480,394 @@ pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)])
     if modern {
         // flags 1, and the address count
         out[0x40..0x42].copy_from_slice(&1u16.to_le_bytes());
-        out[0x42..0x44].copy_from_slice(&addresses.to_le_bytes());
+        out[0x42..0x44].copy_from_slice(&o.addresses.to_le_bytes());
     }
     out
+}
+
+/// The 272-byte material parameters (survey §6).
+fn write_params(o: &mut Out, at: usize, m: &MaterialSpec) {
+    for (i, c) in m.colors.iter().enumerate() {
+        o.put(at + 88 + 4 * i, *c);
+    }
+    for (i, c) in m.constants.iter().enumerate() {
+        o.put(at + 108 + 4 * i, *c);
+    }
+    o.put(at + 132, m.blend_color);
+    o.floats(at + 136, &[1.0]);
+    for (i, register) in [0x1D0u32, 0x1D1, 0x1D2].into_iter().enumerate() {
+        o.put(at + 172 + 8 * i, register | 0xF << 16);
+    }
+    o.put(at + 192, m.selector);
+    let mut cmds = vec![cmd(0x040, m.cull)];
+    for (s, stage) in m.stages.iter().enumerate() {
+        let first = [0xC0u16, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8][s];
+        let constant = m.constants[(m.selector >> (4 * s) & 0xF).min(5) as usize];
+        cmds.push(Cmd {
+            extra: vec![stage[1], stage[2], constant, stage[3]],
+            seq: true,
+            ..cmd(first, stage[0])
+        });
+    }
+    cmds.extend([
+        cmd(0x0E0, m.update),
+        cmd(0x0FD, m.buffer),
+        cmd(0x100, m.color_op),
+        cmd(0x101, m.blend),
+        cmd(0x104, m.alpha_test),
+        cmd(0x107, m.depth),
+    ]);
+    o.list(at + 200, &cmds);
+    // +208: the same list, as a kind-3 offset
+    let start = o.main[at + 200..at + 204].to_vec();
+    o.main[at + 208..at + 212].copy_from_slice(&start);
+    o.relocs.push((0, 3, (at + 208) as u32));
+    for (i, pair) in m.luts.iter().enumerate() {
+        if let Some((set, sampler)) = pair {
+            o.name(at + 212 + 4 * i, set);
+            o.name(at + 236 + 4 * i, sampler);
+        }
+    }
+    o.name(at + 264, &m.name);
+}
+
+/// A model item and what hangs on it.
+fn write_model(o: &mut Out, at: usize, model: &ModelSpec, params: &[usize]) {
+    o.floats(
+        at + 4,
+        &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    );
+    // model materials (44 bytes) and their sampler records
+    let mm = o.alloc(44 * model.materials.len());
+    let names: Vec<&str> = model.materials.iter().map(|m| m.name.as_str()).collect();
+    o.dict(at + 52, mm, &names);
+    for (i, m) in model.materials.iter().enumerate() {
+        let item = mm + 44 * i;
+        o.offset(item, params[i]);
+        o.list(item + 16, &[cmd(0x080, 1), cmd(0x083, m.sampling)]);
+        let records = o.alloc(48);
+        o.offset(item + 24, records);
+        if let Some(t) = &m.texture {
+            o.name(item + 28, t);
+        }
+        o.name(item + 40, &m.name);
+    }
+    // meshes, by layer
+    let meshes = o.alloc(56 * model.meshes.len());
+    o.put(at + 68, model.meshes.len() as u32);
+    if !model.meshes.is_empty() {
+        o.offset(at + 64, meshes);
+    }
+    for layer in 0..4u8 {
+        let first = model.meshes.iter().position(|m| m.layer >= layer);
+        let last = model.meshes.iter().rposition(|m| m.layer <= layer);
+        let (begin, end) = match (first, last) {
+            (Some(f), Some(l)) if l >= f => (f, l + 1),
+            (Some(f), _) => (f, f),
+            (None, _) => (model.meshes.len(), model.meshes.len()),
+        };
+        if !model.meshes.is_empty() {
+            o.offset(at + 72 + 8 * usize::from(layer), meshes + 56 * begin);
+            o.offset(at + 76 + 8 * usize::from(layer), meshes + 56 * end);
+        }
+    }
+    for (i, mesh) in model.meshes.iter().enumerate() {
+        write_mesh(o, meshes + 56 * i, at, mesh);
+    }
+    // bones (100 bytes)
+    let bones = o.alloc(100 * model.bones.len());
+    let names: Vec<&str> = model.bones.iter().map(|b| b.name.as_str()).collect();
+    o.dict(at + 112, bones, &names);
+    for (i, b) in model.bones.iter().enumerate() {
+        let item = bones + 100 * i;
+        o.put(item, b.flags);
+        o.put16(item + 4, b.parent.unwrap_or(0xFFFF));
+        o.floats(item + 8, &b.scale);
+        o.floats(item + 20, &b.rotation);
+        o.floats(item + 32, &b.translation);
+        let m: Vec<f32> = b.inverse.iter().flatten().copied().collect();
+        o.floats(item + 44, &m);
+        o.name(item + 92, &b.name);
+    }
+    // the visibility bits and their names
+    let bits = model.groups.len();
+    let set = o.alloc(4 * bits.div_ceil(32));
+    o.put(at + 128, bits as u32);
+    o.put(at + 136, bits as u32);
+    if bits > 0 {
+        o.offset(at + 124, set);
+        let names: Vec<&str> = model.groups.iter().map(String::as_str).collect();
+        let tree = o.tree(&names);
+        o.offset(at + 140, tree);
+    }
+    o.name(at + 132, &model.name);
+}
+
+/// A 56-byte mesh with one 52-byte submesh, its vertex buffer and its index buffer.
+fn write_mesh(o: &mut Out, at: usize, model: usize, m: &MeshSpec) {
+    o.put16(at, m.material);
+    o.put16(at + 4, m.group);
+    o.main[at + 7] = m.layer;
+    // attributes: (format nibble, input register, bytes per vertex, fixed value)
+    let mut attrs: Vec<(u32, u32, usize, Option<[f32; 4]>)> = vec![(2 | 2 << 2, 0, 6, None)];
+    if !m.uvs.is_empty() {
+        attrs.push((3 | 1 << 2, 4, 8, None));
+    }
+    if !m.bones.is_empty() {
+        attrs.push((1 | 1 << 2, 7, 2, None));
+    }
+    if !m.weights.is_empty() {
+        attrs.push((1 | 1 << 2, 8, 2, None));
+    }
+    if let Some(c) = m.color {
+        attrs.push((3 | 3 << 2, 3, 0, Some(c)));
+    }
+    // the buffer: the attributes that are not fixed, aligned to their element size
+    let mut raw = Vec::new();
+    for v in 0..m.positions.len() {
+        for p in m.positions[v] {
+            raw.extend(p.to_le_bytes());
+        }
+        if !m.uvs.is_empty() {
+            raw.resize(raw.len().next_multiple_of(4), 0);
+            for c in m.uvs[v] {
+                raw.extend(c.to_le_bytes());
+            }
+        }
+        if !m.bones.is_empty() {
+            raw.extend(m.bones[v]);
+        }
+        if !m.weights.is_empty() {
+            raw.extend(m.weights[v]);
+        }
+        raw.resize(raw.len().next_multiple_of(4), 0);
+    }
+    let stride = raw.len() / m.positions.len().max(1);
+    o.data.resize(o.data.len().next_multiple_of(4), 0);
+    let buffer = o.data.len() as u32;
+    o.data.extend(&raw);
+    let count = attrs.len() as u32;
+    let (mut low, mut fixed, mut perm, mut order) = (0u32, 0u32, 0u32, 0u32);
+    let mut components = 0u32;
+    for (i, &(format, input, _, value)) in attrs.iter().enumerate() {
+        low |= format << (4 * i);
+        perm |= input << (4 * i);
+        if value.is_some() {
+            fixed |= 1 << i;
+        } else {
+            order |= (i as u32) << (4 * components);
+            components += 1;
+        }
+    }
+    let mut cmds = vec![
+        cmd(0x201, low),
+        cmd(0x202, fixed << 16 | (count - 1) << 28),
+        cmd(0x2BB, perm),
+        cmd(0x2BC, 0),
+        cmd(0x200, 0),
+        Cmd {
+            relocate: Some(6),
+            ..cmd(0x203, buffer)
+        },
+        cmd(0x204, order),
+        cmd(0x205, (stride as u32) << 16 | components << 28),
+    ];
+    for (i, &(.., value)) in attrs.iter().enumerate() {
+        if let Some([x, y, z, w]) = value {
+            let (x, y, z, w) = (f24(x), f24(y), f24(z), f24(w));
+            cmds.push(cmd(0x232, i as u32));
+            cmds.push(Cmd {
+                extra: vec![(z & 0xFFFF) << 16 | y >> 8, (y & 0xFF) << 24 | x],
+                seq: true,
+                ..cmd(0x233, w << 8 | z >> 16)
+            });
+        }
+    }
+    let [ox, oy, oz] = m.offset;
+    // c6 = (offset, 1); c7 = (position, normal, raw, colour scale); c8 = (uv0, uv1, raw, weight)
+    let c6 = [1.0f32, oz, oy, ox].map(f32::to_bits);
+    cmds.extend(upload(6, &c6));
+    // colours by 1 when fixed (as the samples have it), by 1/255 when stored as bytes
+    let colour = if m.color.is_some() { 1.0 } else { 1.0 / 255.0 };
+    let c78 = [colour, 0.0, 1.0, m.scale, 0.01, 0.0, 1.0, 1.0].map(f32::to_bits);
+    cmds.extend(upload(7, &c78));
+    o.list(at + 8, &cmds);
+    // the submesh
+    let sub = o.alloc(52);
+    o.offset(at + 16, sub);
+    o.put(at + 20, 1);
+    o.offset(at + 44, model);
+    o.put16(sub, m.skinning);
+    o.put16(sub + 2, m.palette.len() as u16);
+    for (i, b) in m.palette.iter().enumerate() {
+        o.put16(sub + 4 + 2 * i, *b);
+    }
+    o.data.resize(o.data.len().next_multiple_of(4), 0);
+    let indices = o.data.len() as u32;
+    if m.wide {
+        o.data
+            .extend(m.indices.iter().flat_map(|i| i.to_le_bytes()));
+    } else {
+        o.data.extend(m.indices.iter().map(|&i| i as u8));
+    }
+    o.list(
+        sub + 44,
+        &[
+            Cmd {
+                relocate: Some(if m.wide { 7 } else { 8 }),
+                ..cmd(0x227, indices)
+            },
+            cmd(0x228, m.indices.len() as u32),
+            cmd(0x25E, u32::from(m.mode) << 8),
+            cmd(0x22F, 1),
+        ],
+    );
+}
+
+/// The model fixture of the tests: two bones (root and arm), a skinned material with a
+/// texture, and two meshes (a rigid one on the arm with 16-bit indices, a smooth strip with
+/// 8-bit indices and a fixed colour), plus a lookup table.
+pub fn model_scene() -> Scene {
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let mut arm_inverse = identity;
+    arm_inverse[1][3] = -2.0;
+    let material = MaterialSpec {
+        name: "skin".into(),
+        texture: Some("tex".into()),
+        colors: [0, 0xFF33_3333, 0xFF80_4020, 0xFF00_0000, 0xFF00_0000],
+        constants: [0xFF00_FF00, 0, 0, 0, 0, 0],
+        blend_color: 0x8040_2010,
+        // stage 0: texture 0 × primary colour, modulate
+        stages: {
+            let pass = [0x0FFF_0FFF, 0, 0, 0];
+            let mut s = [pass; 6];
+            s[0] = [0x0003 | 0x0003 << 16, 0, 1 | 1 << 16, 0];
+            s
+        },
+        alpha_test: 1 | 6 << 4 | 0x20 << 8,
+        depth: 1 | 1 << 12,
+        cull: 2,
+        sampling: 2 | 3 << 12,
+        luts: [
+            Some(("LutSet".into(), "glow".into())),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        ..MaterialSpec::default()
+    };
+    let rigid = MeshSpec {
+        material: 0,
+        group: 1,
+        layer: 0,
+        positions: vec![[0, 0, 0], [2, 0, 0], [0, 2, 0]],
+        scale: 0.5,
+        offset: [0.0, 0.0, 0.0],
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        bones: vec![[0, 0]; 3],
+        skinning: 2,
+        palette: vec![1],
+        indices: vec![0, 1, 2],
+        wide: true,
+        mode: 0,
+        ..MeshSpec::default()
+    };
+    let smooth = MeshSpec {
+        material: 0,
+        group: 0,
+        layer: 1,
+        positions: vec![[0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0]],
+        scale: 0.5,
+        offset: [0.0, 0.0, 1.0],
+        bones: vec![[0, 1]; 4],
+        weights: vec![[50, 50], [100, 0], [100, 0], [0, 100]],
+        color: Some([0.25, 0.5, 0.75, 1.0]),
+        skinning: 1,
+        palette: vec![0, 1],
+        indices: vec![0, 1, 3, 2],
+        wide: false,
+        mode: 1,
+        ..MeshSpec::default()
+    };
+    Scene {
+        models: vec![ModelSpec {
+            name: "thing".into(),
+            materials: vec![material],
+            meshes: vec![rigid, smooth],
+            bones: vec![
+                BoneSpec {
+                    name: "root".into(),
+                    parent: None,
+                    flags: 1 << 25 | 1 << 23,
+                    scale: [1.0; 3],
+                    inverse: identity,
+                    ..BoneSpec::default()
+                },
+                BoneSpec {
+                    name: "arm".into(),
+                    parent: Some(0),
+                    flags: 1 << 25 | 1 << 23,
+                    scale: [1.0; 3],
+                    translation: [0.0, 2.0, 0.0],
+                    inverse: arm_inverse,
+                    ..BoneSpec::default()
+                },
+            ],
+            groups: vec!["body".into(), "arm".into()],
+        }],
+        luts: vec![LutSpec {
+            name: "LutSet".into(),
+            samplers: vec![("glow".into(), (0..256u32).map(|i| i * 4095 / 255).collect())],
+        }],
+    }
+}
+
+/// [`model_scene`] as a 0x22 BCH with an 8×8 RGBA8 texture "tex".
+pub fn bch_model() -> Vec<u8> {
+    scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &model_scene())
+}
+
+/// One plain triangle "tri" (positions (0, 0, 0), (2, 0, 0), (0, 2, 0); texture coordinates the
+/// same halved) with the material "flat": stage 0 takes texture "tex" for colour and alpha, the
+/// others hand it on; never culled, depth test and write on, blending off. The twin of the
+/// CGFX fixture `citrustool_model::testing::cgfx_triangle`.
+pub fn triangle_scene() -> Scene {
+    let mut stages = MaterialSpec::default().stages;
+    stages[0] = [0x0003 | 0x0003 << 16, 0, 0, 0];
+    Scene {
+        models: vec![ModelSpec {
+            name: "tri".into(),
+            materials: vec![MaterialSpec {
+                name: "flat".into(),
+                texture: Some("tex".into()),
+                colors: [0xFF00_0000, 0xFF33_3333, 0xFFFF_FFFF, 0, 0],
+                stages,
+                blend: 0x0101_0000,
+                depth: 1 | 1 << 12,
+                sampling: 2 | 4,
+                ..MaterialSpec::default()
+            }],
+            meshes: vec![MeshSpec {
+                positions: vec![[0, 0, 0], [4, 0, 0], [0, 4, 0]],
+                scale: 0.5,
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2],
+                ..MeshSpec::default()
+            }],
+            bones: Vec::new(),
+            groups: vec!["tri".into()],
+        }],
+        luts: Vec::new(),
+    }
+}
+
+/// [`triangle_scene`] as a 0x22 BCH with its 8×8 RGBA8 texture "tex".
+pub fn bch_triangle() -> Vec<u8> {
+    scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &triangle_scene())
 }

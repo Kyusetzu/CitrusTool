@@ -1,0 +1,172 @@
+//! Materials, compat 0x22: the 44-byte model material (survey §5.1) and the 272-byte material
+//! parameters (slot 1, survey §6, table 7) it points at.
+//!
+//! The model material holds the parameters' offset (+0), the texture-unit command list (+16),
+//! three 16-byte sampler records (+24, whose +12 word is a unit's border colour), the texture
+//! names of units 0–2 (+28–+36) and its name (+40). The parameters hold five colours (+88:
+//! emission, ambient, diffuse, specular 0 and 1), six constant colours (+108), the blend colour
+//! (+132), the constant-colour selector (+192), the command list that sets the combiners and
+//! the fragment operations (+200), six LUT-set and six LUT-sampler names (+212, +236) and their
+//! name (+264). The stages are read from the list's registers: the selector says only which
+//! constant a material animation changes.
+
+use crate::H3dError;
+use crate::items::{self, Ctx};
+
+/// One combiner stage: the values of its registers (0x0C0 + 8 × stage, + 0x30 past stage 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct H3dStage {
+    /// +0: colour and alpha sources.
+    pub sources: u32,
+    /// +1: colour and alpha operands.
+    pub operands: u32,
+    /// +2: colour and alpha combine.
+    pub combine: u32,
+    /// +3: the constant colour (R in the low byte).
+    pub constant: u32,
+    /// +4: colour and alpha scale.
+    pub scale: u32,
+}
+
+/// A model material with its parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dMaterial {
+    /// The model material's name (+40).
+    pub name: String,
+    /// The parameters' own name (+264).
+    pub params: String,
+    /// The textures of units 0–2, by name.
+    pub textures: [Option<String>; 3],
+    /// The writes of the texture-unit list (registers 0x080–0x09E).
+    pub units: Vec<(u16, u32)>,
+    /// The border colours of units 0–2 (sampler record +12).
+    pub borders: [u32; 3],
+    /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte).
+    pub colors: [u32; 5],
+    pub constants: [u32; 6],
+    pub blend_color: u32,
+    /// Nibble k picks stage k's constant (11: a scene colour).
+    pub selector: u32,
+    pub stages: [H3dStage; 6],
+    /// The writes of the parameters' command list (+200).
+    pub registers: Vec<(u16, u32)>,
+    /// The LUT-set (slot-4 item) names; which hardware table each feeds is `raw`.
+    pub lut_sets: [Option<String>; 6],
+    pub lut_samplers: [Option<String>; 6],
+    /// Parameter fields the survey leaves `raw` or `bounds-only` (+0, +4, the texture-coordinate
+    /// records +12–+84, the light-set and fog indices +84, +136–+168, +196, the shader name's
+    /// offset +260, +268), as (offset, word).
+    pub raw: Vec<(u32, u32)>,
+}
+
+impl H3dMaterial {
+    /// The last value the parameters' list writes to `register`.
+    pub fn register(&self, register: u16) -> Option<u32> {
+        last(&self.registers, register)
+    }
+
+    /// The last value the texture-unit list writes to `register`.
+    pub fn unit_register(&self, register: u16) -> Option<u32> {
+        last(&self.units, register)
+    }
+}
+
+fn last(writes: &[(u16, u32)], register: u16) -> Option<u32> {
+    writes
+        .iter()
+        .rev()
+        .find(|(r, _)| *r == register)
+        .map(|&(_, v)| v)
+}
+
+/// The first register of each stage's five.
+const STAGES: [u16; 6] = [0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8];
+
+fn bad(why: impl Into<String>) -> H3dError {
+    H3dError::format("material", why)
+}
+
+/// The model material at `at` and its parameters.
+pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
+    ctx.item(at, 44, "model material")?;
+    let params = ctx
+        .offset(at)?
+        .ok_or_else(|| bad("it points at no parameters"))?;
+    ctx.item(params, 272, "material parameters")?;
+    let name = ctx.name(at + 40)?.ok_or_else(|| bad("it has no name"))?;
+    let units = match ctx.list(at + 16)? {
+        Some(list) => list.iter().map(|w| (w.register, w.value)).collect(),
+        None => Vec::new(),
+    };
+    let mut borders = [0; 3];
+    if let Some(records) = ctx.offset(at + 24)? {
+        ctx.item(records, 48, "sampler records")?;
+        for (i, b) in borders.iter_mut().enumerate() {
+            *b = ctx.word(records + 16 * i as u32 + 12)?;
+        }
+    }
+    let mut textures: [Option<String>; 3] = Default::default();
+    for (i, t) in textures.iter_mut().enumerate() {
+        *t = ctx.name(at + 28 + 4 * i as u32)?;
+    }
+    let p = params;
+    let words = |ctx: &Ctx, from: u32, n: usize| -> Result<Vec<u32>, H3dError> {
+        (0..n as u32).map(|i| ctx.word(from + 4 * i)).collect()
+    };
+    let colors: [u32; 5] = words(ctx, p + 88, 5)?.try_into().expect("five");
+    let constants: [u32; 6] = words(ctx, p + 108, 6)?.try_into().expect("six");
+    let list = ctx
+        .list(p + 200)?
+        .ok_or_else(|| bad("its parameters have no command list"))?;
+    let registers: Vec<(u16, u32)> = list.iter().map(|w| (w.register, w.value)).collect();
+    let mut stages = [H3dStage::default(); 6];
+    for (s, stage) in stages.iter_mut().enumerate() {
+        let get = |k: u16| {
+            last(&registers, STAGES[s] + k)
+                .ok_or_else(|| bad(format!("its list does not set stage {s}")))
+        };
+        *stage = H3dStage {
+            sources: get(0)?,
+            operands: get(1)?,
+            combine: get(2)?,
+            constant: get(3)?,
+            scale: get(4)?,
+        };
+    }
+    let mut lut_sets: [Option<String>; 6] = Default::default();
+    let mut lut_samplers: [Option<String>; 6] = Default::default();
+    for i in 0..6u32 {
+        lut_sets[i as usize] = ctx.name(p + 212 + 4 * i)?;
+        lut_samplers[i as usize] = ctx.name(p + 236 + 4 * i)?;
+    }
+    let own = ctx
+        .name(p + 264)?
+        .ok_or_else(|| bad("its parameters have no name"))?;
+    Ok(H3dMaterial {
+        name,
+        params: own,
+        textures,
+        units,
+        borders,
+        colors,
+        constants,
+        blend_color: ctx.word(p + 132)?,
+        selector: ctx.word(p + 192)?,
+        stages,
+        registers,
+        lut_sets,
+        lut_samplers,
+        raw: items::raw(
+            ctx,
+            p,
+            &[
+                (0, 8),
+                (12, 88),
+                (136, 168),
+                (196, 200),
+                (260, 264),
+                (268, 272),
+            ],
+        )?,
+    })
+}

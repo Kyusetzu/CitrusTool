@@ -61,10 +61,12 @@ pub enum Support {
 }
 
 /// The gate table: textures are read in every compat value whose texture slot the survey
-/// proved; everything else is not read yet.
+/// proved; models (with their meshes, model materials and skeleton), material parameters and
+/// lookup tables in 0x22 (survey B, table 9); everything else is not read yet.
 pub fn support(compat: u8, slot: Slot) -> Support {
     match (slot, compat) {
         (Slot::Textures, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22) => Support::Read,
+        (Slot::Models | Slot::Materials | Slot::Luts, 0x22) => Support::Read,
         _ => Support::NotReadYet,
     }
 }

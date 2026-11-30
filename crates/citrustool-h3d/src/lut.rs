@@ -1,0 +1,63 @@
+//! Lighting lookup tables (slot 4, survey §7.2), compat 0x22. An item is 12 bytes: the offset and
+//! count of its 16-byte samplers (+0, +4) and its name (+8). A sampler holds a `raw` word (+0),
+//! a command list (+4) that loads 256 data words into registers 0x1C8–0x1CF, and its name
+//! (+12). Each data word holds a 12-bit value in bits 0–11 and a 12-bit difference above it.
+
+use crate::items::{Ctx, gate};
+use crate::{Bch, H3dError, Slot};
+
+/// One lookup table: the 256 data words its sampler loads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3dLut {
+    pub words: Vec<u32>,
+    /// Sampler +0 (0 or 1; its meaning is `raw`).
+    pub raw: u32,
+}
+
+/// The lookup tables of a BCH, by "item/sampler", in the order of the slot and its samplers.
+pub fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
+    gate(bch, Slot::Luts)?;
+    let entries = bch.entries(Slot::Luts)?;
+    let mut ctx = Ctx::new(bch);
+    let mut out = Vec::new();
+    for e in entries {
+        let bad = |why: &str| H3dError::format("lookup table", why.to_string());
+        let at = e.offset;
+        ctx.item(at, 12, "lookup table")?;
+        let item = ctx.name(at + 8)?.ok_or_else(|| bad("it has no name"))?;
+        let count = ctx.word(at + 4)?;
+        if count == 0 {
+            continue;
+        }
+        let base = ctx
+            .offset(at)?
+            .ok_or_else(|| bad("its samplers have no offset"))?;
+        ctx.array(base, count, 16, "lookup-table samplers")?;
+        for i in 0..count {
+            let s = base + 16 * i;
+            let list = ctx
+                .list(s + 4)?
+                .ok_or_else(|| bad("a sampler has no command list"))?;
+            let words: Vec<u32> = list
+                .iter()
+                .filter(|w| (0x1C8..=0x1CF).contains(&w.register))
+                .map(|w| w.value)
+                .take(256)
+                .collect();
+            if words.len() != 256 {
+                return Err(bad("a sampler loads fewer than 256 words"));
+            }
+            let name = ctx
+                .name(s + 12)?
+                .ok_or_else(|| bad("a sampler has no name"))?;
+            out.push((
+                format!("{item}/{name}"),
+                H3dLut {
+                    words,
+                    raw: ctx.word(s)?,
+                },
+            ));
+        }
+    }
+    Ok(out)
+}

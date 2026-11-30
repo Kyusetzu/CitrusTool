@@ -2,6 +2,7 @@
 //! crate reads a BCH's header, its sections, its relocation table, its content header (the
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
 //! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
+//! Models, materials, the skeleton and lookup tables are read for compat 0x22 (survey B).
 //!
 //! A BCH is bounded by its header: it may sit in front of bytes that are not its own (a tail),
 //! and only its extent is read. Every offset and count is checked against that extent with
@@ -10,16 +11,25 @@
 
 pub mod error;
 pub mod header;
+mod items;
+pub mod lut;
+pub mod material;
+pub mod model;
 pub mod reloc;
 pub mod sections;
+pub mod skeleton;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod texture;
 
 pub use error::H3dError;
 pub use header::{Header, Span, head_count, header, header_len, is_bch};
+pub use lut::{H3dLut, luts};
+pub use material::{H3dMaterial, H3dStage};
+pub use model::{H3dAttribute, H3dDraw, H3dMesh, H3dModel, H3dSubmesh, H3dVertexLayout, models};
 pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Section, Slot, Support, support};
+pub use skeleton::H3dBone;
 pub use texture::{BchTexture, textures};
 
 #[cfg(test)]
@@ -194,6 +204,166 @@ mod tests {
             assert!(r.is_err(), "{dims:#x}");
             assert!(peak < 64 << 10, "{peak} bytes allocated");
         }
+        // a model's bone count, mesh count and an index count (the vertex count follows from
+        // the indices) of 0xFFFFFFFF
+        let b = testing::bch_model();
+        let item = model_item(&b, 0);
+        let index_count = command_value(&b, 0x228);
+        for at in [item + 116, item + 68, index_count] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, at, u32::MAX);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| models(&bch).map(|m| m.into_iter().all(|m| m.is_err())));
+            assert_eq!(r, Ok(true), "{at:#x}");
+            assert!(peak < 64 << 10, "{peak} bytes allocated");
+        }
+    }
+
+    /// Where model `i`'s item lies in the file.
+    fn model_item(b: &[u8], i: usize) -> usize {
+        let main = header(b).unwrap().main.offset as usize;
+        let table = u32_at(b, main) as usize;
+        main + u32_at(b, main + table + 4 * i) as usize
+    }
+
+    /// Where the value of the first command that writes `register` lies in the file.
+    fn command_value(b: &[u8], register: u32) -> usize {
+        let h = header(b).unwrap();
+        let base = h.commands.offset as usize;
+        (0..(h.commands.len / 4) as usize - 1)
+            .map(|i| base + i * 4)
+            .find(|&at| u32_at(b, at + 4) & 0xFFFF == register && u32_at(b, at + 4) >> 16 == 0xF)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_model_fixture_reads_back() {
+        let b = testing::bch_model();
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(support(0x22, Slot::Models), Support::Read);
+        let list = models(&bch).unwrap();
+        assert_eq!(list.len(), 1);
+        let m = list[0].as_ref().unwrap();
+        assert_eq!(m.name, "thing");
+        assert_eq!(m.visibility, ["body", "arm"]);
+        // meshes, their vertices (from the highest index) and their submeshes
+        assert_eq!(m.meshes.len(), 2);
+        let (rigid, smooth) = (&m.meshes[0], &m.meshes[1]);
+        assert_eq!((rigid.vertices, smooth.vertices), (3, 4));
+        assert_eq!((rigid.layer, smooth.layer), (0, 1));
+        assert_eq!((rigid.visibility, smooth.visibility), (1, 0));
+        let sub = &rigid.submeshes[0];
+        assert_eq!((sub.skinning, sub.bones.as_slice()), (2, [1u16].as_slice()));
+        assert_eq!(sub.draws.len(), 1);
+        assert_eq!(
+            (sub.draws[0].mode, sub.draws[0].indices.as_slice()),
+            (0, [0, 1, 2].as_slice())
+        );
+        let draw = &smooth.submeshes[0].draws[0];
+        assert_eq!(
+            (draw.mode, draw.indices.as_slice()),
+            (1, [0, 1, 3, 2].as_slice())
+        );
+        // the vertex layout: positions in v0, scaled by W7, offset by (W3, W2, W1)
+        let layout = &smooth.layout;
+        assert_eq!(layout.uniforms[7], 0.5);
+        assert_eq!(
+            [layout.uniforms[3], layout.uniforms[2], layout.uniforms[1]],
+            [0.0, 0.0, 1.0]
+        );
+        let position = layout.attribute(0).unwrap();
+        assert_eq!(
+            layout.get(bch.body(), position, 2),
+            Some([4.0, 4.0, 0.0, 0.0])
+        );
+        let color = layout.attribute(3).unwrap();
+        assert_eq!(
+            layout.get(bch.body(), color, 3),
+            Some([0.25, 0.5, 0.75, 1.0])
+        );
+        let weight = layout.attribute(8).unwrap();
+        assert_eq!(
+            layout.get(bch.body(), weight, 0),
+            Some([50.0, 50.0, 0.0, 0.0])
+        );
+        // the material: names, colours and combiner stage 0
+        let mat = &m.materials[0];
+        assert_eq!(mat.name, "skin");
+        assert_eq!(mat.textures[0].as_deref(), Some("tex"));
+        assert_eq!(mat.colors[2], 0xFF80_4020);
+        let stage = &mat.stages[0];
+        assert_eq!((stage.sources, stage.combine), (0x0003_0003, 0x0001_0001));
+        assert_eq!(stage.constant, 0xFF00_FF00);
+        assert_eq!(mat.register(0x104), Some(1 | 6 << 4 | 0x20 << 8));
+        assert_eq!(mat.unit_register(0x083), Some(2 | 3 << 12));
+        assert_eq!(mat.lut_sets[0].as_deref(), Some("LutSet"));
+        assert_eq!(mat.lut_samplers[0].as_deref(), Some("glow"));
+        // the skeleton
+        let names: Vec<_> = m.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["root", "arm"]);
+        assert_eq!((m.bones[0].parent, m.bones[1].parent), (None, Some(0)));
+        assert_eq!(m.bones[1].translation, [0.0, 2.0, 0.0]);
+        assert_eq!(m.bones[1].inverse[1][3], -2.0);
+        // the lookup table
+        let tables = luts(&bch).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].0, "LutSet/glow");
+        assert_eq!(tables[0].1.words.len(), 256);
+        assert_eq!(tables[0].1.words[255], 4095);
+        // 0x21 is not read yet
+        let b = testing::scene(0x21, 15, &[("tex", 8, 8, 0, 1)], &testing::model_scene());
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(
+            models(&bch).unwrap_err(),
+            H3dError::NotReadYet {
+                compat: 0x21,
+                slot: Slot::Models
+            }
+        );
+        assert!(matches!(luts(&bch), Err(H3dError::NotReadYet { .. })));
+    }
+
+    #[test]
+    fn a_data_offset_in_main_does_not_bound_a_vertex_buffer() {
+        // a main word (model +104, raw) relocated with flag 7 to an offset inside the first
+        // vertex buffer: only the GPU's addresses bound the buffers, as the survey measured
+        let mut b = testing::bch_model();
+        let h = header(&b).unwrap();
+        let buffer = u32_at(&b, command_value(&b, 0x203));
+        let at = model_item(&b, 0) + 104;
+        put_u32(&mut b, at, buffer + 4);
+        let position = (at as u32 - h.main.offset) / 4;
+        b.extend((7u32 << 25 | position).to_le_bytes());
+        put_u32(&mut b, 0x34, h.reloc.len + 4);
+        let bch = Bch::parse(&b).unwrap();
+        let list = models(&bch).unwrap();
+        assert!(list[0].is_ok(), "{:?}", list[0]);
+    }
+
+    #[test]
+    fn a_model_pointer_outside_the_main_section_fails_that_model_only() {
+        let mut scene = testing::model_scene();
+        let mut second = scene.models[0].clone();
+        second.name = "other".into();
+        second.materials[0].name = "skin2".into();
+        scene.models.push(second);
+        let b = testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene);
+        assert!(
+            models(&Bch::parse(&b).unwrap())
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        // the second model's mesh array at the end of main: an end pointer, which the
+        // relocation check lets pass
+        let main = header(&b).unwrap().main;
+        let mut bad = b.clone();
+        put_u32(&mut bad, model_item(&b, 1) + 64, main.len);
+        let bch = Bch::parse(&bad).unwrap();
+        let list = models(&bch).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_ok());
+        assert!(matches!(list[1], Err(H3dError::Format { .. })));
     }
 
     /// Where the first texture's dimensions word (register 0x082 of unit 0) lies.
@@ -381,6 +551,7 @@ mod tests {
             fixture(0x21),
             fixture(0x22),
             testing::bch_with(0x22, 14, &[("a", 16, 8, 3, 2)]),
+            testing::bch_model(),
         ];
         let mut x = 0x9E37_79B9u32;
         let mut next = || {
@@ -423,6 +594,8 @@ mod tests {
                             let _ = bch.entries(slot);
                         }
                         let _ = textures(&bch);
+                        let _ = models(&bch);
+                        let _ = luts(&bch);
                     }
                     runs += 1;
                 }
@@ -440,6 +613,14 @@ mod tests {
                 assert!(r.is_err(), "compat {compat:#x}, {n} bytes");
             }
             assert!(Bch::parse(&b).is_ok());
+        }
+        let b = testing::bch_model();
+        for n in 0..b.len() {
+            let r = Bch::parse(&b[..n]).and_then(|bch| {
+                let _ = luts(&bch);
+                models(&bch).map(|_| ())
+            });
+            assert!(r.is_err(), "model fixture, {n} bytes");
         }
     }
 

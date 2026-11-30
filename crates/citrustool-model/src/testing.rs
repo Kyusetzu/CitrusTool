@@ -443,6 +443,86 @@ fn model_file() -> File {
     f
 }
 
+/// The CGFX twin of `citrustool_h3d::testing::bch_triangle`: one plain triangle "tri" with the
+/// material "flat" (stage 0 takes texture "tex", the others hand it on; never culled, depth
+/// test and write, no blending, no lighting) and the 8×8 RGBA8 texture "tex" of `pixels`.
+pub fn cgfx_triangle(pixels: &[u8]) -> Vec<u8> {
+    let mut f = File::default();
+    f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
+    f.b.resize(0x14, 0);
+    f.b.extend_from_slice(b"DATA");
+    f.b.resize(0x14 + 8 + 128, 0);
+    let raw = floats(&[
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+        2.0, 0.0, 0.0, 1.0, 0.0, //
+        0.0, 2.0, 0.0, 0.0, 1.0,
+    ]);
+    let a = [
+        f.attribute(0, 0x1406, 3, 1.0, 0),
+        f.attribute(4, 0x1406, 2, 1.0, 12),
+    ];
+    let buffer = f.interleaved(20, &raw, &a);
+    let sub = f.sub_mesh(&[], 0, 0, &[0, 1, 2], false);
+    let shape = f.shape([0.0, 0.0, 0.0], &[sub], &[buffer]);
+    let mesh = f.mesh("tri", 0, 0, 1, 0);
+    // the fragment stages: no light tables, no bump
+    let shader = f.alloc(0xF4);
+    f.u32(shader + 0x1C, u32::MAX);
+    for s in 0..6usize {
+        let env = shader + 0x2C + 28 * s;
+        let first = [0xC0u32, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8][s];
+        let source = if s == 0 {
+            0x0003 | 0x0003 << 16
+        } else {
+            0x0FFF_0FFF
+        };
+        f.u32(env + 4, source);
+        f.u32(env + 8, 0x804F_0000 | first);
+    }
+    f.u32(shader + 0xD8, 0x000F_0104);
+    let name = f.text("tex");
+    let texture = f.record(0x20, 0x2000_0004, b"TXOB", "tex");
+    f.link(texture + 0x18, name);
+    let mapper = f.alloc(0x4C);
+    f.u32(mapper, 0x8000_0000);
+    f.link(mapper + 8, texture);
+    f.u32(mapper + 0x10, 2 | 4);
+    f.u32(mapper + 0x14, 0x000F_0083);
+    let material = f.record(0x2C0, 0x0800_0000, b"MTOB", "");
+    // emission, ambient, diffuse as the BCH twin's bytes
+    f.floats(material + 0x24, &[0.0, 0.0, 0.0, 1.0]);
+    f.floats(material + 0x34, &[0.2, 0.2, 0.2, 1.0]);
+    f.floats(material + 0x44, &[1.0, 1.0, 1.0, 1.0]);
+    f.u32(material + 0x108, 3); // never culled
+    f.u32(material + 0x118, 3); // depth test and write
+    f.u32(material + 0x140, 0x0101_0000);
+    f.u32(material + 0x144, 0x000F_0101);
+    f.floats(material + 0x17C, &[1.0, 1.0]);
+    f.floats(
+        material + 0x194,
+        &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    );
+    f.link(material + 0x274, mapper);
+    f.link(material + 0x288, shader);
+    let model = f.record(0xE4, 0x4000_0012, b"CMDL", "tri");
+    f.list(model + 0xB4, &[mesh]);
+    f.dict(model + 0xBC, &[("flat", material)]);
+    f.list(model + 0xC4, &[shape]);
+    let data = f.bytes(pixels);
+    let image = f.alloc(0x14);
+    f.u32(image + 8, pixels.len() as u32);
+    f.link(image + 12, data);
+    let tex = f.record(0x40, 0x2000_0011, b"TXOB", "tex");
+    f.u32(tex + 0x18, 8);
+    f.u32(tex + 0x1C, 8);
+    f.u32(tex + 0x28, 1);
+    f.u32(tex + 0x34, 0);
+    f.link(tex + 0x38, image);
+    f.dict(0x14 + 8, &[("tri", model)]);
+    f.dict(0x14 + 8 + 8, &[("tex", tex)]);
+    f.finished()
+}
+
 /// A file whose model lists one shape's big sub-mesh many times over: small on disk, huge unpacked.
 pub fn cgfx_aliased(lists: usize, indices: usize) -> Vec<u8> {
     let mut f = File::default();

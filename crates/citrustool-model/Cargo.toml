@@ -13,6 +13,7 @@ test-support = []
 [dependencies]
 citrus-core.workspace = true
 citrustool-archive.workspace = true
+citrustool-h3d.workspace = true
 citrustool-texture.workspace = true
 png.workspace = true
 serde.workspace = true
@@ -23,5 +24,6 @@ toml.workspace = true
 
 [dev-dependencies]
 citrustool-archive = { workspace = true, features = ["test-support"] }
+citrustool-h3d = { workspace = true, features = ["test-support"] }
 citrustool-model = { path = ".", features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }

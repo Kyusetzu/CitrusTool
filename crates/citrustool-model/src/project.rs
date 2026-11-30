@@ -7,17 +7,18 @@ use std::path::{Path, PathBuf};
 use citrus_core::output::{Cancel, lies_inside};
 use citrustool_archive::verdicts::{Stamp, Verdicts};
 use citrustool_archive::{members, wrap};
-use citrustool_texture::{cbmd, cgfx as texture_cgfx, lz11, pica};
+use citrustool_h3d as h3d;
+use citrustool_texture::{bch as texture_bch, cbmd, cgfx as texture_cgfx, lz11, pica};
 use serde::Deserialize;
 
 use crate::ModelError;
 use crate::anim::{self, Animation, Kind};
-use crate::cgfx;
 use crate::export::{Clip, Options, export, safe_name};
 use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
+use crate::{bch, cgfx};
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -228,12 +229,13 @@ type KeptHead = (
     Option<Vec<u8>>,
 );
 
-/// What the model lists found of one loose file: whether it is a CGFX ([`head_of`] gave a
-/// head), whether that head may hold models ([`cgfx::may_hold_models`]), and whether it is a
-/// support file, once asked.
+/// What the model lists found of one loose file: whether it is a CGFX or a BCH ([`head_of`]
+/// gave a head of that kind), whether that head may hold models ([`cgfx::may_hold_models`],
+/// [`bch::may_hold_models`]), and whether it is a support file, once asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts {
     cgfx: bool,
+    bch: bool,
     models: bool,
     support: Option<bool>,
 }
@@ -242,7 +244,7 @@ impl Facts {
     /// The two bytes a kept verdict holds of them.
     fn encode(self) -> Vec<u8> {
         vec![
-            u8::from(self.cgfx) | u8::from(self.models) << 1,
+            u8::from(self.cgfx) | u8::from(self.models) << 1 | u8::from(self.bch) << 2,
             self.support.map_or(2, u8::from),
         ]
     }
@@ -258,9 +260,11 @@ impl Facts {
             2 => None,
             _ => return None,
         };
-        let (cgfx, models) = (flags & 1 != 0, flags & 2 != 0);
-        (flags < 4 && (cgfx || !models && support.is_none())).then_some(Facts {
+        let (cgfx, models, bch) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+        let scene = cgfx || bch;
+        (flags < 8 && !(cgfx && bch) && (scene || !models && support.is_none())).then_some(Facts {
             cgfx,
+            bch,
             models,
             support,
         })
@@ -274,8 +278,9 @@ const VERDICT_TOOL: &str = "model";
 /// a support file is) the kept verdicts are made by: bumped with any change to it, so verdicts
 /// of the version before are dropped. 2: an NDCF file's head is
 /// read as far as its deflate tables take ([`wrap::read_head`]). 3: a container's members with
-/// models kept under its path and [`MEMBERS_KEY`].
-const VERDICT_JUDGE: u32 = 3;
+/// models kept under its path and [`MEMBERS_KEY`]. 4: BCH files and members with 0x22 models
+/// ([`bch::may_hold_models`]), and [`Facts::bch`].
+const VERDICT_JUDGE: u32 = 4;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -331,49 +336,114 @@ struct LastTop {
 const BANNER: &str = "exefs/banner.bin";
 const BANNER_HEAD: usize = 0x88;
 
-/// A CGFX file's bytes: as it is, unpacked from LZ10 or LZ11 (Tomodachi Life's `_LZ.bin`) under
-/// any name, or the first part of a banner.
-pub fn cgfx_bytes(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
-    // BLZ leaves the start raw: a CGFX magic shows through it. A header that states the file's
-    // own length is a plain CGFX; else BLZ is asked, and only a sound CGFX inside counts
-    if wrap::plain_sound(&bytes, bytes.len() as u64) {
-        return Some(bytes);
+/// The two kinds of model files: CGFX and BCH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneKind {
+    Cgfx,
+    Bch,
+}
+
+impl SceneKind {
+    /// The kind plain bytes start as.
+    pub fn of(bytes: &[u8]) -> Option<SceneKind> {
+        if bytes.starts_with(b"CGFX") {
+            Some(SceneKind::Cgfx)
+        } else if h3d::is_bch(bytes) {
+            Some(SceneKind::Bch)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether plain bytes start as a model file (CGFX or BCH).
+fn scene_magic(b: &[u8]) -> bool {
+    SceneKind::of(b).is_some()
+}
+
+/// Whether `b`, the first bytes of a file of `len` bytes, are a whole plain model file by its own
+/// header: a CGFX that states `len` as its size, or a BCH all of whose sections lie in `b` (and
+/// within the raw prefix of a BLZ footer, if it ends in one). Such a file is no BLZ.
+fn plain_scene(b: &[u8], len: u64) -> bool {
+    wrap::plain_sound(b, len) || (b.len() as u64 == len && texture_bch::plain_sound(b))
+}
+
+/// A model file's kind and plain bytes: CGFX or BCH as it is, unpacked from LZ10 or LZ11
+/// (Tomodachi Life's `_LZ.bin`), CX LH or BLZ under any name, or the first part of a banner.
+pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
+    let kind = |b: Vec<u8>| SceneKind::of(&b).map(|k| (k, b));
+    // BLZ leaves the start raw: a magic shows through it. A header that states the file's own
+    // extent is a plain file; else BLZ is asked, and only a sound file inside counts
+    if plain_scene(&bytes, bytes.len() as u64) {
+        return kind(bytes);
     }
     if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&bytes, bytes.len(), 16) {
         let n = wrap::unpacked_len(wrap::Wrap::Blz, &bytes);
-        let sound = inner.starts_with(b"CGFX") && n.is_some_and(|n| wrap::inner_sound(&inner, n));
+        let sound = scene_magic(&inner) && n.is_some_and(|n| wrap::inner_sound(&inner, n));
         return if sound {
-            lz11::decompress(&bytes).ok()
+            lz11::decompress(&bytes).ok().and_then(kind)
         } else {
             None
         };
     }
-    if bytes.starts_with(b"CGFX") {
-        return Some(bytes);
+    if scene_magic(&bytes) {
+        return kind(bytes);
     }
     // a banner: the part for all languages holds the model, the others its text
     if is_banner(name, &bytes) {
         let banner = cbmd::read(&bytes).ok()?;
         let out = lz11::decompress(&banner.parts.first()?.bytes).ok()?;
-        return out.starts_with(b"CGFX").then_some(out);
+        return out.starts_with(b"CGFX").then_some((SceneKind::Cgfx, out));
     }
     // one whole stream: a chain of streams opens in hex only
     if wrap::detect(&bytes).is_some()
-        && wrap::head(&bytes, bytes.len(), 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX"))
+        && wrap::head(&bytes, bytes.len(), 4).is_some_and(|(_, inner)| scene_magic(&inner))
     {
-        return lz11::decompress(&bytes).ok();
+        return lz11::decompress(&bytes).ok().and_then(kind);
     }
     None
+}
+
+/// The models of a model file's plain bytes, CGFX or BCH.
+pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::models(bytes),
+        _ => cgfx::models(bytes),
+    }
+}
+
+/// The names of [`models_of`].
+pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::model_names(bytes),
+        _ => cgfx::model_names(bytes),
+    }
+}
+
+/// The light tables of a model file's plain bytes, CGFX or BCH.
+pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::luts(bytes),
+        _ => cgfx::luts(bytes),
+    }
+}
+
+/// The textures of a model file's plain bytes, CGFX or BCH.
+fn textures_of(bytes: &[u8]) -> Option<Vec<texture_cgfx::CgfxTexture>> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => texture_bch::textures(bytes).ok(),
+        _ => texture_cgfx::textures(bytes).ok(),
+    }
 }
 
 fn is_banner(name: &str, head: &[u8]) -> bool {
     name.eq_ignore_ascii_case("banner.bin") && head.starts_with(b"CBMD")
 }
 
-/// Whether a file's name and first bytes say it may hold a CGFX file: whatever its extension
-/// (`.bcres`, `.bcmdl`, `.bcsdr` and others hold the same format), plain or LZ10/LZ11-packed.
-pub fn may_hold_cgfx(name: &str, head: &[u8]) -> bool {
-    is_banner(name, head) || head.starts_with(b"CGFX") || wrap::by_type(head).is_some()
+/// Whether a file's name and first bytes say it may hold a model file (CGFX or BCH): whatever
+/// its extension (`.bcres`, `.bcmdl`, `.bch` and others), plain or packed.
+pub fn may_hold_scene(name: &str, head: &[u8]) -> bool {
+    is_banner(name, head) || scene_magic(head) || wrap::by_type(head).is_some()
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -422,7 +492,7 @@ fn shared_folders(a: &str, b: &str) -> usize {
 
 /// The decoded mip levels of a file's textures, by name.
 fn decode_textures(bytes: &[u8], names: &[String], out: &mut Textures) {
-    let Ok(textures) = texture_cgfx::textures(bytes) else {
+    let Some(textures) = textures_of(bytes) else {
         return;
     };
     for t in textures {
@@ -451,16 +521,16 @@ fn decode_textures(bytes: &[u8], names: &[String], out: &mut Textures) {
 
 /// The light tables of a file that are wanted.
 fn decode_tables(bytes: &[u8], keys: &[String], out: &mut Textures) {
-    for (key, table) in cgfx::luts(bytes).unwrap_or_default() {
+    for (key, table) in luts_of(bytes).unwrap_or_default() {
         if keys.contains(&key) {
             out.luts.entry(key).or_insert(table);
         }
     }
 }
 
-/// The names of the textures in a CGFX file.
+/// The names of the textures in a model file.
 fn texture_names(bytes: &[u8]) -> Vec<String> {
-    texture_cgfx::textures(bytes)
+    textures_of(bytes)
         .map(|t| t.into_iter().map(|t| t.name).collect())
         .unwrap_or_default()
 }
@@ -490,7 +560,7 @@ impl ModelProject {
     /// project's lists read before while the file stays as it is ([`Self::heads`]), else read.
     fn head(&self, rel: &str, full: &Path) -> Option<Vec<u8>> {
         let facts = self.facts(rel, full);
-        if !facts.cgfx {
+        if !facts.cgfx && !facts.bch {
             return None;
         }
         let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,9 +595,14 @@ impl ModelProject {
             Some(facts) => (facts, None),
             None => {
                 let head = head_of(full, rel.rsplit('/').next().unwrap_or(rel));
+                let kind = head.as_deref().and_then(SceneKind::of);
                 let facts = Facts {
-                    cgfx: head.is_some(),
-                    models: head.as_ref().is_some_and(|h| cgfx::may_hold_models(h)),
+                    cgfx: kind == Some(SceneKind::Cgfx),
+                    bch: kind == Some(SceneKind::Bch),
+                    models: head.as_ref().is_some_and(|h| match kind {
+                        Some(SceneKind::Bch) => bch::may_hold_models(h),
+                        _ => cgfx::may_hold_models(h),
+                    }),
                     support: None,
                 };
                 self.keep(rel, full, stamp, facts);
@@ -634,7 +709,7 @@ impl ModelProject {
         out
     }
 
-    /// The bytes of the CGFX file at `path`.
+    /// The plain bytes of the model file (CGFX or BCH) at `path`.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, ModelError> {
         let refuse = || ModelError::NotModel(path.to_string());
         if path.contains('\\')
@@ -648,12 +723,14 @@ impl ModelProject {
             return Err(refuse());
         }
         if let Some(bytes) = self.member_bytes(path)? {
-            return cgfx_bytes("", bytes).ok_or_else(refuse);
+            return scene_bytes("", bytes).map(|(_, b)| b).ok_or_else(refuse);
         }
         self.inside(&self.root.join(path), path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
         let bytes = read_bounded(&self.root.join(path))?;
-        cgfx_bytes(name, bytes).ok_or_else(|| ModelError::NotModel(path.to_string()))
+        scene_bytes(name, bytes)
+            .map(|(_, b)| b)
+            .ok_or_else(|| ModelError::NotModel(path.to_string()))
     }
 
     /// The CGFX files that hold no model, only what models use: animations, light tables, lights,
@@ -667,7 +744,7 @@ impl ModelProject {
                 let name = p.rsplit('/').next().unwrap_or(p);
                 let full = self.root.join(p);
                 let facts = self.facts(p, &full);
-                if !facts.cgfx {
+                if !facts.cgfx && !facts.bch {
                     return false;
                 }
                 if let Some(support) = facts.support {
@@ -676,11 +753,20 @@ impl ModelProject {
                 let Some(head) = self.head(p, &full) else {
                     return false;
                 };
+                if facts.bch {
+                    // a BCH without models that holds light tables
+                    let support = !facts.models
+                        && h3d::support(head.get(4).copied().unwrap_or(0), h3d::Slot::Luts)
+                            == h3d::Support::Read
+                        && h3d::head_count(&head, h3d::Slot::Luts).is_some_and(|n| n > 0);
+                    self.learn_support(p, &full, support);
+                    return support;
+                }
                 let support = self
                     .support_by_prefix(&full, name, head)
                     .unwrap_or_else(|| {
                         self.read(p)
-                            .is_ok_and(|b| cgfx::model_names(&b).is_ok_and(|n| n.is_empty()))
+                            .is_ok_and(|b| model_names_of(&b).is_ok_and(|n| n.is_empty()))
                     });
                 self.learn_support(p, &full, support);
                 support
@@ -745,7 +831,7 @@ impl ModelProject {
                 .into_iter()
                 .map(|a| a.name)
                 .collect(),
-            light_tables: cgfx::luts(&bytes)
+            light_tables: luts_of(&bytes)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(n, _)| n)
@@ -814,7 +900,7 @@ impl ModelProject {
             if bytes.starts_with(b"DVLB") {
                 return Ok(bytes);
             }
-            return cgfx_bytes("", bytes).ok_or_else(refuse);
+            return scene_bytes("", bytes).map(|(_, b)| b).ok_or_else(refuse);
         }
         if in_romfs {
             self.inside(&self.root.join(path), path)?;
@@ -887,16 +973,24 @@ impl ModelProject {
             }
             let mut found = Vec::new();
             let walked = members::walk(&self.root, &path, &mut |m| {
-                if !m.head.starts_with(b"CGFX") {
+                let Some(kind) = SceneKind::of(m.head) else {
                     return members::Step::Enter;
-                }
+                };
                 // shown from the walk cache, cut short: judged as without the cache, unless its
                 // first bytes settle it
-                if m.short && !m.whole && cgfx::models_known(m.head).is_none() {
+                let known = match kind {
+                    SceneKind::Cgfx => cgfx::models_known(m.head).is_some(),
+                    SceneKind::Bch => bch::models_known(m.head).is_some(),
+                };
+                if m.short && !m.whole && !known {
                     return members::Step::More;
                 }
                 // the head settles it: a dictionary past it counts as models
-                if cgfx::may_hold_models(m.head) {
+                let models = match kind {
+                    SceneKind::Cgfx => cgfx::may_hold_models(m.head),
+                    SceneKind::Bch => bch::may_hold_models(m.head),
+                };
+                if models {
                     found.push(m.address.to_string());
                 }
                 members::Step::Skip
@@ -916,12 +1010,12 @@ impl ModelProject {
 
     /// The names of the models in the file at `path`.
     pub fn model_names(&self, path: &str) -> Result<Vec<String>, ModelError> {
-        cgfx::model_names(&self.read(path)?)
+        model_names_of(&self.read(path)?)
     }
 
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
-        cgfx::models(&self.read(path)?)
+        models_of(&self.read(path)?)
     }
 
     /// The GARC of the member at `path` and where its original is kept, both checked to stay
@@ -989,8 +1083,12 @@ impl ModelProject {
     /// Writes a changed CGFX file at `path`, packed as the file there is. The first change keeps the
     /// original. The same bytes change nothing.
     pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<(), ModelError> {
-        if self.read(path)? == cgfx {
+        let now = self.read(path)?;
+        if now == cgfx {
             return Ok(());
+        }
+        if SceneKind::of(&now) == Some(SceneKind::Bch) {
+            return Err(ModelError::Export("BCH is read-only for now".into()));
         }
         if members::is_member(&self.root, path) {
             return self.save_member(path, cgfx).map(|_| ());
@@ -1114,7 +1212,7 @@ impl ModelProject {
             for texture in texture_names(&bytes) {
                 by_name.entry(texture).or_default().push(path.clone());
             }
-            for (key, _) in cgfx::luts(&bytes).unwrap_or_default() {
+            for (key, _) in luts_of(&bytes).unwrap_or_default() {
                 tables.entry(key).or_default().push(path.clone());
             }
         }
@@ -1204,7 +1302,12 @@ impl ModelProject {
 
     /// What plays together under this name in the file at `path`.
     pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
-        let mut list = anim::animations(&self.read(path)?)?;
+        let bytes = self.read(path)?;
+        // BCH animations are not read yet
+        if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
+            return Ok(Vec::new());
+        }
+        let mut list = anim::animations(&bytes)?;
         let names: Vec<String> = list.iter().map(|a| a.name.clone()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         list.retain(|a| {
@@ -1328,7 +1431,7 @@ fn heads_so_far() -> u64 {
     HEADS.with(std::cell::Cell::get)
 }
 
-/// The first bytes of a CGFX file, unpacked if need be; `None` for any other file.
+/// The first bytes of a CGFX or BCH file, unpacked if need be; `None` for any other file.
 fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     #[cfg(test)]
     HEADS.with(|h| h.set(h.get() + 1));
@@ -1342,16 +1445,16 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
     let mut bytes = std::fs::File::open(path)
         .and_then(|mut f| wrap::read_head(&mut f, HEAD as usize, size, Some(name)))
         .ok()?;
-    // unpacked once: a BLZ file's raw start may read as a CGFX of its own
-    let packed = if wrap::plain_sound(&bytes, len) {
+    // unpacked once: a BLZ file's raw start may read as a CGFX or BCH of its own
+    let packed = if plain_scene(&bytes, len) {
         None
     } else {
         wrap::head(&bytes, size, limit)
     };
     if let Some((wrap::Wrap::Blz, out)) = packed {
-        return out.starts_with(b"CGFX").then_some(out);
+        return scene_magic(&out).then_some(out);
     }
-    if bytes.starts_with(b"CGFX") {
+    if scene_magic(&bytes) {
         bytes.truncate(HEAD as usize);
         return Some(bytes);
     }
@@ -1362,7 +1465,7 @@ fn head_of(path: &Path, name: &str) -> Option<Vec<u8>> {
         return out.starts_with(b"CGFX").then_some(out);
     }
     let (_, out) = packed?;
-    out.starts_with(b"CGFX").then_some(out)
+    scene_magic(&out).then_some(out)
 }
 
 /// What a CGFX file holds for models besides models.
@@ -1482,8 +1585,8 @@ pub fn romfs_path(path: &str) -> &str {
     path.split_once("/romfs/").map_or(path, |(_, rest)| rest)
 }
 
-/// Whether the file at `path` may hold a CGFX file: [`may_hold_cgfx`], and for a packed one a
-/// first unpacked CGFX magic (read from its first bytes, the whole file only later).
+/// Whether the file at `path` may hold a CGFX or BCH file: [`may_hold_scene`], and for a packed
+/// one a first unpacked magic (read from its first bytes, the whole file only later).
 fn path_may_hold(path: &Path, name: &str) -> bool {
     use std::io::Read;
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
@@ -1493,21 +1596,21 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     else {
         return false;
     };
-    if !may_hold_cgfx(name, &head) {
+    if !may_hold_scene(name, &head) {
         return false;
     }
-    // a BLZ file (read whole by `read_head`) shows its raw start: only a sound CGFX inside
-    if !wrap::plain_sound(&head, len)
+    // a BLZ file (read whole by `read_head`) shows its raw start: only a sound file inside
+    if !plain_scene(&head, len)
         && let Some((wrap::Wrap::Blz, inner)) = wrap::head(&head, size, 16)
     {
-        return inner.starts_with(b"CGFX")
+        return scene_magic(&inner)
             && wrap::unpacked_len(wrap::Wrap::Blz, &head)
                 .is_some_and(|n| wrap::inner_sound(&inner, n));
     }
-    if is_banner(name, &head) || head.starts_with(b"CGFX") {
+    if is_banner(name, &head) || scene_magic(&head) {
         return true;
     }
-    if !wrap::head(&head, size, 4).is_some_and(|(_, inner)| inner.starts_with(b"CGFX")) {
+    if !wrap::head(&head, size, 4).is_some_and(|(_, inner)| scene_magic(&inner)) {
         return false;
     }
     if head.len() as u64 >= len {
@@ -1519,7 +1622,7 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
         return true;
     }
     // one whole stream: a chain of streams opens in hex only. While listing only a first stream
-    // that ends inside the first MiB tells otherwise; opening ([`cgfx_bytes`]) checks the whole
+    // that ends inside the first MiB tells otherwise; opening ([`scene_bytes`]) checks the whole
     let mut head = Vec::new();
     if std::fs::File::open(path)
         .and_then(|f| f.take(wrap::CHAIN_PROBE).read_to_end(&mut head))
@@ -1538,6 +1641,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// [`scene_bytes`]' plain bytes.
+    fn plain_of(name: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        scene_bytes(name, bytes).map(|(_, b)| b)
+    }
     use crate::testing::{self, cgfx_model, cgfx_textures_only, project};
 
     #[test]
@@ -1565,7 +1673,7 @@ mod tests {
         std::fs::write(&path, &stored).unwrap();
         assert!(path_may_hold(&path, "a_LZ.bin"));
         // opening reads it whole, and the stream does not hold
-        assert_eq!(cgfx_bytes("a_LZ.bin", stored), None);
+        assert_eq!(plain_of("a_LZ.bin", stored), None);
     }
 
     #[test]
@@ -1576,10 +1684,7 @@ mod tests {
             packed.starts_with(b"CGFX"),
             "the test needs the magic to show"
         );
-        assert_eq!(
-            cgfx_bytes("thing.bcrez", packed.clone()),
-            Some(cgfx_model())
-        );
+        assert_eq!(plain_of("thing.bcrez", packed.clone()), Some(cgfx_model()));
         let file = "0000/romfs/a/thing.bcrez";
         let dir = project(&BTreeMap::from([(file, packed.clone())]));
         let p = ModelProject::open(dir.path()).unwrap();
@@ -1589,7 +1694,7 @@ mod tests {
         let mut fake = cgfx_model();
         fake[12..16].copy_from_slice(&7u32.to_le_bytes());
         let fake = blz::compress(&fake).unwrap();
-        assert_eq!(cgfx_bytes("fake.bin", fake), None);
+        assert_eq!(plain_of("fake.bin", fake), None);
     }
 
     #[test]
@@ -1619,7 +1724,7 @@ mod tests {
         let mut chain = lz11::compress(&cgfx_model());
         chain.resize(chain.len().div_ceil(4) * 4, 0xFF);
         chain.extend(lz11::compress(&cgfx_model()));
-        assert_eq!(cgfx_bytes("a.dat", chain.clone()), None);
+        assert_eq!(plain_of("a.dat", chain.clone()), None);
         let dir = project(&BTreeMap::from([
             ("0000/romfs/b/chain.dat", chain),
             ("0000/romfs/b/one.dat", lz11::compress(&cgfx_model())),

@@ -869,7 +869,9 @@ version = "0.1.0"
 dependencies = [
  "citrustool-archive",
  "citrustool-h3d",
+ "citrustool-model",
  "citrustool-texture",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -879,6 +881,7 @@ version = "0.1.0"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
+ "citrustool-h3d",
  "citrustool-model",
  "citrustool-texture",
  "png",

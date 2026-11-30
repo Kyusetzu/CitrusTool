@@ -20,7 +20,7 @@ const PLAIN: u32 = 0x4000_0012;
 /// A particle set in the models' dictionary: it has no meshes.
 const PARTICLES: u32 = 0x4000_0112;
 /// Limits no real file comes near; a broken file must not ask for more.
-const MAX_BONES: usize = 4096;
+pub(crate) const MAX_BONES: usize = 4096;
 /// A bone's flag: it does not inherit its parent's scale (Maya's segment scale compensation).
 const SEGMENT_SCALE: u32 = 1 << 5;
 /// Where a bone holds its billboard mode: after its three matrices (local, world, inverse).
@@ -28,7 +28,7 @@ const BILLBOARD: usize = 0xD4;
 const MAX_VERTICES: usize = 1 << 22;
 /// Indices of one model. The largest real model has far fewer; lists that point at one big part
 /// many times must not unpack to more than this.
-const MAX_INDICES: usize = 1 << 24;
+pub(crate) const MAX_INDICES: usize = 1 << 24;
 
 pub(crate) fn bad(why: impl Into<String>) -> ModelError {
     ModelError::format(WHAT, why)
@@ -623,26 +623,33 @@ fn triangles(r: &Reader, face: usize, out: &mut Vec<u32>) -> Option<()> {
         if out.len().saturating_add(list.len().saturating_mul(3)) > MAX_INDICES {
             return None;
         }
-        match mode {
-            0 => out.extend(list.chunks_exact(3).flatten()),
-            1 => {
-                for (i, w) in list.windows(3).enumerate() {
-                    if w[0] != w[1] && w[1] != w[2] && w[0] != w[2] {
-                        if i % 2 == 0 {
-                            out.extend([w[0], w[1], w[2]]);
-                        } else {
-                            out.extend([w[1], w[0], w[2]]);
-                        }
+        assemble(mode, &list, out)?;
+    }
+    Some(())
+}
+
+/// The triangles of one list of indices drawn in `mode` (the GPU's primitive modes: 0 triangles,
+/// 1 strip, 2 fan; others draw nothing). `None` for a fan without its centre.
+pub(crate) fn assemble(mode: u8, list: &[u32], out: &mut Vec<u32>) -> Option<()> {
+    match mode {
+        0 => out.extend(list.chunks_exact(3).flatten()),
+        1 => {
+            for (i, w) in list.windows(3).enumerate() {
+                if w[0] != w[1] && w[1] != w[2] && w[0] != w[2] {
+                    if i % 2 == 0 {
+                        out.extend([w[0], w[1], w[2]]);
+                    } else {
+                        out.extend([w[1], w[0], w[2]]);
                     }
                 }
             }
-            2 => {
-                for w in list.get(1..)?.windows(2) {
-                    out.extend([list[0], w[0], w[1]]);
-                }
-            }
-            _ => {}
         }
+        2 => {
+            for w in list.get(1..)?.windows(2) {
+                out.extend([list[0], w[0], w[1]]);
+            }
+        }
+        _ => {}
     }
     Some(())
 }
@@ -818,7 +825,7 @@ fn words(r: &Reader, at: usize, n: usize) -> Option<Vec<u32>> {
     (0..n).map(|i| r.u32(at + 4 * i)).collect()
 }
 
-fn source(v: u32) -> Source {
+pub(crate) fn source(v: u32) -> Source {
     match v & 0xF {
         0 => Source::Primary,
         1 => Source::FragmentPrimary,
@@ -833,7 +840,7 @@ fn source(v: u32) -> Source {
     }
 }
 
-fn color_operand(v: u32) -> Operand {
+pub(crate) fn color_operand(v: u32) -> Operand {
     let v = v & 0xF;
     Operand {
         channel: match v & !1 {
@@ -847,7 +854,7 @@ fn color_operand(v: u32) -> Operand {
     }
 }
 
-fn alpha_operand(v: u32) -> Operand {
+pub(crate) fn alpha_operand(v: u32) -> Operand {
     let v = v & 7;
     Operand {
         channel: match v & !1 {
@@ -860,7 +867,7 @@ fn alpha_operand(v: u32) -> Operand {
     }
 }
 
-fn combine(v: u32) -> Combine {
+pub(crate) fn combine(v: u32) -> Combine {
     match v & 0xF {
         1 => Combine::Modulate,
         2 => Combine::Add,
@@ -875,7 +882,7 @@ fn combine(v: u32) -> Combine {
     }
 }
 
-fn scale(v: u32) -> f32 {
+pub(crate) fn scale(v: u32) -> f32 {
     match v & 3 {
         1 => 2.0,
         2 => 4.0,
@@ -903,7 +910,7 @@ fn factor(v: u32) -> Factor {
     }
 }
 
-fn wrap(v: u32) -> Wrap {
+pub(crate) fn wrap(v: u32) -> Wrap {
     match v & 3 {
         0 => Wrap::ClampToEdge,
         1 => Wrap::ClampToBorder,
@@ -941,12 +948,7 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
     };
     for (reg, value) in registers(&words(r, at + 0x140, 6)?) {
         if reg == 0x101 {
-            blend.equation = (value & 7) as u8;
-            blend.alpha_equation = ((value >> 8) & 7) as u8;
-            blend.src = factor(value >> 16);
-            blend.dst = factor(value >> 20);
-            blend.src_alpha = factor(value >> 24);
-            blend.dst_alpha = factor(value >> 28);
+            blend_function(&mut blend, value);
         }
     }
     let mut out = Material {
@@ -1042,23 +1044,7 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
         let mut update = 0;
         for (reg, value) in registers(&words(r, shader + 0xD4, 8)?) {
             match reg {
-                0x104 => {
-                    let compare = ((value >> 8) & 0xFF) as u8;
-                    out.alpha_test = if value & 1 == 0 {
-                        AlphaTest::Off
-                    } else {
-                        match (value >> 4) & 7 {
-                            0 => AlphaTest::Never,
-                            1 => AlphaTest::Always,
-                            2 => AlphaTest::Equal(compare),
-                            3 => AlphaTest::NotEqual(compare),
-                            4 => AlphaTest::Less(compare),
-                            5 => AlphaTest::LessEqual(compare),
-                            6 => AlphaTest::Greater(compare),
-                            _ => AlphaTest::GreaterEqual(compare),
-                        }
-                    };
-                }
+                0x104 => out.alpha_test = alpha_test(value),
                 0xE0 => update = value,
                 0xFD => {
                     let byte = |shift: u32| ((value >> shift) & 0xFF) as f32 / 255.0;
@@ -1118,6 +1104,34 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
     Some(out)
 }
 
+/// The alpha test register (0x104): bit 0 on, bits 4–6 the comparison, bits 8–15 the reference.
+pub(crate) fn alpha_test(value: u32) -> AlphaTest {
+    let compare = ((value >> 8) & 0xFF) as u8;
+    if value & 1 == 0 {
+        return AlphaTest::Off;
+    }
+    match (value >> 4) & 7 {
+        0 => AlphaTest::Never,
+        1 => AlphaTest::Always,
+        2 => AlphaTest::Equal(compare),
+        3 => AlphaTest::NotEqual(compare),
+        4 => AlphaTest::Less(compare),
+        5 => AlphaTest::LessEqual(compare),
+        6 => AlphaTest::Greater(compare),
+        _ => AlphaTest::GreaterEqual(compare),
+    }
+}
+
+/// The blend function register (0x101): equations and the four factors.
+pub(crate) fn blend_function(blend: &mut Blend, value: u32) {
+    blend.equation = (value & 7) as u8;
+    blend.alpha_equation = ((value >> 8) & 7) as u8;
+    blend.src = factor(value >> 16);
+    blend.dst = factor(value >> 20);
+    blend.src_alpha = factor(value >> 24);
+    blend.dst_alpha = factor(value >> 28);
+}
+
 /// The material's colours by the number a stage uses for its constant: 0–5 the constants (after
 /// the five named colours), 6–10 the named colours.
 fn constant_slot(constant: usize) -> usize {
@@ -1134,7 +1148,7 @@ fn env_register(stage: usize) -> u16 {
 }
 
 /// Says what each map is for, from its mapping, the bump setting and how the stages use it.
-fn assign_roles(material: &mut Material, bump: Option<(usize, u32)>) {
+pub(crate) fn assign_roles(material: &mut Material, bump: Option<(usize, u32)>) {
     let stages = material.stages;
     let mut base_taken = false;
     for unit in 0..3 {

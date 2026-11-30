@@ -15,7 +15,14 @@
 //! that are not constant of (mean absolute difference between neighbouring pixels) / (mean
 //! absolute deviation from the channel's mean); the reading with the lower value wins. Equal
 //! values are ties (formats with the same layout, such as L8 and A8, always tie), images with no
-//! channel that varies are flat. Only counts are printed: no names, paths or addresses.
+//! channel that varies are flat.
+//!
+//! Every 0x22 BCH's models and lookup tables are read (survey B): per occurrence the counts of
+//! models, model materials, meshes, submeshes, bones and lookup tables must equal the survey's,
+//! with no model failing. Per distinct BCH the models go through `citrustool-model`: the
+//! normals' length and each bone's world × inverse matrix are checked against the survey's
+//! rates, each model renders one 64×64 frame, and one model in 100 exports to GLB in a
+//! temporary folder. Only counts are printed: no names, paths or addresses.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -49,7 +56,7 @@ fn files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
 }
 
 /// What one worker counted.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Tally {
     counts: BTreeMap<String, u64>,
     errors: BTreeMap<String, u64>,
@@ -58,6 +65,9 @@ struct Tally {
 impl Tally {
     fn add(&mut self, key: impl Into<String>) {
         *self.counts.entry(key.into()).or_default() += 1;
+    }
+    fn add_n(&mut self, key: impl Into<String>, n: usize) {
+        *self.counts.entry(key.into()).or_default() += n as u64;
     }
     fn fail(&mut self, why: impl Into<String>) {
         *self.errors.entry(why.into()).or_default() += 1;
@@ -127,10 +137,187 @@ fn compare(own: Option<f64>, other: Option<f64>) -> &'static str {
     }
 }
 
-/// Shared between the workers: the distinct BCH and textures seen.
+/// Shared between the workers: the distinct BCH and textures seen, and what the models of each
+/// distinct 0x22 BCH counted (merged again for each further occurrence).
 struct Seen2 {
     bch: Mutex<HashSet<(u64, usize)>>,
     textures: Mutex<HashSet<(u64, usize)>>,
+    models: Mutex<HashMap<(u64, usize), Tally>>,
+    /// Models rendered so far: every 100th is exported.
+    rendered: AtomicUsize,
+}
+
+/// The models and lookup tables of one 0x22 BCH occurrence (survey B).
+fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
+    let key = hash_of(b);
+    if let Some(known) = seen.models.lock().unwrap().get(&key).cloned() {
+        t.merge(known);
+        return;
+    }
+    // per occurrence (kept for the next ones), and what is done once per distinct file
+    let (mut own, mut once) = (Tally::default(), Tally::default());
+    count_models(b, bch, seen, &mut own, &mut once);
+    seen.models.lock().unwrap().insert(key, own.clone());
+    t.merge(own);
+    t.merge(once);
+}
+
+fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tally) {
+    match bch.entries(Slot::Luts) {
+        Ok(e) if !e.is_empty() => {
+            t.add("lut files 0x22");
+            t.add_n("lut items 0x22", e.len());
+        }
+        Ok(_) => {}
+        Err(e) => t.fail(format!("lut entries: {e}")),
+    }
+    match h3d::luts(bch) {
+        Ok(l) => {
+            t.add_n("lut samplers 0x22", l.len());
+            // the survey counted the samplers of files with materials
+            if bch.entries(Slot::Materials).is_ok_and(|m| !m.is_empty()) {
+                t.add_n("lut samplers 0x22 with materials", l.len());
+            }
+        }
+        Err(e) => t.fail(format!("luts: {e}")),
+    }
+    let list = match h3d::models(bch) {
+        Ok(l) => l,
+        Err(e) => {
+            t.fail(format!("models: {e}"));
+            return;
+        }
+    };
+    if !list.is_empty() {
+        t.add("model files 0x22");
+    }
+    for m in &list {
+        let m = match m {
+            Ok(m) => m,
+            Err(e) => {
+                t.fail(format!("model: {e}"));
+                continue;
+            }
+        };
+        t.add("models 0x22");
+        t.add_n("model materials 0x22", m.materials.len());
+        t.add_n("meshes 0x22", m.meshes.len());
+        t.add_n("bones 0x22", m.bones.len());
+        if m.meshes.is_empty() {
+            t.add("models without meshes 0x22");
+        }
+        for mesh in &m.meshes {
+            t.add_n("submeshes 0x22", mesh.submeshes.len());
+            for sub in &mesh.submeshes {
+                t.add(format!("skinning kind {}", sub.skinning));
+                for d in &sub.draws {
+                    t.add(format!("draw mode {}", d.mode));
+                }
+                if sub.draws.is_empty() {
+                    t.add("submeshes without a draw");
+                }
+            }
+            // integer normals × W6 have unit length (±5 %) in every vertex
+            let l = &mesh.layout;
+            if let Some(a) = l
+                .attribute(1)
+                .filter(|a| a.kind != 3 && matches!(a.source, h3d::model::Source::Buffer(_)))
+                && mesh.vertices > 0
+            {
+                let unit = (0..mesh.vertices).all(|v| {
+                    l.get(b, a, v).is_some_and(|n| {
+                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() * l.uniforms[6];
+                        (len - 1.0).abs() <= 0.05
+                    })
+                });
+                t.add(if unit {
+                    "normals unit"
+                } else {
+                    "normals not unit"
+                });
+            }
+        }
+    }
+    // the neutral form: bones, a frame, and every 100th model exported
+    let models = match citrustool_model::bch::models(b) {
+        Ok(m) => m,
+        Err(e) => {
+            t.fail(format!("neutral: {e}"));
+            return;
+        }
+    };
+    for model in &models {
+        for bone in &model.bones {
+            // as the survey measured: the translation column relative to the largest translation
+            let m = citrustool_model::cgfx::multiply(&bone.world, &bone.inverse);
+            let reach = bone
+                .translation
+                .iter()
+                .chain(bone.inverse.iter().map(|r| &r[3]))
+                .fold(1.0f32, |a, v| a.max(v.abs()));
+            let off = (0..3)
+                .flat_map(|r| (0..4).map(move |c| (r, c)))
+                .map(|(r, c)| {
+                    let d = (m[r][c] - if r == c { 1.0 } else { 0.0 }).abs();
+                    if c == 3 { d / reach } else { d }
+                })
+                .fold(0.0f32, f32::max);
+            t.add(match off {
+                o if o < 1e-2 => "bone world × inverse identity",
+                o if o < 1e-1 => "bone world × inverse near",
+                _ => "bone world × inverse off",
+            });
+        }
+    }
+    let textures = own_textures(b);
+    for model in &models {
+        let camera = citrustool_model::render::Camera::framing(model);
+        let settings = citrustool_model::render::Settings::default();
+        let image = citrustool_model::render::render(model, &textures, &camera, &settings, 64, 64);
+        if image.pixels.len() == 64 * 64 {
+            once.add("models rendered");
+        }
+        if seen.rendered.fetch_add(1, Ordering::Relaxed) % 100 != 0 {
+            continue;
+        }
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let options = citrustool_model::export::Options::default();
+        match citrustool_model::export::export(model, &textures, &options, &[], dir.path()) {
+            Ok(report)
+                if report
+                    .written
+                    .iter()
+                    .any(|p| p.extension().is_some_and(|e| e == "glb")) =>
+            {
+                once.add("models exported to GLB")
+            }
+            Ok(_) => once.fail("an export without a GLB"),
+            Err(citrustool_model::ModelError::Export(e))
+                if e.ends_with("has no mesh to export") =>
+            {
+                once.add("models with no mesh to export")
+            }
+            Err(e) => once.fail(format!("export: {e}")),
+        }
+    }
+}
+
+/// The level 0 of each texture of a BCH, by name.
+fn own_textures(b: &[u8]) -> citrustool_model::render::Textures {
+    let mut out = citrustool_model::render::Textures::default();
+    for x in citrustool_texture::bch::textures(b).unwrap_or_default() {
+        let size = x.width * x.height * x.format.bits() / 8;
+        if let Some(Ok(img)) = b
+            .get(x.offset..x.offset + size)
+            .map(|d| pica::decode(x.format, d, x.width, x.height))
+        {
+            out.map.insert(
+                x.name,
+                citrustool_model::render::Texture { levels: vec![img] },
+            );
+        }
+    }
+    out
 }
 
 /// Checks one BCH occurrence `b`, found at `place` ("loose", "NARC>NARC [Camelot 0x60]", …).
@@ -162,6 +349,9 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
     t.add(format!("slots {}", bch.slot_count()));
     if h.stored_data() != h.data {
         t.add(format!("data runs into the relocation table {c:#04x}"));
+    }
+    if c == 0x22 && !h.relocated() {
+        check_models(b, &bch, seen, t);
     }
     if h3d::support(c, Slot::Textures) != Support::Read {
         t.add(format!("textures not read {c:#04x}"));
@@ -365,6 +555,8 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     let seen = Seen2 {
         bch: Mutex::default(),
         textures: Mutex::default(),
+        models: Mutex::default(),
+        rendered: AtomicUsize::new(0),
     };
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -510,6 +702,35 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     assert_eq!(t.get("textures 0x04") + t.get("textures 0x20"), 1_161 + 855);
     assert_eq!(t.get("camelot format 0x07 12"), 188);
     assert_eq!(t.get("camelot format 0x07 13"), 19);
+
+    // survey B, tables 2, 5–8 and §7.2: the models, their parts and the lookup tables of 0x22
+    for (key, n) in [
+        ("models 0x22", 93_012),
+        ("model files 0x22", 38_617),
+        ("model materials 0x22", 256_203),
+        ("meshes 0x22", 341_826),
+        ("submeshes 0x22", 338_759),
+        ("bones 0x22", 430_932),
+        ("lut items 0x22", 9_645),
+        ("lut files 0x22", 6_866),
+        ("lut samplers 0x22 with materials", 55_380),
+    ] {
+        assert_eq!(t.get(key), n, "{key}");
+    }
+    // the readings the survey checked: normals × W6 of unit length (86,895 of 87,214 meshes),
+    // world × inverse = identity (429,255 of 430,932 bones)
+    let (unit, not) = (t.get("normals unit"), t.get("normals not unit"));
+    assert!(
+        unit * 100 >= 99 * (unit + not),
+        "normals: {unit} unit, {not} not"
+    );
+    let identity = t.get("bone world × inverse identity");
+    assert!(identity * 100 >= 99 * 430_932, "bones: {identity} identity");
+    assert_eq!(
+        t.get("models rendered"),
+        seen.rendered.load(Ordering::Relaxed) as u64
+    );
+    assert!(t.get("models exported to GLB") > 0);
 
     // width and height in register 0x082: the PICA's order wins by far (a wrong order would
     // win about half); the rate is printed above

@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::Slot;
+
 /// A BCH that cannot be read as the survey's layout says.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum H3dError {
@@ -17,6 +19,10 @@ pub enum H3dError {
     /// A relocation entry whose position or value lies outside its section.
     #[error("BCH relocation {index} (flag {flag}): {why}")]
     Relocation { index: usize, flag: u8, why: String },
+    /// A slot whose layout the survey has not proven for this compat value
+    /// ([`crate::support`]).
+    #[error("BCH compat {compat:#04x}: {slot:?} not read yet")]
+    NotReadYet { compat: u8, slot: Slot },
 }
 
 impl H3dError {
