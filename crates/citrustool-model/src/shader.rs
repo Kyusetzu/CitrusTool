@@ -126,7 +126,10 @@ pub fn names(b: &[u8], at: usize) -> Option<Names> {
                 let name = u32_at(b, from + k * each + word)? as usize;
                 let text = b.get(symbols.checked_add(name)?..symbols.checked_add(size)?)?;
                 let end = text.iter().take(MAX_NAME).position(|&c| c == 0)?;
-                let name = String::from_utf8_lossy(&text[..end]).into_owned();
+                let name: String = String::from_utf8_lossy(&text[..end])
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 if !list.contains(&name) {
                     list.push(name);
                 }

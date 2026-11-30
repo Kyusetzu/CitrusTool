@@ -12,7 +12,9 @@ use citrustool_model::import::{ImportOptions, import};
 use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
-use citrustool_model::project::{AnimationIndex, AnimationInfo, ModelProject, romfs_path};
+use citrustool_model::project::{
+    AnimationIndex, AnimationInfo, ModelProject, SceneKind, romfs_path,
+};
 use citrustool_model::render::{
     Background, Camera, Projection, Settings, Shading, Viewpoint, render,
 };
@@ -560,6 +562,11 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     if let Some(lights) = &flags.light_from {
         let found = citrustool_model::project::lights_of(&project.read(lights)?)?;
         if found.is_empty() {
+            if SceneKind::of(&project.read(lights)?) == Some(SceneKind::Bch) {
+                bail!(
+                    "{lights} holds no light the viewer can show (BCH lights are applied only where the game's code proves them)"
+                );
+            }
             bail!("{lights} holds no light that is on");
         }
         let found: Vec<_> = found.into_iter().map(|(_, l)| l).collect();

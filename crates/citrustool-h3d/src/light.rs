@@ -5,10 +5,16 @@
 //! distance attenuation (+84 start, +88 end) and the lookup-table names (+92, +96 when flag
 //! byte +42 has bit 1; +100, +104 in type 11 only) are as the survey proves them.
 //!
-//! Two fields are measured on the samples, not proven by the survey: the position at +28 and
-//! the direction at +64 (three floats each). The real check finds the direction a unit vector
-//! in 10,507 of 10,507 lights of types 9 to 11. Which of the four colours is the ambient, diffuse or specular one is `raw`:
-//! the words are given in file order.
+//! What the game's code and the samples prove (survey §8.2, Task 5 fix round 1):
+//! - the four colour words are, in order, the ambient, diffuse, specular 0 and specular 1
+//!   colours (the game multiplies them by the material's and writes them to the light registers
+//!   0x143, 0x142, 0x140 and 0x141);
+//! - byte +41 is the on-flag: the game lights with a light only when it is not zero;
+//! - type 9 is a light with a direction and no position: its vector at +64 is the way the light
+//!   travels (the game negates it into the hardware's vector to the light); every other type
+//!   uses the position at +28; type 11 also takes +64 as its spot direction.
+//!
+//! The meaning of type 2 (and of types 1, 6 and 10 beyond what is said above) is `raw`.
 
 use crate::items::{Ctx, gate, raw};
 use crate::{Bch, H3dError, Slot};
@@ -29,15 +35,16 @@ pub struct H3dLight {
     pub name: String,
     /// +40.
     pub kind: u8,
-    /// +41, +42.
+    /// +41 (the on-flag, see [`H3dLight::on`]), +42.
     pub flags: [u8; 2],
-    /// +28, measured.
+    /// +28: where the light is, in the types that have a position (not type 9).
     pub position: [f32; 3],
     /// RGBA words (R in the low byte): [+44] in type 2, [+48, +52, +56, +60] in types 9–11.
     pub colors: Vec<u32>,
-    /// +64 in types 9–11, measured.
+    /// +64 in types 9–11: the way a type-9 light travels, a type-11 light's spot direction.
     pub direction: Option<[f32; 3]>,
-    /// (+84, +88) when the light has attenuation names.
+    /// (+84, +88) in types 9–11: the distance attenuation, which the game applies only when
+    /// flag bit 1 of +42 is set ([`H3dLight::has_attenuation`]).
     pub distance: Option<(f32, f32)>,
     /// The lookup-table names at +92, +96.
     pub distance_tables: Option<(String, String)>,
@@ -46,6 +53,18 @@ pub struct H3dLight {
     /// The words the survey leaves `raw` or `bounds-only`, as (offset, word): +4–+24, +16–+24
     /// and +36.
     pub raw: Vec<(u32, u32)>,
+}
+
+impl H3dLight {
+    /// Whether the game lights with this light: byte +41 is not zero.
+    pub fn on(&self) -> bool {
+        self.flags[0] != 0
+    }
+
+    /// Whether the attenuation applies (flag bit 1 of +42).
+    pub fn has_attenuation(&self) -> bool {
+        self.flags[1] & FLAG_DISTANCE_NAMES != 0
+    }
 }
 
 /// The lights of a BCH, in the order of the slot.
@@ -96,8 +115,8 @@ fn light(ctx: &mut Ctx, name: String, at: u32) -> Result<H3dLight, H3dError> {
             .map(|i| ctx.word(at + 48 + 4 * i))
             .collect::<Result<_, _>>()?;
         light.direction = Some(ctx.floats::<3>(at + 64)?);
+        light.distance = Some((ctx.float(at + 84)?, ctx.float(at + 88)?));
         if names {
-            light.distance = Some((ctx.float(at + 84)?, ctx.float(at + 88)?));
             let pair = |ctx: &mut Ctx, first: u32| -> Result<(String, String), H3dError> {
                 let a = ctx.name(first)?;
                 let b = ctx.name(first + 4)?;

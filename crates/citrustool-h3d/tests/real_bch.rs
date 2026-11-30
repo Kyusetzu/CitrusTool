@@ -918,7 +918,20 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
                         l.spot_tables.is_some()
                     ));
                 }
-                if let Some((start, end)) = l.distance {
+                t.add(format!("light on {}", l.on()));
+                if l.kind == h3d::light::KIND_FIRST_FULL {
+                    let d = l.direction.unwrap();
+                    t.add(format!(
+                        "light type 9 on {} travels down {}",
+                        l.on(),
+                        d[1] < 0.0
+                    ));
+                    t.add(format!(
+                        "light type 9 position zero {}",
+                        l.position == [0.0; 3]
+                    ));
+                }
+                if let Some((start, end)) = l.distance.filter(|_| l.has_attenuation()) {
                     t.add("light distance");
                     if start < end {
                         t.add("light distance start < end");

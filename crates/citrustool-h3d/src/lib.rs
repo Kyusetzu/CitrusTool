@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(support(0x22, Slot::Raw(6)), Support::NotReadYet);
         assert_eq!(support(0x22, Slot::Raw(14)), Support::NotReadYet);
         let l = lights(&bch).unwrap();
-        assert_eq!(l.len(), 3);
+        assert_eq!(l.len(), 4);
         assert_eq!((l[0].name.as_str(), l[0].kind), ("ambient", 2));
         assert_eq!(l[0].colors, [0xFF40_6080]);
         assert_eq!(l[0].direction, None);
@@ -258,15 +258,20 @@ mod tests {
         );
         assert_eq!(l[1].direction, Some([0.0, -1.0, 0.0]));
         // no attenuation names without flag bit 1
-        assert_eq!((l[1].distance, &l[1].distance_tables), (None, &None));
-        assert_eq!(l[2].position, [1.0, 2.0, 3.0]);
-        assert_eq!(l[2].distance, Some((25.0, 60.0)));
         assert_eq!(
-            l[2].distance_tables,
+            (l[1].distance, &l[1].distance_tables),
+            (Some((0.0, 0.0)), &None)
+        );
+        assert!(l[1].on() && !l[1].has_attenuation() && l[3].has_attenuation());
+        assert!(!l[2].on());
+        assert_eq!(l[3].position, [1.0, 2.0, 3.0]);
+        assert_eq!(l[3].distance, Some((25.0, 60.0)));
+        assert_eq!(
+            l[3].distance_tables,
             Some(("da_in".to_string(), "da_out".to_string()))
         );
         assert_eq!(
-            l[2].spot_tables,
+            l[3].spot_tables,
             Some(("spot_in".to_string(), "spot_out".to_string()))
         );
         let f = fogs(&bch).unwrap();

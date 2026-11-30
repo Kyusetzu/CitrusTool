@@ -1106,8 +1106,8 @@ fn write_light(o: &mut Out, at: usize, l: &LightSpec) {
         o.put(at + 48 + 4 * i, *c);
     }
     o.floats(at + 64, &l.direction);
+    o.floats(at + 84, &[l.distance.0, l.distance.1]);
     if l.flags[1] & 2 != 0 {
-        o.floats(at + 84, &[l.distance.0, l.distance.1]);
         for (i, t) in l.tables.iter().enumerate() {
             o.name(at + 92 + 4 * i, t);
         }
@@ -1124,7 +1124,7 @@ fn write_fog(o: &mut Out, at: usize, f: &FogSpec) {
     o.floats(at + 48, &[f.start, f.end, f.density]);
 }
 
-/// A scene of two lights (a 52-byte colour light and a spot with all four table names), one
+/// A scene of lights (a 52-byte colour light, a directional light that is on and one that is off, and a spot with all four table names), one
 /// fog and one shader.
 pub fn lit_scene() -> Scene {
     Scene {
@@ -1147,6 +1147,16 @@ pub fn lit_scene() -> Scene {
                 colors: vec![0xFF00_0000, 0xFFFF_FFFF, 0xFF80_8080, 0xFF00_0000],
                 direction: [0.0, -1.0, 0.0],
                 distance: (0.0, 0.0),
+                tables: vec![],
+            },
+            LightSpec {
+                name: "dim".into(),
+                kind: 9,
+                flags: [0, 0],
+                position: [0.0; 3],
+                colors: vec![0xFF00_0000, 0xFF10_1010, 0xFF00_0000, 0xFF00_0000],
+                direction: [0.0, -1.0, 0.0],
+                distance: (1.0, 0.0),
                 tables: vec![],
             },
             LightSpec {
