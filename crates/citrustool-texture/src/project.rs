@@ -669,7 +669,11 @@ fn member_holder(name: &str, mut bytes: Vec<u8>) -> Option<(Holder, Vec<u8>)> {
     if let Some(end) = clim_end(&bytes) {
         bytes.truncate(end);
     }
-    Some((Holder::of(name, &bytes)?, bytes))
+    let holder = Holder::of(name, &bytes)?;
+    if holder == Holder::Bch {
+        bch::trim(&mut bytes);
+    }
+    Some((holder, bytes))
 }
 
 /// The first `len` bytes of a packed file at `path`, its whole bytes when it is BLZ (read from the
@@ -1350,7 +1354,21 @@ impl TextureProject {
             return self.read_member(path);
         }
         self.holder(path)?;
-        let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
+        let full = self.inside(&self.root.join(path), path)?;
+        // a plain BCH by its extent: its tail is neither read nor held
+        let bytes = match bch::read_plain(&full, MAX_FILE).map_err(io(&full))? {
+            bch::Plain::Bch(bytes, read) => {
+                note_read(read as usize);
+                bytes
+            }
+            bch::Plain::TooLarge(_) => {
+                return Err(TextureError::format(
+                    "texture file",
+                    format!("the BCH of {} is larger than 64 MiB", full.display()),
+                ));
+            }
+            bch::Plain::Other => read_bounded(&full)?,
+        };
         // judged again on all of it: a packed file must be one whole stream
         let name = path.rsplit('/').next().unwrap_or(path);
         let holder =
@@ -1384,7 +1402,13 @@ impl TextureProject {
             | Holder::PackedIcon
             | Holder::PackedFont
             | Holder::PackedRawImage
-            | Holder::PackedBch => lz11::decompress(&bytes),
+            | Holder::PackedBch => {
+                let mut out = lz11::decompress(&bytes)?;
+                if holder == Holder::PackedBch {
+                    bch::trim(&mut out);
+                }
+                Ok(out)
+            }
             _ => Ok(bytes),
         }
     }
@@ -2127,6 +2151,36 @@ pub(crate) mod tests {
     use super::*;
     use crate::darc;
     use crate::testing::{cgfx_bytes, clim_bytes, darc_bytes};
+
+    /// What the texture verdicts judge of a BCH ([`bch::has_textures`]): the gate table's
+    /// texture row and each compat value's header length, which places the texture slot's
+    /// count. A change to either changes what lists, so it must come with a bump of
+    /// [`VERDICT_JUDGE`].
+    #[test]
+    fn the_verdict_version_pins_the_bch_texture_gate() {
+        use citrustool_h3d::{self as h3d, Slot, Support};
+        let read: Vec<String> = (0..=0xFFu8)
+            .filter_map(|c| {
+                let len = h3d::header_len(c).map(|l| format!("/{l:#x}"));
+                let reads = h3d::support(c, Slot::Textures) == Support::Read;
+                (reads || len.is_some()).then(|| {
+                    format!(
+                        "{c:02x}{}{}",
+                        if reads { ":read" } else { "" },
+                        len.unwrap_or_default()
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            (VERDICT_JUDGE, read.join(" ").as_str()),
+            (
+                3,
+                "04:read/0x38 07:read/0x38 08:read/0x3c 20:read/0x3c 21:read/0x44 22:read/0x44"
+            ),
+            "the texture gate changed: bump VERDICT_JUDGE with it"
+        );
+    }
 
     #[test]
     fn a_kept_judgement_names_its_holder_not_its_place_in_the_list() {

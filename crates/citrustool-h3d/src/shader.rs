@@ -23,8 +23,9 @@ pub struct H3dShader {
     pub dvlb: std::ops::Range<usize>,
 }
 
-/// The shader items of a BCH, in the order of the slot.
-pub fn shaders(bch: &Bch) -> Result<Vec<H3dShader>, H3dError> {
+/// The shader items of a BCH by their names, in the order of the slot, each read or failed by
+/// itself.
+pub fn shaders(bch: &Bch) -> Result<Vec<crate::Named<H3dShader>>, H3dError> {
     gate(bch, Slot::Shaders)?;
     let entries = bch.entries(Slot::Shaders)?;
     if entries.is_empty() {
@@ -35,25 +36,36 @@ pub fn shaders(bch: &Bch) -> Result<Vec<H3dShader>, H3dError> {
     let mut ctx = Ctx::new(bch);
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
-        let at = e.offset;
-        let bad = |why: &str| H3dError::format("shader", why.to_string());
-        ctx.item(at, 44, "shader")?;
-        ctx.take(at, "shader")?;
-        let start = ctx
-            .offset(at)?
-            .ok_or_else(|| bad("it has no offset to its shader binary"))?;
-        let start = start as usize;
-        if bch.section(Section::Main).get(start..start + 4) != Some(b"DVLB") {
-            return Err(bad("its offset does not lie on a DVLB"));
-        }
-        let geometry = ctx.half(at + 34)? as i16;
-        out.push(H3dShader {
-            name: e.name,
-            vertex: ctx.half(at + 32)?,
-            geometry: (geometry >= 0).then_some(geometry as u16),
-            length: ctx.word(at + 4)?,
-            dvlb: main.offset as usize + start..main_end,
-        });
+        let s = shader(bch, &mut ctx, e.name.clone(), e.offset, main_end);
+        out.push((e.name, s));
     }
     Ok(out)
+}
+
+fn shader(
+    bch: &Bch,
+    ctx: &mut Ctx,
+    name: String,
+    at: u32,
+    main_end: usize,
+) -> Result<H3dShader, H3dError> {
+    let main = bch.span(Section::Main);
+    let bad = |why: &str| H3dError::format("shader", why.to_string());
+    ctx.item(at, 44, "shader")?;
+    ctx.take(at, "shader")?;
+    let start = ctx
+        .offset(at)?
+        .ok_or_else(|| bad("it has no offset to its shader binary"))?;
+    let start = start as usize;
+    if bch.section(Section::Main).get(start..start + 4) != Some(b"DVLB") {
+        return Err(bad("its offset does not lie on a DVLB"));
+    }
+    let geometry = ctx.half(at + 34)? as i16;
+    Ok(H3dShader {
+        name,
+        vertex: ctx.half(at + 32)?,
+        geometry: (geometry >= 0).then_some(geometry as u16),
+        length: ctx.word(at + 4)?,
+        dvlb: main.offset as usize + start..main_end,
+    })
 }

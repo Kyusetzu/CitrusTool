@@ -9,7 +9,7 @@ use crate::header::u32_at;
 use crate::reloc::{self, Reloc};
 use crate::sections::Names;
 use crate::{Bch, H3dError, Section, Slot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One texture of a BCH.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,8 +132,28 @@ fn writes(commands: &[u8], start: u32, words: u32) -> Result<Writes, H3dError> {
     Ok(out)
 }
 
-/// The textures of a BCH, in the order of the texture slot.
-pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
+/// One texture slot entry by its name, read or failed by itself.
+pub type NamedTexture = (String, Result<BchTexture, H3dError>);
+
+/// How many decoded (RGBA8) bytes a file's textures may add up to per byte of its extent: a
+/// 4-bit format decodes to 8 bytes per stored byte, and real textures do not overlap.
+pub const DECODED_PER_BYTE: u64 = 8;
+
+/// The RGBA8 bytes all levels of `t` decode to.
+pub fn decoded_size(t: &BchTexture) -> u64 {
+    (0..u32::from(t.levels))
+        .map(|level| {
+            let w = u64::from(t.width).checked_shr(level).unwrap_or(0);
+            let h = u64::from(t.height).checked_shr(level).unwrap_or(0);
+            w * h * 4
+        })
+        .sum()
+}
+
+/// The textures of a BCH, in the order of the texture slot, each read or failed by itself. An
+/// item that two entries name fails the second time, and the textures may decode to at most
+/// [`DECODED_PER_BYTE`] × the BCH's extent: an item past that fails.
+pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
     let entries = bch.entries(Slot::Textures)?;
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -144,10 +164,6 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
             "the file is relocated already: its addresses are no offsets",
         ));
     }
-    let compat = bch.header().compat;
-    let main = bch.section(Section::Main);
-    let strings = bch.section(Section::Strings);
-    let commands = bch.section(Section::Commands);
     // the command-section words that relocations name, by position: bounded by the table
     let mut gpu: Vec<(u32, u8)> = bch
         .relocs()
@@ -156,20 +172,67 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
         .map(|r: &Reloc| (r.position(), r.flag))
         .collect();
     gpu.sort_unstable();
-    let mut names = Names::new(bch.body());
-    // items may share their lists: each list is read once
-    let mut lists: HashMap<(u32, u32), Result<Writes, H3dError>> = HashMap::new();
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let broken = bch
+        .broken()
+        .iter()
+        .filter(|(r, _)| r.source() == 2)
+        .map(|(r, e)| (r.position(), e.clone()))
+        .collect();
+    let mut r = Items {
+        bch,
+        gpu,
+        broken,
+        names: Names::new(bch.body()),
+        lists: HashMap::new(),
+        taken: HashSet::new(),
+        left: u64::from(bch.header().extent()).saturating_mul(DECODED_PER_BYTE),
+    };
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            let t = r.item(e.offset);
+            (e.name, t)
+        })
+        .collect())
+}
+
+/// One read of a file's texture items.
+struct Items<'b, 'a> {
+    bch: &'b Bch<'a>,
+    gpu: Vec<(u32, u8)>,
+    /// The command-section words whose relocation is broken, with why.
+    broken: HashMap<u32, H3dError>,
+    names: Names,
+    /// Items may share their lists: each list is read once.
+    lists: HashMap<(u32, u32), Result<Writes, H3dError>>,
+    /// The items read so far, by offset.
+    taken: HashSet<u32>,
+    /// What is left of the decoded-size budget.
+    left: u64,
+}
+
+impl Items<'_, '_> {
+    fn item(&mut self, offset: u32) -> Result<BchTexture, H3dError> {
+        let bch = self.bch;
+        let compat = bch.header().compat;
+        let main = bch.section(Section::Main);
+        let strings = bch.section(Section::Strings);
+        let commands = bch.section(Section::Commands);
         let bad = |why: String| H3dError::format("texture", why);
-        let at = entry.offset as usize;
+        if !self.taken.insert(offset) {
+            return Err(bad(format!(
+                "the item at {offset:#x} is named by two entries"
+            )));
+        }
+        let at = offset as usize;
         let item = main
             .get(at..at.saturating_add(32))
             .filter(|i| i.len() == 32)
             .ok_or_else(|| bad("its item runs past main".into()))?;
         let field = |k: usize| u32_at(item, k).unwrap_or(0);
         let (format, levels) = (item[24], item[25]);
-        let w = lists
+        let w = self
+            .lists
             .entry((field(0), field(4)))
             .or_insert_with(|| writes(commands, field(0), field(4)))
             .clone()?;
@@ -191,6 +254,10 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
         let size = data_size(width, height, format, levels)
             .ok_or_else(|| bad(format!("format {format} or its size is not known")))?;
         let (value, place) = w.address.ok_or_else(|| bad("no address".into()))?;
+        if let Some(e) = self.broken.get(&place) {
+            return Err(e.clone());
+        }
+        let gpu = &self.gpu;
         let flag = gpu
             .binary_search_by_key(&place, |&(p, _)| p)
             .ok()
@@ -207,15 +274,18 @@ pub fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
                 "{size} bytes at {value:#x} run past the {section:?} section"
             )));
         }
-        out.push(BchTexture {
-            name: names.take(strings, field(28))?,
+        let t = BchTexture {
+            name: self.names.take(strings, field(28))?,
             width,
             height,
             format,
             levels,
             offset: span.offset + value,
             size,
-        });
+        };
+        self.left = self.left.checked_sub(decoded_size(&t)).ok_or_else(|| {
+            bad("the textures decode to more than 8 bytes per byte of the file".into())
+        })?;
+        Ok(t)
     }
-    Ok(out)
 }

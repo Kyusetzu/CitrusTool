@@ -282,8 +282,9 @@ const VERDICT_TOOL: &str = "model";
 /// ([`bch::may_hold_models`]), and [`Facts::bch`]. 5: the gate table reads 0x22 lights, fog and
 /// shaders. 6: it reads 0x22 skeletal and material animations, and a BCH of them alone is a
 /// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
-/// says, and a BCH of animations it lists alone is a support file.
-const VERDICT_JUDGE: u32 = 7;
+/// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
+/// alone is no support file.
+const VERDICT_JUDGE: u32 = 8;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -374,7 +375,14 @@ fn plain_scene(b: &[u8], len: u64) -> bool {
 /// A model file's kind and plain bytes: CGFX or BCH as it is, unpacked from LZ10 or LZ11
 /// (Tomodachi Life's `_LZ.bin`), CX LH or BLZ under any name, or the first part of a banner.
 pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
-    let kind = |b: Vec<u8>| SceneKind::of(&b).map(|k| (k, b));
+    // a BCH's tail past its extent is not held
+    let kind = |mut b: Vec<u8>| {
+        let k = SceneKind::of(&b)?;
+        if k == SceneKind::Bch {
+            texture_bch::trim(&mut b);
+        }
+        Some((k, b))
+    };
     // BLZ leaves the start raw: a magic shows through it. A header that states the file's own
     // extent is a plain file; else BLZ is asked, and only a sound file inside counts
     if plain_scene(&bytes, bytes.len() as u64) {
@@ -545,6 +553,28 @@ pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, ModelError> {
     Ok(bytes)
 }
 
+/// The bytes of a model file: a plain BCH by its extent (its tail neither read nor held, the
+/// 64 MiB bound on the BCH rather than the file), any other file whole, at most 64 MiB.
+pub(crate) fn read_scene_file(path: &Path) -> Result<Vec<u8>, ModelError> {
+    let io = |source| ModelError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    match texture_bch::read_plain(path, MAX_FILE).map_err(io)? {
+        texture_bch::Plain::Bch(bytes, _) => Ok(bytes),
+        texture_bch::Plain::TooLarge(_) => Err(ModelError::format(
+            "model file",
+            format!("the BCH of {} is larger than 64 MiB", path.display()),
+        )),
+        texture_bch::Plain::Other => read_bounded(path),
+    }
+}
+
+/// What every write path says of a BCH.
+pub(crate) fn read_only() -> ModelError {
+    ModelError::Export("BCH is read-only for now".into())
+}
+
 /// How many folders two paths share, counted from the root.
 fn shared_folders(a: &str, b: &str) -> usize {
     a.split('/')
@@ -558,10 +588,23 @@ fn decode_textures(bytes: &[u8], names: &[String], out: &mut Textures) {
     let Some(textures) = textures_of(bytes) else {
         return;
     };
+    // what a file's textures may decode to: textures naming one image over and over decode no
+    // more than the file could hold
+    let mut left = (bytes.len() as u64).saturating_mul(h3d::texture::DECODED_PER_BYTE);
     for t in textures {
         if !names.contains(&t.name) || out.map.contains_key(&t.name) {
             continue;
         }
+        let size: u64 = (0..t.levels)
+            .map(|level| {
+                let (w, h) = pica::level_size(t.width, t.height, level);
+                (w * h * 4) as u64
+            })
+            .sum();
+        let Some(rest) = left.checked_sub(size) else {
+            break;
+        };
+        left = rest;
         let mut at = t.offset;
         let mut levels = Vec::new();
         for level in 0..t.levels {
@@ -790,7 +833,7 @@ impl ModelProject {
         }
         self.inside(&self.root.join(path), path)?;
         let name = path.rsplit('/').next().unwrap_or(path);
-        let bytes = read_bounded(&self.root.join(path))?;
+        let bytes = read_scene_file(&self.root.join(path))?;
         scene_bytes(name, bytes)
             .map(|(_, b)| b)
             .ok_or_else(|| ModelError::NotModel(path.to_string()))
@@ -817,8 +860,8 @@ impl ModelProject {
                     return false;
                 };
                 if facts.bch {
-                    // a BCH without models that holds light tables or animations it reads or
-                    // lists
+                    // a BCH without models that holds animations it reads or lists; light tables
+                    // alone make none, as the file view opens such a file in hex
                     let compat = head.get(4).copied().unwrap_or(0);
                     let holds = |slot: h3d::Slot| {
                         (h3d::support(compat, slot) == h3d::Support::Read
@@ -826,7 +869,7 @@ impl ModelProject {
                             && h3d::head_count(&head, slot).is_some_and(|n| n > 0)
                     };
                     let support = !facts.models
-                        && [h3d::Slot::Luts, h3d::Slot::Raw(8), h3d::Slot::Raw(9)]
+                        && [h3d::Slot::Raw(8), h3d::Slot::Raw(9)]
                             .into_iter()
                             .any(holds);
                     self.learn_support(p, &full, support);
@@ -937,15 +980,18 @@ impl ModelProject {
             .into_iter()
             .filter(|p| {
                 let name = p.rsplit('/').next().unwrap_or(p);
+                // a BCH's shaders are its shader items' ([`crate::bch::shaders`]), read only
                 path_may_hold(&self.root.join(p), name)
-                    && self
-                        .read(p)
-                        .is_ok_and(|b| !crate::shader::programs(&b).is_empty())
+                    && self.read(p).is_ok_and(|b| {
+                        SceneKind::of(&b) == Some(SceneKind::Cgfx)
+                            && !crate::shader::programs(&b).is_empty()
+                    })
             })
             .collect()
     }
 
-    /// The bytes a shader's offsets count in: a loose one as it is, a CGFX unpacked.
+    /// The bytes a shader's offsets count in: a loose one as it is, a CGFX unpacked. A BCH is
+    /// refused as read-only: its shaders are listed by [`crate::bch::shaders`].
     pub fn shader_bytes(&self, path: &str) -> Result<Vec<u8>, ModelError> {
         let refuse = || ModelError::NotModel(path.to_string());
         if path.contains('\\')
@@ -966,16 +1012,23 @@ impl ModelProject {
             if bytes.starts_with(b"DVLB") {
                 return Ok(bytes);
             }
-            return scene_bytes("", bytes).map(|(_, b)| b).ok_or_else(refuse);
+            return match scene_bytes("", bytes).ok_or_else(refuse)? {
+                (SceneKind::Bch, _) => Err(read_only()),
+                (_, b) => Ok(b),
+            };
         }
         if in_romfs {
             self.inside(&self.root.join(path), path)?;
-            let bytes = read_bounded(&self.root.join(path))?;
+            let bytes = read_scene_file(&self.root.join(path))?;
             if bytes.starts_with(b"DVLB") {
                 return Ok(bytes);
             }
         }
-        self.read(path)
+        let bytes = self.read(path)?;
+        if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
+            return Err(read_only());
+        }
+        Ok(bytes)
     }
 
     /// Writes what `shader_bytes` gave, changed. False when nothing changes.
@@ -1106,9 +1159,16 @@ impl ModelProject {
         }))
     }
 
-    /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it.
+    /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it. A BCH
+    /// member, or BCH bytes, are refused as read-only.
     fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
         self.member_paths(path)?;
+        let now = self.member_bytes(path)?.and_then(|b| scene_bytes("", b));
+        if SceneKind::of(bytes) == Some(SceneKind::Bch)
+            || now.is_some_and(|(k, _)| k == SceneKind::Bch)
+        {
+            return Err(read_only());
+        }
         Ok(members::write(&self.root, path, bytes)?)
     }
 
@@ -1154,7 +1214,7 @@ impl ModelProject {
             return Ok(());
         }
         if SceneKind::of(&now) == Some(SceneKind::Bch) {
-            return Err(ModelError::Export("BCH is read-only for now".into()));
+            return Err(read_only());
         }
         if members::is_member(&self.root, path) {
             return self.save_member(path, cgfx).map(|_| ());
@@ -2453,6 +2513,26 @@ mod tests {
     /// The kept verdicts judge BCH by the gate table of `citrustool-h3d`: a change to the table
     /// changes what lists, so it must come with a bump of [`VERDICT_JUDGE`].
     #[test]
+    fn aliased_bch_textures_decode_within_the_budget() {
+        for shared_item in [true, false] {
+            let b = citrustool_h3d::testing::aliased_textures(512, shared_item);
+            let names: Vec<String> = std::iter::once("big".to_string())
+                .chain((1..512).map(|i| format!("t{i}")))
+                .collect();
+            let mut out = Textures::default();
+            decode_textures(&b, &names, &mut out);
+            let decoded: u64 = out
+                .map
+                .values()
+                .flat_map(|t| &t.levels)
+                .map(|l| l.pixels.len() as u64 * 4)
+                .sum();
+            let budget = h3d::texture::DECODED_PER_BYTE * b.len() as u64;
+            assert!(decoded <= budget, "{shared_item}: {decoded} of {budget}");
+        }
+    }
+
+    #[test]
     fn the_verdict_version_pins_the_bch_gate_table() {
         use h3d::{Slot, Support};
         let mut read = Vec::new();
@@ -2477,7 +2557,7 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                7,
+                8,
                 "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
                  07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
                  08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \

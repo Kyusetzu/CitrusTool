@@ -354,6 +354,17 @@ pub fn parse_map_edit(text: &str) -> Result<MapEdit, String> {
     })
 }
 
+/// The plain bytes of the model file `file`, which must be one that can be changed: a BCH is
+/// read-only.
+fn writable(project: &ModelProject, file: &str) -> Result<Vec<u8>> {
+    use citrustool_model::project::SceneKind;
+    let bytes = project.read(file)?;
+    if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
+        bail!("BCH is read-only for now");
+    }
+    Ok(bytes)
+}
+
 /// Changes a model of `file`; with `dry_run` only says what would change.
 pub fn edit_model(
     dir: &Path,
@@ -376,7 +387,7 @@ pub fn edit_model(
             .cloned()
             .ok_or_else(|| anyhow!("{file} holds no model"))?,
     };
-    let bytes = project.read(file)?;
+    let bytes = writable(&project, file)?;
     let new = patch::edit(&bytes, &name, edits)?;
     let what = format!(
         "{name}: {}, {}, {}",
@@ -438,9 +449,9 @@ pub fn import_model(
             .next()
             .ok_or_else(|| anyhow!("{file} holds no model"))?,
     };
+    let bytes = writable(&project, file)?;
     let read =
         gltf_in::read_file(gltf).with_context(|| format!("cannot read {}", gltf.display()))?;
-    let bytes = project.read(file)?;
     let options = ImportOptions {
         up_z: flags.up.map(|u| u == Up::Z),
         scale: flags.scale,
@@ -851,6 +862,65 @@ mod tests {
 
     fn fixture() -> tempfile::TempDir {
         project(&BTreeMap::from([(FILE, cgfx_model())]))
+    }
+
+    #[test]
+    fn a_bch_is_no_shader_file_and_takes_no_shader_import() {
+        use citrustool_archive::testing::rzpk_bytes;
+        use citrustool_h3d::testing::bch_lit;
+        let member = "0000/romfs/a/c.rzpk::m.bch";
+        let archive = rzpk_bytes(true, (1, 2), &[("m.bch", &bch_lit())]);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a/l.bch", bch_lit()),
+            ("0000/romfs/a/c.rzpk", archive.clone()),
+        ]));
+        let list = shader_lines(dir.path(), None).unwrap();
+        assert!(!list.contains(".bch"), "{list}");
+        // its programs' listing, as the file holds it
+        let lit = bch_lit();
+        let programs = citrustool_model::shader::programs(&lit);
+        let text = dir.path().join("prog.txt");
+        std::fs::write(&text, citrustool_model::shader::listing(&lit, &programs[0])).unwrap();
+        for file in [member, "0000/romfs/a/l.bch"] {
+            let err = run_shader_import(dir.path(), file, &text, 0, true).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("BCH is read-only for now"),
+                "{file}: {err:#}"
+            );
+        }
+        // a changed shader is not written into the archive either
+        let p = ModelProject::open(dir.path()).unwrap();
+        let mut changed = bch_lit();
+        let at = lit.windows(4).position(|w| w == b"DVLB").unwrap();
+        changed[at + 0x40] ^= 1;
+        let err = p.save_shader(member, &changed).unwrap_err();
+        assert!(
+            err.to_string().contains("BCH is read-only for now"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("0000/romfs/a/c.rzpk")).unwrap(),
+            archive
+        );
+    }
+
+    #[test]
+    fn edit_and_import_refuse_a_bch_as_read_only() {
+        use citrustool_h3d::testing::bch_model;
+        let file = "0000/romfs/a/m.bch";
+        let dir = project(&BTreeMap::from([(file, bch_model())]));
+        let edits = Edits {
+            colors: vec![parse_color_edit("skin.diffuse=FF800040").unwrap()],
+            ..Edits::default()
+        };
+        for dry_run in [true, false] {
+            let err = edit_model(dir.path(), file, None, &edits, dry_run).unwrap_err();
+            assert_eq!(err.to_string(), "BCH is read-only for now", "{err:#}");
+        }
+        let glb = dir.path().join("none.glb");
+        let err = import_model(dir.path(), file, None, &glb, &ImportFlags::default()).unwrap_err();
+        assert_eq!(err.to_string(), "BCH is read-only for now", "{err:#}");
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
     }
 
     #[test]

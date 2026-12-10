@@ -95,6 +95,8 @@ pub(crate) struct Ctx<'a> {
     main_flags: HashMap<u32, u8>,
     /// The same for the command section.
     gpu_flags: HashMap<u32, u8>,
+    /// The words of main whose relocation failed its check, with why: reading one fails.
+    broken: HashMap<u32, H3dError>,
     /// The data addresses the GPU commands hold (texture, vertex and index buffers), sorted: in
     /// the data, in the extended data.
     starts: [Vec<u32>; 2],
@@ -141,6 +143,12 @@ impl<'a> Ctx<'a> {
             s.sort_unstable();
             s.dedup();
         }
+        let broken = bch
+            .broken()
+            .iter()
+            .filter(|(r, _)| r.source() == 0)
+            .map(|(r, e)| (r.position(), e.clone()))
+            .collect();
         Ctx {
             body: bch.body(),
             main,
@@ -148,6 +156,7 @@ impl<'a> Ctx<'a> {
             commands,
             main_flags,
             gpu_flags,
+            broken,
             starts,
             spans: [bch.span(Section::Data), bch.span(Section::Extended)],
             names: Names::new(bch.body()),
@@ -226,15 +235,24 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
-    /// The kind-0 offset into main at `at`; None when the word is not relocated so.
+    /// The word at `at` of main, which must not be one whose relocation is broken.
+    fn relocatable(&self, at: u32) -> Result<u32, H3dError> {
+        if let Some(e) = self.broken.get(&at) {
+            return Err(e.clone());
+        }
+        self.word(at)
+    }
+
+    /// The kind-0 offset into main at `at`; None when the word is not relocated so. A word
+    /// whose relocation is broken is an error.
     pub(crate) fn offset(&self, at: u32) -> Result<Option<u32>, H3dError> {
-        let value = self.word(at)?;
+        let value = self.relocatable(at)?;
         Ok((self.main_flags.get(&at) == Some(&0)).then_some(value))
     }
 
     /// The kind-1 name at `at`; None when the word is not relocated so.
     pub(crate) fn name(&mut self, at: u32) -> Result<Option<String>, H3dError> {
-        let value = self.word(at)?;
+        let value = self.relocatable(at)?;
         if self.main_flags.get(&at) != Some(&1) {
             return Ok(None);
         }
@@ -244,7 +262,7 @@ impl<'a> Ctx<'a> {
     /// The kind-2 command list at `at` (its word count follows it), read once per file; None
     /// when the word is not relocated so.
     pub(crate) fn list(&mut self, at: u32) -> Result<Option<Rc<Vec<Write>>>, H3dError> {
-        let start = self.word(at)?;
+        let start = self.relocatable(at)?;
         if self.main_flags.get(&at) != Some(&2) {
             return Ok(None);
         }

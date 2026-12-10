@@ -67,8 +67,9 @@ impl H3dLight {
     }
 }
 
-/// The lights of a BCH, in the order of the slot.
-pub fn lights(bch: &Bch) -> Result<Vec<H3dLight>, H3dError> {
+/// The lights of a BCH by their names, in the order of the slot, each read or failed by
+/// itself.
+pub fn lights(bch: &Bch) -> Result<Vec<crate::Named<H3dLight>>, H3dError> {
     gate(bch, Slot::Raw(5))?;
     let entries = bch.entries(Slot::Raw(5))?;
     if entries.is_empty() {
@@ -77,7 +78,8 @@ pub fn lights(bch: &Bch) -> Result<Vec<H3dLight>, H3dError> {
     let mut ctx = Ctx::new(bch);
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
-        out.push(light(&mut ctx, e.name, e.offset)?);
+        let l = light(&mut ctx, e.name.clone(), e.offset);
+        out.push((e.name, l));
     }
     Ok(out)
 }

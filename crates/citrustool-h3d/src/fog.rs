@@ -22,8 +22,8 @@ pub struct H3dFog {
     pub raw: Vec<(u32, u32)>,
 }
 
-/// The fogs of a BCH, in the order of the slot.
-pub fn fogs(bch: &Bch) -> Result<Vec<H3dFog>, H3dError> {
+/// The fogs of a BCH by their names, in the order of the slot, each read or failed by itself.
+pub fn fogs(bch: &Bch) -> Result<Vec<crate::Named<H3dFog>>, H3dError> {
     gate(bch, Slot::Raw(7))?;
     let entries = bch.entries(Slot::Raw(7))?;
     if entries.is_empty() {
@@ -32,19 +32,23 @@ pub fn fogs(bch: &Bch) -> Result<Vec<H3dFog>, H3dError> {
     let mut ctx = Ctx::new(bch);
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
-        let at = e.offset;
-        ctx.item(at, 64, "fog")?;
-        ctx.take(at, "fog")?;
-        out.push(H3dFog {
-            name: e.name,
-            kind: ctx.byte(at + 40)?,
-            flags: ctx.byte(at + 41)?,
-            color: ctx.word(at + 44)?.to_le_bytes(),
-            start: ctx.float(at + 48)?,
-            end: ctx.float(at + 52)?,
-            density: ctx.float(at + 56)?,
-            raw: raw(&ctx, at, &[(4, 28), (60, 64)])?,
-        });
+        let f = fog(&mut ctx, e.name.clone(), e.offset);
+        out.push((e.name, f));
     }
     Ok(out)
+}
+
+fn fog(ctx: &mut Ctx, name: String, at: u32) -> Result<H3dFog, H3dError> {
+    ctx.item(at, 64, "fog")?;
+    ctx.take(at, "fog")?;
+    Ok(H3dFog {
+        name,
+        kind: ctx.byte(at + 40)?,
+        flags: ctx.byte(at + 41)?,
+        color: ctx.word(at + 44)?.to_le_bytes(),
+        start: ctx.float(at + 48)?,
+        end: ctx.float(at + 52)?,
+        density: ctx.float(at + 56)?,
+        raw: raw(ctx, at, &[(4, 28), (60, 64)])?,
+    })
 }

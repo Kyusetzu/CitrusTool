@@ -123,6 +123,18 @@ pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
 /// inside `bytes` and start after the one before it ends (the data by [`Header::stored_data`]);
 /// the main section must start right after the header.
 pub fn header(bytes: &[u8]) -> Result<Header, H3dError> {
+    laid_out(bytes, bytes.len() as u64)
+}
+
+/// The extent the header at the start of `head` states ([`Header::extent`]), from its bytes
+/// alone (0x44 of them are enough): the sections in their order, whatever follows the head.
+/// None when `head` is no BCH header. A reader of a file reads this many bytes and no tail.
+pub fn stated_extent(head: &[u8]) -> Option<u32> {
+    laid_out(head, u64::MAX).ok().map(|h| h.extent())
+}
+
+/// [`header`] for a file of `available` bytes that starts with `bytes`.
+fn laid_out(bytes: &[u8], available: u64) -> Result<Header, H3dError> {
     if !is_bch(bytes) {
         return Err(H3dError::NotBch);
     }
@@ -190,7 +202,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, H3dError> {
         let end = s
             .end()
             .ok_or_else(|| H3dError::format("header", format!("the {what} end past 4 GiB")))?;
-        if s.offset < at || end as usize > bytes.len() {
+        if s.offset < at || u64::from(end) > available {
             return Err(H3dError::format(
                 "header",
                 format!("the {what} section lies outside its place"),

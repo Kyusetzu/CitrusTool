@@ -133,14 +133,17 @@ pub struct Bch<'a> {
     bytes: &'a [u8],
     header: Header,
     relocs: Vec<Reloc>,
+    /// The entries that failed their check, with why ([`H3dError::Relocation`]).
+    broken: Vec<(Reloc, H3dError)>,
     slots: u32,
 }
 
 impl<'a> Bch<'a> {
     /// Reads the BCH that `bytes` start with. Every relocation entry whose flag has a settled
     /// target must name a word inside its source section whose value lies inside the target;
-    /// a file already relocated (header flag bit 1) is not checked, since its words are
-    /// addresses.
+    /// one that does not is set apart ([`Bch::broken`]), so that only the item holding its word
+    /// fails, not the file. A file already relocated (header flag bit 1) is not checked, since
+    /// its words are addresses.
     pub fn parse(bytes: &'a [u8]) -> Result<Bch<'a>, H3dError> {
         #[cfg(feature = "test-support")]
         crate::testing::note_parse();
@@ -170,46 +173,53 @@ impl<'a> Bch<'a> {
             .chunks_exact(4)
             .map(|c| Reloc::from_entry(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
             .collect();
-        let bch = Bch {
+        let mut bch = Bch {
             bytes,
             header,
             relocs,
+            broken: Vec::new(),
             slots,
         };
         if !bch.header.relocated() {
-            bch.check_relocs()?;
+            let all = std::mem::take(&mut bch.relocs);
+            let mut good = Vec::with_capacity(all.len());
+            for (index, r) in all.into_iter().enumerate() {
+                match bch.check_reloc(index, r) {
+                    Ok(()) => good.push(r),
+                    Err(e) => bch.broken.push((r, e)),
+                }
+            }
+            bch.relocs = good;
         }
         Ok(bch)
     }
 
-    fn check_relocs(&self) -> Result<(), H3dError> {
+    fn check_reloc(&self, index: usize, r: Reloc) -> Result<(), H3dError> {
         let compat = self.header.compat;
-        for (index, r) in self.relocs.iter().enumerate() {
-            let Some((from, to)) = reloc::target(compat, r.flag) else {
-                continue;
-            };
-            let bad = |why: String| H3dError::Relocation {
-                index,
-                flag: r.flag,
-                why,
-            };
-            let source = self.section(from);
-            let at = r.position() as usize;
-            let value = u32_at(source, at)
-                .ok_or_else(|| bad(format!("its word at {at:#x} lies outside {from:?}")))?;
-            let room = self.section(to).len() as u64;
-            let inside = match to {
-                // end pointers may equal the main length
-                Section::Main => u64::from(value) <= room,
-                Section::Strings => {
-                    let strings = self.section(to);
-                    u64::from(value) < room && (value == 0 || strings[value as usize - 1] == 0)
-                }
-                _ => u64::from(value) < room,
-            };
-            if !inside {
-                return Err(bad(format!("{value:#x} lies outside {to:?}")));
+        let Some((from, to)) = reloc::target(compat, r.flag) else {
+            return Ok(());
+        };
+        let bad = |why: String| H3dError::Relocation {
+            index,
+            flag: r.flag,
+            why,
+        };
+        let source = self.section(from);
+        let at = r.position() as usize;
+        let value = u32_at(source, at)
+            .ok_or_else(|| bad(format!("its word at {at:#x} lies outside {from:?}")))?;
+        let room = self.section(to).len() as u64;
+        let inside = match to {
+            // end pointers may equal the main length
+            Section::Main => u64::from(value) <= room,
+            Section::Strings => {
+                let strings = self.section(to);
+                u64::from(value) < room && (value == 0 || strings[value as usize - 1] == 0)
             }
+            _ => u64::from(value) < room,
+        };
+        if !inside {
+            return Err(bad(format!("{value:#x} lies outside {to:?}")));
         }
         Ok(())
     }
@@ -228,8 +238,16 @@ impl<'a> Bch<'a> {
         (self.bytes.len() - self.body().len()) as u64
     }
 
+    /// The relocation entries that passed their check (all of them in a file relocated
+    /// already).
     pub fn relocs(&self) -> &[Reloc] {
         &self.relocs
+    }
+
+    /// The relocation entries that failed their check, each with why: their words count as
+    /// broken, and an item that reads one fails.
+    pub fn broken(&self) -> &[(Reloc, H3dError)] {
+        &self.broken
     }
 
     /// How many entries the content header has (15, or 14).
@@ -266,7 +284,8 @@ impl<'a> Bch<'a> {
     }
 
     /// The items of a slot, in the order of its pointer table; empty for a slot past the end
-    /// of the content header. A file relocated already has addresses for offsets: an error.
+    /// of the content header. An item's offset may lie outside main (its relocation broken):
+    /// reading that item fails. A file relocated already has addresses for offsets: an error.
     pub fn entries(&self, slot: Slot) -> Result<Vec<Entry>, H3dError> {
         if self.header.relocated() {
             return Err(H3dError::format(
@@ -303,10 +322,8 @@ impl<'a> Bch<'a> {
         // bounded by main as well as by the count
         let mut out = Vec::with_capacity((count as usize).min(main.len() / 32));
         for i in 0..count as usize {
+            // an offset outside main fails its item when it is read, not the slot
             let offset = word(table as usize + i * 4);
-            if offset as usize >= main.len() {
-                return Err(bad("an item lies outside main"));
-            }
             let name = word(tree as usize + (i + 1) * 12 + 8);
             out.push(Entry {
                 name: names.take(strings, name)?,

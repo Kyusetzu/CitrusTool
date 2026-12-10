@@ -15,8 +15,12 @@ pub struct H3dLut {
     pub raw: u32,
 }
 
-/// The lookup tables of a BCH, by "item/sampler", in the order of the slot and its samplers.
-pub fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
+/// The tables of one lookup-table item, by "item/sampler".
+pub type LutItem = Vec<(String, H3dLut)>;
+
+/// The lookup-table items of a BCH by their names, in the order of the slot, each read or
+/// failed by itself: its tables by "item/sampler", in the order of its samplers.
+pub fn luts(bch: &Bch) -> Result<Vec<crate::Named<LutItem>>, H3dError> {
     gate(bch, Slot::Luts)?;
     let entries = bch.entries(Slot::Luts)?;
     if entries.is_empty() {
@@ -25,44 +29,50 @@ pub fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
     let mut ctx = Ctx::new(bch);
     let mut out = Vec::new();
     for e in entries {
-        let bad = |why: &str| H3dError::format("lookup table", why.to_string());
-        let at = e.offset;
-        ctx.item(at, 12, "lookup table")?;
-        let item = ctx.name(at + 8)?.ok_or_else(|| bad("it has no name"))?;
-        let count = ctx.word(at + 4)?;
-        if count == 0 {
-            continue;
+        let item = lut(&mut ctx, e.offset);
+        out.push((e.name, item));
+    }
+    Ok(out)
+}
+
+fn lut(ctx: &mut Ctx, at: u32) -> Result<LutItem, H3dError> {
+    let mut out = Vec::new();
+    let bad = |why: &str| H3dError::format("lookup table", why.to_string());
+    ctx.item(at, 12, "lookup table")?;
+    let item = ctx.name(at + 8)?.ok_or_else(|| bad("it has no name"))?;
+    let count = ctx.word(at + 4)?;
+    if count == 0 {
+        return Ok(out);
+    }
+    let base = ctx
+        .offset(at)?
+        .ok_or_else(|| bad("its samplers have no offset"))?;
+    ctx.array(base, count, 16, "lookup-table samplers")?;
+    for i in 0..count {
+        let s = base + 16 * i;
+        ctx.take(s, "lookup-table sampler")?;
+        let list = ctx
+            .list(s + 4)?
+            .ok_or_else(|| bad("a sampler has no command list"))?;
+        let words: Vec<u32> = list
+            .iter()
+            .filter(|w| (0x1C8..=0x1CF).contains(&w.register))
+            .map(|w| w.value)
+            .take(256)
+            .collect();
+        if words.len() != 256 {
+            return Err(bad("a sampler loads fewer than 256 words"));
         }
-        let base = ctx
-            .offset(at)?
-            .ok_or_else(|| bad("its samplers have no offset"))?;
-        ctx.array(base, count, 16, "lookup-table samplers")?;
-        for i in 0..count {
-            let s = base + 16 * i;
-            ctx.take(s, "lookup-table sampler")?;
-            let list = ctx
-                .list(s + 4)?
-                .ok_or_else(|| bad("a sampler has no command list"))?;
-            let words: Vec<u32> = list
-                .iter()
-                .filter(|w| (0x1C8..=0x1CF).contains(&w.register))
-                .map(|w| w.value)
-                .take(256)
-                .collect();
-            if words.len() != 256 {
-                return Err(bad("a sampler loads fewer than 256 words"));
-            }
-            let name = ctx
-                .name(s + 12)?
-                .ok_or_else(|| bad("a sampler has no name"))?;
-            out.push((
-                format!("{item}/{name}"),
-                H3dLut {
-                    words,
-                    raw: ctx.word(s)?,
-                },
-            ));
-        }
+        let name = ctx
+            .name(s + 12)?
+            .ok_or_else(|| bad("a sampler has no name"))?;
+        out.push((
+            format!("{item}/{name}"),
+            H3dLut {
+                words,
+                raw: ctx.word(s)?,
+            },
+        ));
     }
     Ok(out)
 }

@@ -1606,3 +1606,35 @@ pub fn animated_scene() -> Scene {
 pub fn bch_animated() -> Vec<u8> {
     scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &animated_scene())
 }
+
+/// A file of one 256×256 RGBA8 texture and `n` − 1 small ones, every small one made to name
+/// the big one: by its pointer-table entry (`shared_item`), or as its own item with the big
+/// one's command list (`shared_list`): a file whose items would decode one image `n` times.
+pub fn aliased_textures(n: usize, shared_item: bool) -> Vec<u8> {
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let mut specs = vec![("big".to_string(), 256u16, 256u16, 0u8, 1u8)];
+    specs.extend((1..n).map(|i| (format!("t{i}"), 8, 8, 10, 1)));
+    let specs: Vec<(&str, u16, u16, u8, u8)> = specs
+        .iter()
+        .map(|(a, w, h, f, l)| (a.as_str(), *w, *h, *f, *l))
+        .collect();
+    let mut b = bch(0x22, &specs);
+    let main = crate::header(&b).unwrap().main.offset as usize;
+    let table = main + word(&b, main + 3 * 12) as usize;
+    let first = word(&b, table);
+    for i in 1..n {
+        if shared_item {
+            put(&mut b, table + 4 * i, first);
+        } else {
+            let item = main + word(&b, table + 4 * i) as usize;
+            for k in [0, 4] {
+                let v = word(&b, main + first as usize + k);
+                put(&mut b, item + k, v);
+            }
+            // the big one's format, so the list agrees with the item
+            b[item + 24] = 0;
+        }
+    }
+    b
+}

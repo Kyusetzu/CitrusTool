@@ -129,9 +129,12 @@ pub fn luts(bytes: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
     if h3d::support(compat, Slot::Luts) != Support::Read {
         return Ok(Vec::new());
     }
+    // an item that does not read gives no tables; the rest still do
     Ok(h3d::luts(&bch)
         .map_err(err)?
         .into_iter()
+        .filter_map(|(_, item)| item.ok())
+        .flatten()
         .map(|(key, t)| {
             let values = t
                 .words
@@ -180,7 +183,12 @@ pub fn lights(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for l in h3d::lights(&bch).map_err(err)? {
+    // a light that does not read shows nothing; the rest still do
+    for l in h3d::lights(&bch)
+        .map_err(err)?
+        .into_iter()
+        .filter_map(|(_, l)| l.ok())
+    {
         let light = match (l.kind, l.colors.as_slice(), l.direction) {
             (h3d::light::KIND_FIRST_FULL, [_, diffuse, specular0, _], Some(direction))
                 if l.on() && direction.iter().all(|v| v.is_finite()) =>
@@ -209,6 +217,7 @@ pub fn light_names(bytes: &[u8]) -> Result<Vec<(String, u8)>, ModelError> {
     Ok(h3d::lights(&bch)
         .map_err(err)?
         .into_iter()
+        .filter_map(|(_, l)| l.ok())
         .map(|l| (l.name, l.kind))
         .collect())
 }
@@ -235,6 +244,7 @@ pub fn fogs(bytes: &[u8]) -> Result<Vec<(String, h3d::H3dFog)>, ModelError> {
     Ok(h3d::fogs(&bch)
         .map_err(err)?
         .into_iter()
+        .filter_map(|(_, f)| f.ok())
         .map(|f| (f.name.clone(), f))
         .collect())
 }
@@ -269,7 +279,14 @@ pub fn read_shaders(bytes: &[u8]) -> Result<BchShaders, ModelError> {
     if !slot_read(&bch, Slot::Shaders)? {
         return Ok(out);
     }
-    for s in h3d::shaders(&bch).map_err(err)? {
+    for (name, s) in h3d::shaders(&bch).map_err(err)? {
+        let s = match s {
+            Ok(s) => s,
+            Err(e) => {
+                out.failed.push((name, e.to_string()));
+                continue;
+            }
+        };
         let names = bch
             .body()
             .get(s.dvlb.clone())
@@ -320,9 +337,9 @@ pub struct BchAnimations {
 ///   (radians) and translation curves, type 7 the baked frames (quaternions x, y, z, w);
 /// - **material** (slot 9): an element names its material; the colour targets 1–6 are the
 ///   constant colours 0–5 (a stage follows the one its +192 selector nibble names), 7–11 the
-///   emission, ambient, diffuse, specular 0 and specular 1 colours, 19–27 the scale, rotation
-///   and translation of texture coordinates 0–2. The border colours (12, 14, 16), the texture
-///   swaps (13, 15, 17) and the blend colour (18) are listed as not played yet.
+///   emission, ambient, diffuse, specular 0 and specular 1 colours. The border colours (12, 14,
+///   16), the texture swaps (13, 15, 17), the blend colour (18) and the scale, rotation and
+///   translation of texture coordinates 0–2 (19–27) are listed as not played yet.
 ///
 /// Curves keep their keys as stored, those past the end frame included; they play within
 /// their frame range, held at its ends. Pre- and post-repeat mode 2 mirrors; modes 0 and 1
@@ -935,8 +952,41 @@ fn material(h: &H3dMaterial) -> Material {
     };
     let units = h.unit_register(0x080).unwrap_or(0);
     add_maps(&mut out, h, units);
+    if h.params.is_none() {
+        display(&mut out);
+    }
     cgfx::assign_roles(&mut out, None);
     out
+}
+
+/// The display material of a model material whose parameters are not read yet (0x04): texture
+/// 0 × vertex colour (the vertex colour alone without a texture), the later stages passing it
+/// on, every scale 1, white diffuse and ambient, depth test and write on. A display choice that
+/// claims nothing about the file; the model's note says its materials are not read yet.
+fn display(m: &mut Material) {
+    use crate::scene::{Combine, Source};
+    let pass = Stage {
+        color_sources: [Source::Previous; 3],
+        alpha_sources: [Source::Previous; 3],
+        color_scale: 1.0,
+        alpha_scale: 1.0,
+        ..Stage::default()
+    };
+    let mut first = pass;
+    if m.maps[0].is_some() {
+        first.color_sources = [Source::Texture(0), Source::Primary, Source::Previous];
+        first.alpha_sources = first.color_sources;
+        first.color_combine = Combine::Modulate;
+        first.alpha_combine = Combine::Modulate;
+    } else {
+        first.color_sources = [Source::Primary; 3];
+        first.alpha_sources = [Source::Primary; 3];
+    }
+    m.stages = [first, pass, pass, pass, pass, pass];
+    m.diffuse = [1.0; 4];
+    m.ambient = [1.0; 4];
+    m.depth_test = true;
+    m.depth_write = true;
 }
 
 /// A material from its parameters (survey §6).
@@ -1053,9 +1103,39 @@ mod tests {
     use citrustool_h3d::{Bch, textures};
 
     #[test]
+    fn a_bch_is_read_by_its_extent_not_its_tail() {
+        let plain = bch_model();
+        let mut short = plain.clone();
+        short.extend([0u8; 1000]);
+        let packed = citrustool_archive::lz11::compress(&short);
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/s.bch", short),
+            ("0000/romfs/p.bin", packed),
+            ("0000/romfs/big.bch", plain.clone()),
+        ]));
+        // a tail past 64 MiB, sparse: the BCH itself is small
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("0000/romfs/big.bch"))
+            .unwrap()
+            .set_len(65 << 20)
+            .unwrap();
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.read("0000/romfs/big.bch").unwrap(), plain);
+        assert_eq!(p.models("0000/romfs/big.bch").unwrap().len(), 1);
+        // a short tail is not held, plain or packed
+        assert_eq!(p.read("0000/romfs/s.bch").unwrap(), plain);
+        assert_eq!(p.read("0000/romfs/p.bin").unwrap(), plain);
+    }
+
+    #[test]
     fn a_bch_model_renders_like_its_cgfx_twin() {
         let bch = bch_triangle();
-        let t = textures(&Bch::parse(&bch).unwrap()).unwrap().remove(0);
+        let t = textures(&Bch::parse(&bch).unwrap())
+            .unwrap()
+            .remove(0)
+            .1
+            .unwrap();
         let pixels = bch[t.offset as usize..(t.offset + t.size) as usize].to_vec();
         let dir = project(&BTreeMap::from([
             ("0000/romfs/a.bch", bch.clone()),
@@ -1254,7 +1334,11 @@ mod tests {
         use crate::testing::cgfx_skinned_triangle;
         use citrustool_h3d::testing::bch_skinned_triangle;
         let bch = bch_skinned_triangle();
-        let t = textures(&Bch::parse(&bch).unwrap()).unwrap().remove(0);
+        let t = textures(&Bch::parse(&bch).unwrap())
+            .unwrap()
+            .remove(0)
+            .1
+            .unwrap();
         let pixels = bch[t.offset as usize..(t.offset + t.size) as usize].to_vec();
         let ours = models(&bch).unwrap();
         let theirs = crate::cgfx::models(&cgfx_skinned_triangle(&pixels)).unwrap();
@@ -1555,7 +1639,8 @@ mod tests {
         assert!(!may_hold_models(&textures_only));
         assert_eq!(models_known(&textures_only), Some(0));
         assert_eq!(models_known(&bch_model()[..0x40]), None);
-        // a BCH of light tables alone is a support file
+        // a BCH of light tables alone is no support file: no tool lists it, as the file view
+        // opens it in hex; its tables still read
         let tables = citrustool_h3d::testing::Scene {
             models: Vec::new(),
             luts: citrustool_h3d::testing::model_scene().luts,
@@ -1564,7 +1649,7 @@ mod tests {
         let only = citrustool_h3d::testing::scene(0x22, 15, &[], &tables);
         std::fs::write(dir.path().join("0000/romfs/l.bch"), only).unwrap();
         let p = ModelProject::open(dir.path()).unwrap();
-        assert_eq!(p.support_files(), ["0000/romfs/l.bch"]);
+        assert!(p.support_files().is_empty(), "{:?}", p.support_files());
         let support = p.support("0000/romfs/l.bch").unwrap();
         assert_eq!(support.light_tables, ["LutSet/glow"]);
         // a BCH is not changed through this crate yet
@@ -1896,6 +1981,7 @@ mod tests {
 
     #[test]
     fn a_0x04_bch_model_reads_with_neutral_materials() {
+        use crate::scene::{Combine, Source};
         use citrustool_h3d::testing::{model_scene, scene};
         let b = scene(0x04, 15, &[("tex", 8, 8, 0, 1)], &model_scene());
         let read = read(&b).unwrap();
@@ -1907,11 +1993,58 @@ mod tests {
         assert_eq!(mat.name, "skin");
         // the texture and its sampler are the model material's own
         assert_eq!(mat.maps[0].as_ref().unwrap().texture, "tex");
-        // the rest is the neutral default
-        let neutral = Material::default();
+        // the rest is a display material: texture × vertex colour, drawn with depth
+        let s = &mat.stages[0];
+        assert_eq!(s.color_sources[..2], [Source::Texture(0), Source::Primary]);
         assert_eq!(
-            (mat.stages, mat.diffuse, mat.blend.enabled),
-            (neutral.stages, neutral.diffuse, neutral.blend.enabled)
+            (s.color_combine, s.alpha_combine),
+            (Combine::Modulate, Combine::Modulate)
+        );
+        assert!(
+            mat.stages
+                .iter()
+                .all(|s| s.color_scale == 1.0 && s.alpha_scale == 1.0)
+        );
+        assert!(
+            mat.stages[1..]
+                .iter()
+                .all(|s| s.color_sources[0] == Source::Previous)
+        );
+        assert_eq!((mat.diffuse, mat.ambient), ([1.0; 4], [1.0; 4]));
+        assert!(mat.depth_test && mat.depth_write && !mat.blend.enabled);
+        // and it draws: the model's pixels are not black
+        let dir = project(&BTreeMap::from([("0000/romfs/a.bch", b.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let models = p.models("0000/romfs/a.bch").unwrap();
+        let refs: Vec<&Model> = models.iter().collect();
+        let textures = p.textures("0000/romfs/a.bch", &refs, None).unwrap();
+        let settings = Settings::default();
+        let image = render::render(
+            &models[0],
+            &textures,
+            &Camera::framing(&models[0]),
+            &settings,
+            64,
+            64,
+        );
+        let empty = render::background_image(&settings, 64, 64);
+        // the model's pixels: those that stand out of the background; few of them black
+        let apart: Vec<_> = image
+            .pixels
+            .iter()
+            .zip(&empty.pixels)
+            .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32))
+            .map(|(a, _)| *a)
+            .collect();
+        let black = apart
+            .iter()
+            .filter(|p| p[..3].iter().all(|&c| c < 16))
+            .count();
+        assert!(apart.len() > 100, "{} pixels drawn", apart.len());
+        assert!(
+            black * 10 < apart.len(),
+            "{black} of {} drawn pixels black",
+            apart.len()
         );
         // the 0x22 twin reads its parameters
         assert!(read_twin_has_no_unread());

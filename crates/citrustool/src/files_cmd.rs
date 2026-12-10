@@ -278,8 +278,10 @@ mod tests {
 
     #[test]
     fn a_warm_listing_of_nested_bch_parses_nothing() {
-        use citrustool_archive::testing::{narc_bytes, rzpk_bytes};
-        use citrustool_archive::{camelot, verdicts, wrap};
+        use citrustool_archive::testing::{
+            bg4_bytes, farc_bytes, garc_bytes, narc_bytes, pack_bytes, rzpk_bytes,
+        };
+        use citrustool_archive::{camelot, lh, verdicts, wrap};
         use citrustool_h3d::testing::{bch_animated, bch_model, parsed_so_far};
         verdicts::trust_fresh_files(true);
         let f = crate::front::testing::fixture();
@@ -297,21 +299,47 @@ mod tests {
             "c.narc",
             &narc_bytes(false, true, 4, &[("in.narc", &inner)]),
         );
+        // one member in each other container kind: GARC with a Game Freak pack in it, FARC and
+        // BG4 (a NARC under CX LH, a loose packed file, follows below)
+        let model = bch_model();
+        let pack = pack_bytes(b"PK", 0x80, &[&model]);
+        w(
+            "d.garc",
+            &garc_bytes(
+                0x0400,
+                4,
+                &[vec![(0, model.clone(), 0)], vec![(0, pack, 0)]],
+            ),
+        );
+        w("e.farc", &farc_bytes(4, false, &[("m.bch", &model)]));
+        w("f.bg4", &bg4_bytes(&[("m.bch", false, &model)], 0, &[]));
+        let names = [
+            "a.cam", "b.rzpk", "c.narc", "d.garc", "e.farc", "f.bg4", "g.cx",
+        ];
         let run = || {
             let all = list_files(&project, None, false, true).unwrap();
             all.lines()
-                .filter(|l| ["a.cam", "b.rzpk", "c.narc"].iter().any(|n| l.contains(n)))
+                .filter(|l| names.iter().any(|n| l.contains(n)))
                 .map(|l| format!("{l}\n"))
                 .collect::<String>()
         };
         // slots 11 to 13 of the fixture are raw: not read yet
         let a = "BCH, 1 model, 1 texture, 3 animations, partly not read yet";
+        let m = "BCH, 1 model, 1 texture";
         let nested = format!(
             "Archive      0000/romfs/b.rzpk  RZPK, 1 member, new\n\
              Model        0000/romfs/b.rzpk::m.bch  BCH, 1 model, 1 texture, zlib\n\
              Archive      0000/romfs/c.narc  NARC, new\n\
              Archive      0000/romfs/c.narc::in.narc  NARC\n\
-             Model        0000/romfs/c.narc::in.narc::p.bch  {a}, Camelot 0x60\n"
+             Model        0000/romfs/c.narc::in.narc::p.bch  {a}, Camelot 0x60\n\
+             Archive      0000/romfs/d.garc  GARC, 2 entries, new\n\
+             Model        0000/romfs/d.garc::0000  {m}\n\
+             Archive      0000/romfs/d.garc::0001  Pack, PK, 1 member\n\
+             Model        0000/romfs/d.garc::0001::0  {m}\n\
+             Archive      0000/romfs/e.farc  FARC, 1 member, new\n\
+             Model        0000/romfs/e.farc::m.bch  {m}\n\
+             Archive      0000/romfs/f.bg4  BG4, 1 member, new\n\
+             Model        0000/romfs/f.bg4::m.bch  {m}\n"
         );
         let (decodes, parses) = (wrap::decoded_so_far().0, parsed_so_far());
         assert_eq!(run(), nested);
@@ -329,10 +357,19 @@ mod tests {
             "decodes on a warm listing"
         );
         assert_eq!(parsed_so_far() - parses, 0, "BCH parses on a warm listing");
-        // a loose Camelot BCH: its kind is kept, but the container probe of a loose packed file
-        // unpacks its stream on every listing, as for a loose Camelot CGFX; no BCH is parsed
+        // a loose Camelot BCH and a NARC under CX LH: their kinds are kept, but the container
+        // probe of a loose packed file unpacks its stream on every listing, as for a loose
+        // Camelot CGFX; no BCH is parsed
         w("a.cam", &cam);
-        let both = format!("Model        0000/romfs/a.cam  {a}, Camelot 0x60, new\n{nested}");
+        w(
+            "g.cx",
+            &lh::compress(&narc_bytes(false, true, 4, &[("m.bch", &model)])),
+        );
+        let both = format!(
+            "Model        0000/romfs/a.cam  {a}, Camelot 0x60, new\n{nested}\
+             Archive      0000/romfs/g.cx  NARC, CX LH, new\n\
+             Model        0000/romfs/g.cx::m.bch  {m}\n"
+        );
         assert_eq!(run(), both);
         let parses = parsed_so_far();
         assert_eq!(run(), both, "warm equals cold");

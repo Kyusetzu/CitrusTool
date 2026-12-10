@@ -104,6 +104,9 @@ pub struct H3dCurve {
     /// 0 step, 1 linear, 2 Hermite.
     pub interpolation: u8,
     pub format: u8,
+    /// +16 and +20 as stored: the value scale and offset of the quantised formats.
+    pub value_scale: f32,
+    pub value_offset: f32,
     pub keys: Vec<H3dKey>,
 }
 
@@ -303,15 +306,18 @@ impl Reader<'_> {
             .offset(at + 12)?
             .ok_or_else(|| bad(what, format!("{name}: its elements have no offset")))?;
         self.ctx.array(table, count, 4, what)?;
-        // a table may name one element over and over: each entry pays for itself and its
-        // words before anything is built (what cannot be read pays 1 and fails below)
+        // each entry pays for itself and its words before anything is built (what cannot be
+        // read pays 1 and fails below), and an element is read for one entry only: a table
+        // that names one element over and over is refused before anything is allocated
         let mut cost = u64::from(count);
         for i in 0..count {
-            if let Ok(Some(e)) = self.ctx.offset(table + 4 * i)
-                && let Ok(word) = self.ctx.word(e + 4)
-                && let Some(words) = payload_words((word >> 16) as u16)
-            {
-                cost += u64::from(words);
+            if let Ok(Some(e)) = self.ctx.offset(table + 4 * i) {
+                self.ctx.take(e, "animation element")?;
+                if let Ok(word) = self.ctx.word(e + 4)
+                    && let Some(words) = payload_words((word >> 16) as u16)
+                {
+                    cost += u64::from(words);
+                }
             }
         }
         self.spend(cost)?;
@@ -601,6 +607,8 @@ impl Reader<'_> {
             index: self.ctx.half(at + 10)?,
             interpolation,
             format,
+            value_scale: scale,
+            value_offset: offset,
             keys,
         });
         self.curves.insert(at, c.clone());

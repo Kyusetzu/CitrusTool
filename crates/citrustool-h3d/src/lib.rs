@@ -35,8 +35,11 @@ pub use anim::{
     H3dKey, H3dValue, Part, Track, animation_items, animations,
 };
 pub use error::H3dError;
+
+/// One item of a slot by its name, read or failed by itself.
+pub type Named<T> = (String, Result<T, H3dError>);
 pub use fog::{H3dFog, fogs};
-pub use header::{Header, Span, head_count, header, header_len, is_bch};
+pub use header::{Header, Span, head_count, header, header_len, is_bch, stated_extent};
 pub use light::{H3dLight, lights};
 pub use lut::{H3dLut, luts};
 pub use material::{H3dMaterial, H3dParams, H3dStage};
@@ -47,7 +50,7 @@ pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Listing, Section, Slot, Support, animation_listing, support};
 pub use shader::{H3dShader, shaders};
 pub use skeleton::H3dBone;
-pub use texture::{BchTexture, textures};
+pub use texture::{BchTexture, NamedTexture, textures};
 
 #[cfg(test)]
 mod tests {
@@ -119,8 +122,54 @@ mod tests {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
     }
 
+    /// The items of a slot, the first that fails failing them all: the tests' view.
+    fn all<T>(r: Result<Vec<Named<T>>, H3dError>) -> Result<Vec<T>, H3dError> {
+        r?.into_iter().map(|(_, t)| t).collect()
+    }
+
+    fn textures(bch: &Bch) -> Result<Vec<BchTexture>, H3dError> {
+        all(super::textures(bch))
+    }
+
+    fn lights(bch: &Bch) -> Result<Vec<H3dLight>, H3dError> {
+        all(super::lights(bch))
+    }
+
+    fn fogs(bch: &Bch) -> Result<Vec<H3dFog>, H3dError> {
+        all(super::fogs(bch))
+    }
+
+    fn shaders(bch: &Bch) -> Result<Vec<H3dShader>, H3dError> {
+        all(super::shaders(bch))
+    }
+
+    fn luts(bch: &Bch) -> Result<Vec<(String, H3dLut)>, H3dError> {
+        Ok(all(super::luts(bch))?.into_iter().flatten().collect())
+    }
+
+    /// The first relocation of `b` that fails its check; the file still parses.
+    fn broken(b: &[u8]) -> Option<H3dError> {
+        Bch::parse(b)
+            .unwrap()
+            .broken()
+            .first()
+            .map(|(_, e)| e.clone())
+    }
+
     fn put_u32(b: &mut [u8], at: usize, v: u32) {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn the_extent_is_told_by_the_head_alone() {
+        for compat in [0x04, 0x07, 0x08, 0x20, 0x21, 0x22] {
+            let b = fixture(compat);
+            let extent = header(&b).unwrap().extent();
+            let len = header_len(compat).unwrap() as usize;
+            assert_eq!(stated_extent(&b[..len]), Some(extent), "{compat:#x}");
+            assert_eq!(stated_extent(&b[..len - 1]), None, "{compat:#x}");
+        }
+        assert_eq!(stated_extent(b"CGFX"), None);
     }
 
     #[test]
@@ -174,7 +223,7 @@ mod tests {
             let mut bad = b.clone();
             put_u32(&mut bad, at, h.strings.len + 4);
             assert!(
-                matches!(Bch::parse(&bad), Err(H3dError::Relocation { flag: 1, .. })),
+                matches!(broken(&bad), Some(H3dError::Relocation { flag: 1, .. })),
                 "compat {compat:#x}"
             );
             // a texture address (GPU → data) past the data
@@ -183,16 +232,28 @@ mod tests {
             let mut bad = b.clone();
             put_u32(&mut bad, at, h.data.len + 0x80);
             assert!(
-                matches!(Bch::parse(&bad), Err(H3dError::Relocation { .. })),
+                matches!(broken(&bad), Some(H3dError::Relocation { .. })),
                 "compat {compat:#x}"
             );
+            // only the texture whose address it is fails, by it
+            let t = super::textures(&Bch::parse(&bad).unwrap()).unwrap();
+            let failed: Vec<bool> = t
+                .iter()
+                .map(|(_, x)| matches!(x, Err(H3dError::Relocation { .. })))
+                .collect();
+            assert_eq!(
+                failed.iter().filter(|f| **f).count(),
+                1,
+                "compat {compat:#x}"
+            );
+            assert!(t.iter().filter(|(_, x)| x.is_ok()).count() == t.len() - 1);
             // an entry whose position lies past its source section
             let mut bad = b.clone();
             let first = h.reloc.offset as usize;
             let entry = u32_at(&bad, first);
             put_u32(&mut bad, first, (entry & !0x1FF_FFFF) | 0x1FF_FFFF);
             assert!(
-                matches!(Bch::parse(&bad), Err(H3dError::Relocation { .. })),
+                matches!(broken(&bad), Some(H3dError::Relocation { .. })),
                 "compat {compat:#x}"
             );
         }
@@ -241,6 +302,86 @@ mod tests {
         let main = header(b).unwrap().main.offset as usize;
         let table = u32_at(b, main + slot * 12) as usize;
         main + u32_at(b, main + table + 4 * i) as usize
+    }
+
+    /// `b` with entry `i` of slot `slot` moved to the last word of main, where no item fits.
+    fn break_item(b: &[u8], slot: usize, i: usize) -> Vec<u8> {
+        let mut b = b.to_vec();
+        let h = header(&b).unwrap();
+        let main = h.main.offset as usize;
+        let table = main + u32_at(&b, main + slot * 12) as usize;
+        put_u32(&mut b, table + 4 * i, h.main.len - 4);
+        b
+    }
+
+    #[test]
+    fn one_bad_item_fails_only_itself() {
+        fn ok<T>(r: &[Named<T>]) -> Vec<bool> {
+            r.iter().map(|(_, x)| x.is_ok()).collect()
+        }
+        fn unit<T>(v: Vec<Named<T>>) -> Vec<Named<()>> {
+            v.into_iter().map(|(n, x)| (n, x.map(|_| ()))).collect()
+        }
+        let lit = break_item(&testing::bch_lit(), 5, 1);
+        let bch = Bch::parse(&lit).unwrap();
+        let l = unit(super::lights(&bch).unwrap());
+        assert_eq!(ok(&l), [true, false, true, true]);
+        assert_eq!(l[1].0, "sun");
+        // the same for one texture, fog, shader and lookup table
+        let tex = break_item(&fixture(0x22), 3, 0);
+        let bch = Bch::parse(&tex).unwrap();
+        assert_eq!(ok(&unit(super::textures(&bch).unwrap())), [false, true]);
+        for (slot, n) in [(7, 1), (2, 1)] {
+            let b = break_item(&testing::bch_lit(), slot, 0);
+            let bch = Bch::parse(&b).unwrap();
+            let r = if slot == 7 {
+                unit(super::fogs(&bch).unwrap())
+            } else {
+                unit(super::shaders(&bch).unwrap())
+            };
+            assert_eq!(ok(&r), vec![false; n], "slot {slot}");
+        }
+        let b = break_item(&testing::bch_model(), 4, 0);
+        let bch = Bch::parse(&b).unwrap();
+        assert!(ok(&unit(super::luts(&bch).unwrap())).iter().all(|x| !x));
+    }
+
+    #[test]
+    fn a_bad_relocation_fails_only_what_it_points_into() {
+        // the first texture pointer's relocation made to point past main
+        let b = fixture(0x22);
+        let (index, at) = first_pointer(&b);
+        let mut bad = b.clone();
+        let len = header(&b).unwrap().main.len;
+        put_u32(&mut bad, at, len + 0x100);
+        let bch = Bch::parse(&bad).unwrap();
+        assert!(matches!(
+            bch.broken(),
+            [(_, H3dError::Relocation { index: i, flag: 0, .. })] if *i == index
+        ));
+        assert_eq!(
+            bch.relocs().len(),
+            Bch::parse(&b).unwrap().relocs().len() - 1
+        );
+        // the item it points into fails, the other texture still reads
+        let t = super::textures(&bch).unwrap();
+        assert!(t[0].1.is_err());
+        assert_eq!(t[1].1.as_ref().unwrap().name, "other");
+        // a name word of the fourth light: that light fails, by its relocation
+        let lit = testing::bch_lit();
+        let h = header(&lit).unwrap();
+        let word = slot_item(&lit, 5, 3) + 92;
+        let mut bad = lit.clone();
+        put_u32(&mut bad, word, h.strings.len + 8);
+        let bch = Bch::parse(&bad).unwrap();
+        assert!(
+            matches!(bch.broken(), [(r, H3dError::Relocation { flag: 1, .. })]
+            if r.position() as usize == word - h.main.offset as usize)
+        );
+        let l = super::lights(&bch).unwrap();
+        let e = l[3].1.as_ref().unwrap_err();
+        assert!(matches!(e, H3dError::Relocation { flag: 1, .. }), "{e}");
+        assert!(l[..3].iter().all(|(_, l)| l.is_ok()));
     }
 
     #[test]
@@ -713,8 +854,8 @@ mod tests {
         }
         put_u32(&mut ok, at, data.len);
         assert!(matches!(
-            Bch::parse(&ok),
-            Err(H3dError::Relocation { flag: 4, .. })
+            broken(&ok),
+            Some(H3dError::Relocation { flag: 4, .. })
         ));
     }
 
@@ -730,8 +871,8 @@ mod tests {
         let (index, _) = first_pointer(&fixture(0x22));
         set_flag(&mut b, index, 4);
         assert!(matches!(
-            Bch::parse(&b),
-            Err(H3dError::Relocation { flag: 4, .. })
+            broken(&b),
+            Some(H3dError::Relocation { flag: 4, .. })
         ));
     }
 
@@ -782,12 +923,16 @@ mod tests {
             .map(|n| (n.as_str(), 8u16, 8u16, 10u8, 1u8))
             .collect();
         let mut b = testing::bch(0x22, &specs);
-        // every pointer of the texture slot names the first item
+        // every item of the texture slot names the first item's command list
         let main = header(&b).unwrap().main.offset as usize;
         let table = main + u32_at(&b, main + 3 * 12) as usize;
-        let first = u32_at(&b, table);
-        for i in 0..specs.len() {
-            put_u32(&mut b, table + i * 4, first);
+        let first = main + u32_at(&b, table) as usize;
+        for i in 1..specs.len() {
+            let item = main + u32_at(&b, table + i * 4) as usize;
+            for k in [0, 4] {
+                let v = u32_at(&b, first + k);
+                put_u32(&mut b, item + k, v);
+            }
         }
         let bch = Bch::parse(&b).unwrap();
         let before = texture::commands_read();
@@ -1186,6 +1331,64 @@ mod tests {
             peak < map + (1 << 20),
             "{peak} bytes allocated, {map} for the map"
         );
+    }
+
+    #[test]
+    fn aliased_textures_are_refused_within_a_decoded_budget() {
+        for shared_item in [true, false] {
+            let b = testing::aliased_textures(512, shared_item);
+            let bch = Bch::parse(&b).unwrap();
+            let (r, peak) = peak_of(|| super::textures(&bch));
+            let ok: Vec<BchTexture> = r.unwrap().into_iter().filter_map(|(_, t)| t.ok()).collect();
+            let decoded: u64 = ok.iter().map(texture::decoded_size).sum();
+            assert!(
+                decoded <= texture::DECODED_PER_BYTE * u64::from(bch.header().extent()),
+                "{shared_item}: {} textures decode to {decoded} bytes",
+                ok.len()
+            );
+            assert!(peak < 1 << 20, "{shared_item}: {peak} bytes allocated");
+        }
+    }
+
+    #[test]
+    fn repeated_type_5_elements_are_refused_without_allocating() {
+        use testing::{AnimSpec, ElementSpec, Scene, WordSpec};
+        // 2^20 table entries naming one 4-word element: 5 budget words each, under 2^24
+        let n = 1usize << 20;
+        let element = ElementSpec {
+            name: "mat".into(),
+            target: 0,
+            kind: 5,
+            flags: 0xF,
+            words: vec![WordSpec::Value(1.0); 4],
+        };
+        let scene = Scene {
+            animations: vec![AnimSpec {
+                slot: 9,
+                name: "a".into(),
+                frames: 1.0,
+                repeat: n - 1,
+                elements: vec![element],
+            }],
+            ..Scene::default()
+        };
+        let bad = testing::scene(0x22, 15, &[], &scene);
+        let bch = Bch::parse(&bad).unwrap();
+        let (_, map) = peak_of(|| items::Ctx::new(&bch));
+        let (r, peak) = peak_of(|| {
+            animations(&bch, Slot::Raw(9)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+        });
+        assert_eq!(r, Ok(true));
+        assert!(
+            peak < map + (1 << 20),
+            "{peak} bytes allocated, {map} for the map"
+        );
+        // the listing refuses them the same way
+        let (r, peak) = peak_of(|| {
+            animation_items(&bch, Slot::Raw(9)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+        });
+        assert_ne!(r, Ok(false));
+        assert!(peak < map + (1 << 20), "{peak} bytes listing");
     }
 
     #[test]

@@ -13,7 +13,10 @@ use crate::pica::Format;
 pub const HEAD: usize = 0x80;
 
 /// The textures of the BCH that `bytes` start with, in the order of its texture slot; their
-/// offsets count from the start of `bytes`.
+/// offsets count from the start of `bytes`. A texture item that does not read is left out (one
+/// bad item fails only itself), and so is any past a decoded size of
+/// [`h3d::texture::DECODED_PER_BYTE`] bytes per byte of `bytes`: items naming one image over
+/// and over decode no more than the file could hold.
 pub fn textures(bytes: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
     let bch = Bch::parse(bytes)?;
     let compat = bch.header().compat;
@@ -22,23 +25,28 @@ pub fn textures(bytes: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
             "textures of BCH compat {compat:#04x}"
         )));
     }
-    h3d::textures(&bch)?
-        .into_iter()
-        .map(|t| {
-            let format = Format::from_pica(u32::from(t.format)).ok_or_else(|| {
-                TextureError::format("BCH", format!("format {} is not known", t.format))
-            })?;
-            Ok(CgfxTexture {
-                name: t.name,
-                width: usize::from(t.width),
-                height: usize::from(t.height),
-                format,
-                levels: u32::from(t.levels),
-                offset: t.offset as usize,
-                size: t.size as usize,
-            })
-        })
-        .collect()
+    let mut left = (bytes.len() as u64).saturating_mul(h3d::texture::DECODED_PER_BYTE);
+    let mut out = Vec::new();
+    for (_, t) in h3d::textures(&bch)? {
+        let Ok(t) = t else { continue };
+        let Some(format) = Format::from_pica(u32::from(t.format)) else {
+            continue;
+        };
+        let Some(rest) = left.checked_sub(h3d::texture::decoded_size(&t)) else {
+            break;
+        };
+        left = rest;
+        out.push(CgfxTexture {
+            name: t.name,
+            width: usize::from(t.width),
+            height: usize::from(t.height),
+            format,
+            levels: u32::from(t.levels),
+            offset: t.offset as usize,
+            size: t.size as usize,
+        });
+    }
+    Ok(out)
 }
 
 /// Whether a BCH has textures this crate reads, from its first bytes (at least [`HEAD`] of
@@ -72,6 +80,69 @@ pub fn plain_sound(bytes: &[u8]) -> bool {
     h3d::header(bytes).is_ok_and(|h| {
         citrustool_archive::blz::footer_of(bytes).is_none_or(|f| h.extent() as usize <= f.prefix)
     })
+}
+
+/// The bytes [`read_plain`] read of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Plain {
+    /// A plain BCH: the bytes up to its extent, and how many were read in all (its head and
+    /// the last bytes of the file, which tell a BLZ stream, included).
+    Bch(Vec<u8>, u64),
+    /// A plain BCH whose extent is larger than the limit.
+    TooLarge(u32),
+    /// No plain BCH by its head: read the file as any other.
+    Other,
+}
+
+/// Reads the plain BCH at the start of the file at `path` by the extent its header states: its
+/// head, the file's last bytes (a BLZ footer whose raw prefix the BCH reaches past makes it a
+/// packed file), then the rest of the extent. Whatever follows the extent is never read or
+/// held, so `max` bounds the BCH, not the file. A file that is no BCH, or whose extent runs past
+/// its end, is [`Plain::Other`].
+pub fn read_plain(path: &std::path::Path, max: u64) -> std::io::Result<Plain> {
+    use citrustool_archive::blz;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut head = Vec::with_capacity(0x44);
+    (&mut f).take(0x44).read_to_end(&mut head)?;
+    let Some(extent) = h3d::is_bch(&head)
+        .then(|| h3d::stated_extent(&head))
+        .flatten()
+    else {
+        return Ok(Plain::Other);
+    };
+    if u64::from(extent) > len {
+        return Ok(Plain::Other);
+    }
+    let mut tail = vec![0u8; blz::TAIL.min(len as usize)];
+    f.seek(SeekFrom::Start(len - tail.len() as u64))?;
+    f.read_exact(&mut tail)?;
+    if blz::footer(&tail, len).is_some_and(|b| extent as usize > b.prefix) {
+        return Ok(Plain::Other);
+    }
+    if u64::from(extent) > max {
+        return Ok(Plain::TooLarge(extent));
+    }
+    let mut bytes = Vec::with_capacity(extent as usize);
+    f.seek(SeekFrom::Start(0))?;
+    f.take(u64::from(extent)).read_to_end(&mut bytes)?;
+    if bytes.len() != extent as usize {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    let read = (head.len() + tail.len() + bytes.len()) as u64;
+    Ok(Plain::Bch(bytes, read))
+}
+
+/// Drops whatever follows the extent of the BCH that `bytes` start with: a tail is not held.
+pub fn trim(bytes: &mut Vec<u8>) {
+    if h3d::is_bch(bytes)
+        && let Some(extent) = h3d::stated_extent(bytes)
+        && (extent as usize) < bytes.len()
+    {
+        bytes.truncate(extent as usize);
+        bytes.shrink_to_fit();
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +210,62 @@ mod tests {
             std::fs::read(dir.path().join("0000/romfs/m.bch")).unwrap(),
             fixture(0x22)
         );
+    }
+
+    #[test]
+    fn aliased_bch_textures_decode_within_the_budget() {
+        for shared_item in [true, false] {
+            let b = citrustool_h3d::testing::aliased_textures(512, shared_item);
+            let budget = h3d::texture::DECODED_PER_BYTE * b.len() as u64;
+            let listed = textures(&b).unwrap();
+            let decoded: u64 = listed
+                .iter()
+                .map(|t| {
+                    (0..t.levels)
+                        .map(|l| ((t.width * t.height) >> (2 * l)) as u64 * 4)
+                        .sum::<u64>()
+                })
+                .sum();
+            assert!(decoded <= budget, "{shared_item}: {decoded} of {budget}");
+            assert!(listed.len() < 64, "{shared_item}: {} listed", listed.len());
+            let dir = project_with(&[("0000/romfs/m.bch", b.clone())]);
+            let p = TextureProject::open(dir.path()).unwrap();
+            let images = p.images("0000/romfs/m.bch").unwrap();
+            let pixels: u64 = images
+                .iter()
+                .map(|(_, i)| (i.width * i.height) as u64 * 4)
+                .sum();
+            assert!(pixels <= budget, "{shared_item}: {pixels} of {budget}");
+        }
+    }
+
+    #[test]
+    fn a_bch_is_read_by_its_extent_not_its_tail() {
+        let plain = fixture(0x22);
+        let mut short = plain.clone();
+        short.extend([0u8; 1000]);
+        let dir = project_with(&[
+            ("0000/romfs/s.bch", short),
+            ("0000/romfs/big.bch", plain.clone()),
+        ]);
+        // a tail past 64 MiB, sparse: the BCH itself is small
+        let big = dir.path().join("0000/romfs/big.bch");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(65 << 20)
+            .unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (before, _) = crate::project::read_so_far();
+        assert_eq!(p.entries("0000/romfs/big.bch").unwrap().len(), 3);
+        assert_eq!(p.images("0000/romfs/big.bch").unwrap().len(), 3);
+        let stored = p.stored("0000/romfs/big.bch").unwrap();
+        assert_eq!(stored.bytes, plain, "the extent only");
+        let (after, _) = crate::project::read_so_far();
+        assert!(after - before < 1 << 20, "{} bytes read", after - before);
+        // a short tail is not held either
+        assert_eq!(p.stored("0000/romfs/s.bch").unwrap().bytes, plain);
     }
 
     #[test]

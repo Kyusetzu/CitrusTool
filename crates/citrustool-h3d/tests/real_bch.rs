@@ -230,7 +230,9 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
         Err(e) => t.fail(format!("lut entries: {e}")),
     }
     if read_in(bch, Slot::Luts) {
-        match h3d::luts(bch) {
+        match each(h3d::luts(bch), t, "lut item")
+            .map(|l| l.into_iter().flatten().collect::<Vec<_>>())
+        {
             Ok(l) => {
                 t.add_n("lut samplers 0x22", l.len());
                 // the survey counted the samplers of files with materials
@@ -532,6 +534,14 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
             return;
         }
     };
+    // each item reads or fails by itself
+    let list: Vec<h3d::BchTexture> = list
+        .into_iter()
+        .filter_map(|(_, x)| {
+            x.map_err(|e| t.fail(format!("textures {c:#04x}: {e}")))
+                .ok()
+        })
+        .collect();
     match bch.entries(Slot::Textures) {
         Ok(entries) => {
             let same = entries.len() == list.len()
@@ -1121,6 +1131,49 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
 /// curve and key (survey §9), one file's worth; then the neutral form: every animation maps
 /// onto `citrustool-model`'s `anim`, its curves play within their frame range, and (once per
 /// distinct file) a skeletal animation poses the file's first model.
+/// Whether the quantised values of a curve look right with the stored value scale and offset
+/// applied (+16, +20; survey §9.3 bounds-only) and without them: colours (type 5) in 0–1, and
+/// rotations (type 4, channels 3–5) within ±4π.
+fn value_scale_stats(kind: u16, channel: usize, c: &h3d::H3dCurve, t: &mut Tally) {
+    if ![1u8, 2, 4, 5, 7].contains(&c.format) {
+        return;
+    }
+    let what = match (kind, channel) {
+        (5, _) => "colour",
+        (4, 3..=5) => "rotation",
+        _ => {
+            t.add(format!(
+                "anim scale/offset other identity {}",
+                c.value_scale == 1.0 && c.value_offset == 0.0
+            ));
+            return;
+        }
+    };
+    t.add(format!(
+        "anim scale/offset {what} identity {}",
+        c.value_scale == 1.0 && c.value_offset == 0.0
+    ));
+    let fits = |v: f32| match what {
+        "colour" => (-0.01..=1.01).contains(&v),
+        _ => v.abs() <= 4.0 * std::f32::consts::PI,
+    };
+    for k in &c.keys {
+        // the keys hold the value with them applied
+        let raw = if c.value_scale != 0.0 {
+            (k.value - c.value_offset) / c.value_scale
+        } else {
+            f32::NAN
+        };
+        t.add(format!("anim scale/offset {what} keys"));
+        if fits(k.value) {
+            t.add(format!("anim scale/offset {what} fits applied"));
+        }
+        if fits(raw) {
+            t.add(format!("anim scale/offset {what} fits raw"));
+        }
+    }
+}
+
 fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
     for slot in 8..14u8 {
         match bch.entries(Slot::Raw(slot)) {
@@ -1238,9 +1291,12 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
                         Vec::new()
                     }
                 };
-                for c in channels {
+                for (k, c) in channels.into_iter().enumerate() {
                     match c {
-                        h3d::Channel::Curve(c) => check_curve(c, t),
+                        h3d::Channel::Curve(c) => {
+                            value_scale_stats(e.kind, k, c, t);
+                            check_curve(c, t)
+                        }
                         h3d::Channel::Unmatched(_) => {
                             t.add(format!("anim unmatched type {}", e.kind))
                         }
@@ -1326,6 +1382,18 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
     once.add(format!("anim posed model finite {finite}"));
 }
 
+/// The items of a slot that read; each one that fails is counted as a failure by itself.
+fn each<T>(
+    r: Result<Vec<h3d::Named<T>>, h3d::H3dError>,
+    t: &mut Tally,
+    what: &str,
+) -> Result<Vec<T>, h3d::H3dError> {
+    Ok(r?
+        .into_iter()
+        .filter_map(|(_, x)| x.map_err(|e| t.fail(format!("{what}: {e}"))).ok())
+        .collect())
+}
+
 /// Lights, fog and shader items (survey §8, table 2), one file's worth.
 fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
     let luts: HashSet<String> = bch
@@ -1333,7 +1401,7 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         .map(|e| e.into_iter().map(|e| e.name).collect())
         .unwrap_or_default();
     let lights = if read_in(bch, Slot::Raw(5)) {
-        h3d::lights(bch)
+        each(h3d::lights(bch), t, "light")
     } else {
         Ok(Vec::new())
     };
@@ -1393,7 +1461,7 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         Err(e) => t.fail(format!("lights: {e}")),
     }
     let fogs = if read_in(bch, Slot::Raw(7)) {
-        h3d::fogs(bch)
+        each(h3d::fogs(bch), t, "fog")
     } else {
         Ok(Vec::new())
     };
@@ -1415,7 +1483,7 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         }
         Err(e) => t.fail(format!("fogs: {e}")),
     }
-    match h3d::shaders(bch) {
+    match each(h3d::shaders(bch), t, "shader") {
         Ok(list) => {
             if !list.is_empty() {
                 t.add("shader files 0x22");
