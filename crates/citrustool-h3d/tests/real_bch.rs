@@ -23,7 +23,10 @@
 //! box and the weights' sums, at the survey's rates. Per distinct BCH the models go through
 //! `citrustool-model`: the normals' length and each bone's world × inverse matrix are checked
 //! against the survey's rates, each model renders one 64×64 frame, and one model in 100 exports to GLB in a
-//! temporary folder. Only counts are printed: no names, paths or addresses.
+//! temporary folder. Every distinct 0x22 BCH also passes the relocation check (survey §12.7)
+//! and grows its data by 0x80 (§12.6): the grown file parses with the same item counts and a
+//! clean check, and only the file with a flag-4 value at the data end is refused. Only counts
+//! are printed: no names, paths or addresses.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -165,6 +168,8 @@ struct Seen2 {
     bch: Mutex<HashSet<(u64, usize)>>,
     textures: Mutex<HashSet<(u64, usize)>>,
     models: Mutex<HashMap<(u64, usize), Tally>>,
+    /// What the relocation check and the growth of each distinct 0x22 BCH counted.
+    grown: Mutex<HashMap<(u64, usize), Tally>>,
     /// Models rendered so far: every 100th is exported.
     rendered: AtomicUsize,
 }
@@ -184,6 +189,111 @@ fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
     seen.models.lock().unwrap().insert(key, own.clone());
     t.merge(own);
     t.merge(once);
+}
+
+/// Stage 3 (survey §12.6, §12.7), once per distinct 0x22 BCH and counted per occurrence: the
+/// relocation check is clean, and growing the data by 0x80 gives a file that parses with the
+/// same item count in every slot and a clean check. The files with a flag-4 value at the data
+/// end are refused with their own error and counted apart.
+fn check_growth(b: &[u8], seen: &Seen2, t: &mut Tally) {
+    let key = hash_of(b);
+    if let Some(known) = seen.grown.lock().unwrap().get(&key).cloned() {
+        t.merge(known);
+        return;
+    }
+    let mut own = Tally::default();
+    grow_once(b, &mut own);
+    let first = seen
+        .grown
+        .lock()
+        .unwrap()
+        .insert(key, own.clone())
+        .is_none();
+    if first && own.get("growth refused 0x22 (flag 4 at the data end)") > 0 {
+        t.add("growth refused distinct 0x22");
+    }
+    t.merge(own);
+}
+
+/// The item count of every slot of a BCH.
+fn slot_counts(bch: &Bch) -> Vec<Result<usize, String>> {
+    (0..bch.slot_count() as u8)
+        .map(|k| {
+            let slot = match k {
+                0 => Slot::Models,
+                1 => Slot::Materials,
+                2 => Slot::Shaders,
+                3 => Slot::Textures,
+                4 => Slot::Luts,
+                n => Slot::Raw(n),
+            };
+            bch.entries(slot)
+                .map(|e| e.len())
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+fn grow_once(b: &[u8], t: &mut Tally) {
+    let check = match h3d::reloc_check(b) {
+        Ok(c) => c,
+        Err(e) => {
+            t.fail(format!("reloc check: {e}"));
+            return;
+        }
+    };
+    t.add("reloc checked 0x22");
+    t.add_n("reloc entries 0x22", check.entries);
+    if check.outside > 0 {
+        t.fail("reloc check: entries outside");
+        return;
+    }
+    let bch = Bch::parse(b).unwrap();
+    let before = slot_counts(&bch);
+    let old_len = bch.header().data.len;
+    let mut p = match h3d::BchPatch::new(b) {
+        Ok(p) => p,
+        Err(e) => {
+            t.fail(format!("patch: {e}"));
+            return;
+        }
+    };
+    let start = match p.grow_data(0x80, 0x80) {
+        Ok(start) => start,
+        Err(h3d::H3dError::DataEndPointer { .. }) => {
+            t.add("growth refused 0x22 (flag 4 at the data end)");
+            return;
+        }
+        Err(e) => {
+            t.fail(format!("grow: {e}"));
+            return;
+        }
+    };
+    let out = match p.finish() {
+        Ok(out) => out,
+        Err(e) => {
+            t.fail(format!("finish: {e}"));
+            return;
+        }
+    };
+    let n = (start - old_len + 0x80).next_multiple_of(0x80) as usize;
+    if out.len() != b.len() + n {
+        t.fail("grown: the length did not grow by n");
+    }
+    match h3d::reloc_check(&out) {
+        Ok(c)
+            if c == (h3d::RelocCheck {
+                outside: 0,
+                ..check
+            }) => {}
+        Ok(_) => t.fail("grown: the relocation check differs"),
+        Err(e) => t.fail(format!("grown reloc check: {e}")),
+    }
+    match Bch::parse(&out) {
+        Ok(g) if slot_counts(&g) == before => t.add("grown 0x22"),
+        Ok(_) => t.fail("grown: the item counts differ"),
+        Err(e) => t.fail(format!("grown parse: {e}")),
+    }
 }
 
 fn read_in(bch: &Bch, slot: Slot) -> bool {
@@ -524,6 +634,9 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
     if h.stored_data() != h.data {
         t.add(format!("data runs into the relocation table {c:#04x}"));
     }
+    if c == 0x22 {
+        check_growth(b, seen, t);
+    }
     if !h.relocated() {
         check_models(b, &bch, seen, t);
     }
@@ -738,6 +851,7 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         bch: Mutex::default(),
         textures: Mutex::default(),
         models: Mutex::default(),
+        grown: Mutex::default(),
         rendered: AtomicUsize::new(0),
     };
     let next = AtomicUsize::new(0);
@@ -783,6 +897,12 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
 
     // survey A, table 1 and §1
     assert_eq!(t.get("bch"), 1_571_639);
+    // stage 3 (survey §12.6, §12.7): every 0x22 file checked, every one grown but the one
+    // distinct file with a flag-4 value at the data end
+    let refused = t.get("growth refused 0x22 (flag 4 at the data end)");
+    assert_eq!(t.get("reloc checked 0x22"), 210_083);
+    assert_eq!(t.get("grown 0x22") + refused, 210_083);
+    assert_eq!(t.get("growth refused distinct 0x22"), 1);
     for (compat, n) in [
         (0x04, 2_143),
         (0x07, 632_726),

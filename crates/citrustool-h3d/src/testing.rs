@@ -50,6 +50,26 @@ pub struct Scene {
     pub shaders: Vec<ShaderSpec>,
     /// Animation items of slots 8 to 13 (survey §9).
     pub animations: Vec<AnimSpec>,
+    /// The extended data's bytes (0x21 and 0x22). When there are any, the extended data starts at
+    /// the data end padded to 0x80 and the relocation table right at its end (survey §12.6).
+    pub extended: Vec<u8>,
+    /// Main words that point into the data or the extended data (0x22 flag 4), each in a word of
+    /// its own that no item names.
+    pub data_pointers: Vec<DataPointer>,
+    /// Command words put after every list, named by no item: for tests that read a list of their
+    /// own making at the end of the command section.
+    pub raw_commands: Vec<u32>,
+}
+
+/// Where a flag-4 word ([`Scene::data_pointers`]) points, relative to the data start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataPointer {
+    /// This many bytes into the data.
+    Data(u32),
+    /// The data length: the end of the data.
+    DataEnd,
+    /// This many bytes into the extended data.
+    Extended(u32),
 }
 
 /// An animation item (survey §9.1) of slot `slot` (8 to 13): 24 bytes, 40 in slot 11 and 36
@@ -739,6 +759,29 @@ pub fn scene(
         }
     }
 
+    // the flag-4 words: the extended data starts at the data end padded to 0x80, and the data
+    // itself starts on a 0x80 boundary
+    let data_len = o.data.len() as u32;
+    let ext_start = data_len.next_multiple_of(0x80);
+    for &p in &scene.data_pointers {
+        assert!(compat == 0x22, "flag 4 is 0x22's");
+        let value = match p {
+            DataPointer::Data(k) => k,
+            DataPointer::DataEnd => data_len,
+            DataPointer::Extended(k) => {
+                assert!(
+                    k < scene.extended.len() as u32,
+                    "a pointer into the extended data"
+                );
+                ext_start + k
+            }
+        };
+        let at = o.alloc(4);
+        o.put(at, value);
+        o.relocs.push((0, 4, at as u32));
+    }
+    o.commands.extend(&scene.raw_commands);
+
     let commands: Vec<u8> = o.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
     let reloc: Vec<u8> = o
         .relocs
@@ -759,7 +802,12 @@ pub fn scene(
     let strings_at = place(&mut out, &o.strings, 4);
     let commands_at = place(&mut out, &commands, 4);
     let data_at = place(&mut out, &o.data, 0x80);
-    let ext_at = (out.len() as u32, 0);
+    let ext_at = if scene.extended.is_empty() {
+        (out.len() as u32, 0)
+    } else {
+        assert!(modern, "the extended data is 0x21's and 0x22's");
+        place(&mut out, &scene.extended, 0x80)
+    };
     let reloc_at = place(&mut out, &reloc, 4);
     out[..8].copy_from_slice(&[b'B', b'C', b'H', 0, compat, compat, 0x34, 0x12]);
     let mut spans = vec![main_at, strings_at, commands_at, data_at];

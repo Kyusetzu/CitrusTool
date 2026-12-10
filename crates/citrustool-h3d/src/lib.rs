@@ -14,6 +14,7 @@
 //! allocated for them.
 
 pub mod anim;
+pub mod command;
 pub mod error;
 pub mod fog;
 pub mod header;
@@ -29,11 +30,13 @@ pub mod skeleton;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod texture;
+pub mod write;
 
 pub use anim::{
     Channel, H3dAnimation, H3dAnimationItem, H3dBaked, H3dCurve, H3dElement, H3dElementHead,
     H3dKey, H3dValue, Part, Track, animation_items, animations,
 };
+pub use command::command_words;
 pub use error::H3dError;
 
 /// One item of a slot by its name, read or failed by itself.
@@ -51,6 +54,7 @@ pub use sections::{Bch, Entry, Listing, Section, Slot, Support, animation_listin
 pub use shader::{H3dShader, shaders};
 pub use skeleton::H3dBone;
 pub use texture::{BchTexture, NamedTexture, textures};
+pub use write::{BchPatch, RelocCheck, reloc_check};
 
 #[cfg(test)]
 mod tests {
@@ -1853,5 +1857,52 @@ mod tests {
             animation_items(&bch, Slot::Raw(10)),
             Err(H3dError::NotReadYet { .. })
         ));
+    }
+
+    #[test]
+    fn command_words_on_a_huge_count_reads_at_most_the_list() {
+        // a command section of 0x4000 words, every one a burst write of 0x085 claiming 255
+        // extra parameters
+        let burst = 0x085 | 0xF << 16 | 0xFF << 20;
+        let words: Vec<u32> = (0..0x4000)
+            .map(|i| if i % 2 == 1 { burst } else { 0 })
+            .collect();
+        let b = testing::scene(
+            0x22,
+            15,
+            &[],
+            &testing::Scene {
+                raw_commands: words,
+                ..testing::Scene::default()
+            },
+        );
+        let at = header(&b).unwrap().commands.offset as usize;
+        for count in [usize::MAX, 1 << 40, 0x4000, command::MAX_WORDS + 1] {
+            let (r, peak) = peak_of(|| command_words(&b, at, count, 0x085));
+            assert!(r.is_err(), "{count:#x}");
+            assert!(peak < 1024, "{count:#x}: {peak}");
+        }
+        // within the cap, the burst runs past the list
+        let (r, peak) = peak_of(|| command_words(&b, at, command::MAX_WORDS, 0x085));
+        assert!(r.is_err());
+        assert!(peak <= command::MAX_WORDS * 8 + 1024, "{peak}");
+        // a list of 0x100 single writes: one position each, nothing more
+        let single = 0x085 | 0xF << 16;
+        let words: Vec<u32> = (0..0x100)
+            .map(|i| if i % 2 == 1 { single } else { i })
+            .collect();
+        let b = testing::scene(
+            0x22,
+            15,
+            &[],
+            &testing::Scene {
+                raw_commands: words,
+                ..testing::Scene::default()
+            },
+        );
+        let at = header(&b).unwrap().commands.offset as usize;
+        let (r, peak) = peak_of(|| command_words(&b, at, 0x100, 0x085));
+        assert_eq!(r.unwrap().len(), 0x80);
+        assert!(peak <= command::MAX_WORDS * 8 + 1024, "{peak}");
     }
 }
