@@ -239,8 +239,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// dropped ([`citrustool_archive::verdicts`]). 2: RZPK, FARC, CPK, CRILAYLA, CRI audio, LZ
 /// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
 /// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA". 5: a
-/// BCH by its counts of models, textures and animations.
-pub const VERDICT_JUDGE: u32 = 5;
+/// BCH by its counts of models, textures and animations. 6: a BCH that ends before its counts
+/// is not readable.
+pub const VERDICT_JUDGE: u32 = 6;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -481,7 +482,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"CSEQ" => FileKind::new(Category::Sound, "BCSEQ"),
         b"CGRP" => FileKind::new(Category::Sound, "BCGRP"),
         b"CWSD" => FileKind::new(Category::Sound, "BCWSD"),
-        b"BCH\0" => bch(head),
+        b"BCH\0" => bch(head, len),
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
@@ -716,34 +717,43 @@ pub fn bch_unreadable(kind: &FileKind) -> bool {
 /// `citrustool_model::bch::models_known` and the texture tool read them): models (slot 0),
 /// textures (slot 3) and animations (slots 8 and 9, and 10 when the header has 15 slots, as
 /// the model tool lists them). A slot that holds items its compat value does not read yet
-/// adds [`BCH_PART`]; the items of an animation slot that are listed count as read. Too few
-/// bytes for the counts: a model, nothing more said.
-fn bch(head: &[u8]) -> FileKind {
+/// adds [`BCH_PART`]; the items of an animation slot that are listed count as read. A file of
+/// `len` bytes that ends before its counts is not readable; when only `head` ends before them
+/// (the file goes on), nothing more is said.
+fn bch(head: &[u8], len: u64) -> FileKind {
     use citrustool_h3d::{Slot, Support};
     let mut kind = FileKind::new(Category::Model, "BCH");
     let unreadable = |mut kind: FileKind| {
         kind.detail = Some(BCH_NOTE.into());
         kind
     };
+    // the counts are past the bytes at hand: past the file's end too, it cannot be read
+    let cut = |kind: FileKind| {
+        if head.len() as u64 >= len {
+            unreadable(kind)
+        } else {
+            kind
+        }
+    };
     let Some(&compat) = head.get(4) else {
         return unreadable(kind);
     };
-    let Some(len) = citrustool_h3d::header_len(compat).map(|l| l as usize) else {
+    let Some(header) = citrustool_h3d::header_len(compat).map(|l| l as usize) else {
         return unreadable(kind);
     };
-    if u32_at(head, 8) != Some(len as u32) {
+    if u32_at(head, 8) != Some(header as u32) {
         return unreadable(kind);
     }
     // header flag bit 1: relocated by a loader, its items cannot be read
-    if len >= 0x3C && head.get(len - 4).is_some_and(|f| f & 2 != 0) {
+    if header >= 0x3C && head.get(header - 4).is_some_and(|f| f & 2 != 0) {
         return unreadable(kind);
     }
     // the content header ends where slot 0's name tree starts: 14 or 15 slots
-    let slots = match u32_at(head, len + 8) {
+    let slots = match u32_at(head, header + 8) {
         Some(0xA8) => 14,
         Some(0xB4) => 15,
         Some(_) => return unreadable(kind),
-        None => return kind,
+        None => return cut(kind),
     };
     let Some(count) = (0..slots)
         .map(|i| {
@@ -759,11 +769,12 @@ fn bch(head: &[u8]) -> FileKind {
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return kind;
+        return cut(kind);
     };
     let n = |i: usize| count[i].1;
     let moving = if slots == 15 { 8..=10 } else { 8..=9 };
-    let animations: u32 = moving.clone().map(n).sum();
+    // counts are the file's own words: a hostile one must not overflow
+    let animations = moving.clone().map(n).fold(0u32, u32::saturating_add);
     let listed = |i: usize, slot: Slot| {
         moving.contains(&i)
             && (citrustool_h3d::animation_listing(compat, slot).is_some()
@@ -1753,6 +1764,81 @@ mod tests {
         assert_eq!(
             at("a.cam", camelot::compress(&bch_animated()).unwrap()),
             Some(format!("{want}, Camelot 0x60"))
+        );
+    }
+
+    #[test]
+    fn a_bch_shorter_than_its_content_header_is_not_readable() {
+        let model = citrustool_h3d::testing::bch_model();
+        // the whole file ends before its counts
+        // (the last count, slot 14's, ends 0x44 + 14 × 12 + 8 bytes in)
+        for cut in [0x48, 0x50, 0x80, 0x44 + 14 * 12 + 7] {
+            assert_eq!(
+                kind("a.bch", &model[..cut]).unwrap().describe(),
+                "BCH, not readable yet",
+                "{cut:#x}"
+            );
+        }
+        // only the bytes at hand end there: the file may hold them, so nothing is said
+        let k = detect_bytes("a.bch", &model[..0x80], &[], model.len() as u64).unwrap();
+        assert_eq!(k.describe(), "BCH");
+    }
+
+    #[test]
+    fn bch_counts_past_u32_saturate() {
+        let mut b = citrustool_h3d::testing::bch_animated();
+        // the counts of slots 8 and 9, at 4 into each 12-byte entry of main (0x44 on)
+        for slot in [8usize, 9] {
+            let at = 0x44 + slot * 12 + 4;
+            b[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let k = kind("a.bch", &b).unwrap();
+        assert!(
+            k.describe().contains(&format!("{} animations", u32::MAX)),
+            "{}",
+            k.describe()
+        );
+    }
+
+    /// The tag of a BCH follows the gate table of `citrustool-h3d` ([`citrustool_h3d::support`]
+    /// and [`citrustool_h3d::animation_listing`]): a change to the table changes what the kept
+    /// kinds say, so it must come with a bump of every kind cache.
+    #[test]
+    fn the_kind_cache_versions_pin_the_bch_gate_table() {
+        use citrustool_h3d::{Slot, Support};
+        let mut read = Vec::new();
+        for compat in 0..=0xFFu8 {
+            for k in 0..16u8 {
+                let slot = match k {
+                    0 => Slot::Models,
+                    1 => Slot::Materials,
+                    2 => Slot::Shaders,
+                    3 => Slot::Textures,
+                    4 => Slot::Luts,
+                    n => Slot::Raw(n),
+                };
+                if citrustool_h3d::support(compat, slot) == Support::Read {
+                    read.push(format!("{compat:02x}:{k}"));
+                }
+                if let Some(l) = citrustool_h3d::animation_listing(compat, slot) {
+                    read.push(format!("{compat:02x}:{k}{l:?}"));
+                }
+            }
+        }
+        let (rules, nested) = crate::front::archives::rule_versions();
+        assert_eq!(
+            (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
+            (
+                11,
+                9,
+                6,
+                "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
+                 07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
+                 08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \
+                 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 \
+                 22:9"
+            ),
+            "the gate table changed: bump RULES, NESTED_RULES and VERDICT_JUDGE"
         );
     }
 

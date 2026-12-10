@@ -647,7 +647,9 @@ fn discard_ask(ui: &mut Ui, t: &Tokens, text: &str, idle: bool) -> Option<bool> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{assert_reads_in_light, harness_sized, state_at, to_light};
+    use super::super::tests::{
+        assert_reads_in_dark, assert_reads_in_light, harness_sized, state_at, to_dark, to_light,
+    };
     use crate::state::GuiState;
     use citrus_core::keys::{KeyFileFormat, write_key_file};
     use citrus_core::output::Cancel;
@@ -2335,6 +2337,8 @@ mod tests {
             let mut h = files(state_at(&f, "project/"));
             if light {
                 to_light(&mut h);
+            } else {
+                to_dark(&mut h);
             }
             press(&mut h, "7", egui::Key::ArrowRight);
             settle(&mut h);
@@ -2359,8 +2363,23 @@ mod tests {
             assert_eq!(view, citrustool::front::path::View::Bytes);
             if light {
                 assert_reads_in_light(&h, &["a.bch", "l.bch"]);
+            } else {
+                assert_reads_in_dark(&h, &["a.bch", "l.bch"]);
             }
         }
+    }
+
+    #[test]
+    fn the_dark_check_refuses_a_light_view() {
+        let f = garc_fixture(&bch_narc());
+        let mut h = files(state_at(&f, "project/"));
+        to_dark(&mut h);
+        assert_reads_in_dark(&h, &["7"]);
+        to_light(&mut h);
+        let light = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_reads_in_dark(&h, &["7"]);
+        }));
+        assert!(light.is_err(), "a light view passed the dark check");
     }
 
     #[test]
@@ -2370,6 +2389,8 @@ mod tests {
             let mut h = files(state_at(&f, "project/"));
             if light {
                 to_light(&mut h);
+            } else {
+                to_dark(&mut h);
             }
             press(&mut h, "7", egui::Key::ArrowRight);
             settle(&mut h);
@@ -2393,6 +2414,8 @@ mod tests {
             assert_eq!(tool, Some(citrustool::front::path::View::Model));
             if light {
                 assert_reads_in_light(&h, &["m.bch"]);
+            } else {
+                assert_reads_in_dark(&h, &["m.bch"]);
             }
         }
     }
@@ -2404,6 +2427,8 @@ mod tests {
             let mut h = files(state_at(&f, "project/"));
             if light {
                 to_light(&mut h);
+            } else {
+                to_dark(&mut h);
             }
             press(&mut h, "7", egui::Key::ArrowRight);
             settle(&mut h);
@@ -2428,6 +2453,8 @@ mod tests {
             );
             if light {
                 assert_reads_in_light(&h, &["t.bch"]);
+            } else {
+                assert_reads_in_dark(&h, &["t.bch"]);
             }
         }
     }

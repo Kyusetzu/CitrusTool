@@ -1460,6 +1460,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// Switches `h` to the dark look and lets it settle.
+    pub(crate) fn to_dark(h: &mut Harness<'static, GuiState>) {
+        h.state_mut().theme = egui::ThemePreference::Dark;
+        h.ctx.set_theme(egui::Theme::Dark);
+        h.run();
+    }
+
+    /// `h` draws in the dark theme: a dark container is on screen, no light one is, and each of
+    /// `labels` is shown.
+    pub(crate) fn assert_reads_in_dark(h: &Harness<'static, GuiState>, labels: &[&str]) {
+        assert_eq!(h.ctx.theme(), egui::Theme::Dark);
+        let colours = painted_colours(&h.output().shapes);
+        let dark = roles_in(&h.ctx, egui::Theme::Dark);
+        assert!(
+            colours
+                .iter()
+                .any(|c| { [dark.surface_container_low, dark.surface_container_high].contains(c) }),
+            "no dark container on screen"
+        );
+        // the light theme's own surface and containers, less any tone the dark scheme shares;
+        // not the lowest one (white): pictures and marks are white in both themes
+        let l = roles_in(&h.ctx, egui::Theme::Light);
+        let dark_tones = [
+            dark.surface,
+            dark.surface_container_lowest,
+            dark.surface_container_low,
+            dark.surface_container,
+            dark.surface_container_high,
+            dark.surface_container_highest,
+            dark.on_surface,
+            dark.on_surface_variant,
+            dark.on_primary_container,
+            dark.on_secondary_container,
+            dark.on_tertiary_container,
+            dark.primary,
+            dark.outline,
+        ];
+        let light: Vec<Color32> = [
+            l.surface,
+            l.surface_container_low,
+            l.surface_container,
+            l.surface_container_high,
+            l.surface_container_highest,
+        ]
+        .into_iter()
+        .filter(|c| !dark_tones.contains(c))
+        .collect();
+        let wrong: Vec<_> = colours.iter().filter(|c| light.contains(c)).collect();
+        assert!(wrong.is_empty(), "light colours in dark: {wrong:?}");
+        for label in labels {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "{label} is not shown"
+            );
+        }
+    }
+
     #[test]
     fn the_file_bar_lies_on_the_surface() {
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
