@@ -197,3 +197,37 @@ pub fn run_font_add(
     }
     print(changed_line(format!("{c}: added"), file, apply))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_list_shows_bch_textures() {
+        use citrustool_archive::camelot;
+        use citrustool_archive::testing::narc_bytes;
+        use citrustool_h3d::testing::bch_model;
+        let cam = camelot::compress(&bch_model()).unwrap();
+        let dir = citrustool_model::testing::project(&std::collections::BTreeMap::from([
+            ("0000/romfs/a/plain.bch", bch_model()),
+            ("0000/romfs/a/b.cam", cam.clone()),
+            (
+                "0000/romfs/a/d.narc",
+                narc_bytes(false, true, 4, &[("p.bch", &cam)]),
+            ),
+        ]));
+        let text = list_textures(dir.path(), None).unwrap();
+        for file in [
+            "0000/romfs/a/plain.bch",
+            "0000/romfs/a/b.cam",
+            "0000/romfs/a/d.narc::p.bch",
+        ] {
+            assert!(text.contains(file), "{file}: {text}");
+        }
+        assert!(text.contains("3 texture files\n"), "{text}");
+        // a file's textures by name, with their sizes and formats
+        let one = list_textures(dir.path(), Some("0000/romfs/a/b.cam")).unwrap();
+        assert!(one.starts_with("tex "), "{one}");
+        assert!(one.ends_with("1 texture\n"), "{one}");
+    }
+}

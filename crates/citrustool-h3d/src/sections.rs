@@ -142,6 +142,8 @@ impl<'a> Bch<'a> {
     /// a file already relocated (header flag bit 1) is not checked, since its words are
     /// addresses.
     pub fn parse(bytes: &'a [u8]) -> Result<Bch<'a>, H3dError> {
+        #[cfg(feature = "test-support")]
+        crate::testing::note_parse();
         let header = header::header(bytes)?;
         let body = &bytes[..header.extent() as usize];
         let main = slice(body, header.main);

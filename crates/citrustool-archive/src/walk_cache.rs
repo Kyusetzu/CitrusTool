@@ -19,12 +19,27 @@ use crate::address::JOIN;
 pub const WALKS: &str = ".citrus/archive-walk";
 
 /// The first bytes of a cache file: its format and version. Version 7: a member whose plain
-/// bytes are an LZ chain holds a container, and its members are kept.
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x07";
+/// bytes are an LZ chain holds a container, and its members are kept. Version 8: a BCH's head
+/// is kept to [`SHORT_BCH`].
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x08";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.
 pub(crate) const SHORT: usize = 0x40;
+
+/// How many first plain bytes a record keeps of a BCH: its header and its content header
+/// (0xF8 bytes at most, for 15 slots after the 0x44-byte header), whose item counts tell the
+/// model and texture tools whether it holds models or textures without unpacking it again.
+pub(crate) const SHORT_BCH: usize = 0x100;
+
+/// How many first plain bytes a record keeps of a member whose plain bytes start as `head`.
+pub(crate) fn short_len(head: &[u8]) -> usize {
+    if head.starts_with(b"BCH\0") {
+        SHORT_BCH
+    } else {
+        SHORT
+    }
+}
 
 /// How many last plain bytes a record keeps of a member: a layout image's footer (0x28 bytes)
 /// with the most zeros a pack puts after it (0x80), so a tool tells an image at the end of a
@@ -246,10 +261,13 @@ pub(crate) fn decode(b: &[u8], key: (u64, u64, u32)) -> Option<HashMap<String, U
         let flags = take(1)?[0];
         // a record keeps at most what a walk keeps: a longer head or tail is no walk's
         let h = u32_at(take(4)?) as usize;
-        if h > SHORT {
+        if h > SHORT_BCH {
             return None;
         }
         let head = take(h)?.to_vec();
+        if h > short_len(&head) {
+            return None;
+        }
         let t = u32_at(take(4)?) as usize;
         if t > SHORT_TAIL {
             return None;
@@ -508,7 +526,9 @@ mod tests {
 
     #[test]
     fn a_record_with_a_head_or_tail_longer_than_kept_is_no_cache() {
-        let record = |head: usize, tail: usize| {
+        let record_of = |first: &[u8], head: usize, tail: usize| {
+            let mut head_bytes = first.to_vec();
+            head_bytes.resize(head, 1);
             let mut known = HashMap::new();
             known.insert(
                 "t.dat::a".to_string(),
@@ -519,7 +539,7 @@ mod tests {
                     failed: false,
                     peeked: false,
                     probes: false,
-                    head: vec![1; head],
+                    head: head_bytes,
                     tail: vec![2; tail],
                     children: None,
                     streams: None,
@@ -527,7 +547,18 @@ mod tests {
             );
             encode((1, 2, 3), &known)
         };
+        let record = |head: usize, tail: usize| record_of(&[], head, tail);
         assert!(decode(&record(SHORT, SHORT_TAIL), (1, 2, 3)).is_some());
+        // a BCH keeps its content header; nothing else keeps as much
+        assert!(decode(&record_of(b"BCH\0", SHORT_BCH, SHORT_TAIL), (1, 2, 3)).is_some());
+        assert_eq!(
+            decode(&record_of(b"BCH\0", SHORT_BCH + 1, SHORT_TAIL), (1, 2, 3)),
+            None
+        );
+        assert_eq!(
+            decode(&record_of(b"CGFX", SHORT_BCH, SHORT_TAIL), (1, 2, 3)),
+            None
+        );
         assert_eq!(decode(&record(SHORT + 1, SHORT_TAIL), (1, 2, 3)), None);
         assert_eq!(decode(&record(SHORT, SHORT_TAIL + 1), (1, 2, 3)), None);
     }

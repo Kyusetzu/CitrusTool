@@ -867,6 +867,40 @@ mod tests {
     }
 
     #[test]
+    fn model_list_shows_bch_models() {
+        use citrustool_archive::camelot;
+        use citrustool_archive::testing::{narc_bytes, rzpk_bytes};
+        use citrustool_h3d::testing::{bch_animated, bch_model, model_scene};
+        let name = model_scene().models[0].name.clone();
+        let cam = camelot::compress(&bch_model()).unwrap();
+        let dir = project(&BTreeMap::from([
+            ("0000/romfs/a/plain.bch", bch_animated()),
+            ("0000/romfs/a/b.cam", cam.clone()),
+            (
+                "0000/romfs/a/c.rzpk",
+                rzpk_bytes(true, (1, 2), &[("m.bch", &bch_model())]),
+            ),
+            (
+                "0000/romfs/a/d.narc",
+                narc_bytes(false, true, 4, &[("p.bch", &cam)]),
+            ),
+        ]));
+        let text = list_models(dir.path(), None).unwrap();
+        for file in [
+            "0000/romfs/a/plain.bch",
+            "0000/romfs/a/b.cam",
+            "0000/romfs/a/c.rzpk::m.bch",
+            "0000/romfs/a/d.narc::p.bch",
+        ] {
+            assert!(
+                text.contains(&format!("{file}: {name}\n")),
+                "{file}: {text}"
+            );
+        }
+        assert!(text.contains("4 models in 4 files\n"), "{text}");
+    }
+
+    #[test]
     fn info_says_what_each_material_holds() {
         let dir = fixture();
         let text = model_info(dir.path(), FILE, None).unwrap();

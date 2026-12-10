@@ -834,7 +834,7 @@ mod tests {
         settle(&mut h);
         assert!(h.state().hex.is_some(), "the entry is in the hex editor");
         assert!(
-            h.query_by_label("Model cannot read BCH yet; it opens in hex.")
+            h.query_by_label("Model cannot read this BCH yet; it opens in hex.")
                 .is_some()
         );
         // the open row's outlined tag keeps its edge on the selection's container
@@ -2294,6 +2294,92 @@ mod tests {
             .iter()
             .any(|t| t.load_error.is_some());
         assert!(!failed, "Texture reads it");
+    }
+
+    /// The archive file `7` is a NARC holding a Camelot 0x60 BCH (with a model, a texture and
+    /// animations), as Mario Golf and Mario Tennis store theirs, and a BCH of one texture.
+    fn bch_narc() -> Vec<u8> {
+        let mut textures = citrustool_h3d::testing::model_scene();
+        textures.models.clear();
+        textures.luts.clear();
+        let texture = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &textures);
+        let cam = citrustool_archive::camelot::compress(&citrustool_h3d::testing::bch_animated())
+            .unwrap();
+        citrustool_archive::testing::narc_bytes(
+            false,
+            true,
+            4,
+            &[("m.bch", &cam), ("t.bch", &texture)],
+        )
+    }
+
+    #[test]
+    fn camelot_bch_opens_in_model() {
+        for light in [false, true] {
+            let f = garc_fixture(&bch_narc());
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            assert!(beside(&h, "m.bch", "Model"), "tagged by what it holds");
+            press(&mut h, "m.bch", egui::Key::Enter);
+            settle(&mut h);
+            let address = at("m.bch");
+            let model = h.state().model_panes.first().and_then(|m| m.open.as_ref());
+            assert_eq!(model.map(|o| o.path.as_str()), Some(address.as_str()));
+            assert!(h.state().hex.is_none(), "not the hex editor");
+            let read = h.state().model_panes.iter().any(|m| {
+                m.open
+                    .as_ref()
+                    .is_some_and(|o| o.path == address && !o.models.is_empty())
+            });
+            assert!(read, "Model reads it");
+            h.get_by_label("Save for Blender (glTF)");
+            let open = h.state().open.clone().unwrap();
+            let (view, tool) = super::super::single::mode_at(h.state(), &open.project, &address);
+            assert_eq!(view, citrustool::front::path::View::Model);
+            assert_eq!(tool, Some(citrustool::front::path::View::Model));
+            if light {
+                assert_reads_in_light(&h, &["m.bch"]);
+            }
+        }
+    }
+
+    #[test]
+    fn bch_texture_opens_in_texture() {
+        for light in [false, true] {
+            let f = garc_fixture(&bch_narc());
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            assert!(beside(&h, "t.bch", "Texture"), "tagged by what it holds");
+            press(&mut h, "t.bch", egui::Key::Enter);
+            settle(&mut h);
+            let address = at("t.bch");
+            let open = h.state().open.clone().unwrap();
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, &address);
+            assert_eq!(view, citrustool::front::path::View::Texture);
+            assert!(h.state().hex.is_none(), "not the hex editor");
+            let failed = h
+                .state()
+                .texture_panes
+                .iter()
+                .any(|t| t.load_error.is_some());
+            assert!(!failed, "Texture reads it");
+            assert!(
+                h.query_by_label("Model cannot read this BCH yet; it opens in hex.")
+                    .is_none(),
+                "no hex note"
+            );
+            if light {
+                assert_reads_in_light(&h, &["t.bch"]);
+            }
+        }
     }
 
     /// The archive file `7` is a GARC whose one entry is [`nested_sarc`].

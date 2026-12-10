@@ -4,6 +4,21 @@
 //! parameters and lookup tables as survey B lays them out), strings, the GPU command lists, the
 //! data and the relocation table, each section starting where the one before ends.
 
+thread_local! {
+    static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes one [`crate::Bch::parse`] on this thread.
+pub(crate) fn note_parse() {
+    PARSED.with(|p| p.set(p.get() + 1));
+}
+
+/// How many times [`crate::Bch::parse`] ran on this thread so far: the counting hook by which
+/// tests check that a listing reads no BCH it need not (a count, not a time).
+pub fn parsed_so_far() -> u64 {
+    PARSED.with(std::cell::Cell::get)
+}
+
 /// The bytes of `levels` levels of a texture (as [`crate::texture::data_size`] counts them).
 pub fn size_of(width: u16, height: u16, format: u8, levels: u8) -> u32 {
     crate::texture::data_size(width, height, format, levels).expect("a known format")

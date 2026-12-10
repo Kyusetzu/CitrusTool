@@ -33,7 +33,7 @@ pub const ORIGINALS: &str = ".citrus/archive/original";
 /// Where the kind cache of archives lives, project-relative (kept by the front end).
 pub const KINDS: &str = ".citrus/archive-kinds";
 pub use crate::walk_cache::WALKS;
-use crate::walk_cache::{SHORT, SHORT_TAIL, Unpacked, WalkCache};
+use crate::walk_cache::{SHORT_TAIL, Unpacked, WalkCache, short_len};
 
 /// The archive state a kind cache text was made for: its `size`, `modified` (seconds) and
 /// `nanos` lines, as the front end writes them.
@@ -669,7 +669,7 @@ pub struct Seen<'a> {
     /// Whether `head` is the whole member.
     pub whole: bool,
     /// Whether it is shown from the walk cache ([`WALKS`]), nothing read or unpacked for it:
-    /// `head` and `tail` are its plain bytes' first ones ([`SHORT`]) and last ones (0xA8, a
+    /// `head` and `tail` are its plain bytes' first ones ([`short_len`]) and last ones (0xA8, a
     /// layout image's footer and a pack's zeros after it). A visitor
     /// that needs more than a magic and the header fields next to it asks for [`Step::More`].
     pub short: bool,
@@ -1411,13 +1411,14 @@ fn walk_level(
 }
 
 /// What the walk cache keeps of a member stored as `stored` bytes whose plain bytes (`len` of
-/// them) start as `head` and that holds a container or not: its first [`SHORT`] bytes (all of
+/// them) start as `head` and that holds a container or not: its first [`short_len`] bytes (all of
 /// them when it is no longer), its last bytes added by [`Unpacked::with_tail`].
 fn record(stored: u64, head: &[u8], len: u64, holds: bool) -> Unpacked {
-    let short = if len as usize <= SHORT {
+    let keep = short_len(head);
+    let short = if len as usize <= keep {
         len as usize
     } else {
-        SHORT
+        keep
     };
     Unpacked {
         stored,
@@ -2818,6 +2819,7 @@ fn same_range_until(
 mod tests {
     use super::*;
     use crate::testing::{darc_bytes, garc_bytes, pack_bytes};
+    use crate::walk_cache::SHORT;
     use crate::{lz10, lz11};
 
     const GARC: &str = "0000/romfs/a/0/0/0";
@@ -4112,6 +4114,49 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_bch_is_kept_with_its_content_header() {
+        use crate::testing::{narc_bytes, rzpk_bytes};
+        // a BCH's item counts lie up to 0xF8 bytes in: its record keeps them, so a tool tells
+        // its models and textures from the walk cache without unpacking it again
+        let mut bch = b"BCH\0\x22".to_vec();
+        bch.extend((0..0x400u32).map(|i| (i * 7 % 251) as u8));
+        let mut other = b"MsgStdBn".to_vec();
+        other.extend((0..0x400u32).map(|i| (i * 7 % 251) as u8));
+        let cam = camelot::compress(&bch).unwrap();
+        for (name, bytes) in [
+            (
+                "a.rzpk",
+                rzpk_bytes(true, (1, 2), &[("m.bch", &bch), ("t.msbt", &other)]),
+            ),
+            ("b.narc", narc_bytes(false, true, 4, &[("m.bch", &cam)])),
+        ] {
+            let (dir, file) = loose(name, &bytes);
+            let root = dir.path();
+            walk(root, &file, &mut |_| Step::Enter).unwrap();
+            let (before, _) = wrap::decoded_so_far();
+            let mut heads = Vec::new();
+            walk(root, &file, &mut |m| {
+                assert!(m.short && !m.whole, "{name}: shown from the walk cache");
+                heads.push((
+                    m.address.rsplit("::").next().unwrap().to_string(),
+                    m.head.len(),
+                ));
+                Step::Skip
+            })
+            .unwrap();
+            assert_eq!(wrap::decoded_so_far().0 - before, 0, "{name}");
+            let want: &[(&str, usize)] = if name == "a.rzpk" {
+                &[("m.bch", 0x100), ("t.msbt", SHORT)]
+            } else {
+                &[("m.bch", 0x100)]
+            };
+            let want: Vec<(String, usize)> =
+                want.iter().map(|(n, l)| (n.to_string(), *l)).collect();
+            assert_eq!(heads, want, "{name}");
+        }
+    }
+
+    #[test]
     fn a_second_walk_shows_packed_members_from_the_walk_cache() {
         use crate::testing::{bg4_bytes, blz_bytes, sarc_bytes};
         let mut text = b"MsgStdBn".to_vec();
@@ -5272,13 +5317,13 @@ mod tests {
                 .collect();
             assert_eq!(walked(), (want.clone(), 1));
             assert_eq!(walked(), (want.clone(), 0), "from the cache");
-            // a v6 file is no cache: scanned again, written anew as v7
+            // a v7 file (BCH heads kept short) is no cache: scanned again, written anew as v8
             let mut b = std::fs::read(&cache).unwrap();
-            assert_eq!(&b[..8], b"CTWALK\x00\x07");
-            b[7] = 6;
+            assert_eq!(&b[..8], b"CTWALK\x00\x08");
+            b[7] = 7;
             std::fs::write(&cache, &b).unwrap();
             assert_eq!(walked(), (want.clone(), 1));
-            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x07");
+            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x08");
             // a record whose streams are sound but do not fit the file: the chain is checked in
             // full, its members as they are
             let key = file_key(&root.join(&file)).unwrap();

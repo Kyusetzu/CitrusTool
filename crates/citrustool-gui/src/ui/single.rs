@@ -788,8 +788,8 @@ fn nothing_chosen(ui: &mut Ui, state: &GuiState) {
 /// Why a file a tool will read one day opens in hex for now.
 fn hex_note(node: &FileNode) -> Option<&'static str> {
     let kind = node.kind.as_ref()?;
-    if kind.format == "BCH" {
-        Some("Model cannot read BCH yet; it opens in hex.")
+    if citrustool::front::kinds::bch_unreadable(kind) {
+        Some("Model cannot read this BCH yet; it opens in hex.")
     } else if kind.format == "BG4 index" {
         Some("A BG4 index: its members' data is in another file; it opens in hex.")
     } else if !citrustool::front::kinds::texture_reads(kind) {

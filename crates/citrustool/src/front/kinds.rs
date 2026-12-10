@@ -238,8 +238,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// `detect` finds of a file (a new format, a rule fixed), so verdicts of the version before are
 /// dropped ([`citrustool_archive::verdicts`]). 2: RZPK, FARC, CPK, CRILAYLA, CRI audio, LZ
 /// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
-/// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA".
-pub const VERDICT_JUDGE: u32 = 4;
+/// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA". 5: a
+/// BCH by its counts of models, textures and animations.
+pub const VERDICT_JUDGE: u32 = 5;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -480,7 +481,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"CSEQ" => FileKind::new(Category::Sound, "BCSEQ"),
         b"CGRP" => FileKind::new(Category::Sound, "BCGRP"),
         b"CWSD" => FileKind::new(Category::Sound, "BCWSD"),
-        b"BCH\0" => with_notes(FileKind::new(Category::Model, "BCH")),
+        b"BCH\0" => bch(head),
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
@@ -554,12 +555,12 @@ const CODECS: [citrustool_archive::wrap::Wrap; 9] = {
 };
 
 /// What a slot of `size` bytes is, from its `kind` as read or cached: Empty when it holds
-/// nothing, else the kind with this version's notes.
+/// nothing, else the kind.
 pub fn settled(kind: Option<FileKind>, size: u64) -> Option<FileKind> {
     if size == 0 {
         Some(FileKind::empty())
     } else {
-        kind.map(with_notes)
+        kind
     }
 }
 
@@ -694,23 +695,106 @@ pub fn texture_reads(kind: &FileKind) -> bool {
     !(kind.format == "BFLIM" && kind.detail.as_deref() == Some(FLIM_NOTE))
 }
 
-/// Why a BCH opens in hex only, as its kind's detail says.
+/// Why a BCH opens in hex only, as its kind's detail says: no header of a compat value the
+/// samples have, or one a loader relocated already.
 const BCH_NOTE: &str = "not readable yet";
 
-/// `kind` with the notes this version adds, also to what an older kind cache holds: a BCH's
-/// detail starts with "not readable yet".
-pub fn with_notes(mut kind: FileKind) -> FileKind {
-    if kind.format == "BCH"
-        && !kind
+/// What a BCH's detail says when a slot that holds items is one CitrusTool does not read yet
+/// in its compat value ([`citrustool_h3d::support`]).
+const BCH_PART: &str = "partly not read yet";
+
+/// Whether a kind is a BCH that no tool reads ([`BCH_NOTE`]).
+pub fn bch_unreadable(kind: &FileKind) -> bool {
+    kind.format == "BCH"
+        && kind
             .detail
             .as_deref()
             .is_some_and(|d| d.starts_with(BCH_NOTE))
-    {
-        kind.detail = Some(match kind.detail {
-            Some(detail) => format!("{BCH_NOTE}, {detail}"),
-            None => BCH_NOTE.into(),
+}
+
+/// A BCH, by the item counts of its content header (the first 0x38 to 0xF8 bytes, read as
+/// `citrustool_model::bch::models_known` and the texture tool read them): models (slot 0),
+/// textures (slot 3) and animations (slots 8 and 9, and 10 when the header has 15 slots, as
+/// the model tool lists them). A slot that holds items its compat value does not read yet
+/// adds [`BCH_PART`]; the items of an animation slot that are listed count as read. Too few
+/// bytes for the counts: a model, nothing more said.
+fn bch(head: &[u8]) -> FileKind {
+    use citrustool_h3d::{Slot, Support};
+    let mut kind = FileKind::new(Category::Model, "BCH");
+    let unreadable = |mut kind: FileKind| {
+        kind.detail = Some(BCH_NOTE.into());
+        kind
+    };
+    let Some(&compat) = head.get(4) else {
+        return unreadable(kind);
+    };
+    let Some(len) = citrustool_h3d::header_len(compat).map(|l| l as usize) else {
+        return unreadable(kind);
+    };
+    if u32_at(head, 8) != Some(len as u32) {
+        return unreadable(kind);
+    }
+    // header flag bit 1: relocated by a loader, its items cannot be read
+    if len >= 0x3C && head.get(len - 4).is_some_and(|f| f & 2 != 0) {
+        return unreadable(kind);
+    }
+    // the content header ends where slot 0's name tree starts: 14 or 15 slots
+    let slots = match u32_at(head, len + 8) {
+        Some(0xA8) => 14,
+        Some(0xB4) => 15,
+        Some(_) => return unreadable(kind),
+        None => return kind,
+    };
+    let Some(count) = (0..slots)
+        .map(|i| {
+            let slot = match i {
+                0 => Slot::Models,
+                1 => Slot::Materials,
+                2 => Slot::Shaders,
+                3 => Slot::Textures,
+                4 => Slot::Luts,
+                n => Slot::Raw(n),
+            };
+            citrustool_h3d::head_count(head, slot).map(|n| (slot, n))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return kind;
+    };
+    let n = |i: usize| count[i].1;
+    let moving = if slots == 15 { 8..=10 } else { 8..=9 };
+    let animations: u32 = moving.clone().map(n).sum();
+    let listed = |i: usize, slot: Slot| {
+        moving.contains(&i)
+            && (citrustool_h3d::animation_listing(compat, slot).is_some()
+                || citrustool_h3d::support(compat, slot) == Support::Read
+                || i == 10)
+    };
+    let partly = count.iter().enumerate().any(|(i, &(slot, items))| {
+        items > 0 && citrustool_h3d::support(compat, slot) != Support::Read && !listed(i, slot)
+    });
+    let (models, textures) = (n(0), n(3));
+    kind.category = if models > 0 {
+        Category::Model
+    } else if textures > 0 {
+        Category::Texture
+    } else if animations > 0 {
+        Category::Animation
+    } else {
+        Category::Model
+    };
+    let mut detail = counts(&[
+        (models, "model", "models"),
+        (textures, TEXTURE.0, TEXTURE.1),
+        (animations, "animation", "animations"),
+    ]);
+    if partly {
+        detail = Some(match detail {
+            Some(d) => format!("{d}, {BCH_PART}"),
+            None => BCH_PART.into(),
         });
     }
+    kind.detail = detail;
     kind
 }
 
@@ -828,9 +912,9 @@ fn counts(parts: &[(u32, &str, &str)]) -> Option<String> {
 /// How a CGFX's detail counts its textures ("1 texture", "2 textures").
 const TEXTURE: (&str, &str) = ("texture", "textures");
 
-/// Whether a CGFX kind holds textures, as its detail counts them.
+/// Whether a CGFX or BCH kind holds textures, as its detail counts them.
 pub fn holds_textures(kind: &FileKind) -> bool {
-    kind.format == "CGFX"
+    matches!(kind.format, "CGFX" | "BCH")
         && kind.detail.as_deref().is_some_and(|d| {
             d.split(", ").any(|part| {
                 part.ends_with(&format!(" {}", TEXTURE.0))
@@ -1571,14 +1655,131 @@ mod tests {
 
     #[test]
     fn bch_says_not_readable_yet() {
+        // no header of a known compat value: nothing reads it
         let k = kind("a.bch", b"BCH\0").unwrap();
         assert_eq!((k.category, k.format), (Category::Model, "BCH"));
         assert_eq!(k.describe(), "BCH, not readable yet");
-        let mut old = FileKind::new(Category::Model, "BCH");
-        old.detail = Some("LZ11".into());
+        let mut odd = citrustool_h3d::testing::bch_model();
+        odd[4] = 0x30;
         assert_eq!(
-            with_notes(old).detail.as_deref(),
-            Some("not readable yet, LZ11")
+            kind("a.bch", &odd).unwrap().describe(),
+            "BCH, not readable yet"
+        );
+        // relocated by a loader (header flag bit 1): its items cannot be read
+        let mut relocated = citrustool_h3d::testing::bch_model();
+        relocated[0x44 - 4] |= 2;
+        assert_eq!(
+            kind("a.bch", &relocated).unwrap().describe(),
+            "BCH, not readable yet"
+        );
+        // a cached kind is taken as it is: no note is added to it
+        let mut cached = FileKind::new(Category::Model, "BCH");
+        cached.detail = Some("1 model, LZ11".into());
+        assert_eq!(settled(Some(cached.clone()), 9), Some(cached));
+    }
+
+    /// A 0x22 BCH of `scene` with one texture.
+    fn bch_of(scene: &citrustool_h3d::testing::Scene) -> Vec<u8> {
+        citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], scene)
+    }
+
+    /// [`citrustool_h3d::testing::animated_scene`] with the animations of slots 8 to 10 only
+    /// (skeletal, material and visibility), the slots past them being raw.
+    fn moving_scene() -> citrustool_h3d::testing::Scene {
+        let mut scene = citrustool_h3d::testing::animated_scene();
+        scene.animations.retain(|a| a.slot <= 10);
+        scene
+    }
+
+    #[test]
+    fn bch_kind_shows_counts() {
+        use citrustool_archive::camelot;
+        use citrustool_h3d::testing::{bch_model, model_scene};
+        let scene = moving_scene();
+        let anims = scene.animations.len();
+        assert!(anims > 1 && scene.models.len() == 1);
+        let bch_animated = || bch_of(&moving_scene());
+        let want = format!("BCH, 1 model, 1 texture, {anims} animations");
+        let k = kind("a.bch", &bch_animated()).unwrap();
+        assert_eq!((k.category, k.describe()), (Category::Model, want.clone()));
+        assert!(holds_textures(&k), "a BCH's textures go to Texture too");
+        // the content header is all the tag needs: the bytes past it are not looked at
+        let model = bch_model();
+        let cut = 0x44 + 15 * 12;
+        assert_eq!(
+            kind("a.bch", &model[..cut]).unwrap().describe(),
+            "BCH, 1 model, 1 texture"
+        );
+        // no model: a texture file, an animation file
+        let mut textures = model_scene();
+        textures.models.clear();
+        textures.luts.clear();
+        let k = kind("t.bch", &bch_of(&textures)).unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (Category::Texture, "BCH, 1 texture".into())
+        );
+        let mut moves = moving_scene();
+        moves.models.clear();
+        moves.luts.clear();
+        let k = kind(
+            "m.bch",
+            &citrustool_h3d::testing::scene(0x22, 15, &[], &moves),
+        )
+        .unwrap();
+        assert_eq!(
+            (k.category, k.describe()),
+            (Category::Animation, format!("BCH, {anims} animations"))
+        );
+        assert!(!holds_textures(&k));
+        // behind Camelot 0x60, as a loose file: the prefix unpacked reaches the counts (zlib,
+        // only an RZPK's, in `files_cmd`)
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            detect(&path).map(|k| k.describe())
+        };
+        assert_eq!(
+            at("a.cam", camelot::compress(&bch_animated()).unwrap()),
+            Some(format!("{want}, Camelot 0x60"))
+        );
+    }
+
+    #[test]
+    fn a_gated_bch_kind_says_not_read_yet() {
+        use citrustool_h3d::testing::{FogSpec, model_scene, scene};
+        // 0x07 reads no fog (survey table 9): the slot is counted as not read yet
+        let mut fogged = model_scene();
+        fogged.fogs = vec![FogSpec {
+            name: "mist".into(),
+            kind: 0,
+            flags: 0,
+            color: [1, 2, 3, 4],
+            start: 1.0,
+            end: 2.0,
+            density: 1.0,
+        }];
+        let k = kind("f.bch", &scene(0x07, 15, &[("tex", 8, 8, 0, 1)], &fogged)).unwrap();
+        assert_eq!(k.describe(), "BCH, 1 model, 1 texture, partly not read yet");
+        // 0x22 reads it: no note
+        let k = kind("f.bch", &bch_of(&fogged)).unwrap();
+        assert_eq!(k.describe(), "BCH, 1 model, 1 texture");
+        // slots 11 to 13 are raw in every compat value
+        let k = kind("a.bch", &citrustool_h3d::testing::bch_animated()).unwrap();
+        assert!(
+            k.describe().ends_with(", partly not read yet"),
+            "{}",
+            k.describe()
+        );
+        // an animation slot whose items are listed is no part left unread
+        let mut moves = moving_scene();
+        moves.models.clear();
+        moves.luts.clear();
+        let k = kind("a.bch", &scene(0x07, 15, &[], &moves)).unwrap();
+        assert_eq!(
+            k.describe(),
+            format!("BCH, {} animations", moves.animations.len())
         );
     }
 

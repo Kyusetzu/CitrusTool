@@ -343,7 +343,7 @@ mod tests {
         h.get_by_label("a.bch").click();
         h.run();
         assert!(
-            h.query_by_label("Model cannot read BCH yet; it opens in hex.")
+            h.query_by_label("Model cannot read this BCH yet; it opens in hex.")
                 .is_some()
         );
         assert!(h.query_by_label_contains("00000000  42 43 48").is_some());
@@ -456,7 +456,7 @@ mod tests {
             h.ctx.set_theme(theme);
             h.run();
             let note = h
-                .get_by_label("Model cannot read BCH yet; it opens in hex.")
+                .get_by_label("Model cannot read this BCH yet; it opens in hex.")
                 .rect();
             let drawn = painted_rects(&h.output().shapes);
             assert!(

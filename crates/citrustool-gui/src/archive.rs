@@ -219,7 +219,9 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
                 view.layout_files.insert(path);
             }
         }
-        "CGFX" => match kind.category {
+        // a BCH no tool reads (no compat value the samples have, or relocated) opens in hex
+        "BCH" if citrustool::front::kinds::bch_unreadable(kind) => {}
+        "CGFX" | "BCH" => match kind.category {
             Category::Model => {
                 if citrustool::front::kinds::holds_textures(kind) {
                     view.texture_files.insert(path.clone());

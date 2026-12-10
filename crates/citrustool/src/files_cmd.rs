@@ -277,6 +277,70 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_listing_of_nested_bch_parses_nothing() {
+        use citrustool_archive::testing::{narc_bytes, rzpk_bytes};
+        use citrustool_archive::{camelot, verdicts, wrap};
+        use citrustool_h3d::testing::{bch_animated, bch_model, parsed_so_far};
+        verdicts::trust_fresh_files(true);
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let r = project.join("0000/romfs");
+        let w = |name: &str, b: &[u8]| std::fs::write(r.join(name), b).unwrap();
+        let cam = camelot::compress(&bch_animated()).unwrap();
+        w(
+            "b.rzpk",
+            &rzpk_bytes(true, (1, 2), &[("m.bch", &bch_model())]),
+        );
+        // a Camelot BCH in a NARC in a NARC, as Mario Golf and Mario Tennis store some
+        let inner = narc_bytes(false, true, 4, &[("p.bch", &cam)]);
+        w(
+            "c.narc",
+            &narc_bytes(false, true, 4, &[("in.narc", &inner)]),
+        );
+        let run = || {
+            let all = list_files(&project, None, false, true).unwrap();
+            all.lines()
+                .filter(|l| ["a.cam", "b.rzpk", "c.narc"].iter().any(|n| l.contains(n)))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        // slots 11 to 13 of the fixture are raw: not read yet
+        let a = "BCH, 1 model, 1 texture, 3 animations, partly not read yet";
+        let nested = format!(
+            "Archive      0000/romfs/b.rzpk  RZPK, 1 member, new\n\
+             Model        0000/romfs/b.rzpk::m.bch  BCH, 1 model, 1 texture, zlib\n\
+             Archive      0000/romfs/c.narc  NARC, new\n\
+             Archive      0000/romfs/c.narc::in.narc  NARC\n\
+             Model        0000/romfs/c.narc::in.narc::p.bch  {a}, Camelot 0x60\n"
+        );
+        let (decodes, parses) = (wrap::decoded_so_far().0, parsed_so_far());
+        assert_eq!(run(), nested);
+        assert!(
+            wrap::decoded_so_far().0 > decodes,
+            "the cold listing unpacks"
+        );
+        // the tag is told by the content header alone: no listing parses a BCH
+        assert_eq!(parsed_so_far(), parses, "BCH parses on the cold listing");
+        let (decodes, parses) = (wrap::decoded_so_far().0, parsed_so_far());
+        assert_eq!(run(), nested, "warm equals cold");
+        assert_eq!(
+            wrap::decoded_so_far().0 - decodes,
+            0,
+            "decodes on a warm listing"
+        );
+        assert_eq!(parsed_so_far() - parses, 0, "BCH parses on a warm listing");
+        // a loose Camelot BCH: its kind is kept, but the container probe of a loose packed file
+        // unpacks its stream on every listing, as for a loose Camelot CGFX; no BCH is parsed
+        w("a.cam", &cam);
+        let both = format!("Model        0000/romfs/a.cam  {a}, Camelot 0x60, new\n{nested}");
+        assert_eq!(run(), both);
+        let parses = parsed_so_far();
+        assert_eq!(run(), both, "warm equals cold");
+        assert_eq!(parsed_so_far() - parses, 0, "BCH parses on a warm listing");
+        verdicts::trust_fresh_files(false);
+    }
+
+    #[test]
     fn rzpk_farc_cpk_chain_in_the_tree() {
         let (_f, project) = new_kinds_project();
         let run = || {
