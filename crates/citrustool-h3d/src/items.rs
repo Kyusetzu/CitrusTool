@@ -95,8 +95,8 @@ pub(crate) struct Ctx<'a> {
     main_flags: HashMap<u32, u8>,
     /// The same for the command section.
     gpu_flags: HashMap<u32, u8>,
-    /// The words of main whose relocation failed its check, with why: reading one fails.
-    broken: HashMap<u32, H3dError>,
+    /// The words of main whose relocation failed its check, with the entry: reading one fails.
+    broken: HashMap<u32, (u32, reloc::Reloc)>,
     /// The data addresses the GPU commands hold (texture, vertex and index buffers), sorted: in
     /// the data, in the extended data.
     starts: [Vec<u32>; 2],
@@ -143,12 +143,11 @@ impl<'a> Ctx<'a> {
             s.sort_unstable();
             s.dedup();
         }
-        let broken = bch
-            .broken()
-            .iter()
-            .filter(|(r, _)| r.source() == 0)
-            .map(|(r, e)| (r.position(), e.clone()))
-            .collect();
+        // one per word, however many entries name it
+        let mut broken = HashMap::new();
+        for &(index, r) in bch.broken().iter().filter(|(_, r)| r.source() == 0) {
+            broken.entry(r.position()).or_insert((index, r));
+        }
         Ctx {
             body: bch.body(),
             main,
@@ -237,8 +236,8 @@ impl<'a> Ctx<'a> {
 
     /// The word at `at` of main, which must not be one whose relocation is broken.
     fn relocatable(&self, at: u32) -> Result<u32, H3dError> {
-        if let Some(e) = self.broken.get(&at) {
-            return Err(e.clone());
+        if let Some(&(index, r)) = self.broken.get(&at) {
+            return Err(crate::sections::broken_word(index, r));
         }
         self.word(at)
     }

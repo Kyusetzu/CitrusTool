@@ -2330,10 +2330,17 @@ mod tests {
         )
     }
 
+    /// A BCH of lookup tables alone, as a loose file.
+    fn loose_tables() -> Vec<u8> {
+        let mut tables = citrustool_h3d::testing::model_scene();
+        tables.models.clear();
+        citrustool_h3d::testing::scene(0x22, 15, &[], &tables)
+    }
+
     #[test]
     fn bch_without_a_model_goes_by_what_it_holds() {
         for light in [false, true] {
-            let f = garc_fixture(&bch_narc());
+            let f = fixture_with(&bch_narc(), &[("lut.bch", loose_tables())]);
             let mut h = files(state_at(&f, "project/"));
             if light {
                 to_light(&mut h);
@@ -2361,6 +2368,10 @@ mod tests {
             settle(&mut h);
             let (view, _) = super::super::single::mode_at(h.state(), &open.project, &at("l.bch"));
             assert_eq!(view, citrustool::front::path::View::Bytes);
+            // and so does a loose one: no tool lists it either
+            let (view, _) =
+                super::super::single::mode_at(h.state(), &open.project, "0000/romfs/lut.bch");
+            assert_eq!(view, citrustool::front::path::View::Bytes, "a loose one");
             if light {
                 assert_reads_in_light(&h, &["a.bch", "l.bch"]);
             } else {

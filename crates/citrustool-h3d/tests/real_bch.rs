@@ -499,6 +499,10 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
             return;
         }
     };
+    // a broken relocation fails only the item that reads its word: counted as a failure here
+    for &(i, r) in bch.broken() {
+        t.fail(format!("relocation: {}", bch.why(i, r)));
+    }
     let h = bch.header();
     let c = h.compat;
     t.add("bch");

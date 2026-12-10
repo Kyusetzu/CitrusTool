@@ -133,8 +133,9 @@ pub struct Bch<'a> {
     bytes: &'a [u8],
     header: Header,
     relocs: Vec<Reloc>,
-    /// The entries that failed their check, with why ([`H3dError::Relocation`]).
-    broken: Vec<(Reloc, H3dError)>,
+    /// The entries that failed their check, by their index in the table: why is told on demand
+    /// ([`Bch::why`]), so a table of bad entries costs no more than one of good ones.
+    broken: Vec<(u32, Reloc)>,
     slots: u32,
 }
 
@@ -181,15 +182,26 @@ impl<'a> Bch<'a> {
             slots,
         };
         if !bch.header.relocated() {
-            let all = std::mem::take(&mut bch.relocs);
-            let mut good = Vec::with_capacity(all.len());
-            for (index, r) in all.into_iter().enumerate() {
-                match bch.check_reloc(index, r) {
-                    Ok(()) => good.push(r),
-                    Err(e) => bch.broken.push((r, e)),
+            // the bad entries move out in place, into a list of their exact count: nothing
+            // else grows with the table
+            let mut relocs = std::mem::take(&mut bch.relocs);
+            let bad = |i: usize, r: Reloc| bch.check_reloc(i, r).is_err();
+            let count = relocs
+                .iter()
+                .enumerate()
+                .filter(|&(i, &r)| bad(i, r))
+                .count();
+            let mut broken = Vec::with_capacity(count);
+            let mut index = 0;
+            relocs.retain(|&r| {
+                let ok = !bad(index, r);
+                if !ok {
+                    broken.push((index as u32, r));
                 }
-            }
-            bch.relocs = good;
+                index += 1;
+                ok
+            });
+            (bch.relocs, bch.broken) = (relocs, broken);
         }
         Ok(bch)
     }
@@ -244,10 +256,18 @@ impl<'a> Bch<'a> {
         &self.relocs
     }
 
-    /// The relocation entries that failed their check, each with why: their words count as
-    /// broken, and an item that reads one fails.
-    pub fn broken(&self) -> &[(Reloc, H3dError)] {
+    /// The relocation entries that failed their check, by their index in the table: their
+    /// words count as broken, and an item that reads one fails.
+    pub fn broken(&self) -> &[(u32, Reloc)] {
         &self.broken
+    }
+
+    /// Why entry `index` (`r`) of the table failed its check; a generic relocation error for
+    /// one that did not.
+    pub fn why(&self, index: u32, r: Reloc) -> H3dError {
+        self.check_reloc(index as usize, r)
+            .err()
+            .unwrap_or_else(|| broken_word(index, r))
     }
 
     /// How many entries the content header has (15, or 14).
@@ -331,6 +351,18 @@ impl<'a> Bch<'a> {
             });
         }
         Ok(out)
+    }
+}
+
+/// The error of an item that reads the word of a broken relocation entry `index` (`r`).
+pub(crate) fn broken_word(index: u32, r: Reloc) -> H3dError {
+    H3dError::Relocation {
+        index: index as usize,
+        flag: r.flag,
+        why: format!(
+            "the word at {:#x} is relocated outside its target",
+            r.position()
+        ),
     }
 }
 

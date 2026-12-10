@@ -172,12 +172,11 @@ pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
         .map(|r: &Reloc| (r.position(), r.flag))
         .collect();
     gpu.sort_unstable();
-    let broken = bch
-        .broken()
-        .iter()
-        .filter(|(r, _)| r.source() == 2)
-        .map(|(r, e)| (r.position(), e.clone()))
-        .collect();
+    // one per word, however many entries name it
+    let mut broken = HashMap::new();
+    for &(index, r) in bch.broken().iter().filter(|(_, r)| r.source() == 2) {
+        broken.entry(r.position()).or_insert((index, r));
+    }
     let mut r = Items {
         bch,
         gpu,
@@ -200,8 +199,8 @@ pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
 struct Items<'b, 'a> {
     bch: &'b Bch<'a>,
     gpu: Vec<(u32, u8)>,
-    /// The command-section words whose relocation is broken, with why.
-    broken: HashMap<u32, H3dError>,
+    /// The command-section words whose relocation is broken, with the entry.
+    broken: HashMap<u32, (u32, Reloc)>,
     names: Names,
     /// Items may share their lists: each list is read once.
     lists: HashMap<(u32, u32), Result<Writes, H3dError>>,
@@ -254,8 +253,8 @@ impl Items<'_, '_> {
         let size = data_size(width, height, format, levels)
             .ok_or_else(|| bad(format!("format {format} or its size is not known")))?;
         let (value, place) = w.address.ok_or_else(|| bad("no address".into()))?;
-        if let Some(e) = self.broken.get(&place) {
-            return Err(e.clone());
+        if let Some(&(index, r)) = self.broken.get(&place) {
+            return Err(crate::sections::broken_word(index, r));
         }
         let gpu = &self.gpu;
         let flag = gpu

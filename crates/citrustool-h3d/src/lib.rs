@@ -149,11 +149,8 @@ mod tests {
 
     /// The first relocation of `b` that fails its check; the file still parses.
     fn broken(b: &[u8]) -> Option<H3dError> {
-        Bch::parse(b)
-            .unwrap()
-            .broken()
-            .first()
-            .map(|(_, e)| e.clone())
+        let bch = Bch::parse(b).unwrap();
+        bch.broken().first().map(|&(i, r)| bch.why(i, r))
     }
 
     fn put_u32(b: &mut [u8], at: usize, v: u32) {
@@ -347,6 +344,35 @@ mod tests {
     }
 
     #[test]
+    fn many_broken_relocations_allocate_with_the_table_only() {
+        // 2^20 more entries, all naming the first pointer word, made to point past main
+        let n = 1usize << 20;
+        let b = fixture(0x22);
+        let (index, at) = first_pointer(&b);
+        let h = header(&b).unwrap();
+        let entry = u32_at(&b, (h.reloc.offset as usize) + 4 * index);
+        let grow = |b: &[u8]| {
+            let mut out = b.to_vec();
+            for _ in 0..n {
+                out.extend(entry.to_le_bytes());
+            }
+            put_u32(&mut out, 0x34, h.reloc.len + 4 * n as u32);
+            out
+        };
+        let good = grow(&b);
+        let mut bad = b.clone();
+        put_u32(&mut bad, at, h.main.len + 0x100);
+        let bad = grow(&bad);
+        let (g, good_peak) = peak_of(|| Bch::parse(&good).map(|b| items::Ctx::new(&b).body.len()));
+        let (r, peak) = peak_of(|| Bch::parse(&bad).map(|b| items::Ctx::new(&b).body.len()));
+        assert!(g.is_ok() && r.is_ok());
+        assert!(
+            peak < 3 * good_peak,
+            "{peak} bytes for broken entries, {good_peak} for good ones"
+        );
+    }
+
+    #[test]
     fn a_bad_relocation_fails_only_what_it_points_into() {
         // the first texture pointer's relocation made to point past main
         let b = fixture(0x22);
@@ -355,9 +381,10 @@ mod tests {
         let len = header(&b).unwrap().main.len;
         put_u32(&mut bad, at, len + 0x100);
         let bch = Bch::parse(&bad).unwrap();
+        assert!(matches!(bch.broken(), [(i, r)] if *i as usize == index && r.flag == 0));
         assert!(matches!(
-            bch.broken(),
-            [(_, H3dError::Relocation { index: i, flag: 0, .. })] if *i == index
+            bch.why(index as u32, bch.broken()[0].1),
+            H3dError::Relocation { flag: 0, .. }
         ));
         assert_eq!(
             bch.relocs().len(),
@@ -374,10 +401,8 @@ mod tests {
         let mut bad = lit.clone();
         put_u32(&mut bad, word, h.strings.len + 8);
         let bch = Bch::parse(&bad).unwrap();
-        assert!(
-            matches!(bch.broken(), [(r, H3dError::Relocation { flag: 1, .. })]
-            if r.position() as usize == word - h.main.offset as usize)
-        );
+        assert!(matches!(bch.broken(), [(_, r)]
+            if r.flag == 1 && r.position() as usize == word - h.main.offset as usize));
         let l = super::lights(&bch).unwrap();
         let e = l[3].1.as_ref().unwrap_err();
         assert!(matches!(e, H3dError::Relocation { flag: 1, .. }), "{e}");
