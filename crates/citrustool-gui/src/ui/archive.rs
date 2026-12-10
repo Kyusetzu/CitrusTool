@@ -2521,6 +2521,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_cgfx_member_shows_its_new_pixels_after_replace() {
+        use citrustool_texture::pica::{Format, Rgba};
+        let tex = citrustool_h3d::testing::bch(0x22, &[("tex", 8, 8, 0, 1)]);
+        let wood =
+            citrustool_texture::testing::cgfx_bytes(&[("wood", 8, 8, Format::Rgba8, 1)], &[]);
+        let narc = citrustool_archive::testing::narc_bytes(
+            false,
+            true,
+            4,
+            &[("t.bch", &tex), ("w.bcres", &wood)],
+        );
+        let f = garc_fixture(&narc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        press(&mut h, "t.bch", egui::Key::Enter);
+        settle(&mut h);
+        let png = f.dir.path().join("red.png");
+        let red = Rgba {
+            width: 8,
+            height: 8,
+            pixels: vec![[255, 0, 0, 255]; 64],
+        };
+        citrustool_texture::folder::write_png(&png, &red).unwrap();
+        let member = at("w.bcres");
+        let pane = h
+            .state_mut()
+            .texture_panes
+            .iter_mut()
+            .find(|t| t.open.is_some())
+            .expect("a texture pane");
+        pane.choose(&member);
+        assert_eq!(pane.open.as_ref().unwrap().path, member);
+        pane.replace_png(&png);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.stamp.is_some(), "a member's stamp is its file's");
+        assert_eq!(
+            open.images[0].1.get(0, 0),
+            [255, 0, 0, 255],
+            "the CGFX member reloads"
+        );
+    }
+
     /// The archive file `7` is a GARC whose one entry is [`nested_sarc`].
     fn garc_of_nested() -> Vec<u8> {
         garc_bytes(0x0400, 4, &[one(nested_sarc())])

@@ -71,6 +71,78 @@ fn hash_of(b: &[u8]) -> (u64, usize) {
     (h.finish(), b.len())
 }
 
+/// Survey §4.1's gap method for textures with a level under 8 × 8: the gap to the next texture
+/// address in the data, against the size by halving alone and the size with each level floored
+/// at 8 (as CGFX stores them). Files with cube textures are left out (their faces are not
+/// listed); the last texture of the data has no gap.
+fn small_levels(b: &[u8], c: &str, t: &mut Tally) {
+    let Ok(parsed) = h3d::Bch::parse(b) else {
+        return;
+    };
+    let Ok(list) = bch::read(b) else { return };
+    let small = list
+        .textures
+        .iter()
+        .filter(|x| bch::whole_levels(x) < x.levels)
+        .count();
+    if small > 0 {
+        t.add(format!("{c} small: files"));
+    }
+    for _ in 0..small {
+        t.add(format!("{c} small: textures (all files)"));
+    }
+    let cubes = list
+        .textures
+        .iter()
+        .filter(|x| bch::cube(b, x).unwrap_or(true))
+        .count();
+    for _ in 0..cubes {
+        t.add(format!("{c} cube textures"));
+    }
+    if cubes > 0 {
+        t.add(format!("{c} files with cube textures"));
+        return;
+    }
+    let data = parsed.span(h3d::Section::Data);
+    let (start, end) = (data.offset as usize, (data.offset + data.len) as usize);
+    let mut at: Vec<usize> = list
+        .textures
+        .iter()
+        .map(|x| x.offset)
+        .filter(|&o| o >= start && o < end)
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    for x in &list.textures {
+        if bch::whole_levels(x) == x.levels {
+            continue;
+        }
+        t.add(format!("{c} small: textures"));
+        if x.width < 8 || x.height < 8 {
+            t.add(format!("{c} small: a side under 8"));
+        }
+        let floored = pica::data_size(x.format, x.width, x.height, x.levels);
+        let halved = x.size;
+        let Some(&next) = at.iter().find(|&&o| o > x.offset) else {
+            t.add(format!("{c} small: gap unknown (last or outside the data)"));
+            continue;
+        };
+        let gap = next - x.offset;
+        let near = |size: usize| gap >= size && gap - size < 0x80;
+        let key = match (gap == halved, gap == floored, near(halved), near(floored)) {
+            (true, _, _, _) => "gap equals the halving size",
+            (_, true, _, _) => "gap equals the floored size",
+            (_, _, true, true) => "gap fits both within 127 (ambiguous)",
+            (_, _, true, false) => "gap is the halving size + padding",
+            (_, _, false, true) => "gap is the floored size + padding",
+            _ if gap < halved => "gap smaller than the halving size",
+            _ if gap < floored => "gap between the halving and the floored size",
+            _ => "gap larger than both by 128 or more",
+        };
+        t.add(format!("{c} small: {key}"));
+    }
+}
+
 /// One BCH: its first texture encoded again to its own pixels, written and read back.
 fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
     let Some(compat) = b.get(4).copied() else {
@@ -84,15 +156,42 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
     }
     let c = format!("{compat:#04x}");
     let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    small_levels(&b[..extent], &c, t);
     let Ok(before) = bch::read(&b[..extent]) else {
         t.add(format!("{c} texture slot not read"));
         return;
     };
-    let Some(first) = before.textures.first() else {
+    if before.textures.is_empty() {
         t.add(format!("{c} no texture"));
         return;
-    };
+    }
     t.add(format!("{c} files"));
+    // the refusals cube textures and small mip levels give, each checked; the first other
+    // texture is written
+    let mut first = None;
+    for x in &before.textures {
+        let cube = bch::cube(b, x).unwrap_or(false);
+        let small = bch::whole_levels(x) < x.levels;
+        if !cube && !small {
+            first = Some(x);
+            break;
+        }
+        let want = if cube {
+            "cube textures: not written yet"
+        } else {
+            "small mip levels: not written yet"
+        };
+        match bch::replace(b, x, &vec![0u8; x.size]) {
+            Err(e) if e.to_string().contains(want) => {
+                t.add(format!("{c} refused: {want}"));
+            }
+            _ => t.fail(format!("{c} not refused: {want}")),
+        }
+    }
+    let Some(first) = first else {
+        t.add(format!("{c} files with no writable texture"));
+        return;
+    };
     let level0 = first.width * first.height * first.format.bits() / 8;
     let image = match b
         .get(first.offset..first.offset + level0)

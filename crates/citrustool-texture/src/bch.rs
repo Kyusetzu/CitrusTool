@@ -199,38 +199,104 @@ pub fn replace(bytes: &[u8], texture: &CgfxTexture, data: &[u8]) -> Result<Vec<u
     if !found {
         return Err(TextureError::NotTexture(texture.name.clone()));
     }
+    small_levels(texture)?;
+    // only face 0 would be written: the other five stay old
+    if cube(bytes, texture)? {
+        return Err(TextureError::format(
+            WHAT,
+            format!("texture {}: cube textures: not written yet", texture.name),
+        ));
+    }
     let mut patch = BchPatch::new(bytes)?;
     patch.put(texture.offset, data)?;
     Ok(patch.finish()?)
 }
 
-/// The pixel data for `texture` of `bytes` from `image`: the levels of whole tiles encoded
-/// from it, the levels under a whole tile (whose layout is not known) as they are.
+/// Whether `texture` of the BCH `bytes` is a cube texture: its unit-0 command list sets a face
+/// address (registers 0x086–0x08A) besides 0x085.
+pub fn cube(bytes: &[u8], texture: &CgfxTexture) -> Result<bool, TextureError> {
+    let bch = Bch::parse(bytes)?;
+    let entries = bch.entries(Slot::Textures)?;
+    let item = h3d::textures(&bch)?
+        .into_iter()
+        .zip(&entries)
+        .find_map(|((_, t), e)| {
+            t.ok()
+                .filter(|t| t.name == texture.name && t.offset as usize == texture.offset)
+                .map(|_| e.offset)
+        })
+        .ok_or_else(|| TextureError::NotTexture(texture.name.clone()))?;
+    let main = bch.section(h3d::Section::Main);
+    let word = |k: usize| {
+        main.get(item as usize + k..item as usize + k + 4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize)
+    };
+    let (Some(list), Some(words)) = (word(0), word(4)) else {
+        return Err(TextureError::format(
+            WHAT,
+            format!("texture {}'s item ends early", texture.name),
+        ));
+    };
+    let list = bch.span(h3d::Section::Commands).offset as usize + list;
+    for register in 0x086..=0x08A {
+        if !h3d::command_words(bytes, list, words, register)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The pixel data for `texture` of `bytes` from `image`: every level encoded from it, as for
+/// CGFX. Refused for a texture with a level under a whole tile (8 × 8), whose layout is not
+/// known (none of the samples has one, survey §12): such a texture is not written at all.
 pub fn pixels(
     bytes: &[u8],
     texture: &CgfxTexture,
     image: &crate::pica::Rgba,
 ) -> Result<Vec<u8>, TextureError> {
-    let whole = whole_levels(texture);
-    let mut data = crate::pica::encode_levels(texture.format, image, whole)?;
-    let kept = texture.offset + data.len()..texture.offset + texture.size;
-    match bytes.get(kept) {
-        Some(rest) if data.len() <= texture.size => data.extend_from_slice(rest),
-        _ => {
-            return Err(TextureError::format(
-                WHAT,
-                format!(
-                    "texture {} has fewer bytes than its size needs",
-                    texture.name
-                ),
-            ));
-        }
+    if whole_levels(texture) == 0 {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "texture {} is {}×{}, under 8×8: not written",
+                texture.name, texture.width, texture.height
+            ),
+        ));
+    }
+    small_levels(texture)?;
+    let data = crate::pica::encode_levels(texture.format, image, texture.levels)?;
+    let fits = texture
+        .offset
+        .checked_add(data.len())
+        .is_some_and(|end| end <= bytes.len());
+    if data.len() != texture.size || !fits {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "texture {} has fewer bytes than its size needs",
+                texture.name
+            ),
+        ));
     }
     Ok(data)
 }
 
+/// Refuses a texture with a level under a whole tile.
+fn small_levels(texture: &CgfxTexture) -> Result<(), TextureError> {
+    if whole_levels(texture) < texture.levels {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "texture {}: small mip levels: not written yet",
+                texture.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// How many of a BCH texture's levels are whole tiles (8 × 8 or more): its levels count by
-/// halving alone, and the smaller ones are neither shown nor encoded.
+/// halving alone, and the smaller ones are not shown.
 pub fn whole_levels(texture: &CgfxTexture) -> u32 {
     (0..texture.levels)
         .take_while(|&l| texture.width >> l >= 8 && texture.height >> l >= 8)
@@ -349,12 +415,11 @@ mod tests {
         const PATH: &str = "0000/romfs/m.bch";
         for compat in [0x07, 0x21, 0x22] {
             for (number, format) in [(13u8, Format::Etc1A4), (0, Format::Rgba8)] {
-                // 16×16 in three levels: the last (4×4) is under a whole tile
                 let plain = bch(
                     compat,
                     &[
                         ("keep", 8, 8, number, 1),
-                        ("new", 16, 16, number, 3),
+                        ("new", 16, 16, number, 2),
                         ("last", 8, 8, number, 1),
                     ],
                 );
@@ -380,13 +445,8 @@ mod tests {
                 assert_eq!(now.len(), file.len(), "{compat:#x} {format:?}");
                 assert_eq!(&now[plain.len()..], &file[plain.len()..], "the tail stays");
                 let whole = pica::encode_levels(format, &image, 2).unwrap();
-                let end = t.offset + whole.len();
-                assert_eq!(&now[t.offset..end], &whole[..]);
-                assert_eq!(
-                    &now[end..t.offset + t.size],
-                    &plain[end..t.offset + t.size],
-                    "a level under a whole tile is kept"
-                );
+                assert_eq!(whole.len(), t.size, "every level, as for CGFX");
+                assert_eq!(&now[t.offset..t.offset + t.size], &whole[..]);
                 assert_eq!(now[..t.offset], plain[..t.offset]);
                 assert_eq!(
                     now[t.offset + t.size..plain.len()],
@@ -453,6 +513,124 @@ mod tests {
             assert!(err.to_string().contains("two"), "{err}");
             assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), b);
         }
+    }
+
+    #[test]
+    fn small_mip_levels_are_refused() {
+        const PATH: &str = "0000/romfs/m.bch";
+        // 16×16 in three levels: the last is 4×4, under a whole tile
+        let b = bch(0x22, &[("small", 16, 16, 0, 3), ("fine", 16, 16, 0, 2)]);
+        let list = textures(&b).unwrap();
+        let err = pixels(&b, &list[0], &gradient(16, 16)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("small mip levels: not written yet"),
+            "{err}"
+        );
+        let err = replace(&b, &list[0], &vec![0u8; list[0].size]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("small mip levels: not written yet"),
+            "{err}"
+        );
+        let data = pixels(&b, &list[1], &gradient(16, 16)).unwrap();
+        assert_eq!(
+            data,
+            pica::encode_levels(Format::Rgba8, &gradient(16, 16), 2).unwrap()
+        );
+        let dir = project_with(&[(PATH, b.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (entry, _) = p.images(PATH).unwrap().remove(0);
+        assert!(p.replace(PATH, &[(entry, gradient(16, 16))]).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join(PATH)).unwrap(),
+            b,
+            "nothing half updated"
+        );
+    }
+
+    #[test]
+    fn a_cube_texture_is_refused() {
+        const PATH: &str = "0000/romfs/m.bch";
+        let mut b = bch(0x22, &[("plain", 16, 16, 0, 1), ("cube", 16, 16, 0, 1)]);
+        // texture 1's format command made a face-address write: a cube texture's list
+        let (list, words) = list_of(&b, 1);
+        let at = h3d::command_words(&b, list, words, 0x08E).unwrap()[0].at;
+        b[at + 4..at + 6].copy_from_slice(&0x086u16.to_le_bytes());
+        let list = textures(&b).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!cube(&b, &list[0]).unwrap());
+        assert!(cube(&b, &list[1]).unwrap());
+        let err = replace(&b, &list[1], &vec![0u8; list[1].size]).unwrap_err();
+        assert!(
+            err.to_string().contains("cube textures: not written yet"),
+            "{err}"
+        );
+        assert!(replace(&b, &list[0], &vec![0u8; list[0].size]).is_ok());
+        let dir = project_with(&[(PATH, b.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (entry, _) = p.images(PATH).unwrap().remove(1);
+        let err = p.replace(PATH, &[(entry, gradient(16, 16))]).unwrap_err();
+        assert!(
+            err.to_string().contains("cube textures: not written yet"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), b);
+    }
+
+    #[test]
+    fn a_texture_under_a_whole_tile_is_refused_early() {
+        let b = fixture(0x22);
+        let mut t = textures(&b).unwrap().remove(0);
+        t.width = 4;
+        let err = pixels(&b, &t, &gradient(4, 16)).unwrap_err();
+        assert!(err.to_string().contains("under 8×8: not written"), "{err}");
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_read_is_not_mixed() {
+        const PATH: &str = "0000/romfs/m.bch";
+        let first = fixture(0x22);
+        let dir = project_with(&[(PATH, first.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (_, bytes) = p.read(PATH).unwrap();
+        let t = textures(&bytes).unwrap().remove(1);
+        let out = replace(&bytes, &t, &vec![9u8; t.size]).unwrap();
+        // another BCH with a tail is put there after the read
+        let mut other = bch(0x22, &[("x", 64, 64, 0, 1)]);
+        other.extend([1u8; 64]);
+        std::fs::write(dir.path().join(PATH), &other).unwrap();
+        let err = p.store(PATH, &bytes, &out).unwrap_err();
+        assert!(
+            err.to_string().contains("changed since it was read"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), other);
+    }
+
+    #[test]
+    fn a_tail_past_the_read_limit_stays_and_is_not_read() {
+        const PATH: &str = "0000/romfs/big.bch";
+        let plain = fixture(0x22);
+        let dir = project_with(&[(PATH, plain.clone())]);
+        let full = dir.path().join(PATH);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_len(65 << 20)
+            .unwrap();
+        let p = TextureProject::open(dir.path()).unwrap();
+        let (entry, _) = p.images(PATH).unwrap().remove(1);
+        let (before, _) = crate::project::read_so_far();
+        p.replace(PATH, &[(entry, gradient(8, 64))]).unwrap();
+        let (after, _) = crate::project::read_so_far();
+        assert!(after - before < 1 << 20, "{} bytes read", after - before);
+        assert_eq!(std::fs::metadata(&full).unwrap().len(), 65 << 20);
+        assert!(p.restore(PATH).unwrap());
+        let back = std::fs::read(&full).unwrap();
+        assert_eq!(&back[..plain.len()], &plain[..]);
+        assert!(back[plain.len()..].iter().all(|&x| x == 0));
     }
 
     #[test]

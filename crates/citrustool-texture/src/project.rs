@@ -554,9 +554,20 @@ fn write_streamed(
     skip: u64,
     force: bool,
 ) -> Result<(), TextureError> {
+    let source = std::fs::File::open(from).map_err(io(from))?;
+    copy_streamed(target, head, &source, skip, force)
+}
+
+/// [`write_streamed`] from an open file.
+fn copy_streamed(
+    target: &Path,
+    head: &[u8],
+    mut source: &std::fs::File,
+    skip: u64,
+    force: bool,
+) -> Result<(), TextureError> {
     use std::io::{Seek, SeekFrom};
-    let mut source = std::fs::File::open(from).map_err(io(from))?;
-    source.seek(SeekFrom::Start(skip)).map_err(io(from))?;
+    source.seek(SeekFrom::Start(skip)).map_err(io(target))?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -573,6 +584,20 @@ fn write_streamed(
         },
     )?;
     Ok(())
+}
+
+/// Whether the open file starts with `bytes`, compared in pieces.
+fn starts_with(mut f: &std::fs::File, bytes: &[u8]) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 1 << 16];
+    for chunk in bytes.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        if f.read_exact(part).is_err() || part != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// What followed the extent of the BCH member `raw`, read as `bytes` (its extent) and changed to
@@ -2066,11 +2091,31 @@ impl TextureProject {
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         let target = self.inside(&self.root.join(path), path)?;
-        // a plain BCH was read by its extent: the file's tail is copied, never held
-        let len = std::fs::metadata(&target).map_or(0, |m| m.len());
-        let tailed = len > bytes.len() as u64
-            && bch::plain_sound(bytes)
+        // a plain BCH was read by its extent: the file's tail is copied from one open handle,
+        // never held, and only while the file still starts as it was read
+        let plain_bch = bch::plain_sound(bytes)
             && citrustool_h3d::stated_extent(bytes).is_some_and(|e| e as usize == bytes.len());
+        let source = if plain_bch {
+            std::fs::File::open(&target).ok()
+        } else {
+            None
+        };
+        let len = source
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(0, |m| m.len());
+        let tailed = plain_bch && len > bytes.len() as u64;
+        if plain_bch && len != bytes.len() as u64 {
+            let source = source.as_ref().ok_or_else(|| {
+                TextureError::format("BCH", format!("{path} could not be opened again"))
+            })?;
+            if !starts_with(source, bytes).map_err(io(&target))? {
+                return Err(TextureError::format(
+                    "BCH",
+                    format!("{path} changed since it was read: not written"),
+                ));
+            }
+        }
         if tailed && out.len() != bytes.len() {
             return Err(TextureError::format(
                 "BCH",
@@ -2079,14 +2124,13 @@ impl TextureProject {
         }
         // one original per file, whichever tool changed it first
         if members::first_original(&self.root, path)?.is_none() {
-            if tailed {
-                write_streamed(&backup, &[], &target, 0, false)?;
-            } else {
-                write(&backup, bytes, false)?;
+            match (&source, tailed) {
+                (Some(source), true) => copy_streamed(&backup, &[], source, 0, false)?,
+                _ => write(&backup, bytes, false)?,
             }
         }
-        if tailed {
-            write_streamed(&target, out, &target, bytes.len() as u64, true)?;
+        if let (Some(source), true) = (&source, tailed) {
+            copy_streamed(&target, out, source, bytes.len() as u64, true)?;
         } else {
             write(&target, out, true)?;
         }
