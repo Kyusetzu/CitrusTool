@@ -54,9 +54,10 @@ pub enum Holder {
     PackedRawImage,
     /// One of ACNL's patterns: 32 × 128 colours from the game's table.
     Pattern,
-    /// A BCH: textures by name, read only.
+    /// A BCH: textures by name, written back in place at their size.
     Bch,
-    /// A BCH behind a codec (LZ10, LZ11, BLZ, CX LH, Yaz0, NDCF, Camelot 0x60), read only.
+    /// A BCH behind a codec (LZ10, LZ11, BLZ, CX LH, Yaz0, NDCF, Camelot 0x60), packed again
+    /// with it when written.
     PackedBch,
 }
 
@@ -542,6 +543,48 @@ pub(crate) fn write(target: &Path, bytes: &[u8], force: bool) -> Result<(), Text
         |w| w.write_all(bytes),
     )?;
     Ok(())
+}
+
+/// Writes `head`, then the bytes of the file `from` past `skip`, to `target` (atomically), the
+/// rest streamed: a BCH's tail is never held.
+fn write_streamed(
+    target: &Path,
+    head: &[u8],
+    from: &Path,
+    skip: u64,
+    force: bool,
+) -> Result<(), TextureError> {
+    use std::io::{Seek, SeekFrom};
+    let mut source = std::fs::File::open(from).map_err(io(from))?;
+    source.seek(SeekFrom::Start(skip)).map_err(io(from))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    citrus_core::output::write_file_atomic(
+        target,
+        &[],
+        citrus_core::output::WriteOptions {
+            force,
+            private: false,
+        },
+        |w| {
+            w.write_all(head)?;
+            std::io::copy(&mut source, w).map(|_| ())
+        },
+    )?;
+    Ok(())
+}
+
+/// What followed the extent of the BCH member `raw`, read as `bytes` (its extent) and changed to
+/// `out` of the same length: None when there is nothing to put back.
+fn bch_tail<'a>(raw: &'a [u8], bytes: &[u8], out: &[u8]) -> Option<&'a [u8]> {
+    let extent = citrustool_h3d::stated_extent(raw)? as usize;
+    (citrustool_h3d::is_bch(raw)
+        && extent == bytes.len()
+        && out.len() == extent
+        && raw.len() > extent
+        && raw[..extent] == *bytes)
+        .then(|| &raw[extent..])
 }
 
 /// The files below `dir` (project-relative paths), without following links.
@@ -1750,9 +1793,7 @@ impl TextureProject {
         let mut at = t.offset;
         // a BCH counts its levels by halving alone: levels under a whole tile are not shown
         let levels = if holder.is_bch() {
-            (0..t.levels)
-                .take_while(|&l| t.width >> l >= 8 && t.height >> l >= 8)
-                .count() as u32
+            bch::whole_levels(&t)
         } else {
             t.levels
         };
@@ -1775,9 +1816,6 @@ impl TextureProject {
         changes: &[(TextureEntry, Rgba)],
     ) -> Result<(), TextureError> {
         let (holder, bytes) = self.read(path)?;
-        if holder.is_bch() {
-            return Err(TextureError::ReadOnly("BCH"));
-        }
         for (entry, image) in changes {
             if entry.file != path {
                 return Err(TextureError::NotTexture(entry.file.clone()));
@@ -1795,13 +1833,36 @@ impl TextureProject {
         let packed = holder;
         let (holder, plain) = Self::unpacked(holder, bytes.clone())?;
         let out = match holder {
-            // unpacked above, and refused above
-            Holder::PackedIcon
-            | Holder::PackedFont
-            | Holder::PackedRawImage
-            | Holder::Bch
-            | Holder::PackedBch => {
+            // unpacked above
+            Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
                 return Err(TextureError::NotTexture(path.to_string()));
+            }
+            Holder::Bch | Holder::PackedBch => {
+                // all of it, a tail after the extent included: it goes back as it was
+                let full = if holder == Holder::PackedBch {
+                    lz11::decompress(&bytes)?
+                } else {
+                    bytes.clone()
+                };
+                let extent = citrustool_h3d::stated_extent(&full)
+                    .map_or(full.len(), |e| (e as usize).min(full.len()));
+                let textures = bch::textures(&full[..extent])?;
+                let mut out = full;
+                for (entry, image) in changes {
+                    let t = textures
+                        .iter()
+                        .find(|t| t.name == entry.name)
+                        .ok_or_else(|| {
+                            TextureError::NotTexture(format!("{path}: {}", entry.name))
+                        })?;
+                    let data = bch::pixels(&out, t, image)?;
+                    out = bch::replace(&out, t, &data)?;
+                }
+                if holder == Holder::PackedBch {
+                    lz11::repack(&bytes, out)?
+                } else {
+                    out
+                }
             }
             Holder::Icon => {
                 let mut out = plain.clone();
@@ -1997,14 +2058,38 @@ impl TextureProject {
             if let Some(end) = clim_end(&raw).filter(|_| layout_image(&out).is_ok()) {
                 out.extend(&raw[end..]);
             }
+            // a BCH was read without what follows its extent: it goes back after it
+            if let Some(tail) = bch_tail(&raw, bytes, &out) {
+                out.extend(tail);
+            }
             return Ok(members::write(&self.root, path, &out)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        let target = self.inside(&self.root.join(path), path)?;
+        // a plain BCH was read by its extent: the file's tail is copied, never held
+        let len = std::fs::metadata(&target).map_or(0, |m| m.len());
+        let tailed = len > bytes.len() as u64
+            && bch::plain_sound(bytes)
+            && citrustool_h3d::stated_extent(bytes).is_some_and(|e| e as usize == bytes.len());
+        if tailed && out.len() != bytes.len() {
+            return Err(TextureError::format(
+                "BCH",
+                format!("{path} would lose what follows its extent"),
+            ));
+        }
         // one original per file, whichever tool changed it first
         if members::first_original(&self.root, path)?.is_none() {
-            write(&backup, bytes, false)?;
+            if tailed {
+                write_streamed(&backup, &[], &target, 0, false)?;
+            } else {
+                write(&backup, bytes, false)?;
+            }
         }
-        write(&self.inside(&self.root.join(path), path)?, out, true)?;
+        if tailed {
+            write_streamed(&target, out, &target, bytes.len() as u64, true)?;
+        } else {
+            write(&target, out, true)?;
+        }
         Ok(true)
     }
 
@@ -2106,18 +2191,7 @@ impl TextureProject {
     /// Puts the file at `path` back as unpacked; false when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
         // whatever has become of the file: only the way there counts
-        let full = self.checked_path(path)?;
-        // a BCH is read only: told by the listing's judgement (memo, kept verdict or head) of a
-        // loose file; a member only when it was changed, which a restore reads anyway
-        let bch = if members::is_member(&self.root, path) {
-            members::changed(&self.root, path).unwrap_or(false)
-                && self.read(path).is_ok_and(|(holder, _)| holder.is_bch())
-        } else {
-            self.holder_of(path, &full).is_some_and(Holder::is_bch)
-        };
-        if bch {
-            return Err(TextureError::ReadOnly("BCH"));
-        }
+        self.checked_path(path)?;
         if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
             return Ok(members::restore(&self.root, path)?);
@@ -2128,8 +2202,9 @@ impl TextureProject {
         // archive's original from member changes the earlier one: both go, the earlier last
         let own = backup.is_file();
         if own {
-            let original = read_bounded(&backup)?;
-            write(&self.inside(&self.root.join(path), path)?, &original, true)?;
+            // streamed: a BCH's original may hold a tail of any size
+            let target = self.inside(&self.root.join(path), path)?;
+            write_streamed(&target, &[], &backup, 0, true)?;
             std::fs::remove_file(&backup).map_err(io(&backup))?;
         } else if let Some(other) = members::tool_original(&self.root, path)? {
             // another tool kept the one original: putting it back undoes its changes too

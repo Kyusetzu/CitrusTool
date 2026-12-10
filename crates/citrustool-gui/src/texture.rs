@@ -345,7 +345,9 @@ impl TexturePane {
     }
 
     fn stamp(&self, path: &str) -> Option<std::time::SystemTime> {
-        std::fs::metadata(self.project.join(path))
+        // a member changes with the file that holds it
+        let file = path.split_once("::").map_or(path, |(file, _)| file);
+        std::fs::metadata(self.project.join(file))
             .and_then(|m| m.modified())
             .ok()
     }

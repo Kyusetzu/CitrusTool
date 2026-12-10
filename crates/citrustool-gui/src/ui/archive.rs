@@ -2470,6 +2470,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bch_texture_replaces_in_texture() {
+        for light in [false, true] {
+            let f = garc_fixture(&bch_narc());
+            let garc = f.dir.path().join("project").join(GARC);
+            let before = std::fs::read(&garc).unwrap();
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            } else {
+                to_dark(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            press(&mut h, "t.bch", egui::Key::Enter);
+            settle(&mut h);
+            let png = f.dir.path().join("green.png");
+            let image = citrustool_texture::pica::Rgba {
+                width: 8,
+                height: 8,
+                pixels: vec![[0, 255, 0, 255]; 64],
+            };
+            citrustool_texture::folder::write_png(&png, &image).unwrap();
+            let pane = h
+                .state_mut()
+                .texture_panes
+                .iter_mut()
+                .find(|t| t.open.is_some())
+                .expect("the texture is open");
+            pane.replace_png(&png);
+            settle(&mut h);
+            assert!(
+                h.query_by_label_contains("Not replaced").is_none(),
+                "no refusal"
+            );
+            h.get_by_label_contains("Replaced tex");
+            assert_ne!(std::fs::read(&garc).unwrap(), before, "written");
+            let pane = h.state().texture_panes.iter().find(|t| t.open.is_some());
+            let shown = &pane.unwrap().open.as_ref().unwrap().images[0].1;
+            assert_eq!(shown.get(0, 0), [0, 255, 0, 255]);
+            if light {
+                assert_reads_in_light(&h, &["t.bch"]);
+            } else {
+                assert_reads_in_dark(&h, &["t.bch"]);
+            }
+            h.get_by_label("Restore original").click();
+            settle(&mut h);
+            assert_eq!(std::fs::read(&garc).unwrap(), before, "restored");
+        }
+    }
+
     /// The archive file `7` is a GARC whose one entry is [`nested_sarc`].
     fn garc_of_nested() -> Vec<u8> {
         garc_bytes(0x0400, 4, &[one(nested_sarc())])

@@ -247,4 +247,64 @@ mod tests {
         // a packed BCH reads as its plain bytes, with nothing unread
         assert!(!one.contains("Not read"), "{one}");
     }
+
+    #[test]
+    fn the_texture_list_no_longer_says_read_only() {
+        use citrustool_archive::camelot;
+        use citrustool_archive::testing::narc_bytes;
+        use citrustool_h3d::testing::bch_model;
+        use citrustool_texture::folder::{read_png, write_png};
+        let cam = camelot::compress(&bch_model()).unwrap();
+        let dir = citrustool_model::testing::project(&std::collections::BTreeMap::from([
+            ("0000/romfs/a/plain.bch", bch_model()),
+            (
+                "0000/romfs/a/d.narc",
+                narc_bytes(false, true, 4, &[("p.bch", &cam)]),
+            ),
+        ]));
+        let before = |f: &str| std::fs::read(dir.path().join(f)).unwrap();
+        let (plain, narc) = (
+            before("0000/romfs/a/plain.bch"),
+            before("0000/romfs/a/d.narc"),
+        );
+        let text = list_textures(dir.path(), None).unwrap();
+        assert!(!text.contains("read-only"), "{text}");
+        let out = tempfile::tempdir().unwrap();
+        export_textures(dir.path(), out.path(), None, false, true).unwrap();
+        let mut todo = vec![out.path().to_path_buf()];
+        let mut pngs = 0;
+        while let Some(at) = todo.pop() {
+            for e in std::fs::read_dir(at).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else if path.extension().is_some_and(|x| x == "png") {
+                    let mut image = read_png(&path).unwrap();
+                    image.pixels.iter_mut().for_each(|p| *p = [0, 255, 0, 255]);
+                    write_png(&path, &image).unwrap();
+                    pngs += 1;
+                }
+            }
+        }
+        assert!(pngs >= 2, "{pngs}");
+        let dry = import_textures(dir.path(), out.path(), false).unwrap();
+        assert!(
+            !dry.contains("read-only") && !dry.contains("refused:"),
+            "{dry}"
+        );
+        let done = import_textures(dir.path(), out.path(), true).unwrap();
+        assert!(done.contains("wrote 2 files"), "{done}");
+        assert_ne!(before("0000/romfs/a/plain.bch"), plain);
+        let listed = list_textures(dir.path(), None).unwrap();
+        assert!(listed.contains("plain.bch, changed"), "{listed}");
+        for (file, original) in [
+            ("0000/romfs/a/plain.bch", &plain),
+            ("0000/romfs/a/d.narc::p.bch", &narc),
+        ] {
+            let said = restore_texture(dir.path(), file).unwrap();
+            assert!(!said.contains("read-only"), "{said}");
+            let top = file.split("::").next().unwrap();
+            assert_eq!(&before(top), original, "{file}");
+        }
+    }
 }

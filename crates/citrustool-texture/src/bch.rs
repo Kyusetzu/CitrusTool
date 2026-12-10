@@ -1,12 +1,14 @@
-//! BCH textures (read only): the textures of a BCH as CGFX textures, through `citrustool-h3d`.
-//! Only the compat values whose texture slot `citrustool-h3d` reads ([`h3d::support`]) give
-//! textures; changing them is not supported yet.
+//! BCH textures: the textures of a BCH as CGFX textures, through `citrustool-h3d`. Only the
+//! compat values whose texture slot `citrustool-h3d` reads ([`h3d::support`]) give textures.
+//! They are written back in place at their size ([`replace`]), as CGFX textures are.
 
-use citrustool_h3d::{self as h3d, Bch, Slot, Support};
+use citrustool_h3d::{self as h3d, Bch, BchPatch, Slot, Support};
 
 use crate::TextureError;
 use crate::cgfx::CgfxTexture;
 use crate::pica::Format;
+
+const WHAT: &str = "BCH";
 
 /// The bytes of a BCH's start that tell whether it has textures: the longest header (0x44) and
 /// the content header up to the texture slot's count.
@@ -158,6 +160,83 @@ pub fn read_plain(path: &std::path::Path, max: u64) -> std::io::Result<Plain> {
     Ok(Plain::Bch(bytes, read))
 }
 
+/// The BCH that `bytes` start with, `texture`'s pixel data replaced by `data` (as many bytes as
+/// the texture has, all its levels), as [`crate::cgfx::replace`] does for CGFX. Format,
+/// dimensions and levels stay, so no command word changes; every other byte stays, a tail after
+/// the extent included. Refused when another texture's pixels overlap these (a file may share
+/// them): the change would alter both. A texture item that does not read has no known pixels
+/// and is not checked.
+pub fn replace(bytes: &[u8], texture: &CgfxTexture, data: &[u8]) -> Result<Vec<u8>, TextureError> {
+    let need = texture.size;
+    let end = texture.offset.checked_add(need);
+    if data.len() != need || end.is_none_or(|e| e > bytes.len()) {
+        return Err(TextureError::format(
+            WHAT,
+            format!(
+                "{} bytes for texture {} where {need} fit",
+                data.len(),
+                texture.name
+            ),
+        ));
+    }
+    let bch = Bch::parse(bytes)?;
+    let mut found = false;
+    for (_, t) in h3d::textures(&bch)? {
+        let Ok(t) = t else { continue };
+        let (at, size) = (t.offset as usize, t.size as usize);
+        if t.name == texture.name && at == texture.offset && size == texture.size {
+            found = true;
+        } else if at < texture.offset + need && texture.offset < at + size {
+            return Err(TextureError::format(
+                WHAT,
+                format!(
+                    "texture {} shares its pixels with texture {}: not changed, it would change both",
+                    texture.name, t.name
+                ),
+            ));
+        }
+    }
+    if !found {
+        return Err(TextureError::NotTexture(texture.name.clone()));
+    }
+    let mut patch = BchPatch::new(bytes)?;
+    patch.put(texture.offset, data)?;
+    Ok(patch.finish()?)
+}
+
+/// The pixel data for `texture` of `bytes` from `image`: the levels of whole tiles encoded
+/// from it, the levels under a whole tile (whose layout is not known) as they are.
+pub fn pixels(
+    bytes: &[u8],
+    texture: &CgfxTexture,
+    image: &crate::pica::Rgba,
+) -> Result<Vec<u8>, TextureError> {
+    let whole = whole_levels(texture);
+    let mut data = crate::pica::encode_levels(texture.format, image, whole)?;
+    let kept = texture.offset + data.len()..texture.offset + texture.size;
+    match bytes.get(kept) {
+        Some(rest) if data.len() <= texture.size => data.extend_from_slice(rest),
+        _ => {
+            return Err(TextureError::format(
+                WHAT,
+                format!(
+                    "texture {} has fewer bytes than its size needs",
+                    texture.name
+                ),
+            ));
+        }
+    }
+    Ok(data)
+}
+
+/// How many of a BCH texture's levels are whole tiles (8 × 8 or more): its levels count by
+/// halving alone, and the smaller ones are neither shown nor encoded.
+pub fn whole_levels(texture: &CgfxTexture) -> u32 {
+    (0..texture.levels)
+        .take_while(|&l| texture.width >> l >= 8 && texture.height >> l >= 8)
+        .count() as u32
+}
+
 /// Drops whatever follows the extent of the BCH that `bytes` start with: a tail is not held.
 pub fn trim(bytes: &mut Vec<u8>) {
     if h3d::is_bch(bytes)
@@ -219,21 +298,299 @@ mod tests {
         }
     }
 
+    fn word(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    /// Texture item `i`'s unit-0 command list: its file position and word count.
+    fn list_of(b: &[u8], i: usize) -> (usize, usize) {
+        let h = h3d::header(b).unwrap();
+        let main = h.main.offset as usize;
+        let table = main + word(b, main + 3 * 12) as usize;
+        let item = main + word(b, table + 4 * i) as usize;
+        (
+            h.commands.offset as usize + word(b, item) as usize,
+            word(b, item + 4) as usize,
+        )
+    }
+
+    /// Per texture item, the values its list writes to 0x082, 0x084, 0x085 and 0x08E.
+    fn texture_words(b: &[u8]) -> Vec<Vec<(u16, Vec<u32>)>> {
+        let h = h3d::header(b).unwrap();
+        let main = h.main.offset as usize;
+        let count = word(b, main + 3 * 12 + 4) as usize;
+        (0..count)
+            .map(|i| {
+                let (list, words) = list_of(b, i);
+                [0x082u16, 0x084, 0x085, 0x08E]
+                    .into_iter()
+                    .map(|r| {
+                        let found = h3d::command_words(b, list, words, r).unwrap();
+                        (r, found.iter().map(|c| word(b, c.at)).collect())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn gradient(w: usize, h: usize) -> pica::Rgba {
+        let mut image = pica::Rgba::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (x * 255 / w) as u8;
+                image.pixels[y * w + x] = [v, (y * 255 / h) as u8, 255 - v, 200];
+            }
+        }
+        image
+    }
+
     #[test]
-    fn import_into_a_bch_is_refused() {
-        let dir = project_with(&[("0000/romfs/m.bch", fixture(0x22))]);
+    fn a_bch_texture_writes_in_place_and_reads_back() {
+        const PATH: &str = "0000/romfs/m.bch";
+        for compat in [0x07, 0x21, 0x22] {
+            for (number, format) in [(13u8, Format::Etc1A4), (0, Format::Rgba8)] {
+                // 16×16 in three levels: the last (4×4) is under a whole tile
+                let plain = bch(
+                    compat,
+                    &[
+                        ("keep", 8, 8, number, 1),
+                        ("new", 16, 16, number, 3),
+                        ("last", 8, 8, number, 1),
+                    ],
+                );
+                let mut file = plain.clone();
+                file.extend([0xA5u8; 300]);
+                let before = textures(&plain).unwrap();
+                let t = before[1].clone();
+                assert_eq!((t.name.as_str(), t.format), ("new", format));
+                // the pure write: only the texture's own bytes
+                let data = vec![7u8; t.size];
+                let out = replace(&plain, &t, &data).unwrap();
+                assert_eq!(out.len(), plain.len());
+                assert_eq!(&out[t.offset..t.offset + t.size], &data[..]);
+                assert_eq!(out[..t.offset], plain[..t.offset]);
+                assert_eq!(out[t.offset + t.size..], plain[t.offset + t.size..]);
+                // through the project, from an image
+                let dir = project_with(&[(PATH, file.clone())]);
+                let p = TextureProject::open(dir.path()).unwrap();
+                let (entry, _) = p.images(PATH).unwrap().remove(1);
+                let image = gradient(16, 16);
+                p.replace(PATH, &[(entry, image.clone())]).unwrap();
+                let now = std::fs::read(dir.path().join(PATH)).unwrap();
+                assert_eq!(now.len(), file.len(), "{compat:#x} {format:?}");
+                assert_eq!(&now[plain.len()..], &file[plain.len()..], "the tail stays");
+                let whole = pica::encode_levels(format, &image, 2).unwrap();
+                let end = t.offset + whole.len();
+                assert_eq!(&now[t.offset..end], &whole[..]);
+                assert_eq!(
+                    &now[end..t.offset + t.size],
+                    &plain[end..t.offset + t.size],
+                    "a level under a whole tile is kept"
+                );
+                assert_eq!(now[..t.offset], plain[..t.offset]);
+                assert_eq!(
+                    now[t.offset + t.size..plain.len()],
+                    plain[t.offset + t.size..]
+                );
+                assert_eq!(textures(&now[..plain.len()]).unwrap(), before);
+                assert_eq!(texture_words(&now), texture_words(&plain));
+                let level0 = 16 * 16 * format.bits() / 8;
+                let (_, shown) = p.images(PATH).unwrap().remove(1);
+                assert_eq!(
+                    shown,
+                    pica::decode(format, &whole[..level0], 16, 16).unwrap()
+                );
+                // restore gives the whole original file
+                assert!(p.restore(PATH).unwrap());
+                assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), file);
+            }
+        }
+    }
+
+    #[test]
+    fn a_packed_bch_keeps_its_tail() {
+        const PATH: &str = "0000/romfs/m.bin";
+        let plain = fixture(0x22);
+        let mut whole = plain.clone();
+        whole.extend([0x5Au8; 64]);
+        let packed = citrustool_archive::lz11::compress(&whole);
+        let dir = project_with(&[(PATH, packed.clone())]);
         let p = TextureProject::open(dir.path()).unwrap();
-        let (entry, image) = p.images("0000/romfs/m.bch").unwrap().remove(1);
-        let err = p
-            .replace("0000/romfs/m.bch", &[(entry, image)])
-            .unwrap_err();
-        assert_eq!(err.to_string(), "BCH is read-only for now");
-        let err = p.restore("0000/romfs/m.bch").unwrap_err();
-        assert_eq!(err.to_string(), "BCH is read-only for now");
+        let (entry, _) = p.images(PATH).unwrap().remove(1);
+        p.replace(PATH, &[(entry, gradient(8, 64))]).unwrap();
+        let now = std::fs::read(dir.path().join(PATH)).unwrap();
+        let unpacked = crate::lz11::decompress(&now).unwrap();
+        assert_eq!(unpacked.len(), whole.len());
+        assert_eq!(&unpacked[plain.len()..], &whole[plain.len()..]);
+        assert!(p.restore(PATH).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), packed);
+    }
+
+    #[test]
+    fn a_shared_texture_is_refused() {
+        const PATH: &str = "0000/romfs/m.bch";
+        // the same address, and one 128 bytes into the other's pixels
+        for shift in [0u32, 128] {
+            let mut b = bch(0x22, &[("one", 16, 16, 0, 1), ("two", 16, 16, 0, 1)]);
+            let address = |b: &[u8], i: usize| {
+                let (list, words) = list_of(b, i);
+                h3d::command_words(b, list, words, 0x085).unwrap()[0].at
+            };
+            let value = word(&b, address(&b, 0)) + shift;
+            let at = address(&b, 1);
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let list = textures(&b).unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[1].offset, list[0].offset + shift as usize);
+            let err = replace(&b, &list[0], &vec![0u8; list[0].size]).unwrap_err();
+            assert!(err.to_string().contains("two"), "{err}");
+            let err = replace(&b, &list[1], &vec![0u8; list[1].size]).unwrap_err();
+            assert!(err.to_string().contains("one"), "{err}");
+            let dir = project_with(&[(PATH, b.clone())]);
+            let p = TextureProject::open(dir.path()).unwrap();
+            let (entry, _) = p.images(PATH).unwrap().remove(0);
+            let err = p.replace(PATH, &[(entry, gradient(16, 16))]).unwrap_err();
+            assert!(err.to_string().contains("two"), "{err}");
+            assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), b);
+        }
+    }
+
+    #[test]
+    fn a_wrong_size_is_refused() {
+        let b = fixture(0x22);
+        let c = crate::testing::cgfx_bytes(&[("grass", 32, 16, Format::Etc1, 2)], &[]);
+        let dir = project_with(&[
+            ("0000/romfs/m.bch", b.clone()),
+            ("0000/romfs/m.bcres", c.clone()),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let said = |path: &str| {
+            let (entry, _) = p.images(path).unwrap().remove(0);
+            let mut entry = entry;
+            entry.file = path.to_string();
+            p.replace(path, &[(entry, gradient(8, 8))])
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(said("0000/romfs/m.bch"), said("0000/romfs/m.bcres"));
+        let t = &textures(&b).unwrap()[0];
+        let ct = &crate::cgfx::textures(&c).unwrap()[0];
+        assert_eq!(t.size, ct.size);
+        let bch_err = replace(&b, t, &[0u8; 10]).unwrap_err().to_string();
+        let cgfx_err = crate::cgfx::replace(&c, ct, &[0u8; 10])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(bch_err.replacen("BCH", "CGFX", 1), cgfx_err);
         assert_eq!(
             std::fs::read(dir.path().join("0000/romfs/m.bch")).unwrap(),
-            fixture(0x22)
+            b
         );
+    }
+
+    #[test]
+    fn folder_import_takes_bch_as_it_takes_cgfx() {
+        let b = fixture(0x22);
+        let c = crate::testing::cgfx_bytes(&[("wood", 16, 8, Format::Rgb565, 1)], &[]);
+        let dir = project_with(&[
+            ("0000/romfs/m.bch", b.clone()),
+            ("0000/romfs/t.bcres", c.clone()),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let report =
+            folder::export(&p, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        assert_eq!((report.files, report.textures), (2, 4));
+        let red = |png: &std::path::Path| {
+            let mut image = folder::read_png(png).unwrap();
+            image
+                .pixels
+                .iter_mut()
+                .for_each(|px| *px = [255, 0, 0, 255]);
+            folder::write_png(png, &image).unwrap();
+        };
+        red(&out.path().join("0000/romfs/m.bch/sky.png"));
+        red(&out.path().join("0000/romfs/t.bcres/wood.png"));
+        let dry = folder::import(&p, out.path(), false, &Cancel::default()).unwrap();
+        assert_eq!(dry.changes.len(), 2, "{dry:?}");
+        assert!(dry.refused.is_empty(), "{dry:?}");
+        assert!(dry.written.is_empty());
+        assert_eq!(
+            std::fs::read(dir.path().join("0000/romfs/m.bch")).unwrap(),
+            b
+        );
+        assert!(
+            !dir.path().join(crate::project::ORIGINALS).exists(),
+            "a dry run writes nothing"
+        );
+        let done = folder::import(&p, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!(done.written.len(), 2, "{done:?}");
+        for (path, name) in [("0000/romfs/m.bch", "sky"), ("0000/romfs/t.bcres", "wood")] {
+            let (_, image) = p
+                .images(path)
+                .unwrap()
+                .into_iter()
+                .find(|(e, _)| e.name == name)
+                .unwrap();
+            assert_eq!(image.get(0, 0), [255, 0, 0, 255], "{path}");
+        }
+        let again = folder::import(&p, out.path(), false, &Cancel::default()).unwrap();
+        assert!(again.changes.is_empty());
+    }
+
+    #[test]
+    fn a_camelot_bch_in_a_narc_saves_and_restores() {
+        use citrustool_archive::members;
+        use citrustool_archive::testing::narc_bytes;
+        let plain = fixture(0x21);
+        let mut tailed = plain.clone();
+        tailed.extend([0x3Cu8; 40]);
+        let camelot = citrustool_archive::camelot::compress(&tailed).unwrap();
+        let inner = narc_bytes(false, false, 4, &[("a", &plain), ("b", &camelot)]);
+        // one level, and the same NARC as a member of another
+        let outer = narc_bytes(false, false, 4, &[("x", b"sibling data"), ("y", &inner)]);
+        for (file, narc) in [
+            ("0000/romfs/one.narc", &inner),
+            ("0000/romfs/two.narc", &outer),
+        ] {
+            let dir = project_with(&[(file, narc.clone())]);
+            let root = dir.path();
+            let p = TextureProject::open(root).unwrap();
+            let paths: Vec<String> = p.files().into_iter().map(|f| f.path).collect();
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            let (sibling, path) = (&paths[0], &paths[1]);
+            let parent = path.rsplit_once("::").unwrap().0.to_string();
+            let read = |at: &str| members::read(root, at).unwrap();
+            let sibling_before = read(sibling);
+            let (entry, _) = p.images(path).unwrap().remove(1);
+            p.replace(path, &[(entry, gradient(8, 64))]).unwrap();
+            let again = TextureProject::open(root).unwrap();
+            assert_eq!(again.images(path).unwrap()[1].1, {
+                let t = &textures(&plain).unwrap()[1];
+                let data = pica::encode(t.format, &gradient(8, 64)).unwrap();
+                pica::decode(t.format, &data, 8, 64).unwrap()
+            });
+            let now = read(path);
+            assert_eq!(now.len(), tailed.len(), "{file}");
+            assert_eq!(
+                &now[plain.len()..],
+                &tailed[plain.len()..],
+                "the tail stays"
+            );
+            assert_eq!(read(sibling), sibling_before, "{file}: the sibling");
+            assert!(again.changed(path), "{file}");
+            assert!(members::changed(root, path).unwrap());
+            if parent != file {
+                assert!(
+                    members::changed(root, &parent).unwrap(),
+                    "{file}: the parent"
+                );
+                assert_eq!(read(&format!("{file}::0")), b"sibling data");
+            }
+            assert!(again.changed(file), "{file}: the archive as a whole");
+            assert!(again.restore(path).unwrap());
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), *narc, "{file}");
+            assert!(!again.changed(path));
+        }
     }
 
     #[test]
