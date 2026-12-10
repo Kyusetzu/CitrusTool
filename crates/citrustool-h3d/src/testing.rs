@@ -70,6 +70,8 @@ pub enum DataPointer {
     DataEnd,
     /// This many bytes into the extended data.
     Extended(u32),
+    /// This many bytes past the data end: in the padding before the extended data.
+    PastDataEnd(u32),
 }
 
 /// An animation item (survey §9.1) of slot `slot` (8 to 13): 24 bytes, 40 in slot 11 and 36
@@ -768,6 +770,10 @@ pub fn scene(
         let value = match p {
             DataPointer::Data(k) => k,
             DataPointer::DataEnd => data_len,
+            DataPointer::PastDataEnd(k) => {
+                assert!(data_len + k < ext_start, "a pointer into the padding");
+                data_len + k
+            }
             DataPointer::Extended(k) => {
                 assert!(
                     k < scene.extended.len() as u32,

@@ -34,7 +34,8 @@ impl CommandWord {
 /// Without bit 31 every parameter writes the header's register (a single write or a burst);
 /// with it, parameter k writes register + k. A parameter whose mask is 0 writes no byte of its
 /// register and is not returned; one with a partial mask writes some of its bytes and is, with
-/// its mask.
+/// its mask. A list that ends inside a command (its parameters, or a single word left over) is
+/// an error.
 pub fn command_words(
     bytes: &[u8],
     list: usize,
@@ -81,6 +82,10 @@ pub fn command_words(
         }
         // commands are 8-byte aligned
         i += 2 + extra + (extra & 1);
+    }
+    // a single word left over is half a command
+    if i < words {
+        return Err(bad("a command runs past the list"));
     }
     Ok(out)
 }
@@ -211,5 +216,38 @@ mod tests {
         // longer than any list the reader takes
         assert!(command_words(&b, at, MAX_WORDS + 1, 0x085).is_err());
         assert!(command_words(b"not a bch", 0, 2, 0x085).is_err());
+    }
+
+    #[test]
+    fn a_trailing_single_word_is_an_error() {
+        let words = [0x11, head(0x085, 0xF, 0, false), 0x12, 0];
+        let (b, at) = with_list(&words);
+        assert_eq!(positions(&b, at, 2, 0x085), [at]);
+        assert_eq!(positions(&b, at, 4, 0x085), [at]);
+        let e = command_words(&b, at, 3, 0x085).unwrap_err();
+        assert!(e.to_string().contains("runs past the list"), "{e}");
+    }
+
+    #[test]
+    fn an_odd_burst_pads_and_consecutive_registers_wrap() {
+        let words = [
+            // 0: burst of two writes to 0x085, then a padding word
+            0x11,
+            head(0x085, 0xF, 1, false),
+            0x12,
+            0,
+            // 4: the next command
+            0x21,
+            head(0x085, 0xF, 0, false),
+            // 6: consecutive from 0xFFFF: the second parameter writes 0x0000
+            0x31,
+            head(0xFFFF, 0xF, 1, true),
+            0x32,
+            0,
+        ];
+        let (b, at) = with_list(&words);
+        assert_eq!(positions(&b, at, words.len(), 0x085), [at, at + 8, at + 16]);
+        assert_eq!(positions(&b, at, words.len(), 0xFFFF), [at + 24]);
+        assert_eq!(positions(&b, at, words.len(), 0x0000), [at + 32]);
     }
 }

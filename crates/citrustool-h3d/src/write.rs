@@ -41,6 +41,12 @@ const DATA_LEN: usize = 0x2C;
 
 /// An edit of a BCH's bytes: writes inside its extent and, in 0x22, growth of its data. The
 /// bytes after the extent (a tail that is not the BCH's own) stay as they are, after it.
+///
+/// Positions are file positions of the bytes as patched so far. Growth moves everything at or
+/// past the old data end (the padding, the extended data, the relocation table): a position
+/// there that a caller held from before [`BchPatch::grow_data`] is stale and must be found
+/// again in [`BchPatch::bytes`]. Positions before the old data end (the header, main, the
+/// strings, the command lists and the data) stay where they are.
 #[derive(Debug, Clone)]
 pub struct BchPatch {
     bytes: Vec<u8>,
@@ -48,13 +54,27 @@ pub struct BchPatch {
 }
 
 impl BchPatch {
-    /// A patch of the BCH that `bytes` start with; it must parse.
+    /// A patch of the BCH that `bytes` start with. It must parse, and not be relocated already
+    /// (its words would be addresses, which [`BchPatch::finish`]'s check cannot judge).
     pub fn new(bytes: &[u8]) -> Result<BchPatch, H3dError> {
-        let extent = Bch::parse(bytes)?.header().extent() as usize;
+        let bch = Bch::parse(bytes)?;
+        if bch.header().relocated() {
+            return Err(H3dError::format(
+                "patch",
+                "the file is relocated already: its words are addresses",
+            ));
+        }
+        let extent = bch.header().extent() as usize;
         Ok(BchPatch {
             bytes: bytes.to_vec(),
             extent,
         })
+    }
+
+    /// The bytes as patched so far, the tail included: where a caller finds positions again
+    /// after growth.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// Writes `new` at file position `at`; every byte must lie inside the extent.
@@ -334,6 +354,13 @@ mod tests {
         // the new bytes are inside the extent
         p.put(h.data.offset as usize + start as usize, &[7; 10])
             .unwrap();
+        // the caller finds moved positions again in the patched bytes
+        assert_eq!(p.bytes().len(), b.len() + n);
+        let moved_ext = (ext.offset as usize + n)..(ext.offset + ext.len) as usize + n;
+        assert_eq!(
+            &p.bytes()[moved_ext],
+            &b[ext.offset as usize..(ext.offset + ext.len) as usize]
+        );
         let out = p.finish().unwrap();
         assert_eq!(out.len(), b.len() + n);
 
@@ -458,6 +485,58 @@ mod tests {
         );
     }
 
+    /// `b` with its relocation entry `index` stated twice: the table is the last section.
+    fn with_duplicate_entry(b: &[u8], index: usize) -> Vec<u8> {
+        let h = header(b).unwrap();
+        let table = h.reloc.offset as usize;
+        assert_eq!(table + h.reloc.len as usize, b.len());
+        let mut b = b.to_vec();
+        let entry = b[table + 4 * index..table + 4 * index + 4].to_vec();
+        b.extend(entry);
+        put_u32(&mut b, 0x34, h.reloc.len + 4);
+        b
+    }
+
+    #[test]
+    fn growth_moves_padding_pointers_once_each() {
+        let b = with_ext(&[
+            DataPointer::PastDataEnd(1),
+            DataPointer::PastDataEnd(2),
+            DataPointer::Extended(4),
+        ]);
+        let old_len = header(&b).unwrap().data.len;
+        let pointers = flag_4(&b);
+        assert_eq!(pointers[0].1, old_len + 1, "just above the old length");
+        // the first flag-4 entry stated twice: its word grows once
+        let table = Bch::parse(&b).unwrap();
+        let index = table.relocs().iter().position(|r| r.flag == 4).unwrap();
+        let b = with_duplicate_entry(&b, index);
+        assert_eq!(flag_4(&b).len(), 4);
+        assert_eq!(reloc_check(&b).unwrap().outside, 0);
+        let mut p = BchPatch::new(&b).unwrap();
+        p.grow_data(0x80, 0x80).unwrap();
+        let out = p.finish().unwrap();
+        let n = header(&out).unwrap().data.len - old_len;
+        let grown: Vec<u32> = flag_4(&out).iter().map(|&(_, v)| v).collect();
+        let old: Vec<u32> = flag_4(&b).iter().map(|&(_, v)| v).collect();
+        assert_eq!(grown, old.iter().map(|v| v + n).collect::<Vec<_>>());
+        // the padding moves with them: the same bytes are reached
+        let data = header(&b).unwrap().data.offset;
+        for (&o, &g) in old.iter().zip(&grown) {
+            assert_eq!(b[(data + o) as usize], out[(data + g) as usize]);
+        }
+    }
+
+    #[test]
+    fn a_relocated_file_is_refused_at_the_start() {
+        let mut b = testing::bch(0x22, &[("tex", 8, 8, 0, 1)]);
+        // header flag bit 1, the last u16 but one of the 0x44-byte header
+        b[0x40] |= 2;
+        assert!(header(&b).unwrap().relocated());
+        let e = BchPatch::new(&b).unwrap_err();
+        assert!(e.to_string().contains("relocated"), "{e}");
+    }
+
     #[test]
     fn a_flag_4_value_at_the_data_end_refuses_growth() {
         let b = with_ext(&[DataPointer::Extended(4), DataPointer::DataEnd]);
@@ -471,6 +550,15 @@ mod tests {
             "{text}"
         );
         assert_eq!(p.finish().unwrap(), b);
+        // the same word stated twice is one value
+        let bch = Bch::parse(&b).unwrap();
+        let index = bch.relocs().iter().rposition(|r| r.flag == 4).unwrap();
+        let twice = with_duplicate_entry(&b, index);
+        let mut p = BchPatch::new(&twice).unwrap();
+        assert_eq!(
+            p.grow_data(0x80, 0x80),
+            Err(H3dError::DataEndPointer { count: 1 })
+        );
     }
 
     #[test]
