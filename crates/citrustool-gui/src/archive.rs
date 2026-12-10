@@ -219,8 +219,12 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
                 view.layout_files.insert(path);
             }
         }
-        // a BCH no tool reads (no compat value the samples have, or relocated) opens in hex
-        "BCH" if citrustool::front::kinds::bch_unreadable(kind) => {}
+        // a BCH no tool reads (no compat value the samples have, or relocated), or one that
+        // counts no model, texture or animation, opens in hex, as Model lists no such file
+        "BCH"
+            if citrustool::front::kinds::bch_unreadable(kind)
+                || kind.category == Category::Model
+                    && !citrustool::front::kinds::holds_models(kind) => {}
         "CGFX" | "BCH" => match kind.category {
             Category::Model => {
                 if citrustool::front::kinds::holds_textures(kind) {

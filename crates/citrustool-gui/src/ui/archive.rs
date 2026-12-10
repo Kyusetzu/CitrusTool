@@ -2305,12 +2305,62 @@ mod tests {
         let texture = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &textures);
         let cam = citrustool_archive::camelot::compress(&citrustool_h3d::testing::bch_animated())
             .unwrap();
+        // only lookup tables: nothing a tool shows
+        let mut tables = citrustool_h3d::testing::model_scene();
+        tables.models.clear();
+        let tables = citrustool_h3d::testing::scene(0x22, 15, &[], &tables);
+        // only skeletal, material and visibility animations: for the models to use
+        let mut moves = citrustool_h3d::testing::animated_scene();
+        moves.models.clear();
+        moves.luts.clear();
+        moves.animations.retain(|a| a.slot <= 10);
+        let moves = citrustool_h3d::testing::scene(0x22, 15, &[], &moves);
         citrustool_archive::testing::narc_bytes(
             false,
             true,
             4,
-            &[("m.bch", &cam), ("t.bch", &texture)],
+            &[
+                ("m.bch", &cam),
+                ("t.bch", &texture),
+                ("l.bch", &tables),
+                ("a.bch", &moves),
+            ],
         )
+    }
+
+    #[test]
+    fn bch_without_a_model_goes_by_what_it_holds() {
+        for light in [false, true] {
+            let f = garc_fixture(&bch_narc());
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            assert!(beside(&h, "a.bch", "Animation"), "tagged by what it holds");
+            // animations alone: in Model, for the models to use
+            press(&mut h, "a.bch", egui::Key::Enter);
+            settle(&mut h);
+            let open = h.state().open.clone().unwrap();
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, &at("a.bch"));
+            assert_eq!(view, citrustool::front::path::View::Model);
+            assert!(h.state().hex.is_none(), "not the hex editor");
+            let failed = h
+                .state()
+                .model_panes
+                .iter()
+                .find_map(|m| m.load_error.clone());
+            assert_eq!(failed, None, "Model reads it");
+            // lookup tables alone: no tool shows them, so the bytes
+            press(&mut h, "l.bch", egui::Key::Enter);
+            settle(&mut h);
+            let (view, _) = super::super::single::mode_at(h.state(), &open.project, &at("l.bch"));
+            assert_eq!(view, citrustool::front::path::View::Bytes);
+            if light {
+                assert_reads_in_light(&h, &["a.bch", "l.bch"]);
+            }
+        }
     }
 
     #[test]

@@ -912,6 +912,15 @@ fn counts(parts: &[(u32, &str, &str)]) -> Option<String> {
 /// How a CGFX's detail counts its textures ("1 texture", "2 textures").
 const TEXTURE: (&str, &str) = ("texture", "textures");
 
+/// Whether a CGFX or BCH kind holds models, as its detail counts them.
+pub fn holds_models(kind: &FileKind) -> bool {
+    matches!(kind.format, "CGFX" | "BCH")
+        && kind.detail.as_deref().is_some_and(|d| {
+            d.split(", ")
+                .any(|part| part.ends_with(" model") || part.ends_with(" models"))
+        })
+}
+
 /// Whether a CGFX or BCH kind holds textures, as its detail counts them.
 pub fn holds_textures(kind: &FileKind) -> bool {
     matches!(kind.format, "CGFX" | "BCH")
@@ -1255,7 +1264,7 @@ mod tests {
     #[test]
     fn textures_are_told_from_the_detail() {
         let mut k = FileKind::new(Category::Model, "CGFX");
-        assert!(!holds_textures(&k));
+        assert!(!holds_textures(&k) && !holds_models(&k));
         k.detail = Some("1 model, 2 textures, LZ11".into());
         assert!(holds_textures(&k));
         k.detail = Some("1 model, 1 texture".into());
@@ -1703,6 +1712,7 @@ mod tests {
         let k = kind("a.bch", &bch_animated()).unwrap();
         assert_eq!((k.category, k.describe()), (Category::Model, want.clone()));
         assert!(holds_textures(&k), "a BCH's textures go to Texture too");
+        assert!(holds_models(&k));
         // the content header is all the tag needs: the bytes past it are not looked at
         let model = bch_model();
         let cut = 0x44 + 15 * 12;
