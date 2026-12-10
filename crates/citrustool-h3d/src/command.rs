@@ -4,11 +4,28 @@
 use crate::H3dError;
 use crate::header::{self, u32_at};
 
-/// The longest command list [`command_words`] reads, in words (Stage 2's texture-list cap).
-pub const MAX_WORDS: usize = 0x100;
+/// The longest command list [`command_words`] reads, in words: the bound the item reader puts
+/// on any list an item names.
+pub const MAX_WORDS: usize = crate::items::MAX_LIST as usize;
 
-/// The file positions of every parameter word of the command list of `words` words at file
-/// position `list` in the BCH `bytes` that writes `register`, in list order.
+/// A parameter word that writes a register: its file position and its command's byte mask
+/// (bits 0–3, one per byte of the register, never 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandWord {
+    pub at: usize,
+    pub mask: u8,
+}
+
+impl CommandWord {
+    /// Whether the word writes all four bytes of its register. A caller that replaces the whole
+    /// register refuses a word that does not ([`crate::BchPatch::put_masked`] writes the rest).
+    pub fn whole(&self) -> bool {
+        self.mask == 0xF
+    }
+}
+
+/// Every parameter word of the command list of `words` words at file position `list` in the
+/// BCH `bytes` that writes `register`, in list order, with its byte mask.
 ///
 /// The list must lie inside the BCH's command section, 4-aligned, and hold at most
 /// [`MAX_WORDS`] words. It is read as the PICA reads it: per command a first parameter, a
@@ -16,13 +33,14 @@ pub const MAX_WORDS: usize = 0x100;
 /// consecutive registers), the extra parameters, and a padding word when their count is odd.
 /// Without bit 31 every parameter writes the header's register (a single write or a burst);
 /// with it, parameter k writes register + k. A parameter whose mask is 0 writes no byte of its
-/// register and is not returned; one with a partial mask writes some of its bytes and is.
+/// register and is not returned; one with a partial mask writes some of its bytes and is, with
+/// its mask.
 pub fn command_words(
     bytes: &[u8],
     list: usize,
     words: usize,
     register: u16,
-) -> Result<Vec<usize>, H3dError> {
+) -> Result<Vec<CommandWord>, H3dError> {
     let bad = |why: &str| H3dError::format("command list", why.to_string());
     if words > MAX_WORDS {
         return Err(bad("it is longer than any list this reader takes"));
@@ -55,7 +73,10 @@ pub fn command_words(
             };
             if mask != 0 && target == register {
                 let at = if k == 0 { i } else { i + 1 + k };
-                out.push(list + at * 4);
+                out.push(CommandWord {
+                    at: list + at * 4,
+                    mask: mask as u8,
+                });
             }
         }
         // commands are 8-byte aligned
@@ -87,6 +108,23 @@ mod tests {
         );
         let at = crate::header(&b).unwrap().commands.offset as usize;
         (b, at)
+    }
+
+    fn positions(b: &[u8], at: usize, words: usize, register: u16) -> Vec<usize> {
+        let found = command_words(b, at, words, register).unwrap();
+        found.iter().map(|w| w.at).collect()
+    }
+
+    #[test]
+    fn command_words_takes_lists_as_long_as_the_reader_does() {
+        assert_eq!(MAX_WORDS, crate::items::MAX_LIST as usize);
+        // 0x200 single writes of 0x085: the longest list an item may name
+        let single = head(0x085, 0xF, 0, false);
+        let words: Vec<u32> = (0..MAX_WORDS as u32)
+            .map(|i| if i % 2 == 1 { single } else { i })
+            .collect();
+        let (b, at) = with_list(&words);
+        assert_eq!(positions(&b, at, MAX_WORDS, 0x085).len(), MAX_WORDS / 2);
     }
 
     #[test]
@@ -124,28 +162,34 @@ mod tests {
         ];
         let (b, at) = with_list(&words);
         let found = command_words(&b, at, words.len(), 0x085).unwrap();
-        let expect: Vec<usize> = [0, 5, 8, 10, 11, 14].iter().map(|w| at + w * 4).collect();
+        let expect: Vec<CommandWord> = [
+            (0, 0xF),
+            (5, 0xF),
+            (8, 0xF),
+            (10, 0xF),
+            (11, 0xF),
+            (14, 0x3),
+        ]
+        .iter()
+        .map(|&(w, mask)| CommandWord {
+            at: at + w * 4,
+            mask,
+        })
+        .collect();
         assert_eq!(found, expect);
-        for &p in &found {
-            assert_ne!(b[p], 0x41);
-        }
+        assert!(found[..5].iter().all(CommandWord::whole));
+        assert!(!found[5].whole());
         // the consecutive command's other registers
-        assert_eq!(command_words(&b, at, words.len(), 0x083).unwrap(), [at + 8]);
-        assert_eq!(
-            command_words(&b, at, words.len(), 0x086).unwrap(),
-            [at + 24]
-        );
-        assert_eq!(
-            command_words(&b, at, words.len(), 0x082).unwrap(),
-            [at + 16 * 4]
-        );
+        assert_eq!(positions(&b, at, words.len(), 0x083), [at + 8]);
+        assert_eq!(positions(&b, at, words.len(), 0x086), [at + 24]);
+        assert_eq!(positions(&b, at, words.len(), 0x082), [at + 16 * 4]);
         assert!(
             command_words(&b, at, words.len(), 0x086 + 1)
                 .unwrap()
                 .is_empty()
         );
         // a prefix of the list reads only that prefix
-        assert_eq!(command_words(&b, at, 2, 0x085).unwrap(), [at]);
+        assert_eq!(positions(&b, at, 2, 0x085), [at]);
     }
 
     #[test]

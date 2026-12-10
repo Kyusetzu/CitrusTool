@@ -36,7 +36,7 @@ pub use anim::{
     Channel, H3dAnimation, H3dAnimationItem, H3dBaked, H3dCurve, H3dElement, H3dElementHead,
     H3dKey, H3dValue, Part, Track, animation_items, animations,
 };
-pub use command::command_words;
+pub use command::{CommandWord, command_words};
 pub use error::H3dError;
 
 /// One item of a slot by its name, read or failed by itself.
@@ -1885,7 +1885,10 @@ mod tests {
         // within the cap, the burst runs past the list
         let (r, peak) = peak_of(|| command_words(&b, at, command::MAX_WORDS, 0x085));
         assert!(r.is_err());
-        assert!(peak <= command::MAX_WORDS * 8 + 1024, "{peak}");
+        assert!(
+            peak <= 2 * command::MAX_WORDS * size_of::<command::CommandWord>() + 1024,
+            "{peak}"
+        );
         // a list of 0x100 single writes: one position each, nothing more
         let single = 0x085 | 0xF << 16;
         let words: Vec<u32> = (0..0x100)
@@ -1902,7 +1905,12 @@ mod tests {
         );
         let at = header(&b).unwrap().commands.offset as usize;
         let (r, peak) = peak_of(|| command_words(&b, at, 0x100, 0x085));
-        assert_eq!(r.unwrap().len(), 0x80);
-        assert!(peak <= command::MAX_WORDS * 8 + 1024, "{peak}");
+        let r = r.unwrap();
+        assert_eq!(r.len(), 0x80);
+        assert!(r.iter().all(|w| w.mask == 0xF));
+        assert!(
+            peak <= 2 * command::MAX_WORDS * size_of::<command::CommandWord>() + 1024,
+            "{peak}"
+        );
     }
 }

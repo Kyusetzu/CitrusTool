@@ -215,6 +215,70 @@ fn check_growth(b: &[u8], seen: &Seen2, t: &mut Tally) {
     t.merge(own);
 }
 
+/// The registers stage 3's writers touch: the texture units' size, levels, address and format,
+/// the combiner constants, the blend colour, the vertex buffer and the index buffer and count.
+const WRITTEN: [u16; 22] = [
+    0x082, 0x084, 0x085, 0x08E, 0x092, 0x094, 0x095, 0x096, 0x09A, 0x09C, 0x09D, 0x09E, 0x0C3,
+    0x0CB, 0x0D3, 0x0DB, 0x0F3, 0x0FB, 0x103, 0x203, 0x227, 0x228,
+];
+
+/// The byte masks of every write of [`WRITTEN`] in the command section, read as one stream of
+/// commands from its start (lists are 8-byte aligned and follow each other). That the stream
+/// meets every list is counted: each main word relocated into the commands (a list start) must
+/// fall on a command of the stream.
+fn count_masks(bch: &Bch, t: &mut Tally) {
+    let c = bch.header().compat;
+    let cmds = bch.section(Section::Commands);
+    let word = |i: usize| u32::from_le_bytes(cmds[i * 4..i * 4 + 4].try_into().unwrap());
+    let words = cmds.len() / 4;
+    let mut starts = HashSet::new();
+    let mut i = 0;
+    while i + 2 <= words {
+        starts.insert(i * 4);
+        let head = word(i + 1);
+        let register = (head & 0xFFFF) as u16;
+        let mask = (head >> 16) & 0xF;
+        let extra = ((head >> 20) & 0xFF) as usize;
+        let consecutive = head >> 31 == 1;
+        if i + 2 + extra > words {
+            t.add(format!("mask scan runs past the section {c:#04x}"));
+            break;
+        }
+        for k in 0..=extra {
+            let reg = if consecutive {
+                register.wrapping_add(k as u16)
+            } else {
+                register
+            };
+            if WRITTEN.contains(&reg) {
+                let kind = match mask {
+                    0xF => "whole",
+                    0 => "none",
+                    _ => "partial",
+                };
+                t.add(format!("mask {c:#04x} {reg:#05x} {kind}"));
+            }
+        }
+        i += 2 + extra + (extra & 1);
+    }
+    let main = bch.section(Section::Main);
+    for r in bch.relocs() {
+        if h3d::target(c, r.flag) != Some((Section::Main, Section::Commands)) {
+            continue;
+        }
+        let at = r.position() as usize;
+        let Some(v) = main.get(at..at + 4) else {
+            continue;
+        };
+        let v = u32::from_le_bytes(v.try_into().unwrap()) as usize;
+        let on = if starts.contains(&v) { "on" } else { "off" };
+        t.add(format!(
+            "mask scan flag {} start {on} a command {c:#04x}",
+            r.flag
+        ));
+    }
+}
+
 /// The item count of every slot of a BCH.
 fn slot_counts(bch: &Bch) -> Vec<Result<usize, String>> {
     (0..bch.slot_count() as u8)
@@ -636,6 +700,9 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
     }
     if c == 0x22 {
         check_growth(b, seen, t);
+    }
+    if !h.relocated() {
+        count_masks(&bch, t);
     }
     if !h.relocated() {
         check_models(b, &bch, seen, t);

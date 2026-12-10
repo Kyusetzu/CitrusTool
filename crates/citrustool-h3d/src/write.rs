@@ -73,6 +73,34 @@ impl BchPatch {
         }
     }
 
+    /// Writes the bytes of the little-endian `value` that `mask` selects (bit k for byte k, as
+    /// a GPU command's byte mask) at file position `at`; the other bytes stay. The whole word must
+    /// lie inside the extent, and the mask must fit in four bits.
+    pub fn put_masked(&mut self, at: usize, value: u32, mask: u8) -> Result<(), H3dError> {
+        if mask > 0xF {
+            return Err(H3dError::format(
+                "patch",
+                format!("the byte mask {mask:#x} has more than four bits"),
+            ));
+        }
+        let mut word: [u8; 4] = match at.checked_add(4) {
+            Some(end) if end <= self.extent => self.bytes[at..end].try_into().unwrap(),
+            _ => {
+                return Err(H3dError::Outside {
+                    at,
+                    len: 4,
+                    extent: self.extent,
+                });
+            }
+        };
+        for (k, (old, new)) in word.iter_mut().zip(value.to_le_bytes()).enumerate() {
+            if mask & (1 << k) != 0 {
+                *old = new;
+            }
+        }
+        self.put(at, &word)
+    }
+
     /// Makes room for `len` new bytes at the end of the data of a 0x22 file (§12.6) and returns
     /// where they start, relative to the data: the old data length padded to `align` (a power
     /// of two up to 0x80: 0x80 for textures, 4 for vertices, 2 for 16-bit indices, §12.5).
@@ -229,6 +257,30 @@ mod tests {
                 (at, u32_at(b, at))
             })
             .collect()
+    }
+
+    #[test]
+    fn put_masked_writes_only_the_masked_bytes() {
+        let mut b = testing::bch(0x22, &[("tex", 8, 8, 0, 1)]);
+        let extent = header(&b).unwrap().extent() as usize;
+        b.extend([0xEE; 8]);
+        let data = header(&b).unwrap().data.offset as usize;
+        let old = b[data..data + 4].to_vec();
+        let mut p = BchPatch::new(&b).unwrap();
+        // bytes 0 and 2 only
+        p.put_masked(data, 0x4433_2211, 0b0101).unwrap();
+        // a whole word, and a mask of 0 writes nothing
+        p.put_masked(data + 4, 0x8877_6655, 0xF).unwrap();
+        p.put_masked(data + 8, 0xFFFF_FFFF, 0).unwrap();
+        // past four bits, and a word reaching past the extent, are refused
+        assert!(p.put_masked(data, 1, 0x10).is_err());
+        let e = p.put_masked(extent - 2, 1, 0x1).unwrap_err();
+        assert!(matches!(e, H3dError::Outside { .. }), "{e}");
+        let out = p.finish().unwrap();
+        assert_eq!(&out[data..data + 4], &[0x11, old[1], 0x33, old[3]]);
+        assert_eq!(&out[data + 4..data + 8], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&out[data + 8..data + 12], &b[data + 8..data + 12]);
+        assert!(out.ends_with(&[0xEE; 8]));
     }
 
     #[test]
