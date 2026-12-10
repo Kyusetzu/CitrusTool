@@ -524,6 +524,9 @@ pub(crate) fn locals_of(bones: &[PreparedBone], worlds: &[[[f32; 4]; 3]]) -> Vec
         .collect()
 }
 
+/// Frames of one exported clip, at most.
+const MAX_CLIP_FRAMES: f32 = 65536.0;
+
 /// Each frame of `clip`, with bones that end up where the game has them: a bone here stays rigid in
 /// the bind pose, so its motion is what the game's bone does to the bind pose.
 fn prepare_clip(
@@ -1027,6 +1030,16 @@ pub fn files_with(
 ) -> Result<(Vec<Output>, Vec<String>), ModelError> {
     let (mut prepared, mut pngs, mut missing) = prepare(model, textures, options, hidden)?;
     if options.format.holds_animation() {
+        // every frame of a clip is posed and kept: as many as CGFX animations may have
+        if let Some(c) = clips
+            .iter()
+            .find(|c| c.frames.is_nan() || c.frames > MAX_CLIP_FRAMES)
+        {
+            return Err(ModelError::Export(format!(
+                "{} has {} frames; export takes 65,536 frames at most",
+                c.name, c.frames
+            )));
+        }
         let mut ready: Vec<PreparedClip> = clips
             .iter()
             .filter_map(|c| prepare_clip(model, c, options, &prepared.bones))

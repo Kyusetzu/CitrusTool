@@ -1015,6 +1015,7 @@ mod tests {
                 slot: 8,
                 name: "a".into(),
                 frames: 30.0,
+                repeat: 0,
                 elements: vec![ElementSpec {
                     name: "bone".into(),
                     target: 0,
@@ -1099,12 +1100,87 @@ mod tests {
     }
 
     #[test]
-    fn an_animation_of_90000_frames_reads() {
+    fn a_material_animation_of_90000_frames_reads_and_a_skeletal_one_is_capped() {
         let mut b = testing::bch_animated();
-        let item = slot_item(&b, 8, 0);
+        let item = slot_item(&b, 9, 0);
         put_u32(&mut b, item + 8, 90000f32.to_bits());
         let bch = Bch::parse(&b).unwrap();
-        assert_eq!(read_slot(&bch, 8)[0].frames, 90000.0);
+        assert_eq!(read_slot(&bch, 9)[0].frames, 90000.0);
+        // skeletal animations are stepped frame by frame on export: 65,536 at most
+        let mut b = testing::bch_animated();
+        let item = slot_item(&b, 8, 0);
+        put_u32(&mut b, item + 8, 65536f32.to_bits());
+        assert_eq!(read_slot(&Bch::parse(&b).unwrap(), 8)[0].frames, 65536.0);
+        put_u32(&mut b, item + 8, 65537f32.to_bits());
+        let bch = Bch::parse(&b).unwrap();
+        assert!(animations(&bch, Slot::Raw(8)).unwrap()[0].1.is_err());
+    }
+
+    #[test]
+    fn non_finite_scales_and_constants_are_not_numbers_to_play() {
+        let b = testing::bch_animated();
+        let main = header(&b).unwrap().main.offset as usize;
+        let item = slot_item(&b, 8, 0);
+        let table = main + u32_at(&b, item + 12) as usize;
+        let arm = main + u32_at(&b, table) as usize;
+        let curve = main + u32_at(&b, arm + 12 + 5 * 4) as usize;
+        // a curve whose value scale, offset or frame scale is no number is refused
+        for at in [curve + 16, curve + 20, curve + 24] {
+            for v in [f32::NAN, f32::INFINITY] {
+                let mut bad = b.clone();
+                put_u32(&mut bad, at, v.to_bits());
+                let bch = Bch::parse(&bad).unwrap();
+                assert!(
+                    animations(&bch, Slot::Raw(8)).unwrap()[0].1.is_err(),
+                    "{at:#x} {v}"
+                );
+            }
+        }
+        // a constant that is no number is not played
+        let mut bad = b.clone();
+        put_u32(&mut bad, arm + 12 + 7 * 4, f32::NAN.to_bits());
+        let bch = Bch::parse(&bad).unwrap();
+        let a = read_slot(&bch, 8);
+        let H3dValue::Transform(t) = &a[0].elements[0].value else {
+            panic!()
+        };
+        assert!(matches!(t[7], Channel::Unmatched(_)), "{:?}", t[7]);
+    }
+
+    #[test]
+    fn repeated_element_offsets_are_refused_without_allocating() {
+        use testing::{AnimSpec, ElementSpec, Scene, WordSpec};
+        // 2^21 table entries, all naming the first of them: a 9-word element each
+        let n = 1usize << 21;
+        let element = ElementSpec {
+            name: "bone".into(),
+            target: 0,
+            kind: 4,
+            flags: 0xEFC0,
+            words: vec![WordSpec::Value(1.0); 9],
+        };
+        let scene = Scene {
+            animations: vec![AnimSpec {
+                slot: 8,
+                name: "a".into(),
+                frames: 1.0,
+                repeat: n - 1,
+                elements: vec![element],
+            }],
+            ..Scene::default()
+        };
+        let bad = testing::scene(0x22, 15, &[], &scene);
+        let bch = Bch::parse(&bad).unwrap();
+        let (r, peak) = peak_of(|| {
+            animations(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+        });
+        assert_ne!(r, Ok(false));
+        // the relocation map of the file is the only thing that grows with it
+        let (_, map) = peak_of(|| items::Ctx::new(&bch));
+        assert!(
+            peak < map + (1 << 20),
+            "{peak} bytes allocated, {map} for the map"
+        );
     }
 
     #[test]

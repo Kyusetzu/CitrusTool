@@ -271,6 +271,8 @@ pub fn shaders(bytes: &[u8]) -> Result<Vec<H3dShader>, ModelError> {
 /// What one file's animations may unpack to in keys and baked values once each element has
 /// its own copy of the curves it shares: as [`crate::anim`] allows a CGFX file.
 const MAX_UNPACKED: usize = 1 << 24;
+/// What one animation lists as not played, at most; one more line counts the rest.
+const MAX_LISTED: usize = 1024;
 
 /// The animations of a BCH file that play, what is only listed, and what fails.
 #[derive(Debug, Clone, Default)]
@@ -356,21 +358,29 @@ fn repeat(mode: u8) -> Repeat {
 }
 
 /// A channel as a curve; none when absent, unmatched or without keys (a curve of no keys
-/// would play 0).
-fn channel(c: &h3d::Channel, budget: &mut usize) -> Result<Option<Curve>, ModelError> {
+/// would play 0). `colour` clamps the values to 0..1, as the game clamps type-5 colours.
+fn channel(
+    c: &h3d::Channel,
+    colour: bool,
+    budget: &mut usize,
+) -> Result<Option<Curve>, ModelError> {
+    let value = |v: f32| if colour { v.clamp(0.0, 1.0) } else { v };
     Ok(match c {
         h3d::Channel::Absent | h3d::Channel::Unmatched(_) => None,
-        h3d::Channel::Constant(v) => Some(Curve {
-            segments: vec![Segment {
-                start: f32::MIN,
-                interpolation: Interpolation::Step,
-                keys: vec![Key {
-                    value: *v,
-                    ..Key::default()
+        h3d::Channel::Constant(v) => {
+            spend(budget, 1)?;
+            Some(Curve {
+                segments: vec![Segment {
+                    start: f32::MIN,
+                    interpolation: Interpolation::Step,
+                    keys: vec![Key {
+                        value: value(*v),
+                        ..Key::default()
+                    }],
                 }],
-            }],
-            ..Curve::default()
-        }),
+                ..Curve::default()
+            })
+        }
         h3d::Channel::Curve(c) if c.keys.is_empty() => None,
         h3d::Channel::Curve(c) => {
             spend(budget, c.keys.len())?;
@@ -392,7 +402,7 @@ fn channel(c: &h3d::Channel, budget: &mut usize) -> Result<Option<Curve>, ModelE
                         .iter()
                         .map(|k| Key {
                             frame: k.frame,
-                            value: k.value,
+                            value: value(k.value),
                             in_slope: k.in_slope,
                             out_slope: k.out_slope,
                         })
@@ -403,8 +413,12 @@ fn channel(c: &h3d::Channel, budget: &mut usize) -> Result<Option<Curve>, ModelE
     })
 }
 
-fn channels(list: &[h3d::Channel], budget: &mut usize) -> Result<Vec<Option<Curve>>, ModelError> {
-    list.iter().map(|c| channel(c, budget)).collect()
+fn channels(
+    list: &[h3d::Channel],
+    colour: bool,
+    budget: &mut usize,
+) -> Result<Vec<Option<Curve>>, ModelError> {
+    list.iter().map(|c| channel(c, colour, budget)).collect()
 }
 
 /// A type-7 part as [`Baked`] frames counted from frame 0: a track that starts later holds
@@ -448,9 +462,9 @@ fn material_target(material: &str, target: u16, kind: u16) -> Result<String, Str
     let rest = match (kind, target) {
         (5, 1..=6) => format!("MaterialColor.Constant{}", target - 1),
         (5, 7..=11) => format!("MaterialColor.{}", colours[usize::from(target - 7)]),
-        (2, 19 | 22 | 25) => format!("TextureCoordinators[{}].Scale", (target - 19) / 3),
-        (0, 20 | 23 | 26) => format!("TextureCoordinators[{}].Rotate", (target - 19) / 3),
-        (2, 21 | 24 | 27) => format!("TextureCoordinators[{}].Translate", (target - 19) / 3),
+        // scale, rotate and translate of the three units: the codes are proven, the record
+        // header and the matrix style are raw, so CGFX's formula would be a guess
+        (_, 19..=27) => return Err(format!("texture coordinates (target {target})")),
         (5, 12 | 14 | 16) => {
             return Err(format!(
                 "border colour of unit {} (target {target})",
@@ -476,16 +490,24 @@ fn animation(
     listed: &mut Vec<(String, String)>,
     budget: &mut usize,
 ) -> Result<Animation, ModelError> {
+    let first = listed.len();
     let mut elements = Vec::new();
-    let mut skip = |what: String| listed.push((a.name.clone(), format!("{what}: not played yet")));
+    let mut more = 0usize;
+    let mut skip = |what: String| {
+        if listed.len() - first < MAX_LISTED {
+            listed.push((a.name.clone(), format!("{what}: not played yet")));
+        } else {
+            more += 1;
+        }
+    };
     for e in &a.elements {
         let value = match (kind, &e.value) {
             (Kind::Skeletal, h3d::H3dValue::Transform(c)) => {
                 let mut axes = |from: usize| -> Result<Axes, ModelError> {
                     Ok([
-                        channel(&c[from], budget)?,
-                        channel(&c[from + 1], budget)?,
-                        channel(&c[from + 2], budget)?,
+                        channel(&c[from], false, budget)?,
+                        channel(&c[from + 1], false, budget)?,
+                        channel(&c[from + 2], false, budget)?,
                     ])
                 };
                 Value::Transform(Box::new(Transform {
@@ -515,7 +537,7 @@ fn animation(
                     Ok(path) => {
                         elements.push(Element {
                             name: path,
-                            value: Value::Numbers(channels(c, budget)?),
+                            value: Value::Numbers(channels(c, e.kind == 5, budget)?),
                         });
                         continue;
                     }
@@ -534,6 +556,9 @@ fn animation(
             name: e.name.clone(),
             value,
         });
+    }
+    if more > 0 {
+        listed.push((a.name.clone(), format!("{more} more: not played yet")));
     }
     Ok(Animation {
         name: a.name,
@@ -1513,26 +1538,17 @@ mod tests {
         let glow = &read.animations[1];
         assert_eq!(glow.frames, 10.0);
         let names: Vec<&str> = glow.elements.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Materials[\"skin\"].MaterialColor.Constant0",
-                "Materials[\"skin\"].TextureCoordinators[0].Scale",
-                "Materials[\"skin\"].TextureCoordinators[0].Rotate",
-            ]
-        );
+        assert_eq!(names, ["Materials[\"skin\"].MaterialColor.Constant0"]);
         let Value::Numbers(red) = &glow.elements[0].value else {
             panic!()
         };
         assert_eq!(red.len(), 4);
         assert_eq!(keys(&red[0]), 2);
         assert!(red[1..].iter().all(Option::is_none));
-        let Value::Numbers(rotate) = &glow.elements[2].value else {
-            panic!()
-        };
-        assert_eq!(keys(&rotate[0]), 2);
-        // what `anim` cannot hold is listed
+        // what `anim` cannot hold, or the survey leaves raw, is listed
         for what in [
+            "skin: texture coordinates (target 19): not played yet",
+            "skin: texture coordinates (target 20): not played yet",
             "skin: blend colour (target 18): not played yet",
             "skin: texture of unit 0 (target 13): not played yet",
         ] {
@@ -1628,6 +1644,7 @@ mod tests {
                 slot: 8,
                 name: "a".into(),
                 frames: 10.0,
+                repeat: 0,
                 elements: vec![ElementSpec {
                     name: "bone".into(),
                     target: 0,
@@ -1694,8 +1711,86 @@ mod tests {
         );
         // stage 0 follows constant colour 0: as stored
         assert_eq!(m.stages[0].constant, model.materials[0].stages[0].constant);
-        let map = m.maps[0].as_ref().unwrap();
-        assert_eq!(map.scale, [2.0, 3.0]);
-        assert_eq!(map.rotation, 1.0);
+        // texture coordinates are not played: the map stays as it is
+        assert_eq!(m.maps[0], model.materials[0].maps[0]);
+    }
+
+    #[test]
+    fn bch_colours_are_clamped_as_the_game_clamps_them() {
+        use citrustool_h3d::testing::{CurveSpec, WordSpec, animated_scene, scene};
+        // constant colour 0's red from -1 to 3, its green a constant 2
+        let mut s = animated_scene();
+        let e = &mut s.animations[1].elements[0];
+        e.flags = 0xC02;
+        e.words[0] = WordSpec::Curve(CurveSpec::floats(
+            0.0,
+            10.0,
+            1,
+            &[[0.0, -1.0, 0.0, 0.0], [10.0, 3.0, 0.0, 0.0]],
+        ));
+        e.words[1] = WordSpec::Value(2.0);
+        let b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        let glow = animations(&b).unwrap().remove(1);
+        let crate::anim::Value::Numbers(c) = &glow.elements[0].value else {
+            panic!()
+        };
+        let red = c[0].as_ref().unwrap();
+        assert_eq!((red.at(0.0), red.at(10.0)), (0.0, 1.0));
+        assert_eq!(c[1].as_ref().unwrap().at(3.0), 1.0);
+    }
+
+    #[test]
+    fn a_clip_past_65536_frames_is_refused_by_export() {
+        let b = citrustool_h3d::testing::bch_animated();
+        let model = models(&b).unwrap().remove(0);
+        let mut wave = animations(&b).unwrap().remove(0);
+        wave.frames = 70000.0;
+        let clip = export::Clip {
+            name: "long".into(),
+            frames: 70000.0,
+            animations: vec![wave],
+        };
+        let options = Options {
+            format: Format::Glb,
+            ..Options::default()
+        };
+        let e = export::files_with(
+            &model,
+            &crate::render::Textures::default(),
+            &options,
+            &[],
+            &[clip],
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("65,536 frames"), "{e}");
+    }
+
+    #[test]
+    fn what_one_animation_lists_is_capped() {
+        use citrustool_h3d::testing::{WordSpec, animated_scene, scene};
+        // 3,000 texture swaps (not played), each listed until the cap
+        let mut s = animated_scene();
+        let swap = s.animations[1].elements[4].clone();
+        assert_eq!(swap.target, 13);
+        s.animations[1].elements = vec![
+            citrustool_h3d::testing::ElementSpec {
+                words: vec![WordSpec::Value(0.0)],
+                ..swap
+            };
+            3000
+        ];
+        let b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        let read = read_animations(&b).unwrap();
+        let glow: Vec<&String> = read
+            .listed
+            .iter()
+            .filter(|(n, _)| n == "glow")
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(glow.len(), MAX_LISTED + 1);
+        assert_eq!(
+            glow.last().unwrap().as_str(),
+            format!("{} more: not played yet", 3000 - MAX_LISTED)
+        );
     }
 }

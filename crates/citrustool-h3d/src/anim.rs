@@ -36,8 +36,11 @@ use crate::{Bch, H3dError, Slot};
 /// What one read of a file may decode in all, in elements, keys and track frames: no real file
 /// comes near, and it keeps a file whose tables name one element over and over small.
 pub const MAX_UNPACKED: u64 = 1 << 24;
-/// Frames of one animation, far beyond any real one (the samples reach 90,000).
+/// Frames of one material animation, far beyond any real one (the samples reach 90,000).
 pub const MAX_FRAMES: f32 = (1 << 20) as f32;
+/// Frames of one skeletal animation: export steps through every frame and keeps each pose, so
+/// they get the bound CGFX animations have.
+pub const MAX_SKELETAL_FRAMES: f32 = 65536.0;
 /// Frames of one type-7 track, whose values are unpacked one per frame.
 pub const MAX_TRACK: f32 = 65536.0;
 
@@ -173,6 +176,11 @@ pub fn animations(bch: &Bch, slot: Slot) -> Result<Vec<NamedAnimation>, H3dError
     let mut r = Reader {
         ctx: Ctx::new(bch),
         budget: MAX_UNPACKED,
+        frames: if slot == Slot::Raw(8) {
+            MAX_SKELETAL_FRAMES
+        } else {
+            MAX_FRAMES
+        },
         curves: HashMap::new(),
         tracks: HashMap::new(),
     };
@@ -194,11 +202,12 @@ fn signed12(v: u32) -> f32 {
     (((v & 0xFFF) << 20) as i32 >> 20) as f32
 }
 
-/// One read of a slot: the items, what is left of [`MAX_UNPACKED`], and the curves and tracks
-/// decoded so far by offset (elements may share them).
+/// One read of a slot: the items, what is left of [`MAX_UNPACKED`], the frame bound of the
+/// slot, and the curves and tracks decoded so far by offset (elements may share them).
 struct Reader<'a> {
     ctx: Ctx<'a>,
     budget: u64,
+    frames: f32,
     curves: HashMap<u32, Arc<H3dCurve>>,
     tracks: HashMap<(u32, usize), Arc<Track>>,
 }
@@ -218,7 +227,7 @@ impl Reader<'_> {
         let what = "animation";
         self.ctx.item(at, 24, what)?;
         let frames = self.ctx.float(at + 8)?;
-        if !frames.is_finite() || !(0.0..=MAX_FRAMES).contains(&frames) {
+        if !frames.is_finite() || !(0.0..=self.frames).contains(&frames) {
             return Err(bad(what, format!("{name}: a frame count of {frames}")));
         }
         let count = self.ctx.word(at + 16)?;
@@ -229,7 +238,18 @@ impl Reader<'_> {
                 .offset(at + 12)?
                 .ok_or_else(|| bad(what, format!("{name}: its elements have no offset")))?;
             self.ctx.array(table, count, 4, what)?;
-            self.spend(u64::from(count))?;
+            // a table may name one element over and over: each entry pays for itself and its
+            // words before anything is built (what cannot be read pays 1 and fails below)
+            let mut cost = u64::from(count);
+            for i in 0..count {
+                if let Ok(Some(e)) = self.ctx.offset(table + 4 * i)
+                    && let Ok(word) = self.ctx.word(e + 4)
+                    && let Some(words) = payload_words((word >> 16) as u16)
+                {
+                    cost += u64::from(words);
+                }
+            }
+            self.spend(cost)?;
             elements.reserve(count as usize);
             for i in 0..count {
                 let e = self
@@ -341,7 +361,12 @@ impl Reader<'_> {
             if offset.is_some() {
                 return Ok(Channel::Unmatched(self.ctx.word(at)?));
             }
-            return Ok(Channel::Constant(self.ctx.float(at)?));
+            let v = self.ctx.float(at)?;
+            // bits that are no number are not played
+            if !v.is_finite() {
+                return Ok(Channel::Unmatched(v.to_bits()));
+            }
+            return Ok(Channel::Constant(v));
         }
         match offset {
             Some(curve) => Ok(Channel::Curve(self.curve(curve)?)),
@@ -403,6 +428,12 @@ impl Reader<'_> {
         }
         let count = u32::from(ctx.half(at + 14)?);
         let [scale, offset, frame_scale] = ctx.floats::<3>(at + 16)?;
+        if ![scale, offset, frame_scale].iter().all(|v| v.is_finite()) {
+            return Err(bad(
+                what,
+                format!("value scale {scale}, offset {offset}, frame scale {frame_scale}"),
+            ));
+        }
         let mut keys = Vec::new();
         if count > 0 {
             let first = ctx
@@ -414,13 +445,20 @@ impl Reader<'_> {
             let ctx = &self.ctx;
             keys.reserve(count as usize);
             for i in 0..count {
-                keys.push(key(
+                let k = key(
                     ctx,
                     first + i * size,
                     format,
                     start,
                     [scale, offset, frame_scale],
-                )?);
+                )?;
+                if ![k.frame, k.value, k.in_slope, k.out_slope]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return Err(bad(what, format!("key {i} is not a number")));
+                }
+                keys.push(k);
             }
         }
         let c = Arc::new(H3dCurve {

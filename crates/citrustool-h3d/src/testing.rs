@@ -45,6 +45,8 @@ pub struct AnimSpec {
     pub name: String,
     pub frames: f32,
     pub elements: Vec<ElementSpec>,
+    /// More entries of the element table, each naming the first element again.
+    pub repeat: usize,
 }
 
 /// An element (survey §9.2): its name (none when empty), target code, value type, channel
@@ -1233,11 +1235,12 @@ fn anim_count(scene: &Scene, slot: u8) -> usize {
 fn write_animation(o: &mut Out, at: usize, a: &AnimSpec) {
     o.name(at, &a.name);
     o.floats(at + 8, &[a.frames]);
-    o.put(at + 16, a.elements.len() as u32);
+    let count = a.elements.len() + if a.elements.is_empty() { 0 } else { a.repeat };
+    o.put(at + 16, count as u32);
     if a.elements.is_empty() {
         return;
     }
-    let table = o.alloc(4 * a.elements.len());
+    let table = o.alloc(4 * count);
     o.offset(at + 12, table);
     for (i, e) in a.elements.iter().enumerate() {
         let el = o.alloc(12 + 4 * e.words.len());
@@ -1270,6 +1273,11 @@ fn write_animation(o: &mut Out, at: usize, a: &AnimSpec) {
                     write_curve(o, t, c);
                     o.offset(w, t);
                 }
+            }
+        }
+        if i == 0 {
+            for k in 0..a.repeat {
+                o.offset(table + 4 * (a.elements.len() + k), el);
             }
         }
     }
@@ -1446,6 +1454,7 @@ pub fn animated_scene() -> Scene {
             slot: 8,
             name: "wave".into(),
             frames: 20.0,
+            repeat: 0,
             elements: vec![
                 ElementSpec {
                     name: "arm".into(),
@@ -1487,6 +1496,7 @@ pub fn animated_scene() -> Scene {
             slot: 9,
             name: "glow".into(),
             frames: 10.0,
+            repeat: 0,
             elements: vec![
                 // red a curve, green, blue and alpha absent
                 skin(
@@ -1520,6 +1530,7 @@ pub fn animated_scene() -> Scene {
             slot: 10,
             name: "blink".into(),
             frames: 4.0,
+            repeat: 0,
             elements: vec![ElementSpec {
                 name: "body".into(),
                 target: 0x32,
@@ -1532,18 +1543,21 @@ pub fn animated_scene() -> Scene {
             slot: 11,
             name: "lamp".into(),
             frames: 1.0,
+            repeat: 0,
             elements: vec![],
         },
         AnimSpec {
             slot: 12,
             name: "eye".into(),
             frames: 1.0,
+            repeat: 0,
             elements: vec![],
         },
         AnimSpec {
             slot: 13,
             name: "haze".into(),
             frames: 1.0,
+            repeat: 0,
             elements: vec![],
         },
     ];

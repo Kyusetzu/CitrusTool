@@ -71,7 +71,8 @@ pub fn support(compat: u8, slot: Slot) -> Support {
         // lights (5) and fog (7); the cameras (6) and the scene (14) stay raw
         (Slot::Raw(5 | 7), 0x22) => Support::Read,
         // skeletal (8) and material (9) animations; slot 10's payloads and slots 11–13 stay
-        // raw, and so do the curves of the other compat values
+        // raw, and so do the curves of the other compat values; 0x21 reads as 0x22 in the survey
+        // (table 9) but is left to Task 7
         (Slot::Raw(8 | 9), 0x22) => Support::Read,
         _ => Support::NotReadYet,
     }
