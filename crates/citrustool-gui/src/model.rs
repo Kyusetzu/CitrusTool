@@ -1590,7 +1590,13 @@ impl ModelPane {
                 }
             }
         } else {
-            open.player.frames.ceil().max(1.0) as usize
+            match citrustool_model::image::picture_frames(open.player.frames) {
+                Ok(count) => count,
+                Err(why) => {
+                    open.status = Some(Status::Error(format!("Cannot save it: {why}")));
+                    return;
+                }
+            }
         };
         let target = target.to_path_buf();
         let slot = Arc::new(Mutex::new(None));

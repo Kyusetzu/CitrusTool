@@ -13,7 +13,7 @@ fn put(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// A BCH of `compat` (0x07, 0x21 or 0x22) holding `textures`: (name, width, height, PICA format,
+/// A BCH of `compat` (0x04, 0x07, 0x08, 0x20, 0x21 or 0x22) holding `textures`: (name, width, height, PICA format,
 /// levels). Every texture's pixels are a pattern of its index, so no two are alike.
 pub fn bch(compat: u8, textures: &[(&str, u16, u16, u8, u8)]) -> Vec<u8> {
     bch_with(compat, 15, textures)
@@ -25,7 +25,7 @@ pub fn bch_with(compat: u8, slots: usize, textures: &[(&str, u16, u16, u8, u8)])
     scene(compat, slots, textures, &Scene::default())
 }
 
-/// What [`scene`] puts into the model, material and lookup-table slots (compat 0x21 and 0x22).
+/// What [`scene`] puts into the model, material and lookup-table slots.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub models: Vec<ModelSpec>,
@@ -490,7 +490,10 @@ fn upload(index: u32, words: &[u32]) -> [Cmd; 2] {
 }
 
 /// A BCH of `compat` with `textures` (as [`bch_with`]) and the models and lookup tables of
-/// `scene` (compat 0x21 and 0x22 only).
+/// `scene`, laid out as survey B measured each compat value: the 44-byte model material in 0x21
+/// and 0x22 and the 88-byte one (inline sampler records) elsewhere, the 0x04 model with one
+/// 8-byte pair less from +104, and each compat value's relocation flags (table 3) for texture,
+/// vertex and index addresses. The material parameters are 0x22's in every compat value.
 pub fn scene(
     compat: u8,
     slots: usize,
@@ -499,17 +502,7 @@ pub fn scene(
 ) -> Vec<u8> {
     assert!(slots > 4, "the lookup-table slot is the fifth");
     let len = crate::header_len(compat).expect("a known compat") as usize;
-    assert!(matches!(compat, 0x07 | 0x21 | 0x22), "compat {compat:#x}");
     let modern = compat >= 0x21;
-    assert!(
-        modern
-            || (scene.models.is_empty()
-                && scene.luts.is_empty()
-                && scene.lights.is_empty()
-                && scene.fogs.is_empty()
-                && scene.shaders.is_empty()),
-        "models in 0x21 and 0x22 only"
-    );
     assert!(
         slots > 7 || (scene.lights.is_empty() && scene.fogs.is_empty()),
         "lights and fog are the sixth and eighth slots"
@@ -579,7 +572,7 @@ pub fn scene(
             put(&mut o.main, at, table as u32);
         }
         // 0x04, 0x07 and 0x08 relocate every pointer table, the later ones used ones only
-        if (k == 3 && count > 0) || !modern {
+        if (k == 3 && count > 0) || matches!(compat, 0x04 | 0x07 | 0x08) {
             o.relocs.push((0, 0, at as u32));
         }
         put(&mut o.main, at + 8, tree);
@@ -587,7 +580,11 @@ pub fn scene(
     }
 
     // the data, each texture 0x80-aligned, and the command lists that name it
-    let address_kind = if modern { 5 } else { 4 };
+    let address_kind = match compat {
+        0x04 => 3,
+        0x07 => 4,
+        _ => 5,
+    };
     for (i, &(_, width, height, format, levels)) in textures.iter().enumerate() {
         o.data.resize(o.data.len().next_multiple_of(0x80), 0);
         let address = o.data.len() as u32;
@@ -606,7 +603,7 @@ pub fn scene(
         .enumerate()
         {
             let mut cmds = vec![cmd(regs[0], u32::from(width) << 16 | u32::from(height))];
-            if modern {
+            if compat >= 0x08 {
                 cmds.push(cmd(regs[1], u32::from(levels - 1) << 16));
             }
             cmds.push(Cmd {
@@ -660,11 +657,11 @@ pub fn scene(
         }
         let mut next = 0;
         for (i, model) in scene.models.iter().enumerate() {
-            let at = o.alloc(152);
+            let at = o.alloc(if compat == 0x04 { 144 } else { 152 });
             o.offset(tables[0] + 4 * i, at);
             let own = &params[next..next + model.materials.len()];
             next += model.materials.len();
-            write_model(&mut o, at, model, own);
+            write_model(&mut o, compat, at, model, own);
         }
         for (i, lut) in scene.luts.iter().enumerate() {
             let at = o.alloc(12);
@@ -760,10 +757,10 @@ pub fn scene(
         put(&mut out, 8 + i * 4, at);
         put(&mut out, 8 + (k + i) * 4, size);
     }
-    if modern {
+    if len >= 0x3C {
         // flags 1, and the address count
-        out[0x40..0x42].copy_from_slice(&1u16.to_le_bytes());
-        out[0x42..0x44].copy_from_slice(&o.addresses.to_le_bytes());
+        out[len - 4..len - 2].copy_from_slice(&1u16.to_le_bytes());
+        out[len - 2..len].copy_from_slice(&o.addresses.to_le_bytes());
     }
     out
 }
@@ -814,26 +811,39 @@ fn write_params(o: &mut Out, at: usize, m: &MaterialSpec) {
     o.name(at + 264, &m.name);
 }
 
-/// A model item and what hangs on it.
-fn write_model(o: &mut Out, at: usize, model: &ModelSpec, params: &[usize]) {
+/// A model item and what hangs on it. The 0x04 model has one 8-byte pair less from +104, so
+/// its bones, bit set and names lie 8 bytes earlier.
+fn write_model(o: &mut Out, compat: u8, at: usize, model: &ModelSpec, params: &[usize]) {
     o.floats(
         at + 4,
         &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
     );
-    // model materials (44 bytes) and their sampler records
-    let mm = o.alloc(44 * model.materials.len());
+    // model materials: 44 bytes with their sampler records apart (0x21, 0x22), or 88 with
+    // the records inline
+    let wide = compat < 0x21;
+    let size = if wide { 88 } else { 44 };
+    let mm = o.alloc(size * model.materials.len());
     let names: Vec<&str> = model.materials.iter().map(|m| m.name.as_str()).collect();
     o.dict(at + 52, mm, &names);
     for (i, m) in model.materials.iter().enumerate() {
-        let item = mm + 44 * i;
+        let item = mm + size * i;
         o.offset(item, params[i]);
         o.list(item + 16, &[cmd(0x080, 1), cmd(0x083, m.sampling)]);
-        let records = o.alloc(48);
-        o.offset(item + 24, records);
-        if let Some(t) = &m.texture {
-            o.name(item + 28, t);
+        let (records, names) = if wide {
+            (item + 24, item + 72)
+        } else {
+            let records = o.alloc(48);
+            o.offset(item + 24, records);
+            (records, item + 28)
+        };
+        // border colours: unit k's is 0xFF00_00k0 + 1
+        for k in 0..3 {
+            o.put(records + 16 * k + 12, 0xFF00_0001 | (k as u32) << 4);
         }
-        o.name(item + 40, &m.name);
+        if let Some(t) = &m.texture {
+            o.name(names, t);
+        }
+        o.name(names + 12, &m.name);
     }
     // meshes, by layer
     let meshes = o.alloc(56 * model.meshes.len());
@@ -855,12 +865,14 @@ fn write_model(o: &mut Out, at: usize, model: &ModelSpec, params: &[usize]) {
         }
     }
     for (i, mesh) in model.meshes.iter().enumerate() {
-        write_mesh(o, meshes + 56 * i, at, mesh);
+        write_mesh(o, compat, meshes + 56 * i, at, mesh);
     }
+    // from +104 on, 0x04 lies 8 bytes earlier
+    let k = if compat == 0x04 { 8 } else { 0 };
     // bones (100 bytes)
     let bones = o.alloc(100 * model.bones.len());
     let names: Vec<&str> = model.bones.iter().map(|b| b.name.as_str()).collect();
-    o.dict(at + 112, bones, &names);
+    o.dict(at + 112 - k, bones, &names);
     for (i, b) in model.bones.iter().enumerate() {
         let item = bones + 100 * i;
         o.put(item, b.flags);
@@ -875,19 +887,30 @@ fn write_model(o: &mut Out, at: usize, model: &ModelSpec, params: &[usize]) {
     // the visibility bits and their names
     let bits = model.groups.len();
     let set = o.alloc(4 * bits.div_ceil(32));
-    o.put(at + 128, bits as u32);
-    o.put(at + 136, bits as u32);
+    o.put(at + 128 - k, bits as u32);
+    o.put(at + 136 - k, bits as u32);
     if bits > 0 {
-        o.offset(at + 124, set);
+        o.offset(at + 124 - k, set);
         let names: Vec<&str> = model.groups.iter().map(String::as_str).collect();
         let tree = o.tree(&names);
-        o.offset(at + 140, tree);
+        o.offset(at + 140 - k, tree);
     }
-    o.name(at + 132, &model.name);
+    o.name(at + 132 - k, &model.name);
+}
+
+/// The GPU relocation kinds (flag − 32) of a compat value's vertex buffer, 16-bit and 8-bit
+/// index buffers (survey table 3).
+fn mesh_kinds(compat: u8) -> (u32, u32, u32) {
+    match compat {
+        0x04 => (5, 6, 7),
+        0x08 | 0x20 => (7, 8, 9),
+        _ => (6, 7, 8),
+    }
 }
 
 /// A 56-byte mesh with one 52-byte submesh, its vertex buffer and its index buffer.
-fn write_mesh(o: &mut Out, at: usize, model: usize, m: &MeshSpec) {
+fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
+    let (vertex_kind, wide_kind, narrow_kind) = mesh_kinds(compat);
     // the metadata dict: one type-4 entry, the box around the scaled positions as stored
     if !m.positions.is_empty() {
         let scaled: Vec<[f32; 3]> = m
@@ -978,7 +1001,7 @@ fn write_mesh(o: &mut Out, at: usize, model: usize, m: &MeshSpec) {
         cmd(0x2BC, 0),
         cmd(0x200, 0),
         Cmd {
-            relocate: Some(6),
+            relocate: Some(vertex_kind),
             ..cmd(0x203, buffer)
         },
         cmd(0x204, order),
@@ -1026,7 +1049,7 @@ fn write_mesh(o: &mut Out, at: usize, model: usize, m: &MeshSpec) {
         sub + 44,
         &[
             Cmd {
-                relocate: Some(if m.wide { 7 } else { 8 }),
+                relocate: Some(if m.wide { wide_kind } else { narrow_kind }),
                 ..cmd(0x227, indices)
             },
             cmd(0x228, m.indices.len() as u32),

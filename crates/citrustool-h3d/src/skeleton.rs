@@ -1,8 +1,8 @@
-//! Bones (survey §7.1, table 8), compat 0x22: 100 bytes each, in the model's bone array. A bone
-//! holds its flags (+0), its parent's index (+4, 0xFFFF for none), scale (+8), rotation in
-//! radians applied Z·Y·X (+20), translation (+32), its inverse world matrix (+44, 3×4 row-major)
-//! and its name (+92). Flag bit 25 says the scale is (1, 1, 1), bit 23 that it is uniform; the
-//! other bits and a billboard mode are `raw`.
+//! Bones (survey §7.1, table 8), in every compat value whose models are read: 100 bytes each, in
+//! the model's bone array. A bone holds its flags (+0), its parent's index (+4, 0xFFFF for none),
+//! scale (+8), rotation in radians applied Z·Y·X (+20), translation (+32), its inverse world matrix
+//! (+44, 3×4 row-major) and its name (+92). Flag bit 25 says the scale is (1, 1, 1), bit 23 that it
+//! is uniform; the other bits and a billboard mode are `raw`.
 
 use crate::H3dError;
 use crate::items::Ctx;

@@ -105,6 +105,8 @@ pub struct Curve {
     pub before: Repeat,
     pub after: Repeat,
     pub segments: Vec<Segment>,
+    /// What it plays is held inside this range (BCH colours, as the game clamps them).
+    pub clamp: Option<[f32; 2]>,
 }
 
 /// Where a frame falls inside a range, and how many whole rounds lie before it.
@@ -152,10 +154,14 @@ impl Curve {
         let inside = self.inside(frame);
         let relative = (frame >= self.start && self.after == Repeat::Relative && rounds > 0.0)
             || (self.before == Repeat::Relative && rounds < 0.0);
-        if relative {
+        let v = if relative {
             inside + rounds * (self.inside(self.end) - self.inside(self.start))
         } else {
             inside
+        };
+        match self.clamp {
+            Some([low, high]) => v.clamp(low, high),
+            None => v,
         }
     }
 
@@ -774,6 +780,7 @@ mod tests {
             end: 10.0,
             before,
             after,
+            clamp: None,
             segments: vec![Segment {
                 start: 0.0,
                 interpolation,

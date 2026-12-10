@@ -83,6 +83,31 @@ pub(crate) fn texture_address(compat: u8, flag: u8) -> bool {
     )
 }
 
+/// What a GPU address in a mesh's lists holds (survey table 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshAddress {
+    /// The vertex buffer (register 0x203), in the data or the extended data.
+    Vertices(Section),
+    /// An index buffer (register 0x227) of 2- or 1-byte indices.
+    Indices(u8),
+}
+
+/// What the GPU relocation `flag` holds in a mesh's lists in `compat`. The index widths are
+/// proven in 0x22 by the samples (§5.2: the other reading runs every 8-bit list past the next
+/// data address) and in 0x08 by the loader's code (kind 8 sets the 16-bit bit, kind 9 does
+/// not); 0x20 shares 0x08's flags, and 0x21, 0x07 and 0x04 are taken in 0x22's order of their
+/// two flags and measured by the real check (every list bounded, 16-bit lists past index 255).
+pub(crate) fn mesh_address(compat: u8, flag: u8) -> Option<MeshAddress> {
+    use MeshAddress::{Indices, Vertices};
+    Some(match (compat, flag) {
+        (0x07 | 0x21 | 0x22, 38) | (0x08 | 0x20, 39) | (0x04, 37) => Vertices(Section::Data),
+        (0x22, 43) => Vertices(Section::Extended),
+        (0x07 | 0x21 | 0x22, 39) | (0x08 | 0x20, 40) | (0x04, 38) => Indices(2),
+        (0x07 | 0x21 | 0x22, 40) | (0x08 | 0x20, 41) | (0x04, 39) => Indices(1),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

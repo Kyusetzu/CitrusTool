@@ -1,8 +1,9 @@
-//! Shaders (slot 2, survey §8.3), compat 0x22. The item is a kind-0 offset to the `DVLB`
-//! (+0), its byte length (+4, bounds-only), the vertex program's index (+32), the geometry
-//! program's index (+34, −1 for none) and the name (+40); +8–+28 are runtime slots, zero in
-//! the file. The program and uniform names live inside the `DVLB`: this crate only says where
-//! it lies, bounded by the main section, and `citrustool-model` reads the shader binary.
+//! Shaders (slot 2, survey §8.3), in every compat value the gate table reads ([`crate::support`]).
+//! The item is a kind-0 offset to the `DVLB` (+0), its byte length (+4, bounds-only), the vertex
+//! program's index (+32), the geometry program's index (+34, −1 for none) and the name (+40);
+//! +8–+28 are runtime slots, zero in the file. The program and uniform names live inside the
+//! `DVLB`: this crate only says where it lies, bounded by the main section, and `citrustool-model`
+//! reads the shader binary.
 
 use crate::items::{Ctx, gate};
 use crate::{Bch, H3dError, Section, Slot};

@@ -1,14 +1,18 @@
-//! Materials, compat 0x22: the 44-byte model material (survey §5.1) and the 272-byte material
-//! parameters (slot 1, survey §6, table 7) it points at.
+//! Materials (survey §5.1, §6 and table 9): the model material and the 272-byte material
+//! parameters (slot 1, table 7) it points at.
 //!
 //! The model material holds the parameters' offset (+0), the texture-unit command list (+16),
-//! three 16-byte sampler records (+24, whose +12 word is a unit's border colour), the texture
-//! names of units 0–2 (+28–+36) and its name (+40). The parameters hold five colours (+88:
-//! emission, ambient, diffuse, specular 0 and 1), six constant colours (+108), the blend colour
-//! (+132), the constant-colour selector (+192), the command list that sets the combiners and
-//! the fragment operations (+200), six LUT-set and six LUT-sampler names (+212, +236) and their
-//! name (+264). The stages are read from the list's registers: the selector says only which
-//! constant a material animation changes.
+//! three 16-byte sampler records (whose +12 word is a unit's border colour), the texture names
+//! of units 0–2 and its name. In 0x21 and 0x22 it has 44 bytes: the records lie apart (+24),
+//! the names at +28–+36 and +40. In 0x07, 0x08, 0x20 and 0x04 it has 88: the records inline at
+//! +24, +40 and +56, the names at +72–+80 and +84.
+//!
+//! The parameters hold five colours (+88: emission, ambient, diffuse, specular 0 and 1), six
+//! constant colours (+108), the blend colour (+132), the constant-colour selector (+192), the
+//! command list that sets the combiners and the fragment operations (+200), six LUT-set and six
+//! LUT-sampler names (+212, +236) and their name (+264). The stages are read from the list's
+//! registers: the selector says only which constant a material animation changes. They are not
+//! read where the gate table does not read slot 1 (0x04, whose list lies at +196).
 
 use crate::H3dError;
 use crate::items::{self, Ctx};
@@ -31,10 +35,8 @@ pub struct H3dStage {
 /// A model material with its parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dMaterial {
-    /// The model material's name (+40).
+    /// The model material's name.
     pub name: String,
-    /// The parameters' own name (+264).
-    pub params: String,
     /// The textures of units 0–2, by name.
     pub textures: [Option<String>; 3],
     /// The writes of the texture-unit list (registers 0x080–0x09E).
@@ -45,6 +47,15 @@ pub struct H3dMaterial {
     pub item_raw: Vec<(u32, u32)>,
     /// The sampler records' words +0, +4 and +8 (`raw`), as (offset in the 48 bytes, word).
     pub records_raw: Vec<(u32, u32)>,
+    /// The parameters; None where the compat value's are not read yet (0x04).
+    pub params: Option<H3dParams>,
+}
+
+/// Material parameters (slot 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dParams {
+    /// Their own name (+264).
+    pub name: String,
     /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte).
     pub colors: [u32; 5],
     pub constants: [u32; 6],
@@ -63,10 +74,17 @@ pub struct H3dMaterial {
     pub raw: Vec<(u32, u32)>,
 }
 
-impl H3dMaterial {
+impl H3dParams {
     /// The last value the parameters' list writes to `register`.
     pub fn register(&self, register: u16) -> Option<u32> {
         last(&self.registers, register)
+    }
+}
+
+impl H3dMaterial {
+    /// The last value the parameters' list writes to `register`; None without parameters.
+    pub fn register(&self, register: u16) -> Option<u32> {
+        self.params.as_ref()?.register(register)
     }
 
     /// The last value the texture-unit list writes to `register`.
@@ -90,23 +108,60 @@ fn bad(why: impl Into<String>) -> H3dError {
     H3dError::format("material", why)
 }
 
-/// The model material at `at` and its parameters.
-pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
-    ctx.item(at, 44, "model material")?;
+/// Where a model material's fields lie: its size, its sampler records (an offset to them, or
+/// inline at +24), and its texture names (the name follows the three).
+struct Form {
+    size: u32,
+    inline: bool,
+    names: u32,
+}
+
+const NARROW: Form = Form {
+    size: 44,
+    inline: false,
+    names: 28,
+};
+const WIDE: Form = Form {
+    size: 88,
+    inline: true,
+    names: 72,
+};
+
+/// The size of a compat value's model material.
+pub(crate) fn size(compat: u8) -> u32 {
+    form(compat).size
+}
+
+fn form(compat: u8) -> &'static Form {
+    if compat >= 0x21 { &NARROW } else { &WIDE }
+}
+
+/// The model material at `at` of `compat`, with its parameters where `params` says they are
+/// read.
+pub(crate) fn read(
+    ctx: &mut Ctx,
+    compat: u8,
+    at: u32,
+    params: bool,
+) -> Result<H3dMaterial, H3dError> {
+    let f = form(compat);
+    ctx.item(at, f.size, "model material")?;
     ctx.take(at, "model material")?;
-    let params = ctx
-        .offset(at)?
-        .ok_or_else(|| bad("it points at no parameters"))?;
-    ctx.item(params, 272, "material parameters")?;
-    ctx.take(params, "material parameters")?;
-    let name = ctx.name(at + 40)?.ok_or_else(|| bad("it has no name"))?;
+    let name = ctx
+        .name(at + f.names + 12)?
+        .ok_or_else(|| bad("it has no name"))?;
     let units = match ctx.list(at + 16)? {
         Some(list) => list.iter().map(|w| (w.register, w.value)).collect(),
         None => Vec::new(),
     };
+    let records = if f.inline {
+        Some(at + 24)
+    } else {
+        ctx.offset(at + 24)?
+    };
     let mut borders = [0; 3];
     let mut records_raw = Vec::new();
-    if let Some(records) = ctx.offset(at + 24)? {
+    if let Some(records) = records {
         ctx.item(records, 48, "sampler records")?;
         for (i, b) in borders.iter_mut().enumerate() {
             let record = 16 * i as u32;
@@ -118,9 +173,31 @@ pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
     }
     let mut textures: [Option<String>; 3] = Default::default();
     for (i, t) in textures.iter_mut().enumerate() {
-        *t = ctx.name(at + 28 + 4 * i as u32)?;
+        *t = ctx.name(at + f.names + 4 * i as u32)?;
     }
-    let p = params;
+    let params = if params {
+        let p = ctx
+            .offset(at)?
+            .ok_or_else(|| bad("it points at no parameters"))?;
+        Some(parameters(ctx, p)?)
+    } else {
+        None
+    };
+    Ok(H3dMaterial {
+        item_raw: items::raw(ctx, at, &[(4, 16)])?,
+        records_raw,
+        name,
+        textures,
+        units,
+        borders,
+        params,
+    })
+}
+
+/// The material parameters at `p`.
+fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
+    ctx.item(p, 272, "material parameters")?;
+    ctx.take(p, "material parameters")?;
     let words = |ctx: &Ctx, from: u32, n: usize| -> Result<Vec<u32>, H3dError> {
         (0..n as u32).map(|i| ctx.word(from + 4 * i)).collect()
     };
@@ -150,17 +227,11 @@ pub(crate) fn read(ctx: &mut Ctx, at: u32) -> Result<H3dMaterial, H3dError> {
         lut_sets[i as usize] = ctx.name(p + 212 + 4 * i)?;
         lut_samplers[i as usize] = ctx.name(p + 236 + 4 * i)?;
     }
-    let own = ctx
+    let name = ctx
         .name(p + 264)?
         .ok_or_else(|| bad("its parameters have no name"))?;
-    Ok(H3dMaterial {
-        item_raw: items::raw(ctx, at, &[(4, 16)])?,
-        records_raw,
+    Ok(H3dParams {
         name,
-        params: own,
-        textures,
-        units,
-        borders,
         colors,
         constants,
         blend_color: ctx.word(p + 132)?,

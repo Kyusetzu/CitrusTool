@@ -281,8 +281,9 @@ const VERDICT_TOOL: &str = "model";
 /// models kept under its path and [`MEMBERS_KEY`]. 4: BCH files and members with 0x22 models
 /// ([`bch::may_hold_models`]), and [`Facts::bch`]. 5: the gate table reads 0x22 lights, fog and
 /// shaders. 6: it reads 0x22 skeletal and material animations, and a BCH of them alone is a
-/// support file.
-const VERDICT_JUDGE: u32 = 6;
+/// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
+/// says, and a BCH of animations it lists alone is a support file.
+const VERDICT_JUDGE: u32 = 7;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -432,6 +433,7 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
         // only what keeps a whole animation from playing
         let why = match what.as_str() {
             "visibility: not played yet" => "not played yet",
+            w if w.starts_with("slot ") && w.ends_with(": not played yet") => "not played yet",
             w if w.ends_with(": not read yet") => "not read yet",
             _ => continue,
         };
@@ -815,10 +817,12 @@ impl ModelProject {
                     return false;
                 };
                 if facts.bch {
-                    // a BCH without models that holds light tables or animations it reads
+                    // a BCH without models that holds light tables or animations it reads or
+                    // lists
                     let compat = head.get(4).copied().unwrap_or(0);
                     let holds = |slot: h3d::Slot| {
-                        h3d::support(compat, slot) == h3d::Support::Read
+                        (h3d::support(compat, slot) == h3d::Support::Read
+                            || h3d::animation_listing(compat, slot).is_some())
                             && h3d::head_count(&head, slot).is_some_and(|n| n > 0)
                     };
                     let support = !facts.models
@@ -1916,6 +1920,33 @@ mod tests {
     }
 
     #[test]
+    fn an_older_bch_of_animations_alone_lists_them_as_not_played() {
+        use citrustool_h3d::testing::{animated_scene, scene};
+        let mut only = animated_scene();
+        only.models.clear();
+        only.luts.clear();
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/anim/moves.bch",
+            scene(0x07, 15, &[], &only),
+        )]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        assert_eq!(p.support_files(), ["0000/romfs/anim/moves.bch"]);
+        let support = p.support("0000/romfs/anim/moves.bch").unwrap();
+        assert_eq!(
+            support.animations,
+            [
+                "wave (not played yet)",
+                "glow (not played yet)",
+                "blink (not played yet)",
+                "lamp (not read yet)",
+                "eye (not read yet)",
+                "haze (not read yet)"
+            ]
+        );
+        assert!(p.animation_index().is_empty(), "nothing to offer");
+    }
+
+    #[test]
     fn matching_bch_animations_are_found_for_a_model() {
         use citrustool_h3d::testing::{animated_scene, bch_model, scene};
         // the animations in a BCH of their own, the model in another
@@ -2443,8 +2474,10 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                6,
-                "04:3 07:3 08:3 20:3 21:3 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
+                7,
+                "04:0 04:2 04:3 04:4 07:0 07:1 07:2 07:3 07:4 08:0 08:1 08:2 08:3 08:4 08:5 \
+                 08:7 20:0 20:1 20:2 20:3 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 \
+                 22:3 22:4 22:5 22:7 22:8 22:9"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );

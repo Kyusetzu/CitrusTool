@@ -601,7 +601,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         let (info, _) = animation
             .as_ref()
             .ok_or_else(|| anyhow!("--animated-png needs --animation"))?;
-        let frames = info.frames.ceil().max(1.0) as usize;
+        let frames = citrustool_model::image::picture_frames(info.frames)?;
         let png = citrustool_model::image::encode_apng(flags.size, frames, 30, |frame| {
             let posed = pose::apply(&model, &playing, frame as f32);
             render(
@@ -626,8 +626,8 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         let (info, _) = animation
             .as_ref()
             .ok_or_else(|| anyhow!("--sequence needs --animation"))?;
+        let frames = citrustool_model::image::picture_frames(info.frames)?;
         std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
-        let frames = info.frames.ceil().max(1.0) as usize;
         for frame in 0..frames {
             let posed = pose::apply(&model, &playing, frame as f32);
             write_png(&out.join(format!("frame_{frame:04}.png")), &draw(&posed)?)?;

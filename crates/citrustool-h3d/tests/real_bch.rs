@@ -84,6 +84,27 @@ impl Tally {
     fn get(&self, key: &str) -> u64 {
         self.counts.get(key).copied().unwrap_or(0)
     }
+    /// The counts of a compat value other than 0x22 under their own keys: "0x22" in a key
+    /// becomes the compat value, every other key gets it appended; errors name it in front.
+    fn keyed(self, c: u8) -> Tally {
+        if c == 0x22 {
+            return self;
+        }
+        let tag = format!("{c:#04x}");
+        let mut out = Tally::default();
+        for (k, v) in self.counts {
+            let k = if k.contains("0x22") {
+                k.replace("0x22", &tag)
+            } else {
+                format!("{k} {tag}")
+            };
+            *out.counts.entry(k).or_default() += v;
+        }
+        for (k, v) in self.errors {
+            *out.errors.entry(format!("{tag}: {k}")).or_default() += v;
+        }
+        out
+    }
 }
 
 fn hash_of(b: &[u8]) -> (u64, usize) {
@@ -148,7 +169,8 @@ struct Seen2 {
     rendered: AtomicUsize,
 }
 
-/// The models and lookup tables of one 0x22 BCH occurrence (survey B).
+/// The models, lookup tables, scene slots and animations of one BCH occurrence (survey B),
+/// under keys of its compat value ([`Tally::keyed`]).
 fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
     let key = hash_of(b);
     if let Some(known) = seen.models.lock().unwrap().get(&key).cloned() {
@@ -158,12 +180,45 @@ fn check_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally) {
     // per occurrence (kept for the next ones), and what is done once per distinct file
     let (mut own, mut once) = (Tally::default(), Tally::default());
     count_models(b, bch, seen, &mut own, &mut once);
+    let own = own.keyed(bch.header().compat);
     seen.models.lock().unwrap().insert(key, own.clone());
     t.merge(own);
     t.merge(once);
 }
 
+fn read_in(bch: &Bch, slot: Slot) -> bool {
+    h3d::support(bch.header().compat, slot) == Support::Read
+}
+
+/// The slots a compat value neither reads nor lists, by files and items (the textures are
+/// counted apart).
+fn count_unread(bch: &Bch, t: &mut Tally) {
+    let c = bch.header().compat;
+    for k in 0..bch.slot_count() as u8 {
+        let slot = match k {
+            0 => Slot::Models,
+            1 => Slot::Materials,
+            2 => Slot::Shaders,
+            3 => continue,
+            4 => Slot::Luts,
+            n => Slot::Raw(n),
+        };
+        if h3d::support(c, slot) == Support::Read || h3d::animation_listing(c, slot).is_some() {
+            continue;
+        }
+        match bch.entries(slot) {
+            Ok(e) if !e.is_empty() => {
+                t.add(format!("not read yet slot {k} files"));
+                t.add_n(format!("not read yet slot {k} items"), e.len());
+            }
+            Ok(_) => {}
+            Err(e) => t.fail(format!("slot {k} entries: {e}")),
+        }
+    }
+}
+
 fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tally) {
+    count_unread(bch, t);
     count_scene(b, bch, t);
     count_animations(b, bch, t, once);
     match bch.entries(Slot::Luts) {
@@ -174,15 +229,17 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
         Ok(_) => {}
         Err(e) => t.fail(format!("lut entries: {e}")),
     }
-    match h3d::luts(bch) {
-        Ok(l) => {
-            t.add_n("lut samplers 0x22", l.len());
-            // the survey counted the samplers of files with materials
-            if bch.entries(Slot::Materials).is_ok_and(|m| !m.is_empty()) {
-                t.add_n("lut samplers 0x22 with materials", l.len());
+    if read_in(bch, Slot::Luts) {
+        match h3d::luts(bch) {
+            Ok(l) => {
+                t.add_n("lut samplers 0x22", l.len());
+                // the survey counted the samplers of files with materials
+                if bch.entries(Slot::Materials).is_ok_and(|m| !m.is_empty()) {
+                    t.add_n("lut samplers 0x22 with materials", l.len());
+                }
             }
+            Err(e) => t.fail(format!("luts: {e}")),
         }
-        Err(e) => t.fail(format!("luts: {e}")),
     }
     let list = match h3d::models(bch) {
         Ok(l) => l,
@@ -205,6 +262,9 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
     for (_, why) in &neutral.failed {
         t.fail(format!("neutral: {why}"));
     }
+    for (_, what) in &neutral.unread {
+        t.add(format!("neutral models unread {what}"));
+    }
     for m in &list {
         let m = match m {
             Ok(m) => m,
@@ -224,6 +284,10 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
         }
         t.add("models 0x22");
         t.add_n("model materials 0x22", m.materials.len());
+        t.add_n(
+            "model materials 0x22 with parameters",
+            m.materials.iter().filter(|x| x.params.is_some()).count(),
+        );
         t.add_n("meshes 0x22", m.meshes.len());
         t.add_n("bones 0x22", m.bones.len());
         if m.meshes.is_empty() {
@@ -235,6 +299,12 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
                 t.add(format!("skinning kind {}", sub.skinning));
                 for d in &sub.draws {
                     t.add(format!("draw mode {}", d.mode));
+                    // the index width (survey table 3): every list bounded, and 16-bit lists
+                    // that reach past index 255
+                    t.add(format!("draw wide {}", d.wide));
+                    if d.wide && d.indices.iter().any(|&i| i >= 256) {
+                        t.add("draw wide past index 255");
+                    }
                 }
                 if sub.draws.is_empty() {
                     t.add("submeshes without a draw");
@@ -448,7 +518,7 @@ fn check(b: &[u8], place: &str, camelot: bool, seen: &Seen2, t: &mut Tally) {
     if h.stored_data() != h.data {
         t.add(format!("data runs into the relocation table {c:#04x}"));
     }
-    if c == 0x22 && !h.relocated() {
+    if !h.relocated() {
         check_models(b, &bch, seen, t);
     }
     if h3d::support(c, Slot::Textures) != Support::Read {
@@ -928,6 +998,116 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         }
     }
 
+    // survey B, tables 2, 3, 9 and §8.3: the other compat values, read as the gate table says
+    // (Task 7). Item counts per occurrence; meshes and draws equal the relocation counts of
+    // their vertex and index flags (table 3)
+    for (c, models, files, materials, params, meshes, wide, narrow, shaders) in [
+        (
+            0x21, 53_066, 53_066, 263_410, 263_410, 334_680, 153_178, 218_922, 1_650,
+        ),
+        (
+            0x07, 47_503, 47_503, 229_726, 229_726, 274_505, 120_114, 189_129, 82_240,
+        ),
+        (
+            0x08, 4_999, 4_999, 65_777, 65_777, 75_489, 7_255, 61_516, 320,
+        ),
+        (0x20, 60, 12, 306, 306, 309, 126, 183, 12),
+        // 0x04: 6,573 + 7 models; materials 39,846 + 16 slot-1 items, none with parameters
+        // read; shaders 12 + 36 (the 14-slot files)
+        (0x04, 6_580, 190, 39_862, 0, 39_868, 15_706, 24_168, 48),
+    ] {
+        let k = |key: &str| t.get(&format!("{key} {c:#04x}"));
+        let got = (
+            t.get(&format!("models {c:#04x}")),
+            t.get(&format!("model files {c:#04x}")),
+            t.get(&format!("model materials {c:#04x}")),
+            t.get(&format!("model materials {c:#04x} with parameters")),
+            t.get(&format!("meshes {c:#04x}")),
+            k("draw wide true"),
+            k("draw wide false"),
+            t.get(&format!("shaders {c:#04x}")),
+        );
+        let want = (
+            models, files, materials, params, meshes, wide, narrow, shaders,
+        );
+        assert_eq!(got, want, "{c:#x}");
+    }
+    for (c, n) in [
+        (0x21, 1_521_672),
+        (0x07, 1_401_158),
+        (0x08, 78_010),
+        (0x20, 60),
+        (0x04, 6_495),
+    ] {
+        assert_eq!(t.get(&format!("bones {c:#04x}")), n, "{c:#x}");
+    }
+    for (c, items, samplers) in [
+        (0x21, 25_920, 88_750),
+        (0x07, 27_592, 90_550),
+        (0x08, 4_026, 3_853),
+        (0x04, 2, 4),
+    ] {
+        assert_eq!(t.get(&format!("lut items {c:#04x}")), items, "{c:#x}");
+        assert_eq!(
+            t.get(&format!("lut samplers {c:#04x} with materials")),
+            samplers,
+            "{c:#x}"
+        );
+    }
+    for (key, n) in [
+        ("lights 0x08", 6_482),
+        ("light files 0x08", 1_668),
+        ("fogs 0x08", 2_916),
+        ("fog files 0x08", 1_307),
+        ("fog start <= end 0x08", 2_916),
+        ("fog density > 0 0x08", 2_916),
+        ("neutral models unread materials: not read yet 0x04", 6_580),
+        ("anim read slot 8 0x21", 7_984),
+        ("anim read slot 9 0x21", 369_466),
+        ("neutral listed visibility: not played yet 0x21", 174_020),
+    ] {
+        assert_eq!(t.get(key), n, "{key}");
+    }
+    // the animation items per compat value (table 2): every one listed, none played
+    for (c, slot, items) in [
+        (0x07, 8, 5_650),
+        (0x07, 9, 353_845),
+        (0x07, 10, 169_630),
+        (0x08, 8, 12_137),
+        (0x08, 9, 48_105),
+        (0x08, 10, 45_941),
+        (0x20, 9, 33),
+        (0x04, 8, 56),
+        (0x04, 9, 1_944 + 56),
+    ] {
+        assert_eq!(t.get(&format!("anim items {c:#04x} slot {slot}")), items);
+        assert_eq!(
+            t.get(&format!("anim listed slot {slot} {c:#04x}")),
+            items,
+            "{c:#x} slot {slot}"
+        );
+        assert_eq!(
+            t.get(&format!(
+                "neutral listed slot {slot}: not played yet {c:#04x}"
+            )),
+            items
+        );
+    }
+    // what stays not read yet, by slot (table 2)
+    for (key, n) in [
+        ("not read yet slot 1 items 0x04", 39_862),
+        ("not read yet slot 5 items 0x07", 280),
+        ("not read yet slot 5 items 0x21", 230),
+        ("not read yet slot 6 items 0x08", 2_105),
+        ("not read yet slot 6 items 0x07", 8),
+        ("not read yet slot 11 items 0x08", 28),
+        ("not read yet slot 12 items 0x08", 2_011),
+        ("not read yet slot 12 items 0x07", 8),
+        ("not read yet slot 14 items 0x08", 1_614),
+    ] {
+        assert_eq!(t.get(key), n, "{key}");
+    }
+
     // width and height in register 0x082: the PICA's order wins by far (a wrong order would
     // win about half); the rate is printed above
     let (win, loss, _, _, dims) = rate(&t, "stat dims");
@@ -976,7 +1156,40 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
             .all(|k| k.frame.is_finite() && k.value.is_finite() && k.in_slope.is_finite());
         t.add(format!("anim keys finite {finite}"));
     };
+    for slot in [8u8, 9, 10] {
+        if h3d::animation_listing(bch.header().compat, Slot::Raw(slot)).is_none() {
+            continue;
+        }
+        let list = match h3d::animation_items(bch, Slot::Raw(slot)) {
+            Ok(list) => list,
+            Err(e) => {
+                t.fail(format!("anim listed slot {slot}: {e}"));
+                continue;
+            }
+        };
+        for (_, a) in list {
+            let a = match a {
+                Ok(a) => a,
+                Err(e) => {
+                    t.fail(format!("anim listed slot {slot}: {e}"));
+                    continue;
+                }
+            };
+            t.add(format!("anim listed slot {slot}"));
+            t.add_n(
+                format!("anim listed elements slot {slot}"),
+                a.count as usize,
+            );
+            for e in a.elements.iter().flatten() {
+                t.add(format!("anim head slot {slot} type {}", e.kind));
+                t.add(format!("anim head named {}", e.name.is_some()));
+            }
+        }
+    }
     for slot in [8u8, 9] {
+        if !read_in(bch, Slot::Raw(slot)) {
+            continue;
+        }
         let list = match h3d::animations(bch, Slot::Raw(slot)) {
             Ok(list) => list,
             Err(e) => {
@@ -1113,7 +1326,12 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         .entries(Slot::Luts)
         .map(|e| e.into_iter().map(|e| e.name).collect())
         .unwrap_or_default();
-    match h3d::lights(bch) {
+    let lights = if read_in(bch, Slot::Raw(5)) {
+        h3d::lights(bch)
+    } else {
+        Ok(Vec::new())
+    };
+    match lights {
         Ok(list) => {
             if !list.is_empty() {
                 t.add("light files 0x22");
@@ -1168,7 +1386,12 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         }
         Err(e) => t.fail(format!("lights: {e}")),
     }
-    match h3d::fogs(bch) {
+    let fogs = if read_in(bch, Slot::Raw(7)) {
+        h3d::fogs(bch)
+    } else {
+        Ok(Vec::new())
+    };
+    match fogs {
         Ok(list) => {
             if !list.is_empty() {
                 t.add("fog files 0x22");
@@ -1217,10 +1440,14 @@ fn count_scene(b: &[u8], bch: &Bch, t: &mut Tally) {
         }
         Err(e) => t.fail(format!("neutral shaders: {e}")),
     }
-    if let Err(e) = citrustool_model::bch::lights(b) {
+    if read_in(bch, Slot::Raw(5))
+        && let Err(e) = citrustool_model::bch::lights(b)
+    {
         t.fail(format!("neutral lights: {e}"));
     }
-    if let Err(e) = citrustool_model::bch::fogs(b) {
+    if read_in(bch, Slot::Raw(7))
+        && let Err(e) = citrustool_model::bch::fogs(b)
+    {
         t.fail(format!("neutral fogs: {e}"));
     }
 }

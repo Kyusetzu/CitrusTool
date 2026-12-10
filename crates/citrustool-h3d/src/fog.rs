@@ -1,6 +1,6 @@
-//! Fog (slot 7, survey §8.1 and §11), compat 0x22: 64-byte items. After the name (+0) come the
-//! fog type (+40, 0 ×77, 1 ×2,077, 2 ×776 in the samples), a flag byte (+41, bit 0 copied by the
-//! game), the colour bytes (+44), the start (+48), the end (+52) and the density (+56).
+//! Fog (slot 7, survey §8.1 and §11), compat 0x22 and 0x08: 64-byte items. After the name (+0) come
+//! the fog type (+40, 0 ×77, 1 ×2,077, 2 ×776 in the samples), a flag byte (+41, bit 0 copied by
+//! the game), the colour bytes (+44), the start (+48), the end (+52) and the density (+56).
 
 use crate::items::{Ctx, gate, raw};
 use crate::{Bch, H3dError, Slot};

@@ -3,8 +3,10 @@
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
 //! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
 //! Models, materials, the skeleton, lookup tables, lights, fog, shader items and the skeletal
-//! and material animations are read for compat 0x22 (survey B); cameras, the scene slot, the
-//! visibility animations' payloads and slots 11–13 stay unread.
+//! and material animations are read where survey B's gate table proves them ([`support`]): all
+//! of them in 0x22, fewer in 0x21, 0x07, 0x08, 0x20 and 0x04, whose animations are only listed
+//! ([`animation_listing`]). Cameras, the scene slot, the visibility animations' payloads and
+//! slots 11–13 stay unread.
 //!
 //! A BCH is bounded by its header: it may sit in front of bytes that are not its own (a tail),
 //! and only its extent is read. Every offset and count is checked against that extent with
@@ -29,20 +31,20 @@ pub mod testing;
 pub mod texture;
 
 pub use anim::{
-    Channel, H3dAnimation, H3dBaked, H3dCurve, H3dElement, H3dKey, H3dValue, Part, Track,
-    animations,
+    Channel, H3dAnimation, H3dAnimationItem, H3dBaked, H3dCurve, H3dElement, H3dElementHead,
+    H3dKey, H3dValue, Part, Track, animation_items, animations,
 };
 pub use error::H3dError;
 pub use fog::{H3dFog, fogs};
 pub use header::{Header, Span, head_count, header, header_len, is_bch};
 pub use light::{H3dLight, lights};
 pub use lut::{H3dLut, luts};
-pub use material::{H3dMaterial, H3dStage};
+pub use material::{H3dMaterial, H3dParams, H3dStage};
 pub use model::{
     H3dAttribute, H3dBox, H3dDraw, H3dMesh, H3dModel, H3dSubmesh, H3dVertexLayout, models,
 };
 pub use reloc::{Reloc, target};
-pub use sections::{Bch, Entry, Section, Slot, Support, support};
+pub use sections::{Bch, Entry, Listing, Section, Slot, Support, animation_listing, support};
 pub use shader::{H3dShader, shaders};
 pub use skeleton::H3dBone;
 pub use texture::{BchTexture, textures};
@@ -247,8 +249,10 @@ mod tests {
         let bch = Bch::parse(&b).unwrap();
         for slot in [Slot::Raw(5), Slot::Raw(7), Slot::Shaders] {
             assert_eq!(support(0x22, slot), Support::Read);
-            assert_eq!(support(0x21, slot), Support::NotReadYet);
         }
+        // 0x21's lights and fog are not checked by the survey; its shaders pass
+        assert_eq!(support(0x21, Slot::Raw(5)), Support::NotReadYet);
+        assert_eq!(support(0x21, Slot::Shaders), Support::Read);
         // cameras and the scene stay unread
         assert_eq!(support(0x22, Slot::Raw(6)), Support::NotReadYet);
         assert_eq!(support(0x22, Slot::Raw(14)), Support::NotReadYet);
@@ -302,7 +306,7 @@ mod tests {
         let bch = Bch::parse(&b21).unwrap();
         assert!(matches!(lights(&bch), Err(H3dError::NotReadYet { .. })));
         assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
-        assert!(matches!(shaders(&bch), Err(H3dError::NotReadYet { .. })));
+        assert_eq!(shaders(&bch).unwrap().len(), 1);
     }
 
     #[test]
@@ -434,14 +438,16 @@ mod tests {
         let mat = &m.materials[0];
         assert_eq!(mat.name, "skin");
         assert_eq!(mat.textures[0].as_deref(), Some("tex"));
-        assert_eq!(mat.colors[2], 0xFF80_4020);
-        let stage = &mat.stages[0];
+        let params = mat.params.as_ref().unwrap();
+        assert_eq!(params.name, "skin");
+        assert_eq!(params.colors[2], 0xFF80_4020);
+        let stage = &params.stages[0];
         assert_eq!((stage.sources, stage.combine), (0x0003_0003, 0x0001_0001));
         assert_eq!(stage.constant, 0xFF00_FF00);
         assert_eq!(mat.register(0x104), Some(1 | 6 << 4 | 0x20 << 8));
         assert_eq!(mat.unit_register(0x083), Some(2 | 3 << 12));
-        assert_eq!(mat.lut_sets[0].as_deref(), Some("LutSet"));
-        assert_eq!(mat.lut_samplers[0].as_deref(), Some("glow"));
+        assert_eq!(params.lut_sets[0].as_deref(), Some("LutSet"));
+        assert_eq!(params.lut_samplers[0].as_deref(), Some("glow"));
         // the skeleton
         let names: Vec<_> = m.bones.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["root", "arm"]);
@@ -454,17 +460,16 @@ mod tests {
         assert_eq!(tables[0].0, "LutSet/glow");
         assert_eq!(tables[0].1.words.len(), 256);
         assert_eq!(tables[0].1.words[255], 4095);
-        // 0x21 is not read yet
-        let b = testing::scene(0x21, 15, &[("tex", 8, 8, 0, 1)], &testing::model_scene());
+        // 0x20's lookup tables are not read (the samples have none)
+        let b = testing::scene(0x20, 15, &[("tex", 8, 8, 0, 1)], &testing::model_scene());
         let bch = Bch::parse(&b).unwrap();
         assert_eq!(
-            models(&bch).unwrap_err(),
+            luts(&bch).unwrap_err(),
             H3dError::NotReadYet {
-                compat: 0x21,
-                slot: Slot::Models
+                compat: 0x20,
+                slot: Slot::Luts
             }
         );
-        assert!(matches!(luts(&bch), Err(H3dError::NotReadYet { .. })));
     }
 
     #[test]
@@ -950,7 +955,7 @@ mod tests {
         let bch = Bch::parse(&b).unwrap();
         for slot in [8, 9] {
             assert_eq!(support(0x22, Slot::Raw(slot)), Support::Read);
-            assert_eq!(support(0x21, Slot::Raw(slot)), Support::NotReadYet);
+            assert_eq!(support(0x07, Slot::Raw(slot)), Support::NotReadYet);
         }
         let wave = read_slot(&bch, 8);
         assert_eq!(wave.len(), 1);
@@ -1268,5 +1273,327 @@ mod tests {
             bad[at] = v;
             fails(&bad, &format!("byte {v}"));
         }
+    }
+
+    /// Survey B's read gate (table 9), copied: the slots each compat value reads. Models carry
+    /// their skeleton; "–" and `raw` are not read.
+    const GATE: [(u8, &[u8]); 6] = [
+        (0x22, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
+        (0x21, &[0, 1, 2, 3, 4, 8, 9]),
+        (0x07, &[0, 1, 2, 3, 4]),
+        (0x08, &[0, 1, 2, 3, 4, 5, 7]),
+        (0x20, &[0, 1, 2, 3]),
+        (0x04, &[0, 2, 3, 4]),
+    ];
+
+    fn slot_of(k: u8) -> Slot {
+        match k {
+            0 => Slot::Models,
+            1 => Slot::Materials,
+            2 => Slot::Shaders,
+            3 => Slot::Textures,
+            4 => Slot::Luts,
+            n => Slot::Raw(n),
+        }
+    }
+
+    #[test]
+    fn support_matches_the_survey_gate_table() {
+        for (compat, read) in GATE {
+            for k in 0..15u8 {
+                let want = if read.contains(&k) {
+                    Support::Read
+                } else {
+                    Support::NotReadYet
+                };
+                assert_eq!(support(compat, slot_of(k)), want, "{compat:#x} slot {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ungated_version_shows_not_read_yet() {
+        // 0x07 reads its shaders and textures; its lights and fog are not read yet
+        let b = testing::scene(0x07, 15, &[("tex", 8, 8, 0, 1)], &testing::lit_scene());
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(textures(&bch).unwrap().len(), 1);
+        assert_eq!(shaders(&bch).unwrap().len(), 1);
+        assert_eq!(
+            lights(&bch).unwrap_err(),
+            H3dError::NotReadYet {
+                compat: 0x07,
+                slot: Slot::Raw(5)
+            }
+        );
+        assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
+        // 0x20 has no lookup tables to read, 0x21 no lights
+        let b = testing::scene(0x21, 15, &[("tex", 8, 8, 0, 1)], &testing::lit_scene());
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(textures(&bch).unwrap().len(), 1);
+        assert!(matches!(lights(&bch), Err(H3dError::NotReadYet { .. })));
+    }
+
+    #[test]
+    fn a_0x21_bch_reads_as_its_0x22_twin() {
+        // the fixture lays 0x21 out as 0x22 (survey table 9: every rule passes)
+        for scene in [testing::model_scene(), testing::animated_scene()] {
+            let b22 = testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene);
+            let mut b21 = b22.clone();
+            b21[4] = 0x21;
+            b21[5] = 0x21;
+            let (bch21, bch22) = (Bch::parse(&b21).unwrap(), Bch::parse(&b22).unwrap());
+            assert_eq!(models(&bch21).unwrap(), models(&bch22).unwrap());
+            assert_eq!(luts(&bch21).unwrap(), luts(&bch22).unwrap());
+            for slot in [8, 9] {
+                assert_eq!(
+                    animations(&bch21, Slot::Raw(slot)).unwrap(),
+                    animations(&bch22, Slot::Raw(slot)).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_baked_part_that_is_no_number_fails_its_animation() {
+        // a constant translation and a rotation track, each with a value that is no number
+        for at in ["constant", "track"] {
+            let mut scene = testing::animated_scene();
+            let root = &mut scene.animations[0].elements[1];
+            match (at, &mut root.words[..]) {
+                ("constant", [.., testing::WordSpec::Floats(v)]) => v[1] = f32::NAN,
+                ("track", [_, testing::WordSpec::Track { values, .. }, _]) => {
+                    values[5] = f32::INFINITY
+                }
+                _ => unreachable!(),
+            }
+            let b = testing::scene(0x22, 15, &[], &scene);
+            let bch = Bch::parse(&b).unwrap();
+            let list = animations(&bch, Slot::Raw(8)).unwrap();
+            assert!(list[0].1.is_err(), "{at}: {:?}", list[0].1);
+        }
+    }
+
+    /// The models of `scene` in `compat` read as they do in 0x22: the same names, materials (with
+    /// their parameters where `compat` reads them, none where not), skeleton, meshes, draws and
+    /// vertex values. The vertex buffers' places differ with the header's length.
+    fn reads_as_0x22(compat: u8, scene: &testing::Scene) {
+        let b22 = testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], scene);
+        let bx = testing::scene(compat, 15, &[("tex", 8, 8, 0, 1)], scene);
+        let (bch22, bchx) = (Bch::parse(&b22).unwrap(), Bch::parse(&bx).unwrap());
+        let (m22, mx) = (models(&bch22).unwrap(), models(&bchx).unwrap());
+        assert_eq!(m22.len(), mx.len());
+        let params = support(compat, Slot::Materials) == Support::Read;
+        for (a, b) in m22.into_iter().zip(mx) {
+            let (a, b) = (a.unwrap(), b.unwrap_or_else(|e| panic!("{compat:#x}: {e}")));
+            assert_eq!(
+                (&a.name, &a.bones, &a.visibility),
+                (&b.name, &b.bones, &b.visibility)
+            );
+            assert_eq!(a.materials.len(), b.materials.len());
+            for (ma, mb) in a.materials.iter().zip(&b.materials) {
+                assert_eq!(
+                    (&ma.name, &ma.textures, &ma.units, ma.borders),
+                    (&mb.name, &mb.textures, &mb.units, mb.borders),
+                    "{compat:#x}"
+                );
+                assert_eq!(mb.borders, [0xFF00_0001, 0xFF00_0011, 0xFF00_0021]);
+                if params {
+                    assert_eq!(ma.params, mb.params, "{compat:#x}");
+                } else {
+                    assert!(ma.params.is_some() && mb.params.is_none(), "{compat:#x}");
+                }
+            }
+            assert_eq!(a.meshes.len(), b.meshes.len());
+            for (x, y) in a.meshes.iter().zip(&b.meshes) {
+                assert_eq!(
+                    (x.material, x.visibility, x.layer, x.center, x.vertices),
+                    (y.material, y.visibility, y.layer, y.center, y.vertices)
+                );
+                assert_eq!(
+                    (&x.submeshes, x.bounds),
+                    (&y.submeshes, y.bounds),
+                    "{compat:#x}"
+                );
+                let (lx, ly) = (&x.layout, &y.layout);
+                assert_eq!(
+                    (&lx.attributes, lx.stride, lx.uniforms),
+                    (&ly.attributes, ly.stride, ly.uniforms)
+                );
+                for attr in &lx.attributes {
+                    for v in 0..x.vertices {
+                        assert_eq!(lx.get(&b22, attr, v), ly.get(&bx, attr, v), "{compat:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_0x07_bch_reads_its_models_with_88_byte_model_materials() {
+        reads_as_0x22(0x07, &testing::model_scene());
+        reads_as_0x22(0x07, &testing::skinned_triangle_scene());
+    }
+
+    #[test]
+    fn a_0x08_bch_reads_its_models_lights_and_fog() {
+        reads_as_0x22(0x08, &testing::model_scene());
+        reads_as_0x22(0x08, &testing::skinned_triangle_scene());
+        let b22 = testing::scene(0x22, 15, &[], &testing::lit_scene());
+        let b08 = testing::scene(0x08, 15, &[], &testing::lit_scene());
+        let (b22, b08) = (Bch::parse(&b22).unwrap(), Bch::parse(&b08).unwrap());
+        assert_eq!(lights(&b08).unwrap(), lights(&b22).unwrap());
+        assert_eq!(fogs(&b08).unwrap(), fogs(&b22).unwrap());
+        assert_eq!(shaders(&b08).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_0x20_bch_reads_its_models() {
+        reads_as_0x22(0x20, &testing::model_scene());
+        // 0x20 has no lookup tables in the samples: not read
+        let b = testing::scene(0x20, 15, &[], &testing::model_scene());
+        assert!(matches!(
+            luts(&Bch::parse(&b).unwrap()),
+            Err(H3dError::NotReadYet { .. })
+        ));
+    }
+
+    #[test]
+    fn a_0x04_bch_reads_its_models_without_material_parameters() {
+        reads_as_0x22(0x04, &testing::model_scene());
+        let b = testing::scene(0x04, 15, &[], &testing::model_scene());
+        let bch = Bch::parse(&b).unwrap();
+        assert_eq!(luts(&bch).unwrap().len(), 1);
+        assert_eq!(support(0x04, Slot::Materials), Support::NotReadYet);
+        // the 14-entry content header of one family reads the same
+        let b14 = testing::scene(0x04, 14, &[], &testing::model_scene());
+        let m = models(&Bch::parse(&b14).unwrap()).unwrap();
+        assert_eq!(m[0].as_ref().unwrap().bones.len(), 2);
+    }
+
+    #[test]
+    fn index_widths_follow_each_compat_values_flags() {
+        // model_scene has a 16-bit and an 8-bit index list
+        for compat in [0x04, 0x07, 0x08, 0x20, 0x21, 0x22] {
+            let b = testing::scene(compat, 15, &[], &testing::model_scene());
+            let m = models(&Bch::parse(&b).unwrap()).unwrap().remove(0).unwrap();
+            let wide: Vec<bool> = m
+                .meshes
+                .iter()
+                .flat_map(|x| &x.submeshes)
+                .flat_map(|s| &s.draws)
+                .map(|d| d.wide)
+                .collect();
+            assert_eq!(wide, [true, false], "{compat:#x}");
+        }
+    }
+
+    #[test]
+    fn older_versions_list_their_animation_items() {
+        for compat in [0x04, 0x07, 0x08, 0x20] {
+            let b = testing::scene(compat, 15, &[], &testing::animated_scene());
+            let bch = Bch::parse(&b).unwrap();
+            for slot in [8, 9, 10] {
+                let want = if compat == 0x08 {
+                    Listing::Headers
+                } else {
+                    Listing::Items
+                };
+                assert_eq!(animation_listing(compat, Slot::Raw(slot)), Some(want));
+                // the curves are not read
+                assert!(matches!(
+                    animations(&bch, Slot::Raw(slot)),
+                    Err(H3dError::NotReadYet { .. })
+                ));
+                let items = animation_items(&bch, Slot::Raw(slot)).unwrap();
+                assert_eq!(items.len(), 1, "{compat:#x} slot {slot}");
+                let (name, item) = &items[0];
+                let item = item.as_ref().unwrap();
+                assert_eq!(name, &item.name);
+                let (frames, elements) = match slot {
+                    8 => (20.0, 2),
+                    9 => (10.0, 5),
+                    _ => (4.0, 1),
+                };
+                assert_eq!((item.frames, item.count), (frames, elements));
+                match (compat, &item.elements) {
+                    (0x08, Some(heads)) => {
+                        assert_eq!(heads.len(), elements as usize);
+                        if slot == 8 {
+                            let arm = &heads[0];
+                            assert_eq!(
+                                (arm.name.as_deref(), arm.target, arm.kind),
+                                (Some("arm"), 0, 4)
+                            );
+                            assert_eq!(arm.flags & 0x70000, 0x70000);
+                            assert_eq!(heads[1].kind, 7);
+                        }
+                    }
+                    (0x08, None) => panic!("0x08 reads the element headers"),
+                    (_, e) => assert!(e.is_none(), "{compat:#x}"),
+                }
+            }
+            // slots 11–13 are not listed so
+            assert_eq!(animation_listing(compat, Slot::Raw(11)), None);
+            assert!(matches!(
+                animation_items(&bch, Slot::Raw(11)),
+                Err(H3dError::NotReadYet { .. })
+            ));
+        }
+        // 0x22 and 0x21 play slots 8 and 9 and list none
+        assert_eq!(animation_listing(0x22, Slot::Raw(8)), None);
+        assert_eq!(animation_listing(0x21, Slot::Raw(10)), None);
+    }
+
+    #[test]
+    fn hostile_words_of_the_older_versions_fail_without_allocating() {
+        // a 0x04 model's bone count (+108) and a 0x07 model's material count (+56)
+        for (compat, at) in [(0x04, 108), (0x07, 56), (0x08, 68)] {
+            let b = testing::scene(compat, 15, &[], &testing::model_scene());
+            let mut bad = b.clone();
+            put_u32(&mut bad, model_item(&b, 0) + at, u32::MAX);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| models(&bch).map(|m| m.into_iter().all(|m| m.is_err())));
+            assert_eq!(r, Ok(true), "{compat:#x} +{at}");
+            assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
+        }
+        // an animation's element count, read as items and as headers
+        for compat in [0x07, 0x08] {
+            let b = testing::scene(compat, 15, &[], &testing::animated_scene());
+            let item = slot_item(&b, 8, 0);
+            let mut bad = b.clone();
+            put_u32(&mut bad, item + 16, u32::MAX);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| {
+                animation_items(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+            });
+            assert_eq!(r, Ok(true), "{compat:#x}");
+            assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
+            // an element table that names one element over and over
+            let table = header(&b).unwrap().main.offset as usize + u32_at(&b, item + 12) as usize;
+            let first = u32_at(&b, table);
+            let mut bad = b.clone();
+            put_u32(&mut bad, item + 16, 1 << 20);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| {
+                animation_items(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+            });
+            assert_eq!(r, Ok(true), "{compat:#x} {first:#x}");
+            assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
+        }
+    }
+
+    #[test]
+    fn a_visibility_bit_of_0xffff_is_kept_raw() {
+        // 60 0x07 model occurrences in the samples give a mesh this word (survey table 9 says
+        // the rule passes; the real check found these): it is kept as stored, not indexed
+        let mut scene = testing::model_scene();
+        scene.models[0].meshes[0].group = 0xFFFF;
+        let b = testing::scene(0x07, 15, &[], &scene);
+        let m = models(&Bch::parse(&b).unwrap()).unwrap().remove(0).unwrap();
+        assert_eq!(m.meshes[0].visibility, 0xFFFF);
+        // any other bit past the set still fails the model
+        scene.models[0].meshes[0].group = 2;
+        let b = testing::scene(0x07, 15, &[], &scene);
+        assert!(models(&Bch::parse(&b).unwrap()).unwrap()[0].is_err());
     }
 }

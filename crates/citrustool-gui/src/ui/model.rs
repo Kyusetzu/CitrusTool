@@ -2022,6 +2022,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pictures_of_more_than_65536_frames_are_refused() {
+        let f = fixture();
+        let mut h = animated_harness(&f);
+        choose_wave(&mut h);
+        let folder = f.dir.path().join("frames");
+        let video = f.dir.path().join("video.png");
+        let pane = &mut h.state_mut().model_panes[0];
+        pane.open.as_mut().unwrap().player.frames = 65537.0;
+        pane.save_frames(&folder, (1, 1), false);
+        assert!(!folder.exists(), "no frame is written");
+        pane.save_video(&video, false);
+        assert!(!video.exists());
+        assert!(matches!(
+            pane.open.as_ref().unwrap().status,
+            Some(crate::state::Status::Error(_))
+        ));
+    }
+
+    #[test]
     fn save_for_blender_exports_gltf_with_the_animation() {
         let f = fixture();
         let mut h = animated_harness(&f);

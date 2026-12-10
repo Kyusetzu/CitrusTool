@@ -1,4 +1,4 @@
-//! Animations (slots 8–13, survey §9 and §11), compat 0x22. An animation item (24 bytes)
+//! Animations (slots 8–13, survey §9 and §11). An animation item (24 bytes)
 //! holds its name (+0), raw flags (+4), its frame count (+8, f32) and a kind-0 table of
 //! elements with its count (+12, +16); +20 is raw.
 //!
@@ -24,14 +24,16 @@
 //! scale (+24), 1 / (end − start) (+28) and a kind-0 offset to the keys (+32). The key layouts
 //! are in [`key`].
 //!
-//! Only slots 8 (skeletal) and 9 (material) are read ([`crate::support`]); slot 10's payloads
-//! and slots 11–13 are `raw`.
+//! Slots 8 (skeletal) and 9 (material) are read in 0x22 and 0x21 ([`crate::support`]); slot
+//! 10's payloads and slots 11–13 are `raw`. In 0x07, 0x20 and 0x04 the items of slots 8–10 are
+//! listed, in 0x08 with their elements' headers ([`animation_items`]); their curves are `raw`
+//! (0x08's sit behind a 20-byte wrapper the survey has not reconciled).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::items::{Ctx, gate, raw};
-use crate::{Bch, H3dError, Slot};
+use crate::{Bch, H3dError, Listing, Slot};
 
 /// What one read of a file may decode in all, in elements, keys and track frames: no real file
 /// comes near, and it keeps a file whose tables name one element over and over small.
@@ -142,6 +144,62 @@ pub struct Track {
     pub values: Vec<f32>,
 }
 
+/// An animation item of a compat value whose curves are not read ([`crate::animation_listing`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dAnimationItem {
+    pub name: String,
+    /// +8.
+    pub frames: f32,
+    /// The element count (+16).
+    pub count: u32,
+    /// The elements' headers, where they are read (0x08).
+    pub elements: Option<Vec<H3dElementHead>>,
+    /// +4 and +20 as (offset, word).
+    pub raw: Vec<(u32, u32)>,
+}
+
+/// An element's header (survey §9.2): its name, target code, value type and channel flags.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dElementHead {
+    /// None where the word is not a name (as in slots 11–13 of 0x22).
+    pub name: Option<String>,
+    pub target: u16,
+    pub kind: u16,
+    pub flags: u32,
+}
+
+/// One listed item by its name, read or failed by itself.
+pub type NamedItem = (String, Result<H3dAnimationItem, H3dError>);
+
+/// The items of animation slot `slot` where [`crate::animation_listing`] lists them, each read
+/// or failed by itself: their names, frame counts and element counts, and in 0x08 their
+/// elements' headers, whose value type must have a known payload size. Everywhere else the
+/// slot is refused as not read yet.
+pub fn animation_items(bch: &Bch, slot: Slot) -> Result<Vec<NamedItem>, H3dError> {
+    let compat = bch.header().compat;
+    let Some(listing) = crate::animation_listing(compat, slot) else {
+        return Err(H3dError::NotReadYet { compat, slot });
+    };
+    let entries = bch.entries(slot)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut r = Reader {
+        ctx: Ctx::new(bch),
+        budget: MAX_UNPACKED,
+        frames: MAX_FRAMES,
+        curves: HashMap::new(),
+        tracks: HashMap::new(),
+    };
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            let a = r.item(e.offset, &e.name, listing == Listing::Headers);
+            (e.name, a)
+        })
+        .collect())
+}
+
 /// The payload words of each value type (survey §9.2); type 1 has no known layout.
 fn payload_words(kind: u16) -> Option<u32> {
     Some(match kind {
@@ -223,7 +281,9 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn animation(&mut self, at: u32, name: &str) -> Result<H3dAnimation, H3dError> {
+    /// An item's frame count, and its element table with the element count (none when the
+    /// count is 0), the table paid for: each entry and its payload words.
+    fn header(&mut self, at: u32, name: &str) -> Result<(f32, Option<(u32, u32)>), H3dError> {
         let what = "animation";
         self.ctx.item(at, 24, what)?;
         let frames = self.ctx.float(at + 8)?;
@@ -231,31 +291,43 @@ impl Reader<'_> {
             return Err(bad(what, format!("{name}: a frame count of {frames}")));
         }
         let count = self.ctx.word(at + 16)?;
-        let mut elements = Vec::new();
-        if count > 0 {
-            let table = self
-                .ctx
-                .offset(at + 12)?
-                .ok_or_else(|| bad(what, format!("{name}: its elements have no offset")))?;
-            self.ctx.array(table, count, 4, what)?;
-            // a table may name one element over and over: each entry pays for itself and its
-            // words before anything is built (what cannot be read pays 1 and fails below)
-            let mut cost = u64::from(count);
-            for i in 0..count {
-                if let Ok(Some(e)) = self.ctx.offset(table + 4 * i)
-                    && let Ok(word) = self.ctx.word(e + 4)
-                    && let Some(words) = payload_words((word >> 16) as u16)
-                {
-                    cost += u64::from(words);
-                }
+        if count == 0 {
+            return Ok((frames, None));
+        }
+        let table = self
+            .ctx
+            .offset(at + 12)?
+            .ok_or_else(|| bad(what, format!("{name}: its elements have no offset")))?;
+        self.ctx.array(table, count, 4, what)?;
+        // a table may name one element over and over: each entry pays for itself and its
+        // words before anything is built (what cannot be read pays 1 and fails below)
+        let mut cost = u64::from(count);
+        for i in 0..count {
+            if let Ok(Some(e)) = self.ctx.offset(table + 4 * i)
+                && let Ok(word) = self.ctx.word(e + 4)
+                && let Some(words) = payload_words((word >> 16) as u16)
+            {
+                cost += u64::from(words);
             }
-            self.spend(cost)?;
+        }
+        self.spend(cost)?;
+        Ok((frames, Some((table, count))))
+    }
+
+    /// The offset of element `i` of the table at `table`.
+    fn element_at(&self, table: u32, i: u32, name: &str) -> Result<u32, H3dError> {
+        self.ctx
+            .offset(table + 4 * i)?
+            .ok_or_else(|| bad("animation", format!("{name}: element {i} has no offset")))
+    }
+
+    fn animation(&mut self, at: u32, name: &str) -> Result<H3dAnimation, H3dError> {
+        let (frames, table) = self.header(at, name)?;
+        let mut elements = Vec::new();
+        if let Some((table, count)) = table {
             elements.reserve(count as usize);
             for i in 0..count {
-                let e = self
-                    .ctx
-                    .offset(table + 4 * i)?
-                    .ok_or_else(|| bad(what, format!("{name}: element {i} has no offset")))?;
+                let e = self.element_at(table, i, name)?;
                 elements.push(self.element(e)?);
             }
         }
@@ -264,6 +336,53 @@ impl Reader<'_> {
             frames,
             elements,
             raw: raw(&self.ctx, at, &[(4, 8), (20, 24)])?,
+        })
+    }
+
+    /// A listed item: its header, and with `heads` its elements' headers.
+    fn item(&mut self, at: u32, name: &str, heads: bool) -> Result<H3dAnimationItem, H3dError> {
+        let (frames, table) = self.header(at, name)?;
+        let count = table.map_or(0, |(_, n)| n);
+        let elements = if heads {
+            let mut out = Vec::with_capacity(count as usize);
+            if let Some((table, count)) = table {
+                for i in 0..count {
+                    let e = self.element_at(table, i, name)?;
+                    out.push(self.head(e)?);
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        Ok(H3dAnimationItem {
+            name: name.to_string(),
+            frames,
+            count,
+            elements,
+            raw: raw(&self.ctx, at, &[(4, 8), (20, 24)])?,
+        })
+    }
+
+    /// An element's header, whose value type must have a known payload, all inside main.
+    fn head(&mut self, at: u32) -> Result<H3dElementHead, H3dError> {
+        let what = "animation element";
+        self.ctx.item(at, 12, what)?;
+        let name = self.ctx.name(at)?;
+        let word = self.ctx.word(at + 4)?;
+        let (target, kind) = (word as u16, (word >> 16) as u16);
+        let words = payload_words(kind).ok_or_else(|| {
+            bad(
+                what,
+                format!("the element at {at:#x}: value type {kind} has no known layout"),
+            )
+        })?;
+        self.ctx.item(at + 12, 4 * words, what)?;
+        Ok(H3dElementHead {
+            name,
+            target,
+            kind,
+            flags: self.ctx.word(at + 8)?,
         })
     }
 
@@ -320,7 +439,13 @@ impl Reader<'_> {
                             self.ctx.item(target, 4 * width as u32, what)?;
                             let values = (0..width as u32)
                                 .map(|i| self.ctx.float(target + 4 * i))
-                                .collect::<Result<_, _>>()?;
+                                .collect::<Result<Vec<f32>, _>>()?;
+                            if !values.iter().all(|v| v.is_finite()) {
+                                return Err(bad(
+                                    what,
+                                    format!("{name}: a type-7 constant is not a number"),
+                                ));
+                            }
                             return Ok(Some(Part::Constant(values)));
                         }
                         self.track(target, width).map(|t| Some(Part::Track(t)))
@@ -395,7 +520,10 @@ impl Reader<'_> {
         self.spend(u64::from(floats))?;
         let values = (0..floats)
             .map(|i| self.ctx.float(list + 4 * i))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<f32>, _>>()?;
+        if !values.iter().all(|v| v.is_finite()) {
+            return Err(bad(what, "a value is not a number"));
+        }
         let t = Arc::new(Track {
             start,
             end,

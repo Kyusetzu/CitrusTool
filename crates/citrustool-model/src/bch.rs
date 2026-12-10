@@ -1,5 +1,7 @@
-//! BCH models (compat 0x22) in the neutral form, read through `citrustool-h3d` to the layouts
-//! of `docs/research/2026-11-30-bch-struct-survey.md` (survey B). The functions mirror their
+//! BCH models in the neutral form, read through `citrustool-h3d` to the layouts of
+//! `docs/research/2026-11-30-bch-struct-survey.md` (survey B), in the compat values its gate
+//! table reads ([`h3d::support`]); 0x04's material parameters are not read yet and take the
+//! neutral default. The functions mirror their
 //! [`crate::cgfx`] namesakes, so the renderer, the exports, the project and the front ends take
 //! BCH as they take CGFX.
 //!
@@ -17,7 +19,8 @@
 //!   lighting switches, texture coordinates untransformed, every mesh shown, no billboard.
 
 use citrustool_h3d::{
-    self as h3d, Bch, H3dError, H3dMaterial, H3dMesh, H3dModel, Slot, Support, skeleton::UNIT_SCALE,
+    self as h3d, Bch, H3dError, H3dMaterial, H3dMesh, H3dModel, H3dParams, Slot, Support,
+    skeleton::UNIT_SCALE,
 };
 
 use crate::ModelError;
@@ -65,6 +68,9 @@ fn gate(bch: &Bch) -> Result<bool, ModelError> {
 pub struct BchModels {
     pub models: Vec<Model>,
     pub failed: Vec<(String, String)>,
+    /// (model, what) for what a model that reads holds and is not read yet: its materials'
+    /// parameters in 0x04, which take the neutral default.
+    pub unread: Vec<(String, String)>,
 }
 
 /// The models of a BCH file. An error means the file's model slot cannot be read at all.
@@ -76,8 +82,17 @@ pub fn read(bytes: &[u8]) -> Result<BchModels, ModelError> {
     }
     let names = bch.entries(Slot::Models).map_err(err)?;
     for (entry, m) in names.into_iter().zip(h3d::models(&bch).map_err(err)?) {
+        let unread = m
+            .as_ref()
+            .is_ok_and(|m| m.materials.iter().any(|x| x.params.is_none()));
         match m.map_err(err).and_then(|m| model(bch.body(), m)) {
-            Ok(m) => out.models.push(m),
+            Ok(m) => {
+                if unread {
+                    out.unread
+                        .push((m.name.clone(), "materials: not read yet".to_string()));
+                }
+                out.models.push(m)
+            }
             Err(e) => out.failed.push((entry.name, e.to_string())),
         }
     }
@@ -300,13 +315,17 @@ pub struct BchAnimations {
 /// Curves keep their keys as stored, those past the end frame included; they play within
 /// their frame range, held at its ends. Pre- and post-repeat mode 2 mirrors; modes 0 and 1
 /// are `raw` and do not repeat. The item's flags (+4) are `raw`, so no animation loops by
-/// itself. Only compat 0x22 is read; another compat value with animations is refused.
+/// itself. They play in 0x22 and 0x21; in 0x07, 0x08, 0x20 and 0x04, whose curves are not read,
+/// the items of slots 8–10 are listed by slot ("slot 8: not played yet"), the meaning of a slot
+/// being proven in 0x22 alone.
 pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
     let bch = Bch::parse(bytes).map_err(err)?;
     let mut out = BchAnimations::default();
     let mut budget = MAX_UNPACKED;
+    let compat = bch.header().compat;
+    let listing = |slot: u8| h3d::animation_listing(compat, Slot::Raw(slot)).is_some();
     for (slot, kind) in [(8, Kind::Skeletal), (9, Kind::Material)] {
-        if !slot_read(&bch, Slot::Raw(slot))? {
+        if listing(slot) || !slot_read(&bch, Slot::Raw(slot))? {
             continue;
         }
         for (name, a) in h3d::animations(&bch, Slot::Raw(slot)).map_err(err)? {
@@ -319,9 +338,23 @@ pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
             }
         }
     }
-    // in 0x22 (15 slots) the places of the rest are known; elsewhere a slot may be missing
-    if bch.header().compat == 0x22 && !bch.header().relocated() {
-        for slot in 10..14 {
+    if bch.header().relocated() {
+        return Ok(out);
+    }
+    // the items of the slots whose curves are not read
+    for slot in (8..=10).filter(|&s| listing(s)) {
+        for (name, item) in h3d::animation_items(&bch, Slot::Raw(slot)).map_err(err)? {
+            match item {
+                Ok(_) => out
+                    .listed
+                    .push((name, format!("slot {slot}: not played yet"))),
+                Err(e) => out.failed.push((name, err(e).to_string())),
+            }
+        }
+    }
+    // with 15 slots the places of the rest are known; in 14 one of them is missing
+    if bch.slot_count() == 15 {
+        for slot in (10..14).filter(|&s| !listing(s)) {
             let what = if slot == 10 {
                 "visibility: not played yet".to_string()
             } else {
@@ -358,13 +391,14 @@ fn repeat(mode: u8) -> Repeat {
 }
 
 /// A channel as a curve; none when absent, unmatched or without keys (a curve of no keys
-/// would play 0). `colour` clamps the values to 0..1, as the game clamps type-5 colours.
+/// would play 0). `colour` clamps what it plays to 0..1, as the game clamps the type-5 colours
+/// it evaluates (a Hermite stretch may overshoot keys that lie inside).
 fn channel(
     c: &h3d::Channel,
     colour: bool,
     budget: &mut usize,
 ) -> Result<Option<Curve>, ModelError> {
-    let value = |v: f32| if colour { v.clamp(0.0, 1.0) } else { v };
+    let clamp = colour.then_some([0.0, 1.0]);
     Ok(match c {
         h3d::Channel::Absent | h3d::Channel::Unmatched(_) => None,
         h3d::Channel::Constant(v) => {
@@ -374,10 +408,11 @@ fn channel(
                     start: f32::MIN,
                     interpolation: Interpolation::Step,
                     keys: vec![Key {
-                        value: value(*v),
+                        value: *v,
                         ..Key::default()
                     }],
                 }],
+                clamp,
                 ..Curve::default()
             })
         }
@@ -389,6 +424,7 @@ fn channel(
                 end: c.end,
                 before: repeat(c.before),
                 after: repeat(c.after),
+                clamp,
                 segments: vec![Segment {
                     // the one stretch covers every frame: its keys hold before the first
                     start: f32::MIN,
@@ -402,7 +438,7 @@ fn channel(
                         .iter()
                         .map(|k| Key {
                             frame: k.frame,
-                            value: value(k.value),
+                            value: k.value,
                             in_slope: k.in_slope,
                             out_slope: k.out_slope,
                         })
@@ -871,7 +907,25 @@ fn inverse_agrees(bone: &Bone) -> bool {
     })
 }
 
+/// A model material as [`Material`]: from its parameters' registers and colours, or the
+/// neutral default where its compat value's parameters are not read yet (0x04); its textures
+/// and samplers either way.
 fn material(h: &H3dMaterial) -> Material {
+    let mut out = match &h.params {
+        Some(p) => parameters(&h.name, p),
+        None => Material {
+            name: h.name.clone(),
+            ..Material::default()
+        },
+    };
+    let units = h.unit_register(0x080).unwrap_or(0);
+    add_maps(&mut out, h, units);
+    cgfx::assign_roles(&mut out, None);
+    out
+}
+
+/// A material from its parameters (survey §6).
+fn parameters(name: &str, h: &H3dParams) -> Material {
     let reg = |r: u16| h.register(r);
     let update = reg(0x0E0).unwrap_or(0);
     let mut stages = [Stage::default(); 6];
@@ -912,9 +966,8 @@ fn material(h: &H3dMaterial) -> Material {
         cgfx::blend_function(&mut blend, v);
     }
     let depth = reg(0x107).unwrap_or(0);
-    let units = h.unit_register(0x080).unwrap_or(0);
-    let mut out = Material {
-        name: h.name.clone(),
+    Material {
+        name: name.to_string(),
         emission: rgba(h.colors[0]),
         ambient: rgba(h.colors[1]),
         diffuse: rgba(h.colors[2]),
@@ -932,7 +985,11 @@ fn material(h: &H3dMaterial) -> Material {
             _ => Cull::Back,
         },
         ..Material::default()
-    };
+    }
+}
+
+/// What a model material's textures add to `out`.
+fn add_maps(out: &mut Material, h: &H3dMaterial, units: u32) {
     for (unit, texture) in h.textures.iter().enumerate() {
         let Some(texture) = texture else { continue };
         let mut map = TextureMap {
@@ -964,8 +1021,6 @@ fn material(h: &H3dMaterial) -> Material {
         }
         out.maps[unit] = Some(map);
     }
-    cgfx::assign_roles(&mut out, None);
-    out
 }
 
 #[cfg(test)]
@@ -1433,7 +1488,7 @@ mod tests {
         use citrustool_archive::testing::sarc_bytes;
         let textures_only = citrustool_h3d::testing::bch(0x22, &[("t", 8, 8, 0, 1)]);
         let older =
-            citrustool_h3d::testing::scene(0x21, 15, &[], &citrustool_h3d::testing::model_scene());
+            citrustool_h3d::testing::scene(0x07, 15, &[], &citrustool_h3d::testing::model_scene());
         let sarc = sarc_bytes(
             false,
             0x80,
@@ -1454,6 +1509,7 @@ mod tests {
         let want = [
             "0000/romfs/a.bch",
             "0000/romfs/b.bin",
+            "0000/romfs/old.bch",
             "0000/romfs/p_LZ.bin",
             "0000/romfs/s.sarc::m.bch",
         ];
@@ -1461,21 +1517,26 @@ mod tests {
         // a second listing judges from the kept verdicts
         let again = ModelProject::open(dir.path()).unwrap();
         assert_eq!(again.files(), want);
-        assert_eq!(p.loose_files(), want[..3]);
+        assert_eq!(p.loose_files(), want[..4]);
         for path in want {
             assert_eq!(p.model_names(path).unwrap(), ["thing"], "{path}");
             assert_eq!(p.models(path).unwrap().len(), 1, "{path}");
         }
         // what lists no models
         assert!(p.model_names("0000/romfs/t.bch").unwrap().is_empty());
-        assert!(matches!(
-            p.models("0000/romfs/old.bch"),
-            Err(crate::ModelError::Format { .. })
-        ));
-        // the head tells
+        // the head tells, in every compat value whose models are read
         let head = &bch_model()[..0x100];
         assert!(may_hold_models(head));
         assert_eq!(models_known(head), Some(1));
+        for compat in [0x04, 0x07, 0x08, 0x20, 0x21] {
+            let b = citrustool_h3d::testing::scene(
+                compat,
+                15,
+                &[],
+                &citrustool_h3d::testing::model_scene(),
+            );
+            assert_eq!(models_known(&b[..0x100]), Some(1), "{compat:#x}");
+        }
         assert!(!may_hold_models(&textures_only));
         assert_eq!(models_known(&textures_only), Some(0));
         assert_eq!(models_known(&bch_model()[..0x40]), None);
@@ -1598,10 +1659,6 @@ mod tests {
         }
         // the skeletal and material animations of the same file still read
         assert_eq!(read.animations.len(), 2);
-        // a compat value whose animations are not read is refused, not guessed
-        let s = citrustool_h3d::testing::animated_scene();
-        let b21 = citrustool_h3d::testing::scene(0x21, 15, &[], &s);
-        assert!(read_animations(&b21).is_err());
     }
 
     #[test]
@@ -1792,5 +1849,89 @@ mod tests {
             glow.last().unwrap().as_str(),
             format!("{} more: not played yet", 3000 - MAX_LISTED)
         );
+    }
+
+    #[test]
+    fn older_bch_animations_are_listed_not_played() {
+        use citrustool_h3d::testing::{animated_scene, scene};
+        for compat in [0x04, 0x07, 0x08, 0x20] {
+            let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &animated_scene());
+            let read = read_animations(&b).unwrap();
+            assert!(read.animations.is_empty(), "{compat:#x}");
+            assert!(read.failed.is_empty(), "{compat:#x}: {:?}", read.failed);
+            let want: Vec<(String, String)> = [
+                ("wave", "slot 8: not played yet"),
+                ("glow", "slot 9: not played yet"),
+                ("blink", "slot 10: not played yet"),
+                ("lamp", "slot 11: not read yet"),
+                ("eye", "slot 12: not read yet"),
+                ("haze", "slot 13: not read yet"),
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .into();
+            assert_eq!(read.listed, want, "{compat:#x}");
+            assert!(animations(&b).unwrap().is_empty());
+        }
+        // 0x21 plays its skeletal and material animations as 0x22 does
+        let mut b = citrustool_h3d::testing::bch_animated();
+        let played = animations(&b).unwrap();
+        b[4] = 0x21;
+        assert_eq!(animations(&b).unwrap(), played);
+    }
+
+    #[test]
+    fn a_0x04_bch_model_reads_with_neutral_materials() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        let b = scene(0x04, 15, &[("tex", 8, 8, 0, 1)], &model_scene());
+        let read = read(&b).unwrap();
+        assert!(read.failed.is_empty(), "{:?}", read.failed);
+        assert_eq!(read.models.len(), 1);
+        assert_eq!(
+            read.unread,
+            [("thing".to_string(), "materials: not read yet".to_string())]
+        );
+        let m = &read.models[0];
+        let mat = &m.materials[0];
+        assert_eq!(mat.name, "skin");
+        // the texture and its sampler are the model material's own
+        assert_eq!(mat.maps[0].as_ref().unwrap().texture, "tex");
+        // the rest is the neutral default
+        let neutral = Material::default();
+        assert_eq!(
+            (mat.stages, mat.diffuse, mat.blend.enabled),
+            (neutral.stages, neutral.diffuse, neutral.blend.enabled)
+        );
+        // the 0x22 twin reads its parameters
+        assert!(read_twin_has_no_unread());
+    }
+
+    fn read_twin_has_no_unread() -> bool {
+        read(&bch_model()).unwrap().unread.is_empty()
+    }
+
+    #[test]
+    fn bch_colours_clamp_what_hermite_overshoots() {
+        use citrustool_h3d::testing::{CurveSpec, animated_scene, scene};
+        // constant colour 0's red from 0 to 1, both keys in range, with slopes that overshoot
+        let mut s = animated_scene();
+        let e = &mut s.animations[1].elements[0];
+        e.words[0] = citrustool_h3d::testing::WordSpec::Curve(CurveSpec::floats(
+            0.0,
+            10.0,
+            2,
+            &[[0.0, 0.0, 1.0, 1.0], [10.0, 1.0, 1.0, 1.0]],
+        ));
+        let b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        let glow = animations(&b).unwrap().remove(1);
+        let crate::anim::Value::Numbers(c) = &glow.elements[0].value else {
+            panic!()
+        };
+        let red = c[0].as_ref().unwrap();
+        for f in 0..=10 {
+            let v = red.at(f as f32);
+            assert!((0.0..=1.0).contains(&v), "frame {f}: {v}");
+        }
+        // inside the range the Hermite still bends: no clamp of the keys alone gives that
+        assert!(red.at(2.0) > 0.2 + 1e-3, "{}", red.at(2.0));
     }
 }

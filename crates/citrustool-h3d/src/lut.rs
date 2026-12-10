@@ -1,7 +1,8 @@
-//! Lighting lookup tables (slot 4, survey §7.2), compat 0x22. An item is 12 bytes: the offset and
-//! count of its 16-byte samplers (+0, +4) and its name (+8). A sampler holds a `raw` word (+0),
-//! a command list (+4) that loads 256 data words into registers 0x1C8–0x1CF, and its name
-//! (+12). Each data word holds a 12-bit value in bits 0–11 and a 12-bit difference above it.
+//! Lighting lookup tables (slot 4, survey §7.2), compat 0x22, 0x21, 0x07, 0x08 and 0x04. An item is
+//! 12 bytes: the offset and count of its 16-byte samplers (+0, +4) and its name (+8). A sampler
+//! holds a `raw` word (+0), a command list (+4) that loads 256 data words into registers
+//! 0x1C8–0x1CF, and its name (+12). Each data word holds a 12-bit value in bits 0–11 and a 12-bit
+//! difference above it.
 
 use crate::items::{Ctx, gate};
 use crate::{Bch, H3dError, Slot};

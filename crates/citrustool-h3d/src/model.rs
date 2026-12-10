@@ -1,23 +1,28 @@
-//! Models (survey §5, tables 5 and 6), compat 0x22. A model item holds a dict of model
-//! materials (+52), the mesh array (+64, +68; 56-byte meshes), the layer pairs (+72–+100), a
-//! dict of bones (+112; 100-byte bones), a bit set with its names (+124–+140) and its name
-//! (+132). A mesh holds its model-material index (+0), its visibility bit and layer (+4), the
-//! vertex-setup list (+8), its submeshes (+16, +20; 52 bytes each), the box centre (+32) and a
-//! pointer back to its model (+44). A submesh holds its skinning kind and bone count (+0), 20
-//! bone indices (+4) and the index list (+44).
+//! Models (survey §5, tables 5, 6 and 9). A model item holds a dict of model materials (+52), the
+//! mesh array (+64, +68; 56-byte meshes), the layer pairs (+72–+100), a dict of bones (+112;
+//! 100-byte bones), a bit set with its names (+124–+140) and its name (+132). 0x04's model has one
+//! 8-byte pair less from +104: bones at +104, the bit set at +116, the name at +124 and the bit
+//! names at +128; its layer pairs are `raw` there. A mesh holds its model-material index (+0), its
+//! visibility bit and layer (+4), the vertex-setup list (+8), its submeshes (+16, +20; 52 bytes
+//! each), the box centre (+32) and a pointer back to its model (+44). A submesh holds its skinning
+//! kind and bone count (+0), 20 bone indices (+4) and the index list (+44).
 //!
 //! Vertex and index buffers are read by the GPU's register meaning: 0x201/0x202 give each
 //! attribute's type and size and the fixed-attribute mask, 0x2BB/0x2BC map attributes to input
 //! registers, 0x203–0x205 place buffer 0 (offset, component order, stride), 0x232–0x235 set fixed
 //! attributes, 0x2C0–0x2C8 upload the float uniforms c6–c8, and 0x227/0x228/0x25E/0x22F give the
-//! index buffer, its count, the primitive mode and the draw. The index width comes from the
-//! relocation: flag 39 relocates 16-bit indices, flag 40 8-bit ones (measured on the samples:
-//! the other reading runs every flag-40 buffer past the next data address).
+//! index buffer, its count, the primitive mode and the draw. Which relocation flag places the
+//! vertex buffer, and which ones 16-bit and 8-bit index buffers, depends on the compat value
+//! (survey table 3, [`crate::reloc`]).
 
 use crate::items::{self, Ctx, Write, gate};
 use crate::material::{self, H3dMaterial};
+use crate::reloc::{MeshAddress, mesh_address};
 use crate::skeleton::{self, H3dBone};
 use crate::{Bch, H3dError, Section, Slot};
+
+/// A mesh visibility word that names no bit of the set (meaning `raw`).
+pub const NO_BIT: u16 = 0xFFFF;
 
 /// The indices one read of a file may unpack in all (no real file comes near).
 pub const MAX_INDICES: u64 = 1 << 24;
@@ -32,7 +37,8 @@ pub struct H3dModel {
     /// The names of the visibility bits, by bit (what a mesh's `visibility` indexes).
     pub visibility: Vec<String>,
     /// Fields the survey leaves `raw` or `bounds-only`: the flags (+0), the matrix (+4–+48),
-    /// +104, +108, +144 and +148, as (offset, word).
+    /// +104, +108, +144 and +148 (0x04: the flags, the matrix and the layer pairs +72–+100), as
+    /// (offset, word).
     pub raw: Vec<(u32, u32)>,
 }
 
@@ -41,7 +47,8 @@ pub struct H3dModel {
 pub struct H3dMesh {
     /// Index into the model's materials.
     pub material: u16,
-    /// Index into the model's visibility bits.
+    /// Index into the model's visibility bits; [`NO_BIT`] (0xFFFF) is kept as stored and
+    /// indexes nothing.
     pub visibility: u16,
     /// 0–3.
     pub layer: u8,
@@ -104,6 +111,8 @@ pub struct H3dSubmesh {
 pub struct H3dDraw {
     /// Register 0x25E bits 8–9: 0 triangles, 1 strip, 2 fan, 3 geometry-shader primitives.
     pub mode: u8,
+    /// 16-bit indices (by the relocation flag of the buffer's address); 8-bit otherwise.
+    pub wide: bool,
     pub indices: Vec<u32>,
 }
 
@@ -215,96 +224,159 @@ pub fn models(bch: &Bch) -> Result<Vec<Result<H3dModel, H3dError>>, H3dError> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ctx = Ctx::new(bch);
-    let mut budget = MAX_INDICES;
-    Ok(entries
-        .iter()
-        .map(|e| model(&mut ctx, e.offset, &mut budget))
-        .collect())
+    let compat = bch.header().compat;
+    let mut r = Reader {
+        ctx: Ctx::new(bch),
+        compat,
+        layout: if compat == 0x04 { &OLD } else { &MODEL },
+        params: crate::support(compat, Slot::Materials) == crate::Support::Read,
+        budget: MAX_INDICES,
+    };
+    Ok(entries.iter().map(|e| r.model(e.offset)).collect())
+}
+
+/// Where a model item's fields lie from +104 on, and its `raw` ranges.
+struct Layout {
+    size: u32,
+    bones: u32,
+    bits: u32,
+    name: u32,
+    names: u32,
+    raw: &'static [(u32, u32)],
+}
+
+const MODEL: Layout = Layout {
+    size: 152,
+    bones: 112,
+    bits: 124,
+    name: 132,
+    names: 136,
+    raw: &[(0, 52), (104, 112), (144, 152)],
+};
+
+/// 0x04: one 8-byte pair less from +104 (survey table 9); what lies past +136 is not known.
+const OLD: Layout = Layout {
+    size: 136,
+    bones: 104,
+    bits: 116,
+    name: 124,
+    names: 128,
+    raw: &[(0, 52), (72, 104)],
+};
+
+/// One read of a file's models.
+struct Reader<'a> {
+    ctx: Ctx<'a>,
+    compat: u8,
+    layout: &'static Layout,
+    /// Whether the model materials' parameters are read.
+    params: bool,
+    /// The indices left to unpack ([`MAX_INDICES`]).
+    budget: u64,
 }
 
 fn bad(what: &'static str, why: impl Into<String>) -> H3dError {
     H3dError::format(what, why)
 }
 
-fn model(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dModel, H3dError> {
-    ctx.item(at, 152, "model")?;
-    let name = ctx
-        .name(at + 132)?
-        .ok_or_else(|| bad("model", "it has no name"))?;
-    let raw = items::raw(ctx, at, &[(0, 52), (104, 112), (144, 152)])?;
-    // model materials (44 bytes each)
-    let count = ctx.word(at + 56)?;
-    let mut materials = Vec::new();
-    if count > 0 {
-        let base = ctx
-            .offset(at + 52)?
-            .ok_or_else(|| bad("model", "its materials have no offset"))?;
-        ctx.array(base, count, 44, "model materials")?;
-        for i in 0..count {
-            materials.push(material::read(ctx, base + 44 * i)?);
-        }
-    }
-    // the visibility bits and their names
-    let bits = ctx.word(at + 128)?;
-    let mut visibility = Vec::new();
-    if let Some(tree) = ctx.offset(at + 140)? {
-        let names = ctx.word(at + 136)?;
-        ctx.array(tree, names.saturating_add(1), 12, "visibility names")?;
-        for i in 1..=names {
-            let name = ctx
-                .name(tree + 12 * i + 8)?
-                .ok_or_else(|| bad("visibility names", "a name is missing"))?;
-            visibility.push(name);
-        }
-    }
-    // bones (100 bytes each)
-    let count = ctx.word(at + 116)?;
-    let mut bones = Vec::new();
-    if count > 0 {
-        let base = ctx
-            .offset(at + 112)?
-            .ok_or_else(|| bad("model", "its bones have no offset"))?;
-        ctx.array(base, count, 100, "bones")?;
-        for i in 0..count {
-            bones.push(skeleton::bone(ctx, base + 100 * i, i)?);
-        }
-    }
-    // meshes (56 bytes each)
-    let count = ctx.word(at + 68)?;
-    let mut meshes = Vec::new();
-    if count > 0 {
-        let base = ctx
-            .offset(at + 64)?
-            .ok_or_else(|| bad("model", "its meshes have no offset"))?;
-        ctx.array(base, count, 56, "meshes")?;
-        for i in 0..count {
-            let m = mesh(ctx, base + 56 * i, at, budget)?;
-            if usize::from(m.material) >= materials.len() {
-                return Err(bad("mesh", "its material index is past the materials"));
+impl Reader<'_> {
+    fn model(&mut self, at: u32) -> Result<H3dModel, H3dError> {
+        let l = self.layout;
+        let (compat, params) = (self.compat, self.params);
+        let budget = &mut self.budget;
+        let ctx = &mut self.ctx;
+        ctx.item(at, l.size, "model")?;
+        let name = ctx
+            .name(at + l.name)?
+            .ok_or_else(|| bad("model", "it has no name"))?;
+        let raw = items::raw(ctx, at, l.raw)?;
+        // model materials
+        let count = ctx.word(at + 56)?;
+        let mut materials = Vec::new();
+        if count > 0 {
+            let base = ctx
+                .offset(at + 52)?
+                .ok_or_else(|| bad("model", "its materials have no offset"))?;
+            let size = material::size(compat);
+            ctx.array(base, count, size, "model materials")?;
+            for i in 0..count {
+                materials.push(material::read(ctx, compat, base + size * i, params)?);
             }
-            if u32::from(m.visibility) >= bits.max(1) {
-                return Err(bad("mesh", "its visibility bit is past the bit set"));
+        }
+        // the visibility bits and their names
+        let bits = ctx.word(at + l.bits + 4)?;
+        let mut visibility = Vec::new();
+        if let Some(tree) = ctx.offset(at + l.names + 4)? {
+            let names = ctx.word(at + l.names)?;
+            ctx.array(tree, names.saturating_add(1), 12, "visibility names")?;
+            for i in 1..=names {
+                let name = ctx
+                    .name(tree + 12 * i + 8)?
+                    .ok_or_else(|| bad("visibility names", "a name is missing"))?;
+                visibility.push(name);
             }
-            for sub in &m.submeshes {
-                if sub.bones.iter().any(|&b| usize::from(b) >= bones.len()) {
-                    return Err(bad("submesh", "a bone index is past the bones"));
+        }
+        // bones (100 bytes each)
+        let count = ctx.word(at + l.bones + 4)?;
+        let mut bones = Vec::new();
+        if count > 0 {
+            let base = ctx
+                .offset(at + l.bones)?
+                .ok_or_else(|| bad("model", "its bones have no offset"))?;
+            ctx.array(base, count, 100, "bones")?;
+            for i in 0..count {
+                bones.push(skeleton::bone(ctx, base + 100 * i, i)?);
+            }
+        }
+        // meshes (56 bytes each)
+        let count = ctx.word(at + 68)?;
+        let mut meshes = Vec::new();
+        if count > 0 {
+            let base = ctx
+                .offset(at + 64)?
+                .ok_or_else(|| bad("model", "its meshes have no offset"))?;
+            ctx.array(base, count, 56, "meshes")?;
+            for i in 0..count {
+                let m = mesh(ctx, compat, base + 56 * i, at, budget)?;
+                if usize::from(m.material) >= materials.len() {
+                    return Err(bad("mesh", "its material index is past the materials"));
                 }
+                // 0xFFFF is kept as stored: its meaning is `raw` (some 0x07 meshes hold it)
+                if m.visibility != NO_BIT && u32::from(m.visibility) >= bits.max(1) {
+                    return Err(bad(
+                        "mesh",
+                        format!(
+                            "its visibility bit {} is past the bit set of {bits}",
+                            m.visibility
+                        ),
+                    ));
+                }
+                for sub in &m.submeshes {
+                    if sub.bones.iter().any(|&b| usize::from(b) >= bones.len()) {
+                        return Err(bad("submesh", "a bone index is past the bones"));
+                    }
+                }
+                meshes.push(m);
             }
-            meshes.push(m);
         }
+        Ok(H3dModel {
+            name,
+            materials,
+            meshes,
+            bones,
+            visibility,
+            raw,
+        })
     }
-    Ok(H3dModel {
-        name,
-        materials,
-        meshes,
-        bones,
-        visibility,
-        raw,
-    })
 }
 
-fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh, H3dError> {
+fn mesh(
+    ctx: &mut Ctx,
+    compat: u8,
+    at: u32,
+    model: u32,
+    budget: &mut u64,
+) -> Result<H3dMesh, H3dError> {
     ctx.take(at, "mesh")?;
     if ctx.offset(at + 44)? != Some(model) {
         return Err(bad("mesh", "it does not point back to its model"));
@@ -316,7 +388,7 @@ fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh,
     let list = ctx
         .list(at + 8)?
         .ok_or_else(|| bad("mesh", "it has no vertex list"))?;
-    let layout = layout(ctx, &list)?;
+    let layout = layout(ctx, compat, &list)?;
     // submeshes (52 bytes each)
     let count = ctx.word(at + 20)?;
     let mut submeshes = Vec::new();
@@ -326,7 +398,7 @@ fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh,
             .ok_or_else(|| bad("mesh", "its submeshes have no offset"))?;
         ctx.array(base, count, 52, "submeshes")?;
         for i in 0..count {
-            submeshes.push(submesh(ctx, base + 52 * i, budget)?);
+            submeshes.push(submesh(ctx, compat, base + 52 * i, budget)?);
         }
     }
     let highest = submeshes
@@ -340,7 +412,7 @@ fn mesh(ctx: &mut Ctx, at: u32, model: u32, budget: &mut u64) -> Result<H3dMesh,
         .iter()
         .any(|a| matches!(a.source, Source::Buffer(_)));
     if vertices > 0 && buffered {
-        let (section, offset) = buffer_of(ctx, &list)?;
+        let (section, offset) = buffer_of(ctx, compat, &list)?;
         let end = u64::from(offset) + u64::from(vertices) * u64::from(layout.stride);
         if layout.stride == 0 || end > u64::from(ctx.limit(section, offset)) {
             return Err(bad(
@@ -406,14 +478,13 @@ fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<H3dBox>, H3dError> {
 }
 
 /// The section and offset of the vertex buffer the list's 0x203 sets.
-fn buffer_of(ctx: &Ctx, list: &[Write]) -> Result<(Section, u32), H3dError> {
+fn buffer_of(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<(Section, u32), H3dError> {
     let w = list
         .iter()
         .find(|w| w.register == 0x203)
         .ok_or_else(|| bad("vertex list", "it sets no buffer"))?;
-    let section = match ctx.gpu_flag(w.at) {
-        Some(38) => Section::Data,
-        Some(43) => Section::Extended,
+    let section = match ctx.gpu_flag(w.at).and_then(|f| mesh_address(compat, f)) {
+        Some(MeshAddress::Vertices(section)) => section,
         _ => {
             return Err(bad(
                 "vertex list",
@@ -425,7 +496,7 @@ fn buffer_of(ctx: &Ctx, list: &[Write]) -> Result<(Section, u32), H3dError> {
 }
 
 /// The attributes, buffer and uniforms a vertex-setup list sets.
-fn layout(ctx: &Ctx, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
+fn layout(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
     let mut regs = [0u32; 0x300];
     let mut fixed: [Option<[f32; 4]>; 12] = [None; 12];
     let mut uniforms = [f32::NAN; 12];
@@ -523,7 +594,7 @@ fn layout(ctx: &Ctx, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
             source,
         });
     }
-    let start = match buffer_of(ctx, list) {
+    let start = match buffer_of(ctx, compat, list) {
         Ok((section, offset)) => Some(ctx.base(section).saturating_add(offset)),
         Err(_) => None,
     };
@@ -535,7 +606,7 @@ fn layout(ctx: &Ctx, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
     })
 }
 
-fn submesh(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dError> {
+fn submesh(ctx: &mut Ctx, compat: u8, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dError> {
     ctx.take(at, "submesh")?;
     let skinning = ctx.half(at)?;
     let n = ctx.half(at + 2)?;
@@ -556,7 +627,7 @@ fn submesh(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dEr
                 0x25E => mode = ((w.value >> 8) & 3) as u8,
                 0x22F => {
                     if let Some(a) = address {
-                        draws.push(draw(ctx, a, count, mode, budget)?);
+                        draws.push(draw(ctx, compat, a, count, mode, budget)?);
                         drawn = true;
                     }
                 }
@@ -564,7 +635,7 @@ fn submesh(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dEr
             }
         }
         if !drawn && let Some(a) = address {
-            draws.push(draw(ctx, a, count, mode, budget)?);
+            draws.push(draw(ctx, compat, a, count, mode, budget)?);
         }
     }
     Ok(H3dSubmesh {
@@ -576,14 +647,17 @@ fn submesh(ctx: &mut Ctx, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dEr
 
 fn draw(
     ctx: &Ctx,
+    compat: u8,
     address: Write,
     count: u32,
     mode: u8,
     budget: &mut u64,
 ) -> Result<H3dDraw, H3dError> {
-    let width = match ctx.gpu_flag(address.at) {
-        Some(39) => 2u64,
-        Some(40) => 1,
+    let width = match ctx
+        .gpu_flag(address.at)
+        .and_then(|f| mesh_address(compat, f))
+    {
+        Some(MeshAddress::Indices(width)) => u64::from(width),
         _ => return Err(bad("index list", "its buffer is not relocated as indices")),
     };
     let offset = address.value;
@@ -610,7 +684,11 @@ fn draw(
     } else {
         bytes.iter().map(|&b| u32::from(b)).collect()
     };
-    Ok(H3dDraw { mode, indices })
+    Ok(H3dDraw {
+        mode,
+        wide: width == 2,
+        indices,
+    })
 }
 
 #[cfg(test)]
