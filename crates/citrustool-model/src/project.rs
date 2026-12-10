@@ -2469,15 +2469,20 @@ mod tests {
                 if h3d::support(compat, slot) == Support::Read {
                     read.push(format!("{compat:02x}:{k}"));
                 }
+                if let Some(l) = h3d::animation_listing(compat, slot) {
+                    read.push(format!("{compat:02x}:{k}{l:?}"));
+                }
             }
         }
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
                 7,
-                "04:0 04:2 04:3 04:4 07:0 07:1 07:2 07:3 07:4 08:0 08:1 08:2 08:3 08:4 08:5 \
-                 08:7 20:0 20:1 20:2 20:3 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 \
-                 22:3 22:4 22:5 22:7 22:8 22:9"
+                "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
+                 07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
+                 08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \
+                 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 \
+                 22:9"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );

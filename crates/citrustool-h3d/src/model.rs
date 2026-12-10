@@ -47,8 +47,8 @@ pub struct H3dModel {
 pub struct H3dMesh {
     /// Index into the model's materials.
     pub material: u16,
-    /// Index into the model's visibility bits; [`NO_BIT`] (0xFFFF) is kept as stored and
-    /// indexes nothing.
+    /// Index into the model's visibility bits; in 0x07, [`NO_BIT`] (0xFFFF) is kept as stored
+    /// and indexes nothing.
     pub visibility: u16,
     /// 0–3.
     pub layer: u8,
@@ -341,8 +341,10 @@ impl Reader<'_> {
                 if usize::from(m.material) >= materials.len() {
                     return Err(bad("mesh", "its material index is past the materials"));
                 }
-                // 0xFFFF is kept as stored: its meaning is `raw` (some 0x07 meshes hold it)
-                if m.visibility != NO_BIT && u32::from(m.visibility) >= bits.max(1) {
+                // 0xFFFF is kept as stored in 0x07: its meaning is `raw` (60 0x07 meshes hold
+                // it); no other version was seen with it
+                let raw = compat == 0x07 && m.visibility == NO_BIT;
+                if !raw && u32::from(m.visibility) >= bits.max(1) {
                     return Err(bad(
                         "mesh",
                         format!(

@@ -68,9 +68,25 @@ fn gate(bch: &Bch) -> Result<bool, ModelError> {
 pub struct BchModels {
     pub models: Vec<Model>,
     pub failed: Vec<(String, String)>,
-    /// (model, what) for what a model that reads holds and is not read yet: its materials'
-    /// parameters in 0x04, which take the neutral default.
-    pub unread: Vec<(String, String)>,
+}
+
+/// What a model that reads holds and is not read or not checked: its materials' parameters in
+/// 0x04, which take the neutral default; skinned positions in 0x08, which take 0x22's rule
+/// while the survey proves only their bounds.
+fn notes(compat: u8, m: &h3d::H3dModel) -> Vec<String> {
+    let mut out = Vec::new();
+    if m.materials.iter().any(|x| x.params.is_none()) {
+        out.push("materials: not read yet".to_string());
+    }
+    let skinned = m
+        .meshes
+        .iter()
+        .flat_map(|x| &x.submeshes)
+        .any(|s| matches!(s.skinning, 1 | 2));
+    if compat == 0x08 && skinned {
+        out.push("skinned positions: not checked".to_string());
+    }
+    out
 }
 
 /// The models of a BCH file. An error means the file's model slot cannot be read at all.
@@ -81,16 +97,12 @@ pub fn read(bytes: &[u8]) -> Result<BchModels, ModelError> {
         return Ok(out);
     }
     let names = bch.entries(Slot::Models).map_err(err)?;
+    let compat = bch.header().compat;
     for (entry, m) in names.into_iter().zip(h3d::models(&bch).map_err(err)?) {
-        let unread = m
-            .as_ref()
-            .is_ok_and(|m| m.materials.iter().any(|x| x.params.is_none()));
+        let notes = m.as_ref().map_or_else(|_| Vec::new(), |m| notes(compat, m));
         match m.map_err(err).and_then(|m| model(bch.body(), m)) {
-            Ok(m) => {
-                if unread {
-                    out.unread
-                        .push((m.name.clone(), "materials: not read yet".to_string()));
-                }
+            Ok(mut m) => {
+                m.notes = notes;
                 out.models.push(m)
             }
             Err(e) => out.failed.push((entry.name, e.to_string())),
@@ -342,7 +354,9 @@ pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
         return Ok(out);
     }
     // the items of the slots whose curves are not read
-    for slot in (8..=10).filter(|&s| listing(s)) {
+    // which slot a 14-slot header leaves out is not known: there only 8 and 9 are listed
+    let listed = if bch.slot_count() == 15 { 10 } else { 9 };
+    for slot in (8..=listed).filter(|&s| listing(s)) {
         for (name, item) in h3d::animation_items(&bch, Slot::Raw(slot)).map_err(err)? {
             match item {
                 Ok(_) => out
@@ -733,6 +747,7 @@ fn model(body: &[u8], m: H3dModel) -> Result<Model, ModelError> {
         materials,
         bones,
         parts: Vec::new(),
+        notes: Vec::new(),
     })
 }
 
@@ -1886,11 +1901,8 @@ mod tests {
         let read = read(&b).unwrap();
         assert!(read.failed.is_empty(), "{:?}", read.failed);
         assert_eq!(read.models.len(), 1);
-        assert_eq!(
-            read.unread,
-            [("thing".to_string(), "materials: not read yet".to_string())]
-        );
         let m = &read.models[0];
+        assert_eq!(m.notes, ["materials: not read yet"]);
         let mat = &m.materials[0];
         assert_eq!(mat.name, "skin");
         // the texture and its sampler are the model material's own
@@ -1906,7 +1918,48 @@ mod tests {
     }
 
     fn read_twin_has_no_unread() -> bool {
-        read(&bch_model()).unwrap().unread.is_empty()
+        read(&bch_model()).unwrap().models[0].notes.is_empty()
+    }
+
+    #[test]
+    fn skinned_positions_of_0x08_are_marked_not_checked() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        for (compat, skinning, noted) in [
+            (0x08, 1, true),
+            (0x08, 2, true),
+            (0x08, 0, false),
+            (0x22, 1, false),
+            (0x07, 2, false),
+        ] {
+            let mut s = model_scene();
+            for m in &mut s.models[0].meshes {
+                m.skinning = skinning;
+            }
+            let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &s);
+            let read = read(&b).unwrap();
+            assert!(read.failed.is_empty(), "{compat:#x}: {:?}", read.failed);
+            let notes = &read.models[0].notes;
+            assert_eq!(
+                notes.iter().any(|n| n == "skinned positions: not checked"),
+                noted,
+                "{compat:#x} kind {skinning}: {notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_10_of_a_14_slot_file_is_not_listed() {
+        let b = citrustool_h3d::testing::scene(
+            0x04,
+            14,
+            &[],
+            &citrustool_h3d::testing::animated_scene(),
+        );
+        let read = read_animations(&b).unwrap();
+        assert!(read.failed.is_empty(), "{:?}", read.failed);
+        let slots: Vec<&str> = read.listed.iter().map(|(_, w)| w.as_str()).collect();
+        assert!(slots.contains(&"slot 8: not played yet"), "{slots:?}");
+        assert!(!slots.iter().any(|w| w.starts_with("slot 10")), "{slots:?}");
     }
 
     #[test]

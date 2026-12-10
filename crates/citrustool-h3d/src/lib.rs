@@ -1369,7 +1369,8 @@ mod tests {
             let b = testing::scene(0x22, 15, &[], &scene);
             let bch = Bch::parse(&b).unwrap();
             let list = animations(&bch, Slot::Raw(8)).unwrap();
-            assert!(list[0].1.is_err(), "{at}: {:?}", list[0].1);
+            let e = list[0].1.as_ref().unwrap_err().to_string();
+            assert!(e.contains("not a number"), "{at}: {e}");
         }
     }
 
@@ -1595,5 +1596,26 @@ mod tests {
         scene.models[0].meshes[0].group = 2;
         let b = testing::scene(0x07, 15, &[], &scene);
         assert!(models(&Bch::parse(&b).unwrap()).unwrap()[0].is_err());
+        // only 0x07 was seen with it: elsewhere the bit set's rule holds for every mesh
+        scene.models[0].meshes[0].group = 0xFFFF;
+        for compat in [0x04, 0x08, 0x20, 0x21, 0x22] {
+            let b = testing::scene(compat, 15, &[], &scene);
+            let m = models(&Bch::parse(&b).unwrap()).unwrap().remove(0);
+            assert!(m.is_err(), "{compat:#x}");
+        }
+    }
+
+    #[test]
+    fn slot_10_of_a_14_slot_file_is_not_listed() {
+        // which slot a 14-slot header leaves out is not known: 8 and 9 are, 10 is not
+        let b = testing::scene(0x04, 14, &[], &testing::animated_scene());
+        let bch = Bch::parse(&b).unwrap();
+        for slot in [8, 9] {
+            assert_eq!(animation_items(&bch, Slot::Raw(slot)).unwrap().len(), 1);
+        }
+        assert!(matches!(
+            animation_items(&bch, Slot::Raw(10)),
+            Err(H3dError::NotReadYet { .. })
+        ));
     }
 }

@@ -124,6 +124,7 @@ struct SceneAction {
 }
 
 fn scene(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, model: &Model, threads: bool) {
+    super::model::notes_line(ui, roles, model);
     let r = crate::look::of(ui).roles;
     let total = ui.available_width();
     let (left, right) = (TREE.min(total * 0.24), INSPECTOR.min(total * 0.28));

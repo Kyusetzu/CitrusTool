@@ -10,6 +10,8 @@ pub struct Model {
     /// In a joined model: the first mesh of each model it was made of, so that an animation's
     /// "mesh 0" means each one's first. Empty otherwise.
     pub parts: Vec<usize>,
+    /// What of the model is not read or not checked ("materials: not read yet"), to show with it.
+    pub notes: Vec<String>,
 }
 
 /// One part of a model with one material: triangles in the model's bind pose.
@@ -414,6 +416,11 @@ impl Model {
         for model in models {
             let (materials, bones) = (out.materials.len(), out.bones.len());
             out.parts.push(out.meshes.len());
+            for note in &model.notes {
+                if !out.notes.contains(note) {
+                    out.notes.push(note.clone());
+                }
+            }
             out.materials.extend(model.materials.iter().cloned());
             out.bones.extend(model.bones.iter().cloned().map(|mut b| {
                 b.parent = b.parent.map(|p| p + bones);
@@ -461,6 +468,7 @@ mod tests {
         let one = Model {
             name: "a".into(),
             parts: Vec::new(),
+            notes: Vec::new(),
             materials: vec![Material::default()],
             bones: vec![
                 Bone::default(),

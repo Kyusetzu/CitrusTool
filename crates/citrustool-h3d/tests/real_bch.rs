@@ -262,7 +262,7 @@ fn count_models(b: &[u8], bch: &Bch, seen: &Seen2, t: &mut Tally, once: &mut Tal
     for (_, why) in &neutral.failed {
         t.fail(format!("neutral: {why}"));
     }
-    for (_, what) in &neutral.unread {
+    for what in neutral.models.iter().flat_map(|m| &m.notes) {
         t.add(format!("neutral models unread {what}"));
     }
     for m in &list {
@@ -1158,6 +1158,12 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
     };
     for slot in [8u8, 9, 10] {
         if h3d::animation_listing(bch.header().compat, Slot::Raw(slot)).is_none() {
+            continue;
+        }
+        // a 14-slot header's slot 10 is not listed: count what it holds
+        if slot == 10 && bch.slot_count() != 15 {
+            let n = bch.entries(Slot::Raw(slot)).map_or(0, |e| e.len());
+            t.add_n("anim unlisted slot 10 of 14-slot files", n);
             continue;
         }
         let list = match h3d::animation_items(bch, Slot::Raw(slot)) {

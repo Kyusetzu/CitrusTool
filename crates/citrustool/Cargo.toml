@@ -36,6 +36,7 @@ citrustool-text = { workspace = true, features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
 citrustool-audio = { workspace = true, features = ["test-support"] }
 citrustool-model = { workspace = true, features = ["test-support"] }
+citrustool-h3d = { workspace = true, features = ["test-support"] }
 # the stand-in 3DS (deliver::testing) for the CLI tests
 citrustool = { path = ".", features = ["test-support"] }
 citrus-core = { workspace = true, features = ["test-support"] }

@@ -41,6 +41,7 @@ fn model() -> (Model, Textures) {
     };
     let model = Model {
         parts: Vec::new(),
+        notes: Vec::new(),
         name: "cube one".into(),
         materials: vec![Material {
             name: "mat".into(),

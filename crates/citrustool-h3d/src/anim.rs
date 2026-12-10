@@ -180,6 +180,10 @@ pub fn animation_items(bch: &Bch, slot: Slot) -> Result<Vec<NamedItem>, H3dError
     let Some(listing) = crate::animation_listing(compat, slot) else {
         return Err(H3dError::NotReadYet { compat, slot });
     };
+    // which slot a 14-slot header leaves out is not known: past 9 nothing is listed there
+    if bch.slot_count() != 15 && matches!(slot, Slot::Raw(10..)) {
+        return Err(H3dError::NotReadYet { compat, slot });
+    }
     let entries = bch.entries(slot)?;
     if entries.is_empty() {
         return Ok(Vec::new());

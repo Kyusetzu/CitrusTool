@@ -1976,6 +1976,7 @@ mod tests {
         }
         Model {
             parts: Vec::new(),
+            notes: Vec::new(),
             name: "square".into(),
             meshes: vec![Mesh {
                 name: "a".into(),

@@ -799,6 +799,7 @@ dependencies = [
  "citrustool",
  "citrustool-archive",
  "citrustool-audio",
+ "citrustool-h3d",
  "citrustool-model",
  "citrustool-text",
  "citrustool-texture",

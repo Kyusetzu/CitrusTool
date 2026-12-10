@@ -353,6 +353,7 @@ fn model(r: &Reader, at: usize, name: &str) -> Option<Model> {
         materials,
         bones,
         parts: Vec::new(),
+        notes: Vec::new(),
     })
 }
 

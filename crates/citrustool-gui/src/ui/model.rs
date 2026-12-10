@@ -31,6 +31,13 @@ pub(super) fn unsaved_line(ui: &mut Ui, roles: &Roles, open: &OpenModel) -> bool
     true
 }
 
+/// What of the model is not read or not checked, as one quiet line.
+pub(super) fn notes_line(ui: &mut Ui, roles: &Roles, model: &Model) {
+    if let Some(line) = citrustool::front::model::notes_line(model) {
+        ui.add(egui::Label::new(RichText::new(line).color(roles.on_surface_variant)).truncate());
+    }
+}
+
 /// The line [`unsaved_line`] shows.
 pub(super) const UNSAVED: &str =
     "Unsaved changes, Save to project or Discard in Scene or Materials";
@@ -1135,6 +1142,7 @@ fn stage(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, model: &Model, thread
         );
         ui.add(egui::Label::new(RichText::new(line).color(roles.on_surface_variant)).truncate());
     });
+    notes_line(ui, roles, model);
     unsaved_line(ui, roles, open);
     // what is drawn under the view keeps the room it took last time, measured
     let room = egui::Id::unique("model-stage-below");

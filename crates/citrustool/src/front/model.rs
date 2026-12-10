@@ -165,9 +165,18 @@ pub fn stage_line(n: usize, s: &Stage) -> String {
     )
 }
 
+/// What of a model is not read or not checked, as one line ("materials: not read yet"); None
+/// when all of it is.
+pub fn notes_line(model: &Model) -> Option<String> {
+    (!model.notes.is_empty()).then(|| model.notes.join("; "))
+}
+
 /// A model's full description, as `model info` prints it.
 pub fn describe(model: &Model, textures: &Textures) -> String {
     let mut out = format!("{}: {}\n", model.name, facts(model));
+    for note in &model.notes {
+        let _ = writeln!(out, "  {note}");
+    }
     for m in &model.meshes {
         let material = model
             .materials
@@ -291,5 +300,31 @@ mod tests {
         assert_eq!(parse_size("64 X 32"), Some((64, 32)));
         assert_eq!(parse_size("0x720"), None);
         assert_eq!(parse_size("wide"), None);
+    }
+
+    #[test]
+    fn what_is_not_read_shows_with_the_model() {
+        let mut model = Model {
+            name: "thing".into(),
+            ..Model::default()
+        };
+        assert_eq!(notes_line(&model), None);
+        let none = describe(&model, &Textures::default());
+        model.notes = vec![
+            "materials: not read yet".into(),
+            "skinned positions: not checked".into(),
+        ];
+        let line = notes_line(&model).unwrap();
+        assert_eq!(
+            line,
+            "materials: not read yet; skinned positions: not checked"
+        );
+        let text = describe(&model, &Textures::default());
+        assert!(text.contains("  materials: not read yet\n"), "{text}");
+        assert!(
+            text.contains("  skinned positions: not checked\n"),
+            "{text}"
+        );
+        assert!(!none.contains("not read yet"));
     }
 }

@@ -1050,6 +1050,30 @@ mod tests {
     }
 
     #[test]
+    fn pictures_of_more_than_65536_frames_are_refused_before_any_is_written() {
+        // a CGFX animation stops at 65,536 frames; a BCH material animation may last longer
+        let mut scene = citrustool_h3d::testing::animated_scene();
+        for a in scene.animations.iter_mut().filter(|a| a.name == "glow") {
+            a.frames = 70_000.0;
+        }
+        let bch = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &scene);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/thing.bch", bch)]));
+        let out = tempfile::tempdir().unwrap();
+        let mut moving = flags(Some("glow"), 0.0, false);
+        moving.animated = true;
+        let target = out.path().join("moving.png");
+        let file = "0000/romfs/a/thing.bch";
+        let e = render_model(dir.path(), file, &target, &moving).unwrap_err();
+        assert!(e.to_string().contains("65,536"), "{e}");
+        assert!(!target.exists());
+        let folder = out.path().join("frames");
+        let e =
+            render_model(dir.path(), file, &folder, &flags(Some("glow"), 0.0, true)).unwrap_err();
+        assert!(e.to_string().contains("65,536"), "{e}");
+        assert!(!folder.exists());
+    }
+
+    #[test]
     fn an_animated_png_holds_every_frame() {
         let dir = animated_fixture();
         let out = tempfile::tempdir().unwrap();
