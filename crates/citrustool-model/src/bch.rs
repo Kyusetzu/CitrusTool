@@ -111,6 +111,41 @@ pub fn read(bytes: &[u8]) -> Result<BchModels, ModelError> {
     Ok(out)
 }
 
+/// What of a BCH file does not read, item by item ("light sun", why): models, shaders, lights,
+/// fogs, light tables and textures. The other items of each slot still read.
+pub fn unread(bytes: &[u8]) -> Result<Vec<(String, String)>, ModelError> {
+    fn failed<T>(out: &mut Vec<(String, String)>, what: &str, items: Vec<h3d::Named<T>>) {
+        for (name, item) in items {
+            if let Err(e) = item {
+                out.push((format!("{what} {name}"), e.to_string()));
+            }
+        }
+    }
+    let bch = Bch::parse(bytes).map_err(err)?;
+    let compat = bch.header().compat;
+    let mut out = Vec::new();
+    let named = |what: &str, list: Vec<(String, String)>| {
+        list.into_iter()
+            .map(|(name, why)| (format!("{what} {name}"), why))
+            .collect::<Vec<_>>()
+    };
+    out.extend(named("model", read(bytes)?.failed));
+    out.extend(named("shader", read_shaders(bytes)?.failed));
+    if slot_read(&bch, Slot::Raw(5))? {
+        failed(&mut out, "light", h3d::lights(&bch).map_err(err)?);
+    }
+    if slot_read(&bch, Slot::Raw(7))? {
+        failed(&mut out, "fog", h3d::fogs(&bch).map_err(err)?);
+    }
+    if h3d::support(compat, Slot::Luts) == Support::Read {
+        failed(&mut out, "light table", h3d::luts(&bch).map_err(err)?);
+    }
+    if h3d::support(compat, Slot::Textures) == Support::Read {
+        failed(&mut out, "texture", h3d::textures(&bch).map_err(err)?);
+    }
+    Ok(out)
+}
+
 /// The names of the models in a BCH file that read ([`read`]).
 pub fn model_names(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
     Ok(read(bytes)?.models.into_iter().map(|m| m.name).collect())
@@ -1169,6 +1204,23 @@ mod tests {
     }
 
     /// The triangle fixture with the lit scene's lights, fog and shader added.
+    #[test]
+    fn unread_names_a_broken_light_table_and_shader() {
+        use citrustool_h3d::testing::{bch_lit, bch_model, break_item};
+        assert!(unread(&bch_model()).unwrap().is_empty());
+        let lut = unread(&break_item(&bch_model(), 4, 0)).unwrap();
+        assert!(
+            lut.iter().all(|(w, _)| w.starts_with("light table ")),
+            "{lut:?}"
+        );
+        assert_eq!(lut.len(), 1);
+        let shader = unread(&break_item(&bch_lit(), 2, 0)).unwrap();
+        assert!(
+            shader.iter().any(|(w, _)| w.starts_with("shader ")),
+            "{shader:?}"
+        );
+    }
+
     fn lit_triangle() -> Vec<u8> {
         use citrustool_h3d::testing::{lit_scene, scene, triangle_scene};
         let mut sc = triangle_scene();

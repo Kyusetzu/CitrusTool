@@ -33,6 +33,9 @@ pub fn list_textures(dir: &Path, file: Option<&str>) -> Result<String> {
                 "{}\n",
                 count(entries.len(), "texture", "textures")
             ));
+            for (name, why) in project.unread(file)? {
+                out.push_str(&format!("Not read: {name}: {why}\n"));
+            }
         }
         None => {
             let files = project.files();
@@ -203,6 +206,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn texture_list_names_a_bch_texture_that_does_not_read() {
+        use citrustool_h3d::testing::{bch_model, break_item};
+        let b = break_item(&bch_model(), 3, 0);
+        let dir = citrustool_model::testing::project(&std::collections::BTreeMap::from([(
+            "0000/romfs/a/plain.bch",
+            b,
+        )]));
+        let text = list_textures(dir.path(), Some("0000/romfs/a/plain.bch")).unwrap();
+        assert_eq!(text.matches("Not read: ").count(), 1, "{text}");
+    }
+
+    #[test]
     fn texture_list_shows_bch_textures() {
         use citrustool_archive::camelot;
         use citrustool_archive::testing::narc_bytes;
@@ -229,5 +244,7 @@ mod tests {
         let one = list_textures(dir.path(), Some("0000/romfs/a/b.cam")).unwrap();
         assert!(one.starts_with("tex "), "{one}");
         assert!(one.ends_with("1 texture\n"), "{one}");
+        // a packed BCH reads as its plain bytes, with nothing unread
+        assert!(!one.contains("Not read"), "{one}");
     }
 }

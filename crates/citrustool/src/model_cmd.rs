@@ -178,6 +178,11 @@ pub fn model_info(dir: &Path, file: &str, name: Option<&str>) -> Result<String> 
         let textures = project.textures(file, &[&model], Some(&index))?;
         out.push_str(&describe(&model, &textures));
     }
+    if name.is_none() {
+        for (what, why) in project.unread(file)? {
+            out.push_str(&format!("Not read: {what}: {why}\n"));
+        }
+    }
     Ok(out)
 }
 
@@ -934,6 +939,26 @@ mod tests {
                 .unwrap()
                 .starts_with("0 models")
         );
+    }
+
+    #[test]
+    fn info_names_each_bch_item_that_does_not_read() {
+        use citrustool_h3d::testing::{break_item, lit_scene, scene, triangle_scene};
+        let mut sc = triangle_scene();
+        let lit = lit_scene();
+        (sc.lights, sc.fogs) = (lit.lights, lit.fogs);
+        let b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &sc);
+        // light 1, the fog and the texture each broken; the model still reads
+        let b = break_item(&break_item(&break_item(&b, 5, 1), 7, 0), 3, 0);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/l.bch", b)]));
+        let text = model_info(dir.path(), "0000/romfs/a/l.bch", None).unwrap();
+        for what in ["light sun", "fog ", "texture tex"] {
+            assert!(
+                text.contains(&format!("Not read: {what}")),
+                "{what}: {text}"
+            );
+        }
+        assert_eq!(text.matches("Not read: ").count(), 3, "{text}");
     }
 
     #[test]

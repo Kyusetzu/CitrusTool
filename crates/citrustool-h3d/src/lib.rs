@@ -302,14 +302,7 @@ mod tests {
     }
 
     /// `b` with entry `i` of slot `slot` moved to the last word of main, where no item fits.
-    fn break_item(b: &[u8], slot: usize, i: usize) -> Vec<u8> {
-        let mut b = b.to_vec();
-        let h = header(&b).unwrap();
-        let main = h.main.offset as usize;
-        let table = main + u32_at(&b, main + slot * 12) as usize;
-        put_u32(&mut b, table + 4 * i, h.main.len - 4);
-        b
-    }
+    use testing::break_item;
 
     #[test]
     fn one_bad_item_fails_only_itself() {
@@ -370,6 +363,21 @@ mod tests {
             peak < 3 * good_peak,
             "{peak} bytes for broken entries, {good_peak} for good ones"
         );
+    }
+
+    #[test]
+    fn a_shared_bad_texture_item_keeps_its_own_error() {
+        // both entries name the first item, broken: the second fails as the first does
+        let mut b = fixture(0x22);
+        let main = header(&b).unwrap().main.offset as usize;
+        let table = main + u32_at(&b, main + 3 * 12) as usize;
+        let first = u32_at(&b, table);
+        put_u32(&mut b, table + 4, first);
+        // a level count the command list does not say
+        b[main + first as usize + 25] = 7;
+        let t = super::textures(&Bch::parse(&b).unwrap()).unwrap();
+        let (a, c) = (t[0].1.as_ref().unwrap_err(), t[1].1.as_ref().unwrap_err());
+        assert_eq!(a, c);
     }
 
     #[test]

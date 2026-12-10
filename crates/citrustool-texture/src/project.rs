@@ -1423,6 +1423,16 @@ impl TextureProject {
         })
     }
 
+    /// The textures of the BCH at `path` that do not read, by name with why; none for other
+    /// files.
+    pub fn unread(&self, path: &str) -> Result<Vec<(String, String)>, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if !holder.is_bch() {
+            return Ok(Vec::new());
+        }
+        Ok(bch::read(&Self::archive(holder, bytes)?)?.failed)
+    }
+
     /// The textures of the file at `path`.
     pub fn entries(&self, path: &str) -> Result<Vec<TextureEntry>, TextureError> {
         let (holder, bytes) = self.read(path)?;

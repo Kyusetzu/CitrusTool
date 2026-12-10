@@ -9,7 +9,7 @@ use crate::header::u32_at;
 use crate::reloc::{self, Reloc};
 use crate::sections::Names;
 use crate::{Bch, H3dError, Section, Slot};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// One texture of a BCH.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +183,7 @@ pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
         broken,
         names: Names::new(bch.body()),
         lists: HashMap::new(),
-        taken: HashSet::new(),
+        taken: HashMap::new(),
         left: u64::from(bch.header().extent()).saturating_mul(DECODED_PER_BYTE),
     };
     Ok(entries
@@ -204,25 +204,35 @@ struct Items<'b, 'a> {
     names: Names,
     /// Items may share their lists: each list is read once.
     lists: HashMap<(u32, u32), Result<Writes, H3dError>>,
-    /// The items read so far, by offset.
-    taken: HashSet<u32>,
+    /// The items read so far, by offset, with the error of each that failed: a second entry
+    /// naming a failed item fails with that error, one naming a good item is refused.
+    taken: HashMap<u32, Option<H3dError>>,
     /// What is left of the decoded-size budget.
     left: u64,
 }
 
 impl Items<'_, '_> {
     fn item(&mut self, offset: u32) -> Result<BchTexture, H3dError> {
+        if let Some(first) = self.taken.get(&offset) {
+            return Err(first.clone().unwrap_or_else(|| {
+                H3dError::format(
+                    "texture",
+                    format!("the item at {offset:#x} is named by two entries"),
+                )
+            }));
+        }
+        let t = self.parse(offset);
+        self.taken.insert(offset, t.as_ref().err().cloned());
+        t
+    }
+
+    fn parse(&mut self, offset: u32) -> Result<BchTexture, H3dError> {
         let bch = self.bch;
         let compat = bch.header().compat;
         let main = bch.section(Section::Main);
         let strings = bch.section(Section::Strings);
         let commands = bch.section(Section::Commands);
         let bad = |why: String| H3dError::format("texture", why);
-        if !self.taken.insert(offset) {
-            return Err(bad(format!(
-                "the item at {offset:#x} is named by two entries"
-            )));
-        }
         let at = offset as usize;
         let item = main
             .get(at..at.saturating_add(32))

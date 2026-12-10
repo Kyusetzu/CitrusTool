@@ -17,7 +17,21 @@ pub const HEAD: usize = 0x80;
 /// bad item fails only itself), and so is any past a decoded size of
 /// [`h3d::texture::DECODED_PER_BYTE`] bytes per byte of `bytes`: items naming one image over
 /// and over decode no more than the file could hold.
+/// The textures of a BCH file that read, and those that do not (by name, with why): one
+/// broken texture fails only itself.
+#[derive(Debug, Clone, Default)]
+pub struct BchTextures {
+    pub textures: Vec<CgfxTexture>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// The textures of a BCH file that read ([`read`] says which do not).
 pub fn textures(bytes: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
+    Ok(read(bytes)?.textures)
+}
+
+/// The textures of a BCH file. An error means its texture slot cannot be read at all.
+pub fn read(bytes: &[u8]) -> Result<BchTextures, TextureError> {
     let bch = Bch::parse(bytes)?;
     let compat = bch.header().compat;
     if h3d::support(compat, Slot::Textures) != Support::Read {
@@ -26,17 +40,27 @@ pub fn textures(bytes: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
         )));
     }
     let mut left = (bytes.len() as u64).saturating_mul(h3d::texture::DECODED_PER_BYTE);
-    let mut out = Vec::new();
-    for (_, t) in h3d::textures(&bch)? {
-        let Ok(t) = t else { continue };
+    let mut out = BchTextures::default();
+    for (name, t) in h3d::textures(&bch)? {
+        let t = match t {
+            Ok(t) => t,
+            Err(e) => {
+                out.failed.push((name, e.to_string()));
+                continue;
+            }
+        };
         let Some(format) = Format::from_pica(u32::from(t.format)) else {
+            let why = format!("its format {:#x} is not known", t.format);
+            out.failed.push((t.name, why));
             continue;
         };
         let Some(rest) = left.checked_sub(h3d::texture::decoded_size(&t)) else {
-            break;
+            let why = "the textures decode to more than 8 bytes per byte of the file";
+            out.failed.push((t.name, why.to_string()));
+            continue;
         };
         left = rest;
-        out.push(CgfxTexture {
+        out.textures.push(CgfxTexture {
             name: t.name,
             width: usize::from(t.width),
             height: usize::from(t.height),

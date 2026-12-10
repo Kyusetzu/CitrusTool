@@ -588,9 +588,13 @@ fn decode_textures(bytes: &[u8], names: &[String], out: &mut Textures) {
     let Some(textures) = textures_of(bytes) else {
         return;
     };
-    // what a file's textures may decode to: textures naming one image over and over decode no
-    // more than the file could hold
-    let mut left = (bytes.len() as u64).saturating_mul(h3d::texture::DECODED_PER_BYTE);
+    // what a BCH's textures may decode to: items naming one image over and over decode no more
+    // than the file could hold (h3d already fails the items past it). A CGFX decodes as it is
+    let mut left = if SceneKind::of(bytes) == Some(SceneKind::Bch) {
+        (bytes.len() as u64).saturating_mul(h3d::texture::DECODED_PER_BYTE)
+    } else {
+        u64::MAX
+    };
     for t in textures {
         if !names.contains(&t.name) || out.map.contains_key(&t.name) {
             continue;
@@ -1135,6 +1139,16 @@ impl ModelProject {
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
         models_of(&self.read(path)?)
+    }
+
+    /// What of the BCH at `path` does not read, item by item with why ([`bch::unread`]); none
+    /// for a CGFX, which reads whole or not at all.
+    pub fn unread(&self, path: &str) -> Result<Vec<(String, String)>, ModelError> {
+        let bytes = self.read(path)?;
+        match SceneKind::of(&bytes) {
+            Some(SceneKind::Bch) => bch::unread(&bytes),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// The GARC of the member at `path` and where its original is kept, both checked to stay
@@ -2512,6 +2526,44 @@ mod tests {
 
     /// The kept verdicts judge BCH by the gate table of `citrustool-h3d`: a change to the table
     /// changes what lists, so it must come with a bump of [`VERDICT_JUDGE`].
+    #[test]
+    fn cgfx_textures_sharing_their_data_all_decode() {
+        use citrustool_texture::pica::Format;
+        // one 256×256 RGBA8 image and 40 more textures made to name its pixels
+        let n = 41;
+        let names: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        let specs: Vec<(&str, usize, usize, Format, u32)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let side = if i == 0 { 256 } else { 8 };
+                (name.as_str(), side, side, Format::Rgba8, 1)
+            })
+            .collect();
+        let mut b = citrustool_texture::testing::cgfx_bytes(&specs, &[]);
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let txob = 0x9C + 0x1C + 16 * n;
+        let big_ptr = txob + 0x40 + 12;
+        let pixels = (big_ptr as i64 + i64::from(word(&b, big_ptr) as i32)) as usize;
+        for i in 1..n {
+            let t = txob + 0x50 * i;
+            for k in [0x18, 0x1C] {
+                b[t + k..t + k + 4].copy_from_slice(&256u32.to_le_bytes());
+            }
+            let image = t + 0x40;
+            b[image + 8..image + 12].copy_from_slice(&(256u32 * 256 * 4).to_le_bytes());
+            let rel = (pixels as i64 - (image + 12) as i64) as i32 as u32;
+            b[image + 12..image + 16].copy_from_slice(&rel.to_le_bytes());
+        }
+        assert!(
+            41 * 256 * 256 * 4 > 8 * b.len(),
+            "past what a BCH may decode"
+        );
+        let mut out = Textures::default();
+        decode_textures(&b, &names, &mut out);
+        assert_eq!(out.map.len(), n, "every CGFX texture decodes as before");
+    }
+
     #[test]
     fn aliased_bch_textures_decode_within_the_budget() {
         for shared_item in [true, false] {

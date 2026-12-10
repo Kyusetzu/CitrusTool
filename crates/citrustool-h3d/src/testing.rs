@@ -1638,3 +1638,15 @@ pub fn aliased_textures(n: usize, shared_item: bool) -> Vec<u8> {
     }
     b
 }
+
+/// `b` with item `i` of content slot `slot` pointed at main's last word, so that it alone
+/// fails to read.
+pub fn break_item(b: &[u8], slot: usize, i: usize) -> Vec<u8> {
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let mut b = b.to_vec();
+    let h = crate::header(&b).unwrap();
+    let main = h.main.offset as usize;
+    let table = main + word(&b, main + slot * 12) as usize;
+    b[table + 4 * i..table + 4 * i + 4].copy_from_slice(&(h.main.len - 4).to_le_bytes());
+    b
+}
