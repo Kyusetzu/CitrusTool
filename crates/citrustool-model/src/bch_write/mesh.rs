@@ -1,5 +1,6 @@
 //! Meshes from glTF back into a BCH, in place (level A: no length or pointer changes) or, in
-//! 0x22, in new buffers at the data's end (level B, survey §12.6), to the layouts of survey B (`docs/research/2026-11-30-bch-struct-survey.md`, §5.2 and §12).
+//! 0x22, in new buffers at the data's end (level B, survey §12.6), to the layouts of survey B
+//! (`docs/research/2026-11-30-bch-struct-survey.md`, §5.2 and §12).
 //!
 //! - **Layout:** each mesh keeps its vertex layout as its vertex-setup list states it: the
 //!   attribute types and counts (0x201/0x202), their order, padding and stride (0x204/0x205),
