@@ -1442,6 +1442,10 @@ mod tests {
                 View::Text,
             ),
             (
+                citrustool_text::testing::gf_text(&["Hello", "Bye"]),
+                View::Text,
+            ),
+            (
                 citrustool_audio::testing::csar_bytes(&citrustool_audio::testing::ArchiveSpec {
                     wave_archives: vec![warc.clone(), warc.clone(), warc],
                     extra_sounds: 0,
@@ -1554,6 +1558,100 @@ mod tests {
                 )),
             ],
         )
+    }
+
+    #[test]
+    fn a_gf_text_line_edits_with_its_marks_protected() {
+        use citrustool_text::lms::Token;
+        for light in [false, true] {
+            let gf = citrustool_text::testing::gf_text(&["Hello", "Bye"]);
+            let f = garc_fixture(&garc_bytes(0x0400, 4, &[one(gf)]));
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            // the explorer knows the entry by its kind
+            let tree = &h.state().files.as_ref().unwrap().tree;
+            let node = crate::archive::find(tree, "0000/romfs/arc/7::0000").unwrap();
+            assert_eq!(node.kind.as_ref().map(|k| k.format), Some("GF text"));
+            get(&h, "0000").click();
+            settle(&mut h);
+            let member = "0000/romfs/arc/7::0000";
+            {
+                let pane = h.state_mut().texts.first_mut().unwrap();
+                let open = pane.open.as_mut().unwrap();
+                assert_eq!(open.path, member);
+                // a mark kept, the text around it changed
+                open.set_draft((0, 1), "Bye {pua:E07F}{gf:BE01} now".into());
+                assert!(pane.save());
+            }
+            settle(&mut h);
+            let project = citrustool::front::text::open(&f.dir.path().join("project")).unwrap();
+            let file = project.load(member).unwrap();
+            assert_eq!(
+                file.parts[0].messages[1].tokens(),
+                [
+                    Token::Text("Bye ".into()),
+                    Token::Pua(0xE07F),
+                    Token::Gf {
+                        code: 0xBE01,
+                        params: vec![]
+                    },
+                    Token::Text(" now".into()),
+                ]
+            );
+            // the simple view keeps every mark: an edit that drops one is no text edit
+            assert!(!citrustool_text::markup::protected_edit(
+                "Bye {pua:E07F}{gf:BE01} now",
+                "Bye {pua:E07F} now"
+            ));
+            if light {
+                assert_reads_in_light(&h, &["0000"]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_expert_tabs_know_gf_text() {
+        use crate::text::ExpertTab;
+        // the Editor offers the known codes, each with its parameter count
+        let offers = super::super::text_editor_tab::gf_offers();
+        assert_eq!(offers.len(), citrustool_text::gfcodes::KNOWN.len());
+        assert!(offers.iter().any(|o| o.markup == "{gf:BE01}"));
+        assert!(offers.iter().any(|o| o.markup == "{gf:FF00:0}"));
+        for light in [false, true] {
+            let gf = citrustool_text::testing::gf_text(&["Hello", "Bye"]);
+            let f = garc_fixture(&garc_bytes(0x0400, 4, &[one(gf)]));
+            let mut h = files(state_at(&f, "project/"));
+            if light {
+                to_light(&mut h);
+            }
+            press(&mut h, "7", egui::Key::ArrowRight);
+            settle(&mut h);
+            get(&h, "0000").click();
+            settle(&mut h);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Expert")
+                .click();
+            h.run();
+            let tab = |h: &mut H, tab: ExpertTab| {
+                h.state_mut().texts[0].view.tab = tab;
+                h.run();
+                h.run();
+            };
+            tab(&mut h, ExpertTab::Tags);
+            h.get_by_label_contains("152 known Game Freak codes");
+            for t in [ExpertTab::Languages, ExpertTab::Limits] {
+                tab(&mut h, t);
+                h.get_by_label("Not for Game Freak text.");
+            }
+            tab(&mut h, ExpertTab::Format);
+            h.get_by_label("Game Freak text, 2 lines, 0 commands");
+            if light {
+                assert_reads_in_light(&h, &["Game Freak text, 2 lines, 0 commands"]);
+            }
+        }
     }
 
     #[test]

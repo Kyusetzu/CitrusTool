@@ -350,6 +350,36 @@ pub(super) fn offers(profile: &Profile, catalogue: Option<&Catalogue>) -> (bool,
     (false, all)
 }
 
+/// The Game Freak codes a GF text file takes, each with as many zero parameters as it needs
+/// at least.
+pub(super) fn gf_offers() -> Vec<Offer> {
+    citrustool_text::gfcodes::KNOWN
+        .iter()
+        .map(|&(code, counts)| {
+            let n = counts.first().copied().unwrap_or(0) as usize;
+            let token = Token::Gf {
+                code,
+                params: vec![0; n],
+            };
+            let takes = counts
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            Offer {
+                id: format!("{code:04x}"),
+                name: format!("Code {code:04X}"),
+                params: format!("{takes} parameters"),
+                markup: citrustool_text::markup::print(
+                    std::slice::from_ref(&token),
+                    Profile::generic(),
+                ),
+                raw: citrustool_text::markup::print_raw(std::slice::from_ref(&token)),
+            }
+        })
+        .collect()
+}
+
 /// The offers whose name or id contain `filter` (any case).
 fn filtered<'a>(offers: &'a [Offer], filter: &str) -> Vec<&'a Offer> {
     let needle = filter.to_lowercase();
@@ -418,7 +448,11 @@ fn centre(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, scrolls: bool) -> Opt
     let text = pane.text.clone();
     let colors = pane.colors().to_vec();
     let file_tags = pane.file_tags().to_vec();
-    let (from_msbp, offers) = offers(text.profile, pane.catalogue().as_deref());
+    let (from_msbp, offers) = if pane.is_gf() {
+        (false, gf_offers())
+    } else {
+        offers(text.profile, pane.catalogue().as_deref())
+    };
     let fit = pane.fit();
     let font_ok = pane.font().is_some();
     let lines_per_page = pane.box_lines();

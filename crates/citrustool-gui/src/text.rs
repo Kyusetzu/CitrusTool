@@ -1630,6 +1630,11 @@ impl TextPane {
     }
 
     /// The open file with its edits, or as saved while an edit does not parse.
+    /// Whether the open file is Game Freak text.
+    pub fn is_gf(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.file.is_gf())
+    }
+
     fn file_now(&self) -> Option<TextFile> {
         match self.edited_file() {
             Some(Ok(file)) => Some(file),

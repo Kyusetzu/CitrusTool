@@ -140,6 +140,109 @@ fn tag_summary(table: &TagTable, catalogue: Option<&Catalogue>) -> String {
     line
 }
 
+/// What a tab says when it has nothing for Game Freak text.
+pub(super) fn not_for_gf(ui: &mut Ui, roles: &Roles) {
+    muted(ui, roles, "Not for Game Freak text.");
+}
+
+/// The Tags tab of Game Freak text: the known codes with their parameter counts and how often
+/// the file uses each, then the codes it uses that are not known.
+pub(super) fn gf_codes_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
+    use citrustool_text::lms::Token;
+    use std::collections::BTreeMap;
+    let mut uses: BTreeMap<u16, usize> = BTreeMap::new();
+    if let Some(open) = pane.open.as_ref() {
+        for m in open.file.parts.iter().flat_map(|p| &p.messages) {
+            for t in m.tokens() {
+                if let Token::Gf { code, .. } = t {
+                    *uses.entry(*code).or_default() += 1;
+                }
+            }
+        }
+    }
+    let known = citrustool_text::gfcodes::KNOWN;
+    let unknown: Vec<(u16, usize)> = uses
+        .iter()
+        .filter(|(c, _)| citrustool_text::gfcodes::arity(**c).is_none())
+        .map(|(c, n)| (*c, *n))
+        .collect();
+    muted(
+        ui,
+        roles,
+        format!(
+            "{} known Game Freak codes, {} used in this file, {} unknown",
+            known.len(),
+            uses.len(),
+            unknown.len()
+        ),
+    );
+    ui.add_space(4.0);
+    let w = ui.available_width() - 8.0;
+    let widths = [w * 0.3, w * 0.4, w * 0.3];
+    column_names(ui, roles, &widths, &["Code", "Parameters", "Used"]);
+    let rows: Vec<(String, String, usize, bool)> = known
+        .iter()
+        .map(|(c, counts)| {
+            let takes = counts
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            (
+                format!("{c:04X}"),
+                takes,
+                uses.get(c).copied().unwrap_or(0),
+                false,
+            )
+        })
+        .chain(unknown.iter().map(|(c, n)| {
+            (
+                format!("{c:04X}"),
+                "unknown, kept as it is".into(),
+                *n,
+                true,
+            )
+        }))
+        .collect();
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("text-expert-gf-codes")
+        .auto_shrink([false, false])
+        .show_rows(ui, height, rows.len(), |ui, range| {
+            for (i, (code, takes, used, warn)) in rows[range.clone()].iter().enumerate() {
+                let cells = [
+                    (code.clone(), false),
+                    (takes.clone(), *warn),
+                    (used.to_string(), false),
+                ];
+                let id = egui::Id::unique(("text-gf-code", range.start + i));
+                table_row(ui, roles, &widths, &cells, false, id);
+            }
+        });
+}
+
+/// The Format tab of Game Freak text: its lines and commands.
+pub(super) fn gf_format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
+    use citrustool_text::lms::Token;
+    let Some(open) = pane.open.as_ref() else {
+        return;
+    };
+    let messages: Vec<_> = open.file.parts.iter().flat_map(|p| &p.messages).collect();
+    let commands = messages
+        .iter()
+        .flat_map(|m| m.tokens())
+        .filter(|t| matches!(t, Token::Gf { .. }))
+        .count();
+    muted(
+        ui,
+        roles,
+        format!(
+            "Game Freak text, {} lines, {commands} commands",
+            messages.len()
+        ),
+    );
+}
+
 /// The Tags tab, `height` high: every tag with its uses on the left (All, Used, Unknown; a
 /// click shows the tag's details), the chosen tag and the MSBP's colour table on the right.
 pub(super) fn tags_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {

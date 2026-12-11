@@ -53,7 +53,13 @@ pub(super) fn expert(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         // the buttons under the tab, and the question above them
         let rows = if pane.view.revert_all { 2.0 } else { 1.0 };
         let height = ui.available_height() - 14.0 - rows * 46.0;
+        let gf = pane.is_gf();
         match pane.view.tab {
+            ExpertTab::Languages | ExpertTab::Limits if gf => {
+                super::text_info_tabs::not_for_gf(ui, roles)
+            }
+            ExpertTab::Tags if gf => super::text_info_tabs::gf_codes_tab(ui, roles, pane),
+            ExpertTab::Format if gf => super::text_info_tabs::gf_format_tab(ui, roles, pane),
             ExpertTab::Editor => super::text_editor_tab::editor_tab(ui, roles, pane, height),
             ExpertTab::Messages => super::text_tabs::messages_tab(ui, roles, pane, height),
             ExpertTab::Source => super::text_tabs::source_tab(ui, roles, pane, height),

@@ -247,7 +247,7 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
         "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" => {
             view.audio_files.insert(path);
         }
-        "MSBT" => {
+        "MSBT" | "GF text" => {
             let changed = node.state != FileState::Unchanged;
             view.text_members
                 .insert(path, (node.size.unwrap_or(0), changed));

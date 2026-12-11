@@ -570,6 +570,8 @@ mod tests {
             ("{color:65535}", Some(Icon::FormatColorReset)),
             ("{player_name}", Some(Icon::Person)),
             ("{5.8:00}", None),
+            ("{gf:0100:7}", None),
+            ("{pua:E07F}", None),
         ] {
             let h = field(&format!("Hi {tag} you"), false);
             assert_eq!(h.state().marks.len(), 1, "{tag}");
