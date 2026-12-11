@@ -2582,9 +2582,14 @@ fn file(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, model: &Model, threads
                 1 => again = header_facts(ui, roles, open, model),
                 2 => {
                     heading(ui, "Writing back");
+                    let meshes = if open.bch {
+                        "Meshes from glTF: in their own buffers; a BCH does not grow yet."
+                    } else {
+                        "Meshes from glTF: same buffers or appended at the end of the file."
+                    };
                     for line in [
                         "Colour edits are patches, in the bytes they were read from.",
-                        "Meshes from glTF: same buffers or appended at the end of the file.",
+                        meshes,
                         "The original is kept for Restore original.",
                     ] {
                         ui.add(egui::Label::new(line).wrap());

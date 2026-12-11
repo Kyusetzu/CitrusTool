@@ -469,7 +469,9 @@ fn scrub_names(why: &str, m: &citrustool_model::scene::Model) -> String {
     let mut names: Vec<&str> = std::iter::once(m.name.as_str())
         .chain(m.meshes.iter().map(|x| x.name.as_str()))
         .chain(m.bones.iter().map(|b| b.name.as_str()))
-        .filter(|n| !n.is_empty())
+        // short plain words ("a", "box", "back") say nothing of a game and would scrub the
+        // reason's own words
+        .filter(|n| !n.is_empty() && !(n.len() <= 5 && n.bytes().all(|b| b.is_ascii_lowercase())))
         .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -647,6 +649,12 @@ fn mesh_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
         std::cmp::Ordering::Less => t.add(format!("{c} vertex count lower: alike vertices merged")),
         std::cmp::Ordering::Greater => t.fail(format!("{c} vertex count higher")),
     }
+    for d in &done.report.done {
+        for n in &d.notes {
+            t.add(format!("{c} note: {}", scrub_names(n, model)));
+        }
+    }
+    corners(&c, old, new, t);
     for (k, (p, q)) in model.meshes.iter().zip(&back.meshes).enumerate().skip(1) {
         if format!("{p:?}") != format!("{q:?}") {
             return t.fail(format!("{c} mesh {k} changed"));
@@ -662,4 +670,92 @@ fn bch_meshes_come_back_in_place_in_the_samples() {
         return;
     };
     report(&t);
+}
+
+/// Corner by corner (each index's vertex), what the first mesh read back with against what it
+/// had. Other positions, colours or joints fail; so do other UVs unless the set came back zero
+/// (the import says so: no map uses it). Normals the file did not keep at unit length and
+/// weights it did not sum to one come back as glTF holds them: counted, not failed.
+fn corners(
+    c: &str,
+    old: &citrustool_model::scene::Mesh,
+    new: &citrustool_model::scene::Mesh,
+    t: &mut Tally,
+) {
+    fn off<const N: usize>(a: &[[f32; N]], b: &[[f32; N]], i: usize, j: usize, tol: f32) -> bool {
+        match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) => x.iter().zip(y).any(|(x, y)| (x - y).abs() > tol),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+    let extent = old
+        .positions
+        .iter()
+        .flat_map(|p| p.iter().map(|v| v.abs()))
+        .fold(1.0f32, f32::max);
+    let pairs = |m: &citrustool_model::scene::Mesh, i: usize| {
+        let mut pairs: Vec<(u16, f32)> = match (m.joints.get(i), m.weights.get(i)) {
+            (Some(j), Some(w)) => j
+                .iter()
+                .zip(w)
+                .filter(|(_, w)| **w > 0.005)
+                .map(|(j, w)| (*j, *w))
+                .collect(),
+            _ => Vec::new(),
+        };
+        pairs.sort_by_key(|p| p.0);
+        pairs
+    };
+    let unit =
+        |n: &[f32; 3]| ((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() - 1.0).abs() < 0.005;
+    let zero = |set: usize| new.uvs[set].iter().all(|u| *u == [0.0, 0.0]);
+    let mut seen = std::collections::BTreeSet::new();
+    for (&i, &j) in old.indices.iter().zip(&new.indices) {
+        let (i, j) = (i as usize, j as usize);
+        if off(&old.positions, &new.positions, i, j, 1e-3 * extent) {
+            seen.insert("FAIL positions");
+        }
+        if off(&old.colors, &new.colors, i, j, 2.5 / 255.0) {
+            seen.insert("FAIL colours");
+        }
+        for set in 0..2 {
+            if off(&old.uvs[set], &new.uvs[set], i, j, 2e-3) {
+                seen.insert(match (set, zero(set)) {
+                    (0, true) => "UV set 0 zero (no map uses it)",
+                    (1, true) => "UV set 1 zero (no map uses it)",
+                    _ => "FAIL UVs",
+                });
+            }
+        }
+        if off(&old.normals, &new.normals, i, j, 0.02) {
+            seen.insert(match old.normals.get(i) {
+                Some(n) if !unit(n) => "normals made unit length (the file's were not)",
+                _ => "FAIL normals",
+            });
+        }
+        let (x, y) = (pairs(old, i), pairs(new, j));
+        if x.is_empty() && y.len() == 1 && !old.joints.is_empty() {
+            // every weight of the file's vertex zero: glTF gives it its first bone whole
+            seen.insert("weights made to sum to one (the file's were all zero)");
+        } else if x.iter().map(|p| p.0).ne(y.iter().map(|p| p.0)) {
+            seen.insert("FAIL joints");
+        } else if x.iter().zip(&y).any(|(x, y)| (x.1 - y.1).abs() > 0.02) {
+            let sum: f32 = x.iter().map(|p| p.1).sum();
+            seen.insert(if (sum - 1.0).abs() > 0.02 {
+                "weights made to sum to one (the file's did not)"
+            } else {
+                "FAIL weights"
+            });
+        }
+    }
+    if seen.is_empty() {
+        t.add(format!("{c} read back the same, corner by corner"));
+    }
+    for what in seen {
+        match what.strip_prefix("FAIL ") {
+            Some(what) => t.fail(format!("{c} read back with other {what}")),
+            None => t.add(format!("{c} read back with {what}")),
+        }
+    }
 }

@@ -372,6 +372,8 @@ pub struct MeshSpec {
     pub skinning: u16,
     pub palette: Vec<u16>,
     pub indices: Vec<u16>,
+    /// Further submeshes (same skinning and palette), each drawing its own index list.
+    pub parts: Vec<Vec<u16>>,
     /// 16-bit indices (relocation flag 39) rather than 8-bit (flag 40).
     pub wide: bool,
     /// Primitive mode (register 0x25E bits 8–9).
@@ -1149,38 +1151,42 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     let c78 = [colour, 0.0, normal, m.scale, 0.01, 0.0, 1.0, 1.0].map(f32::to_bits);
     cmds.extend(upload(7, &c78));
     o.list(at + 8, &cmds);
-    // the submesh
-    let sub = o.alloc(52);
-    o.offset(at + 16, sub);
-    o.put(at + 20, 1);
+    // the submeshes: the first draws `indices`, each further one a list of `parts`
+    let lists: Vec<&Vec<u16>> = std::iter::once(&m.indices).chain(&m.parts).collect();
+    let subs = o.alloc(52 * lists.len());
+    o.offset(at + 16, subs);
+    o.put(at + 20, lists.len() as u32);
     o.offset(at + 44, model);
-    o.put16(sub, m.skinning);
-    o.put16(sub + 2, m.palette.len() as u16);
-    for (i, b) in m.palette.iter().enumerate() {
-        o.put16(sub + 4 + 2 * i, *b);
+    for (k, list) in lists.into_iter().enumerate() {
+        let sub = subs + 52 * k;
+        o.put16(sub, m.skinning);
+        o.put16(sub + 2, m.palette.len() as u16);
+        for (i, b) in m.palette.iter().enumerate() {
+            o.put16(sub + 4 + 2 * i, *b);
+        }
+        o.data.resize(o.data.len().next_multiple_of(4), 0);
+        let indices = o.data.len() as u32;
+        if k == 0 {
+            o.index_buffers.push((indices, list.len() as u32, m.wide));
+        }
+        if m.wide {
+            o.data.extend(list.iter().flat_map(|i| i.to_le_bytes()));
+        } else {
+            o.data.extend(list.iter().map(|&i| i as u8));
+        }
+        o.list(
+            sub + 44,
+            &[
+                Cmd {
+                    relocate: Some(if m.wide { wide_kind } else { narrow_kind }),
+                    ..cmd(0x227, indices)
+                },
+                cmd(0x228, list.len() as u32),
+                cmd(0x25E, u32::from(m.mode) << 8),
+                cmd(0x22F, 1),
+            ],
+        );
     }
-    o.data.resize(o.data.len().next_multiple_of(4), 0);
-    let indices = o.data.len() as u32;
-    o.index_buffers
-        .push((indices, m.indices.len() as u32, m.wide));
-    if m.wide {
-        o.data
-            .extend(m.indices.iter().flat_map(|i| i.to_le_bytes()));
-    } else {
-        o.data.extend(m.indices.iter().map(|&i| i as u8));
-    }
-    o.list(
-        sub + 44,
-        &[
-            Cmd {
-                relocate: Some(if m.wide { wide_kind } else { narrow_kind }),
-                ..cmd(0x227, indices)
-            },
-            cmd(0x228, m.indices.len() as u32),
-            cmd(0x25E, u32::from(m.mode) << 8),
-            cmd(0x22F, 1),
-        ],
-    );
 }
 
 /// The model fixture of the tests: two bones (root and arm), a skinned material with a

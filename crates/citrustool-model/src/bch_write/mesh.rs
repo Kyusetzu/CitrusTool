@@ -95,8 +95,20 @@ struct Room {
     /// file range; and the flag-3 targets, whose lists' lengths are not known.
     lists: Vec<(usize, Range<usize>)>,
     flag3: Vec<usize>,
-    /// How many meshes of the models that read name each box.
-    boxes: HashMap<u32, usize>,
+    /// The meshes of the models that read, with what they name.
+    owners: Vec<Owner>,
+}
+
+/// A mesh that reads, and the buffers, lists and box it names.
+struct Owner {
+    /// Its item, in main.
+    at: u32,
+    name: String,
+    vertices: Option<(usize, u32)>,
+    vertex_list: Range<usize>,
+    /// Each draw's index buffer (a data offset) and its list's file range.
+    draws: Vec<(u32, Range<usize>)>,
+    box_at: Option<u32>,
 }
 
 fn section_index(s: Section) -> Option<usize> {
@@ -123,7 +135,7 @@ impl Room {
             readers: Vec::new(),
             lists: Vec::new(),
             flag3: Vec::new(),
-            boxes: HashMap::new(),
+            owners: Vec::new(),
         };
         // the extended data's start, as a data-relative offset (flag 4 reaches on into it)
         let ext_rel = (ext.len > 0).then(|| ext.offset.wrapping_sub(data.offset));
@@ -176,14 +188,87 @@ impl Room {
             g.sort_unstable();
             g.dedup();
         }
+        let range = |(start, words): (u32, u32)| {
+            let from = commands + start as usize;
+            from..from + 4 * words as usize
+        };
         for m in h3d::models(bch).into_iter().flatten().flatten() {
-            for x in &m.meshes {
-                if let Some(b) = x.places.box_at {
-                    *room.boxes.entry(b).or_default() += 1;
-                }
+            for (i, x) in m.meshes.iter().enumerate() {
+                let p = &x.places;
+                room.owners.push(Owner {
+                    at: p.at,
+                    name: crate::bch::mesh_name(&m, i),
+                    vertices: p.buffer.and_then(|(s, o)| section_index(s).map(|k| (k, o))),
+                    vertex_list: range(p.list),
+                    draws: p
+                        .submeshes
+                        .iter()
+                        .flat_map(|s| {
+                            let list = s.list.map(range).unwrap_or(0..0);
+                            s.draws.iter().map(move |d| (d.offset, list.clone()))
+                        })
+                        .collect(),
+                    box_at: p.box_at,
+                });
             }
         }
         room
+    }
+
+    /// Who else reads mesh `at`'s vertex buffer (by its address or its list): a mesh by name,
+    /// or another item; None when nothing else does.
+    fn vertices_shared(
+        &self,
+        at: u32,
+        own: usize,
+        key: (usize, u32),
+        list: &Range<usize>,
+    ) -> Option<String> {
+        let named = self.owners.iter().find(|o| {
+            o.at != at
+                && (o.vertices == Some(key)
+                    || (o.vertex_list.start < list.end && list.start < o.vertex_list.end))
+        });
+        if let Some(o) = named {
+            return Some(format!("another mesh ({})", o.name));
+        }
+        (self.users.get(&key).copied().unwrap_or(0) > 1 || self.list_shared(own, list))
+            .then(|| "another item".to_string())
+    }
+
+    /// Who else reads the index buffer at data offset `offset` (named by the list `list` of the
+    /// submesh whose +44 word lies at file position `own`).
+    fn indices_shared(
+        &self,
+        at: u32,
+        own: usize,
+        offset: u32,
+        list: &Range<usize>,
+    ) -> Option<String> {
+        let mut drawn = 0;
+        for o in &self.owners {
+            for (d, l) in &o.draws {
+                let overlaps = l.start < list.end && list.start < l.end;
+                if *d == offset || overlaps {
+                    if o.at != at {
+                        return Some(format!("another mesh ({})", o.name));
+                    }
+                    drawn += 1;
+                }
+            }
+        }
+        (drawn > 1
+            || self.users.get(&(0, offset)).copied().unwrap_or(0) > 1
+            || self.list_shared(own, list))
+        .then(|| "another item".to_string())
+    }
+
+    /// How many meshes that read name the box at `values`.
+    fn box_users(&self, values: u32) -> usize {
+        self.owners
+            .iter()
+            .filter(|o| o.box_at == Some(values))
+            .count()
     }
 
     /// The gap from `offset` to the next GPU data address or the section's end.
@@ -460,6 +545,27 @@ fn encode(
 ) -> Result<Encoded, String> {
     let l = &h.layout;
     let w = l.uniforms;
+    // without weights a vertex follows whatever bone its part names: only one bone keeps the
+    // mesh moving as it did
+    if mesh.joints.is_empty() {
+        let mut bones: Vec<usize> = subs
+            .iter()
+            .filter(|s| !s.palette.is_empty())
+            .filter_map(|s| match (s.kind, s.fixed) {
+                (0, _) => Some(s.palette[0]),
+                (_, Some(f)) => s.palette.get(f).copied(),
+                _ => (s.palette.len() == 1).then(|| s.palette[0]),
+            })
+            .collect();
+        bones.sort_unstable();
+        bones.dedup();
+        if bones.len() > 1 {
+            return Err(
+                "it has no weights and its parts hang on different bones: bind it to the skeleton"
+                    .to_string(),
+            );
+        }
+    }
     // triangles to submeshes: on in the one before while it can draw it and has room
     let mut triangles: Vec<Vec<u32>> = vec![Vec::new(); subs.len()];
     let mut taken: HashMap<(u32, usize), (Vec<usize>, Vec<f32>)> = HashMap::new();
@@ -615,15 +721,26 @@ fn encode(
             }
         }
     }
-    // alike vertices are one: less to write means more that fits in place
-    let mut kept: HashMap<&[u8], u32> = HashMap::new();
+    // a vertex two submeshes share is one, as the file stored it; alike vertices of one
+    // submesh stay apart, as the file had them
+    let mut kept: HashMap<&[u8], Vec<(u32, Vec<usize>)>> = HashMap::new();
     let mut remap = vec![0u32; order.len()];
     let mut packed = Vec::with_capacity(bytes.len());
     for (i, vertex) in bytes.chunks_exact(stride.max(1)).enumerate() {
-        remap[i] = *kept.entry(vertex).or_insert_with(|| {
-            packed.extend_from_slice(vertex);
-            (packed.len() / stride) as u32 - 1
-        });
+        let sub = order[i].1;
+        let alike = kept.entry(vertex).or_default();
+        remap[i] = match alike.iter_mut().find(|(_, subs)| !subs.contains(&sub)) {
+            Some((at, subs)) => {
+                subs.push(sub);
+                *at
+            }
+            None => {
+                packed.extend_from_slice(vertex);
+                let at = (packed.len() / stride) as u32 - 1;
+                alike.push((at, vec![sub]));
+                at
+            }
+        };
     }
     for list in &mut lists {
         for v in list.iter_mut() {
@@ -755,6 +872,12 @@ fn write_mesh(
     let main = bch.span(Section::Main).offset as usize;
     let commands = bch.span(Section::Commands).offset as usize;
     let at = main + h.places.at as usize;
+    if e.indices.iter().flatten().any(|&i| i > 0xFFFF) {
+        return Err(
+            "its 16-bit indices cannot reach past vertex 65535: more vertices are not written"
+                .to_string(),
+        );
+    }
     let narrow = subs
         .iter()
         .zip(&e.indices)
@@ -777,10 +900,11 @@ fn write_mesh(
     }
     let vertex_list = commands + h.places.list.0 as usize;
     let vertex_range = vertex_list..vertex_list + 4 * h.places.list.1 as usize;
-    if room.users.get(&(k, offset)).copied().unwrap_or(0) > 1
-        || room.list_shared(at + 8, &vertex_range)
-    {
-        return Err(cannot_grow(compat, "another mesh reads its vertex buffer"));
+    if let Some(who) = room.vertices_shared(h.places.at, at + 8, (k, offset), &vertex_range) {
+        return Err(cannot_grow(
+            compat,
+            &format!("{who} reads its vertex buffer too"),
+        ));
     }
     if e.vertices.len() > gap as usize {
         return Err(cannot_grow(compat, "it is larger than its vertex buffer"));
@@ -809,10 +933,13 @@ fn write_mesh(
         let (start, words) = s.list.ok_or("a part without an index list")?;
         let index_list = commands + start as usize;
         let range = index_list..index_list + 4 * words as usize;
-        if room.users.get(&(0, d.offset)).copied().unwrap_or(0) > 1
-            || room.list_shared(main + s.at as usize + 44, &range)
+        if let Some(who) =
+            room.indices_shared(h.places.at, main + s.at as usize + 44, d.offset, &range)
         {
-            return Err(cannot_grow(compat, "another item reads its index buffer"));
+            return Err(cannot_grow(
+                compat,
+                &format!("{who} reads its index buffer too"),
+            ));
         }
         let data: Vec<u8> = if width == 2 {
             list.iter()
@@ -866,7 +993,7 @@ fn write_mesh(
                      proven"
                         .to_string(),
                 );
-            } else if room.boxes.get(&values).copied().unwrap_or(0) > 1 {
+            } else if room.box_users(values) > 1 {
                 if e.positions.iter().any(|p| old.excess(*p) > 1e-4) {
                     return Err("its box is shared with another mesh and too small".to_string());
                 }

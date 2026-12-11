@@ -427,7 +427,7 @@ fn a_shared_buffer_grows_instead_of_overwriting() {
         let done = run(&b, &gltf);
         assert_eq!(done.bytes, b, "{compat:#x}");
         let why = &done.report.refused[0].1;
-        assert!(why.contains("another mesh"), "{why}");
+        assert!(why.contains("another mesh (b)"), "{why}");
         assert!(
             why.contains(&format!("compat 0x{compat:02x} cannot grow yet")),
             "{why}"
@@ -447,6 +447,168 @@ fn a_shared_buffer_grows_instead_of_overwriting() {
     assert_eq!(done.bytes, b);
     assert!(
         done.report.refused[0].1.contains("a main word"),
+        "{:?}",
+        done.report
+    );
+}
+
+/// The data offset of mesh `i`'s first draw and the file position of its 0x227 value word.
+fn first_draw(b: &[u8], i: usize) -> (u32, usize) {
+    let commands = Bch::parse(b).unwrap().span(Section::Commands).offset as usize;
+    let d = &meshes(b)[i].places.submeshes[0].draws[0];
+    (d.offset, commands + d.address as usize)
+}
+
+/// The 0x228 word of mesh `i`'s first submesh: its file position.
+fn count_word(b: &[u8], i: usize) -> usize {
+    let commands = Bch::parse(b).unwrap().span(Section::Commands).offset as usize;
+    let (list, words) = meshes(b)[i].places.submeshes[0].list.unwrap();
+    h3d::command_words(b, commands + list as usize, words as usize, 0x228).unwrap()[0].at
+}
+
+#[test]
+fn a_shared_index_buffer_is_never_written_over() {
+    for compat in [0x22u8, 0x21, 0x07] {
+        // mesh b draws mesh a's index bytes
+        let mut b = file(compat, &plain_scene());
+        let (offset, _) = first_draw(&b, 0);
+        let (_, at) = first_draw(&b, 1);
+        b[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        assert_eq!(first_draw(&b, 1).0, offset);
+        let done = run(&b, &only(exported(&b), &[0]));
+        assert_eq!(done.bytes, b, "{compat:#x}");
+        let why = &done.report.refused[0].1;
+        assert!(
+            why.contains("another mesh (b) reads its index buffer"),
+            "{why}"
+        );
+        // mesh b's list is mesh a's: the vertex list read by both
+        let mut b = file(compat, &plain_scene());
+        let bch = Bch::parse(&b).unwrap();
+        let main = bch.span(Section::Main).offset as usize;
+        let (a, m1) = (
+            meshes(&b)[0].places.at as usize,
+            meshes(&b)[1].places.at as usize,
+        );
+        let words = b[main + a + 8..main + a + 16].to_vec();
+        b[main + m1 + 8..main + m1 + 16].copy_from_slice(&words);
+        let done = run(&b, &only(exported(&b), &[0]));
+        assert_eq!(done.bytes, b, "{compat:#x}");
+        let why = &done.report.refused[0].1;
+        assert!(
+            why.contains("another mesh (b) reads its vertex buffer"),
+            "{why}"
+        );
+    }
+    // a flag-4 main word at the index buffer's start
+    let mut s = plain_scene();
+    let (offset, _) = first_draw(&file(0x22, &s), 0);
+    s.data_pointers = vec![DataPointer::Data(offset)];
+    let b = file(0x22, &s);
+    let done = run(&b, &only(exported(&b), &[0]));
+    assert_eq!(done.bytes, b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("a main word reads its index buffer"), "{why}");
+}
+
+#[test]
+fn a_count_word_not_as_the_draw_says_is_refused() {
+    // a partial mask on 0x228
+    let mut b = file(0x22, &plain_scene());
+    let at = count_word(&b, 0) + 4;
+    let header = word(&b, at) & !(0xF << 16) | 0x3 << 16;
+    b[at..at + 4].copy_from_slice(&header.to_le_bytes());
+    let done = run(&b, &only(exported(&b), &[0]));
+    assert_eq!(done.bytes, b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("index count word (0x228)"), "{why}");
+}
+
+#[test]
+fn a_shared_box_takes_only_what_fits_inside_it() {
+    // mesh b names mesh a's box
+    let mut b = file(0x22, &plain_scene());
+    let main = Bch::parse(&b).unwrap().span(Section::Main).offset as usize;
+    let (x, y) = (
+        meshes(&b)[0].places.box_at.unwrap(),
+        meshes(&b)[1].places.box_at.unwrap(),
+    );
+    let named: Vec<usize> = (main..b.len() - 3)
+        .step_by(4)
+        .filter(|&k| word(&b, k) == y)
+        .collect();
+    assert_eq!(named.len(), 1);
+    b[named[0]..named[0] + 4].copy_from_slice(&x.to_le_bytes());
+    assert_eq!(meshes(&b)[1].places.box_at, Some(x));
+    let gltf = only(exported(&b), &[0]);
+    // inside: written, the box as it was
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    let at = main + x as usize;
+    assert_eq!(done.bytes[at..at + 60], b[at..at + 60]);
+    // past it: refused
+    let mut wide = gltf.clone();
+    wide.meshes[0].positions[3] = [9.0, 9.0, 3.0];
+    let done = run(&b, &wide);
+    assert_eq!(done.bytes, b);
+    assert!(
+        done.report.refused[0].1.contains("box is shared"),
+        "{:?}",
+        done.report
+    );
+}
+
+#[test]
+fn a_part_left_empty_and_a_rigid_box_are_said() {
+    // two parts, each full: both are drawn again
+    let mut s = plain_scene();
+    s.models[0].meshes[0].indices = vec![0, 1, 2];
+    s.models[0].meshes[0].parts = vec![vec![2, 1, 3]];
+    let b = file(0x22, &s);
+    let gltf = only(exported(&b), &[0]);
+    assert_eq!(run(&b, &gltf).report.done.len(), 1);
+    // one triangle for two parts: the second would draw nothing
+    let mut one = gltf.clone();
+    one.meshes[0].indices.truncate(3);
+    let done = run(&b, &one);
+    assert!(done.bytes == b);
+    assert!(
+        done.report.refused[0]
+            .1
+            .contains("part 1 would draw nothing"),
+        "{:?}",
+        done.report
+    );
+    // a rigid mesh keeps its box, and says so
+    let b = file(0x22, &skinned_scene());
+    let done = run(&b, &only(exported(&b), &[2]));
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    assert!(
+        done.report.done[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("its box stays as it was")),
+        "{:?}",
+        done.report
+    );
+}
+
+#[test]
+fn indices_past_16_bits_are_refused() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    let m = &mut gltf.meshes[0];
+    let n = 65_538u32;
+    m.positions = (0..n)
+        .map(|i| [(i % 256) as f32 * 0.25, (i / 256) as f32 * 0.25, 0.0])
+        .collect();
+    m.normals = vec![[0.0, 0.0, 1.0]; n as usize];
+    m.uvs = vec![vec![[0.0, 0.0]; n as usize]];
+    m.indices = (0..n).collect();
+    let done = run(&b, &gltf);
+    assert_eq!(done.bytes, b);
+    assert!(
+        done.report.refused[0].1.contains("16-bit"),
         "{:?}",
         done.report
     );
@@ -567,4 +729,37 @@ fn a_broken_file_gives_an_error_not_a_panic() {
         let _ = import(&good[..len], "thing", &gltf, &ImportOptions::default());
     }
     assert!(import(&good, "nothing", &gltf, &ImportOptions::default()).is_err());
+}
+
+#[test]
+fn a_mesh_without_weights_keeps_to_one_bone() {
+    // a rigid mesh in two parts, each on its own bone: without weights its vertices could move
+    // to the other part's bone
+    let mut s = skinned_scene();
+    let k2 = &mut s.models[0].meshes[2];
+    k2.parts = vec![k2.indices.clone()];
+    let mut b = file(0x22, &s);
+    let mut gltf = only(exported(&b), &[2]);
+    gltf.meshes[0].joints.clear();
+    gltf.meshes[0].weights.clear();
+    // both parts on one bone: written
+    assert_eq!(
+        run(&b, &gltf).report.done.len(),
+        1,
+        "{:?}",
+        run(&b, &gltf).report
+    );
+    let main = Bch::parse(&b).unwrap().span(Section::Main).offset as usize;
+    let at = main + meshes(&b)[2].places.submeshes[1].at as usize + 4;
+    b[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+    assert_eq!(meshes(&b)[2].submeshes[1].bones, [0]);
+    let done = run(&b, &gltf);
+    assert!(done.bytes == b);
+    assert!(
+        done.report.refused[0]
+            .1
+            .contains("parts hang on different bones"),
+        "{:?}",
+        done.report
+    );
 }
