@@ -579,9 +579,11 @@ fn a_part_left_empty_and_a_rigid_box_are_said() {
         "{:?}",
         done.report
     );
-    // a rigid mesh keeps its box, and says so
+    // a rigid mesh moved keeps its box, and says so
     let b = file(0x22, &skinned_scene());
-    let done = run(&b, &only(exported(&b), &[2]));
+    let mut moved = only(exported(&b), &[2]);
+    moved.meshes[0].positions[0][2] += 0.5;
+    let done = run(&b, &moved);
     assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
     assert!(
         done.report.done[0]
@@ -765,14 +767,18 @@ fn a_mesh_without_weights_keeps_to_one_bone() {
 }
 
 #[test]
-fn a_vertex_without_weights_is_said() {
-    // a smooth mesh on one bone, one vertex's weights all zero in the glTF
+fn a_vertex_without_weights_is_said_where_weights_are_not_stored() {
+    // a smooth mesh on one bone whose vertices store no weights: a vertex given none follows
+    // the bone whole, and the import says so
     let mut s = skinned_scene();
-    s.models[0].meshes[1].palette = vec![1];
-    s.models[0].meshes[1].bones = vec![[0, 0]; s.models[0].meshes[1].positions.len()];
+    let k1 = &mut s.models[0].meshes[1];
+    k1.palette = vec![1];
+    k1.bones = vec![[0, 0]; 3];
+    k1.weights.clear();
     let b = file(0x22, &s);
     let mut gltf = only(exported(&b), &[1]);
     gltf.meshes[0].weights[0] = [0.0; 4];
+    gltf.meshes[0].positions[0][2] += 0.5;
     let done = run(&b, &gltf);
     assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
     assert!(
@@ -798,4 +804,216 @@ fn a_part_that_sets_its_count_twice_is_refused() {
     assert!(done.bytes == b);
     let why = &done.report.refused[0].1;
     assert!(why.contains("sets its index count 2 times"), "{why}");
+}
+
+/// Mesh `place` of `b`'s model "thing" encoded from its own export, with its parts as `edit`
+/// leaves them (and without weights where `unbound`): what the import does up to the writing.
+fn encoded_with(
+    b: &[u8],
+    place: usize,
+    unbound: bool,
+    edit: impl Fn(&mut Vec<Sub>),
+) -> Result<Encoded, String> {
+    let bch = Bch::parse(b).unwrap();
+    let h = find_model(&bch, "thing").unwrap();
+    let model = crate::bch::read(b).unwrap().models.remove(0);
+    let mut gltf = only(exported(b), &[place]);
+    if unbound {
+        gltf.meshes[0].joints.clear();
+        gltf.meshes[0].weights.clear();
+    }
+    let bone_names: HashMap<String, usize> =
+        exported_names(model.bones.iter().map(|b| b.name.as_str()))
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+    let back = Back {
+        up_z: gltf.up_z.unwrap_or(false),
+        scale: gltf.scale.unwrap_or(1.0),
+    };
+    let hm = &h.meshes[place];
+    let mut subs = subs_of(hm, &Room::new(&bch));
+    edit(&mut subs);
+    let material = &model.materials[model.meshes[place].material];
+    let mut notes = Vec::new();
+    let mesh = &gltf.meshes[0];
+    let vertices = take_vertices(
+        mesh,
+        &gltf,
+        material,
+        hm,
+        &bone_names,
+        back,
+        false,
+        &mut notes,
+    )?;
+    encode(mesh, &vertices, hm, &subs, &model, &mut notes)
+}
+
+#[test]
+fn a_fixed_bone_index_past_the_palette_is_refused() {
+    // a rigid part whose one bone index lies past its palette: refused, not a panic
+    let b = file(0x22, &skinned_scene());
+    assert!(encoded_with(&b, 2, true, |_| ()).is_ok());
+    let e = encoded_with(&b, 2, true, |subs| subs[0].fixed = Some(3));
+    assert!(e.is_err());
+    // the import says why
+    let hm = &meshes(&b)[2];
+    let mut subs = subs_of(hm, &Room::new(&Bch::parse(&b).unwrap()));
+    subs[0].fixed = Some(3);
+    let why = sub_refusal(&subs).unwrap();
+    assert!(why.contains("past its part's palette"), "{why}");
+}
+
+#[test]
+fn an_unedited_round_trip_is_byte_identical() {
+    for compat in [0x22u8, 0x21, 0x07] {
+        // normals, UVs, padding and a fixed colour
+        let b = file(compat, &plain_scene());
+        let done = run(&b, &exported(&b));
+        assert_eq!(done.report.done.len(), 2, "{compat:#x}: {:?}", done.report);
+        assert!(done.bytes == b, "{compat:#x}");
+        // every skinning kind
+        let b = file(compat, &skinned_scene());
+        let done = run(&b, &exported(&b));
+        assert_eq!(done.report.done.len(), 3, "{compat:#x}: {:?}", done.report);
+        assert!(done.bytes == b, "{compat:#x}");
+        // a UV set no map uses keeps its bytes, and no note says it is zero
+        let mut s = plain_scene();
+        s.models[0].materials[0].texture = None;
+        let b = file(compat, &s);
+        let done = run(&b, &only(exported(&b), &[0]));
+        assert!(done.bytes == b, "{compat:#x}");
+        assert!(
+            !done.report.done[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("it is zero")),
+            "{:?}",
+            done.report
+        );
+    }
+}
+
+#[test]
+fn zero_weights_come_back_as_zero_weights() {
+    let mut s = skinned_scene();
+    s.models[0].meshes[1].weights[1] = [0, 0];
+    let b = file(0x22, &s);
+    let weight_of = |b: &[u8]| {
+        let m = &scene_meshes(b)[1];
+        let i = m
+            .positions
+            .iter()
+            .position(|p| (p[0] - 2.0).abs() < 1e-3 && p[1].abs() < 1e-3)
+            .unwrap();
+        m.weights[i]
+    };
+    assert_eq!(weight_of(&b), [0.0; 4]);
+    // unedited: the file as it was
+    let gltf = only(exported(&b), &[1]);
+    let done = run(&b, &gltf);
+    assert!(done.bytes == b, "{:?}", done.report);
+    // moved (so not vertex by vertex as stored), zero weights in the glTF: still zero
+    let mut moved = gltf.clone();
+    for p in &mut moved.meshes[0].positions {
+        p[2] += 0.5;
+    }
+    let k = moved.meshes[0]
+        .positions
+        .iter()
+        .position(|p| (p[0] - 2.0).abs() < 1e-3)
+        .unwrap();
+    moved.meshes[0].weights[k] = [0.0; 4];
+    let done = run(&b, &moved);
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    assert_eq!(weight_of(&done.bytes), [0.0; 4]);
+    assert!(
+        !done.report.done[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("no weights")),
+        "{:?}",
+        done.report
+    );
+}
+
+/// The parts of mesh 0 of the plain scene, and an encoding small enough for its buffers.
+fn small(b: &[u8]) -> (Bch<'_>, H3dMesh, Vec<Sub>, Encoded) {
+    let bch = Bch::parse(b).unwrap();
+    let hm = meshes(b).remove(0);
+    let subs = subs_of(&hm, &Room::new(&bch));
+    let e = Encoded {
+        vertices: vec![0; hm.layout.stride as usize],
+        indices: vec![vec![0, 0, 0]],
+        positions: Vec::new(),
+        stored_positions: false,
+    };
+    (bch, hm, subs, e)
+}
+
+#[test]
+fn another_item_on_a_buffer_is_refused() {
+    let b = file(0x21, &plain_scene());
+    let (bch, hm, subs, e) = small(&b);
+    let write = |room: &Room| {
+        let mut patch = BchPatch::new(&b).unwrap();
+        write_mesh(&mut patch, &bch, room, &hm, &subs, &e, &mut Vec::new()).unwrap_err()
+    };
+    // a second GPU word on the vertex buffer, from no mesh
+    let mut room = Room::new(&bch);
+    let (section, offset) = hm.places.buffer.unwrap();
+    *room
+        .users
+        .entry((section_index(section).unwrap(), offset))
+        .or_default() += 1;
+    let why = write(&room);
+    assert!(
+        why.contains("another item reads its vertex buffer"),
+        "{why}"
+    );
+    // a list main names that overlaps the vertex list
+    let mut room = Room::new(&bch);
+    let commands = bch.span(Section::Commands).offset as usize;
+    let list = commands + hm.places.list.0 as usize;
+    room.lists.push((usize::MAX, list..list + 4));
+    let why = write(&room);
+    assert!(
+        why.contains("another item reads its vertex buffer"),
+        "{why}"
+    );
+    // a second GPU word on the index buffer, from no mesh
+    let mut room = Room::new(&bch);
+    let d = hm.places.submeshes[0].draws[0];
+    *room.users.entry((0, d.offset)).or_default() += 1;
+    let why = write(&room);
+    assert!(why.contains("another item reads its index buffer"), "{why}");
+    // a list main names that overlaps the index list
+    let mut room = Room::new(&bch);
+    let (start, _) = hm.places.submeshes[0].list.unwrap();
+    let at = commands + start as usize;
+    room.lists.push((usize::MAX, at..at + 4));
+    let why = write(&room);
+    assert!(why.contains("another item reads its index buffer"), "{why}");
+    // a section base past what 32 bits hold
+    let mut room = Room::new(&bch);
+    room.spans[section_index(section).unwrap()].0 = u32::MAX;
+    let why = write(&room);
+    assert!(why.contains("past"), "{why}");
+}
+
+#[test]
+fn the_report_counts_the_vertices_written() {
+    // a position no triangle uses is not written, and not counted
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    let m = &mut gltf.meshes[0];
+    m.positions.push([0.5, 0.5, 0.0]);
+    m.normals.push([0.0, 0.0, 1.0]);
+    for set in &mut m.uvs {
+        set.push([0.0, 0.0]);
+    }
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done[0].vertices, (4, 4), "{:?}", done.report);
 }

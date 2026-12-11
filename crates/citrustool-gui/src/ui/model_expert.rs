@@ -2803,7 +2803,7 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     }
     let hover = if open.bch {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
-         saved. A BCH takes meshes that fit their buffers"
+         saved. A BCH takes meshes that fit their buffers."
     } else {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
     };

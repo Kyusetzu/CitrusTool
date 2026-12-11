@@ -313,6 +313,8 @@ struct Vertex {
     bones: [usize; 4],
     shares: [f32; 4],
     count: usize,
+    /// Bound in the file, every weight zero: the bone its first joint names, if the model has it.
+    zero: Option<Option<usize>>,
 }
 
 /// A submesh as it can be written to.
@@ -326,6 +328,8 @@ struct Sub {
     width: u8,
     /// How many indices its buffer holds.
     capacity: usize,
+    /// Whether its vertices store their own weights (v8 in the buffer).
+    weighted: bool,
 }
 
 impl Sub {
@@ -336,6 +340,18 @@ impl Sub {
             return Some((Vec::new(), Vec::new()));
         }
         let place = |bone: usize| self.palette.iter().position(|&b| b == bone);
+        if self.fixed.is_some_and(|f| f >= self.palette.len()) {
+            return None;
+        }
+        // zero weights stay zero where the vertex stores its weights
+        if let Some(bone) = v.zero
+            && v.count == 0
+            && self.kind == 1
+            && self.weighted
+        {
+            let at = self.fixed.or_else(|| bone.and_then(place)).unwrap_or(0);
+            return Some((vec![at], vec![0.0]));
+        }
         // a kind-0 submesh follows its first bone; a fixed index puts all on one place
         let one = match (self.kind, self.fixed) {
             (0, _) => Some(0),
@@ -428,6 +444,8 @@ struct Encoded {
     indices: Vec<Vec<u32>>,
     /// The positions as the reader will compute them (model space, kinds 0 and 1).
     positions: Vec<[f32; 3]>,
+    /// Whether the positions are the file's, vertex by vertex as stored: the box stays.
+    stored_positions: bool,
 }
 
 /// The new vertices of a mesh from the file, in the game's terms.
@@ -520,6 +538,18 @@ fn take_vertices(
             match found.iter_mut().find(|(b, _)| *b == bone) {
                 Some((_, share)) => *share += mesh.weights[i][e],
                 None => found.push((bone, mesh.weights[i][e])),
+            }
+        }
+        if found.is_empty() {
+            // bound, with every weight zero: the bone of its first joint
+            if let Some(&j) = mesh.joints[i].iter().flatten().next() {
+                let name = &file.bones[j].0;
+                v.zero = Some(
+                    bone_names
+                        .get(name.as_str())
+                        .or_else(|| bone_names.get(without_editor_suffix(name)))
+                        .copied(),
+                );
             }
         }
         found.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -623,7 +653,8 @@ fn encode(
             more += 1;
             lost = lost.max(v.count);
         }
-        if subs[*sub].kind == 1 && v.count == 0 && !mesh.joints.is_empty() {
+        let kept_zero = v.zero.is_some() && subs[*sub].weighted;
+        if subs[*sub].kind == 1 && v.count == 0 && !mesh.joints.is_empty() && !kept_zero {
             whole += 1;
         }
     }
@@ -759,7 +790,109 @@ fn encode(
         vertices: packed,
         indices: lists,
         positions,
+        stored_positions: false,
     })
+}
+
+/// The bytes of mesh `hm`'s vertex buffer as the file has them.
+fn stored_vertices<'a>(bytes: &'a [u8], room: &Room, hm: &H3dMesh) -> Option<&'a [u8]> {
+    let (section, offset) = hm.places.buffer?;
+    let k = section_index(section)?;
+    let start = u64::from(room.spans[k].0) + u64::from(offset);
+    let len = u64::from(hm.vertices) * u64::from(hm.layout.stride);
+    let start = usize::try_from(start).ok()?;
+    bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+/// Where the new vertices are the file's vertex by vertex (as many, the positions as stored),
+/// each value within one stored step of the file's keeps the file's bytes: normals, colours,
+/// UVs, and bone indices with weights. A UV set no map uses keeps the file's bytes whole, and a
+/// vertex whose weights were all zero keeps them where the glTF has it whole on the same bone
+/// (as an export writes zero weights).
+fn keep_stored(
+    e: &mut Encoded,
+    old: &[u8],
+    hm: &H3dMesh,
+    unmapped: [bool; 2],
+    notes: &mut Vec<String>,
+) {
+    let l = &hm.layout;
+    let stride = l.stride as usize;
+    if stride == 0 || e.vertices.len() != old.len() {
+        return;
+    }
+    let attr = |input: u8| {
+        l.attribute(input)
+            .filter(|a| matches!(a.source, Source::Buffer(_)))
+    };
+    let span = |a: &H3dAttribute| {
+        let Source::Buffer(offset) = a.source else {
+            return 0..0;
+        };
+        let size = [1, 1, 2, 4][usize::from(a.kind & 3)];
+        offset as usize..offset as usize + size * usize::from(a.components)
+    };
+    let Some(position) = attr(0) else {
+        return;
+    };
+    let vertices = || {
+        e.vertices
+            .chunks_exact(stride)
+            .zip(old.chunks_exact(stride))
+    };
+    if vertices().any(|(new, was)| new[span(position)] != was[span(position)]) {
+        return;
+    }
+    e.stored_positions = true;
+    // within one step: an integer by one, a float by a rounding
+    let near = |a: &H3dAttribute, new: &[u8], was: &[u8]| {
+        (0..usize::from(a.components)).all(|c| {
+            let (x, y) = (stored_value(new, a, c), stored_value(was, a, c));
+            let step = if a.kind & 3 == 3 {
+                1e-5 * y.abs().max(1.0)
+            } else {
+                1.0
+            };
+            (x - y).abs() <= step
+        })
+    };
+    let mut keep: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    for input in [1u8, 3, 4, 5] {
+        let Some(a) = attr(input) else { continue };
+        let whole = matches!(input, 4 | 5) && unmapped[usize::from(input - 4)];
+        for (k, (new, was)) in vertices().enumerate() {
+            if whole || near(a, new, was) {
+                keep.push((k, span(a)));
+            }
+        }
+        if whole {
+            let set = input - 4;
+            notes.retain(|n| !n.starts_with(&format!("no map uses UV set {set},")));
+        }
+    }
+    if let (Some(index), Some(weight)) = (attr(7), attr(8)) {
+        let sums = |b: &[u8]| -> Vec<f32> {
+            (0..usize::from(weight.components))
+                .map(|c| stored_value(b, weight, c))
+                .collect()
+        };
+        for (k, (new, was)) in vertices().enumerate() {
+            let same_bones = new[span(index)] == was[span(index)];
+            let (now, then) = (sums(new), sums(was));
+            let zero = then.iter().all(|w| *w == 0.0)
+                && stored_value(new, index, 0) == stored_value(was, index, 0)
+                && now.iter().skip(1).all(|w| *w == 0.0)
+                && now.first().is_some_and(|w| *w > 0.0);
+            if zero || (same_bones && near(weight, new, was)) {
+                keep.push((k, span(index)));
+                keep.push((k, span(weight)));
+            }
+        }
+    }
+    for (k, r) in keep {
+        let at = k * stride;
+        e.vertices[at + r.start..at + r.end].copy_from_slice(&old[at + r.start..at + r.end]);
+    }
 }
 
 /// Shares as stored weights: in whole steps of `step` summing to one exactly, or as they are
@@ -767,6 +900,9 @@ fn encode(
 fn weights_in_steps(shares: &[f32], step: f32, float: bool) -> Vec<f32> {
     if float || step <= 0.0 {
         return shares.iter().map(|s| unscaled(*s, step)).collect();
+    }
+    if shares.iter().all(|s| *s == 0.0) {
+        return vec![0.0; shares.len()];
     }
     let total = (1.0 / step).round();
     let mut stored: Vec<f32> = shares.iter().map(|s| (s / step).round()).collect();
@@ -917,7 +1053,10 @@ fn write_mesh(
     if e.vertices.len() > gap as usize {
         return Err(cannot_grow(compat, "it is larger than its vertex buffer"));
     }
-    let start = (room.spans[k].0 + offset) as usize;
+    let start = usize::try_from(u64::from(room.spans[k].0) + u64::from(offset))
+        .ok()
+        .filter(|&s| s <= u32::MAX as usize)
+        .ok_or("its vertex buffer lies past what the file can address")?;
     patch
         .put(start, &e.vertices)
         .map_err(|err| err.to_string())?;
@@ -981,7 +1120,11 @@ fn write_mesh(
         }
         let new = list.len() as u32;
         patch
-            .put(room.spans[0].0 as usize + d.offset as usize, &data)
+            .put(
+                usize::try_from(u64::from(room.spans[0].0) + u64::from(d.offset))
+                    .map_err(|_| "its index buffer lies past what the file can address")?,
+                &data,
+            )
             .map_err(|err| err.to_string())?;
         patch
             .put(count.at, &new.to_le_bytes())
@@ -992,7 +1135,10 @@ fn write_mesh(
                 .map_err(|err| err.to_string())?;
         }
     }
-    // the box the game culls by
+    // the box the game culls by, as it was where the positions are
+    if e.stored_positions {
+        return Ok(());
+    }
     match (h.bounds, h.places.box_at) {
         (Some(old), Some(values)) => {
             if subs.iter().any(|s| s.kind == 2 && !s.palette.is_empty()) {
@@ -1035,6 +1181,51 @@ fn find_model(bch: &Bch, name: &str) -> Result<H3dModel, ModelError> {
         .find_map(|(e, m)| (e.name == name).then(|| m.as_ref().err()).flatten())
         .map(|e| h3d_err(e.clone()))
         .unwrap_or_else(|| refuse(format!("the file holds no model {name}"))))
+}
+
+/// The parts of mesh `hm` as they can be written to.
+fn subs_of(hm: &H3dMesh, room: &Room) -> Vec<Sub> {
+    let l = &hm.layout;
+    let comps = |input: u8| l.attribute(input).map(|a| a.components);
+    let per_vertex = |input: u8| {
+        l.attribute(input)
+            .is_some_and(|a| matches!(a.source, Source::Buffer(_)))
+    };
+    let fixed = (!per_vertex(7)).then(|| match l.attribute(7).map(|a| a.source) {
+        Some(Source::Fixed(v)) => v[0].round().max(0.0) as usize,
+        _ => 0,
+    });
+    let smooth_room = if per_vertex(8) {
+        usize::from(comps(7).unwrap_or(1).min(comps(8).unwrap_or(1)))
+    } else {
+        1
+    };
+    hm.submeshes
+        .iter()
+        .zip(&hm.places.submeshes)
+        .map(|(s, p)| {
+            let d = p.draws[0];
+            Sub {
+                kind: s.skinning,
+                palette: s.bones.iter().map(|&b| usize::from(b)).collect(),
+                fixed,
+                room: if s.skinning == 1 { smooth_room } else { 1 },
+                width: d.width,
+                capacity: room.gap(0, d.offset) as usize / usize::from(d.width.max(1)),
+                weighted: per_vertex(8),
+            }
+        })
+        .collect()
+}
+
+/// Why the parts cannot be written, if they cannot.
+fn sub_refusal(subs: &[Sub]) -> Option<String> {
+    subs.iter().find_map(|s| {
+        let f = s.fixed?;
+        (s.kind != 0 && !s.palette.is_empty() && f >= s.palette.len()).then(|| {
+            format!("its fixed bone index {f} is past its part's palette: it is not written")
+        })
+    })
 }
 
 /// Brings the file's meshes into the model `name` of a BCH, in place. Meshes that cannot go in
@@ -1122,37 +1313,11 @@ pub fn import(
             refused(&mut report, why);
             continue;
         }
-        let l = &hm.layout;
-        let comps = |input: u8| l.attribute(input).map(|a| a.components);
-        let per_vertex = |input: u8| {
-            l.attribute(input)
-                .is_some_and(|a| matches!(a.source, Source::Buffer(_)))
-        };
-        let fixed = (!per_vertex(7)).then(|| match l.attribute(7).map(|a| a.source) {
-            Some(Source::Fixed(v)) => v[0].round().max(0.0) as usize,
-            _ => 0,
-        });
-        let smooth_room = if per_vertex(8) {
-            usize::from(comps(7).unwrap_or(1).min(comps(8).unwrap_or(1)))
-        } else {
-            1
-        };
-        let subs: Vec<Sub> = hm
-            .submeshes
-            .iter()
-            .zip(&hm.places.submeshes)
-            .map(|(s, p)| {
-                let d = p.draws[0];
-                Sub {
-                    kind: s.skinning,
-                    palette: s.bones.iter().map(|&b| usize::from(b)).collect(),
-                    fixed,
-                    room: if s.skinning == 1 { smooth_room } else { 1 },
-                    width: d.width,
-                    capacity: room.gap(0, d.offset) as usize / usize::from(d.width.max(1)),
-                }
-            })
-            .collect();
+        let subs = subs_of(hm, &room);
+        if let Some(why) = sub_refusal(&subs) {
+            refused(&mut report, why);
+            continue;
+        }
         let mut notes = Vec::new();
         let material = model.materials.get(old.material).ok_or_else(broken)?;
         let encoded = take_vertices(
@@ -1173,6 +1338,15 @@ pub fn import(
                 continue;
             }
         };
+        let mut encoded = encoded;
+        let unmapped = {
+            let mapped: Vec<usize> = channels_of(material).iter().map(|(set, _)| *set).collect();
+            [!mapped.contains(&0), !mapped.contains(&1)]
+        };
+        if let Some(old) = stored_vertices(bytes, &room, hm) {
+            keep_stored(&mut encoded, old, hm, unmapped, &mut notes);
+        }
+        let written = encoded.vertices.len() / (hm.layout.stride as usize).max(1);
         // a mesh that cannot be written leaves the file as it was
         let snapshot = patch.clone();
         if let Err(why) = write_mesh(&mut patch, &bch, &room, hm, &subs, &encoded, &mut notes) {
@@ -1184,7 +1358,7 @@ pub fn import(
         expected.push((place, mesh.indices.len()));
         report.done.push(MeshReport {
             name: mesh.name.clone(),
-            vertices,
+            vertices: (vertices.0, written),
             triangles,
             level: Level::InPlace,
             notes,
