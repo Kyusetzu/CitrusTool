@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod bch;
+pub mod bch_write;
 pub mod bin;
 pub mod cgfx;
 pub mod export;

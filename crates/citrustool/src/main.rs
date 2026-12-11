@@ -871,10 +871,12 @@ enum ModelCommand {
         /// This model of the file (the first without it)
         #[arg(long)]
         model: Option<String>,
-        /// A colour, as MATERIAL.SLOT=RRGGBBAA; can be given more than once
+        /// A colour, as MATERIAL.SLOT=RRGGBBAA (SLOT: emission, ambient, diffuse, specular0,
+        /// specular1, constant0 to 5, or blend in a BCH); can be given more than once
         #[arg(long, value_parser = model_cmd::parse_color_edit)]
         color: Vec<citrustool_model::patch::ColorEdit>,
-        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY; can be given more than once
+        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY (not in a BCH yet); can be
+        /// given more than once
         #[arg(long, value_parser = model_cmd::parse_map_edit)]
         uv: Vec<citrustool_model::patch::MapEdit>,
         /// Show this mesh; can be given more than once

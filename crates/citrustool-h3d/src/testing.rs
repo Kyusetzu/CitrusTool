@@ -285,6 +285,8 @@ pub struct ModelSpec {
     pub bones: Vec<BoneSpec>,
     /// The names of the visibility bits.
     pub groups: Vec<String>,
+    /// The visibility bits stored clear (a mesh on one is not drawn); every other bit is set.
+    pub hidden: Vec<u16>,
 }
 
 /// A model material and its parameters (survey §5.1 and §6).
@@ -313,6 +315,8 @@ pub struct MaterialSpec {
     pub sampling: u32,
     /// The six (LUT set, sampler) name pairs.
     pub luts: [Option<(String, String)>; 6],
+    /// Whether the list also sets the blend colour (register 0x103).
+    pub blend_register: bool,
 }
 
 impl Default for MaterialSpec {
@@ -336,6 +340,7 @@ impl Default for MaterialSpec {
             cull: 0,
             sampling: 0,
             luts: Default::default(),
+            blend_register: false,
         }
     }
 }
@@ -866,6 +871,9 @@ fn write_params(o: &mut Out, at: usize, m: &MaterialSpec) {
         cmd(0x104, m.alpha_test),
         cmd(0x107, m.depth),
     ]);
+    if m.blend_register {
+        cmds.push(cmd(0x103, m.blend_color));
+    }
     o.list(at + 200, &cmds);
     // +208: the same list, as a kind-3 offset
     let start = o.main[at + 200..at + 204].to_vec();
@@ -958,6 +966,15 @@ fn write_model(o: &mut Out, compat: u8, at: usize, model: &ModelSpec, params: &[
     let set = o.alloc(4 * bits.div_ceil(32));
     o.put(at + 128 - k, bits as u32);
     o.put(at + 136 - k, bits as u32);
+    for word in 0..bits.div_ceil(32) {
+        let mut value = 0u32;
+        for bit in 32 * word..bits.min(32 * word + 32) {
+            if !model.hidden.contains(&(bit as u16)) {
+                value |= 1 << (bit % 32);
+            }
+        }
+        o.put(set + 4 * word, value);
+    }
     if bits > 0 {
         o.offset(at + 124 - k, set);
         let names: Vec<&str> = model.groups.iter().map(String::as_str).collect();
@@ -1224,6 +1241,7 @@ pub fn model_scene() -> Scene {
                 },
             ],
             groups: vec!["body".into(), "arm".into()],
+            hidden: Vec::new(),
         }],
         luts: vec![LutSpec {
             name: "LutSet".into(),
@@ -1267,6 +1285,7 @@ pub fn triangle_scene() -> Scene {
             }],
             bones: Vec::new(),
             groups: vec!["tri".into()],
+            hidden: Vec::new(),
         }],
         ..Scene::default()
     }

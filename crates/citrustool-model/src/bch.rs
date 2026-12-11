@@ -16,7 +16,9 @@
 //!   The constant-colour selector only says which colour a stage's constant follows when a
 //!   material animation changes it. What the survey leaves `raw` or `bounds-only` stays at the
 //!   neutral default: no light tables (which hardware table each LUT name feeds is `raw`), no
-//!   lighting switches, texture coordinates untransformed, every mesh shown, no billboard.
+//!   lighting switches, texture coordinates untransformed, no billboard.
+//! - **Visibility:** a mesh is shown where its bit of the model's bit set is set (survey
+//!   §12.1); where it names no bit read (0x04, 0x07's 0xFFFF), it is shown.
 
 use citrustool_h3d::{
     self as h3d, Bch, H3dError, H3dMaterial, H3dMesh, H3dModel, H3dParams, Slot, Support,
@@ -756,12 +758,9 @@ fn model(body: &[u8], m: H3dModel) -> Result<Model, ModelError> {
     let mut meshes = Vec::with_capacity(m.meshes.len());
     let mut total = 0usize;
     for (i, h) in m.meshes.iter().enumerate() {
-        let name = m
-            .visibility
-            .get(usize::from(h.visibility))
-            .cloned()
-            .unwrap_or_else(|| format!("mesh {i}"));
-        let mut mesh = mesh(body, h, &bones, name)?;
+        let mut mesh = mesh(body, h, &bones, mesh_name(&m, i))?;
+        // drawn at load where its bit is set (survey §12.1); shown where it names no bit read
+        mesh.visible = m.shown(h).unwrap_or(true);
         total += mesh.indices.len();
         if total > cgfx::MAX_INDICES {
             return Err(bad(format!("model {} has too many triangles", m.name)));
@@ -801,6 +800,15 @@ fn model(body: &[u8], m: H3dModel) -> Result<Model, ModelError> {
         parts: Vec::new(),
         notes: Vec::new(),
     })
+}
+
+/// The name of mesh `i` of `m`: its visibility bit's, or "mesh i" where the bit has none.
+pub(crate) fn mesh_name(m: &H3dModel, i: usize) -> String {
+    m.meshes
+        .get(i)
+        .and_then(|h| m.visibility.get(usize::from(h.visibility)))
+        .cloned()
+        .unwrap_or_else(|| format!("mesh {i}"))
 }
 
 fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, ModelError> {
@@ -1704,7 +1712,7 @@ mod tests {
         assert!(p.support_files().is_empty(), "{:?}", p.support_files());
         let support = p.support("0000/romfs/l.bch").unwrap();
         assert_eq!(support.light_tables, ["LutSet/glow"]);
-        // a BCH is not changed through this crate yet
+        // a BCH is written back only as one that reads
         assert!(p.save("0000/romfs/a.bch", &bch_model()).is_ok());
         assert!(p.save("0000/romfs/a.bch", b"BCH\0other").is_err());
     }
@@ -2171,5 +2179,20 @@ mod tests {
         }
         // inside the range the Hermite still bends: no clamp of the keys alone gives that
         assert!(red.at(2.0) > 0.2 + 1e-3, "{}", red.at(2.0));
+    }
+
+    #[test]
+    fn a_mesh_on_a_clear_bit_reads_hidden() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        for compat in [0x07u8, 0x08, 0x20, 0x21, 0x22, 0x04] {
+            let mut s = model_scene();
+            s.models[0].hidden = vec![1];
+            let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &s);
+            let m = models(&b).unwrap().remove(0);
+            // mesh 0 is on bit 1 ("arm"); 0x04's bit set is not read: shown
+            let hidden = compat != 0x04;
+            assert_eq!(m.meshes[0].visible, !hidden, "{compat:#x}");
+            assert!(m.meshes[1].visible, "{compat:#x}");
+        }
     }
 }

@@ -16,6 +16,9 @@ pub enum ColorSlot {
     Specular0,
     Specular1,
     Constant(u8),
+    /// The blend colour of the fragment operations: BCH only (material +132 and register
+    /// 0x103); a CGFX edit of it is refused.
+    Blend,
 }
 
 impl ColorSlot {
@@ -28,6 +31,7 @@ impl ColorSlot {
             "diffuse" => ColorSlot::Diffuse,
             "specular0" => ColorSlot::Specular0,
             "specular1" => ColorSlot::Specular1,
+            "blend" => ColorSlot::Blend,
             _ => ColorSlot::Constant(
                 word.strip_prefix("constant")?
                     .parse()
@@ -37,9 +41,10 @@ impl ColorSlot {
         })
     }
 
-    /// Its place among the material's colours.
+    /// Its place among the material's colours (the blend colour has none in CGFX).
     fn place(self) -> usize {
         match self {
+            ColorSlot::Blend => unreachable!("refused before it is placed"),
             ColorSlot::Emission => 0,
             ColorSlot::Ambient => 1,
             ColorSlot::Diffuse => 2,
@@ -53,6 +58,8 @@ impl ColorSlot {
     fn stage_number(self) -> u32 {
         match self {
             ColorSlot::Constant(n) => u32::from(n),
+            // no stage follows it
+            ColorSlot::Blend => u32::MAX,
             other => 6 + other.place() as u32,
         }
     }
@@ -146,7 +153,7 @@ pub(crate) fn model_at(r: &Reader, name: &str) -> Result<usize, ModelError> {
 }
 
 /// A colour as the file packs it.
-fn packed(rgba: [f32; 4]) -> [u8; 4] {
+pub(crate) fn packed(rgba: [f32; 4]) -> [u8; 4] {
     rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
@@ -180,6 +187,11 @@ const COLORS: usize = 0x24;
 const PACKED: usize = 0xD4;
 
 fn edit_color(r: &Reader, p: &mut Patch, material: usize, e: &ColorEdit) -> Result<(), ModelError> {
+    if e.slot == ColorSlot::Blend {
+        return Err(refuse(
+            "the blend colour of a CGFX material: not written yet",
+        ));
+    }
     let place = material + COLORS + 16 * e.slot.place();
     let old = r.vec4(place).ok_or_else(broken)?;
     p.floats(place, &e.rgba)?;
@@ -295,6 +307,10 @@ pub fn apply_to_model(model: &mut crate::scene::Model, edits: &Edits) {
                 ColorSlot::Specular0 => m.specular = e.rgba,
                 ColorSlot::Specular1 => m.specular2 = e.rgba,
                 ColorSlot::Constant(_) => {}
+                ColorSlot::Blend => {
+                    m.blend.color = e.rgba;
+                    continue;
+                }
             }
             let number = e.slot.stage_number() as usize;
             for stage in m.stages.iter_mut().filter(|s| s.constant_source == number) {

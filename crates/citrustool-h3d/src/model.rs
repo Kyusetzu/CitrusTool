@@ -36,6 +36,11 @@ pub struct H3dModel {
     pub bones: Vec<H3dBone>,
     /// The names of the visibility bits, by bit (what a mesh's `visibility` indexes).
     pub visibility: Vec<String>,
+    /// The stored visibility bits (survey §12.1: a set bit means the meshes on it are drawn);
+    /// empty where the set is not read (0x04, whose layout is derived, or a set past main).
+    pub bits: Vec<bool>,
+    /// Where the bit set lies in main (bit k is bit `k & 7` of byte `k >> 3`).
+    pub bit_set: Option<u32>,
     /// Fields the survey leaves `raw` or `bounds-only`: the flags (+0), the matrix (+4–+48),
     /// +104, +108, +144 and +148 (0x04: the flags, the matrix and the layer pairs +72–+100), as
     /// (offset, word).
@@ -361,14 +366,44 @@ impl Reader<'_> {
                 meshes.push(m);
             }
         }
+        let (bit_set, bits) = if compat == 0x04 {
+            (None, Vec::new())
+        } else {
+            bit_set(ctx, at + l.bits, bits)?
+        };
         Ok(H3dModel {
             name,
             materials,
             meshes,
             bones,
             visibility,
+            bits,
+            bit_set,
             raw,
         })
+    }
+}
+
+/// The bit set whose offset is at `at` and whose count is `n`: its place and bits, or none
+/// where it has no offset or does not lie in main.
+fn bit_set(ctx: &Ctx, at: u32, n: u32) -> Result<(Option<u32>, Vec<bool>), H3dError> {
+    let Some(set) = ctx.offset(at)? else {
+        return Ok((None, Vec::new()));
+    };
+    if n == 0 || ctx.item(set, 4 * n.div_ceil(32), "bit set").is_err() {
+        return Ok((None, Vec::new()));
+    }
+    let mut bits = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        bits.push(ctx.word(set + 4 * (k / 32))? >> (k % 32) & 1 == 1);
+    }
+    Ok((Some(set), bits))
+}
+
+impl H3dModel {
+    /// Whether `mesh` is drawn at load by its visibility bit; None where it names no bit read.
+    pub fn shown(&self, mesh: &H3dMesh) -> Option<bool> {
+        self.bits.get(usize::from(mesh.visibility)).copied()
     }
 }
 
@@ -710,5 +745,44 @@ mod tests {
         assert_eq!(f24(0x80_FFFF), 0.0);
         // the smallest normal one is not
         assert_eq!(f24(0x01_0000), f32::from_bits((1 + 127 - 63) << 23));
+    }
+
+    #[test]
+    fn the_bit_set_and_the_writer_places_read() {
+        use crate::testing::{self, scene};
+        for compat in [0x07u8, 0x08, 0x20, 0x21, 0x22, 0x04] {
+            let mut s = testing::model_scene();
+            s.models[0].hidden = vec![1];
+            let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &s);
+            let bch = Bch::parse(&b).unwrap();
+            let m = models(&bch).unwrap().remove(0).unwrap();
+            let main = bch.span(Section::Main).offset as usize;
+            if compat == 0x04 {
+                // derived layout: not read
+                assert!(m.bits.is_empty() && m.bit_set.is_none());
+                continue;
+            }
+            assert_eq!(m.bits, [true, false], "{compat:#x}");
+            assert_eq!(m.shown(&m.meshes[0]), Some(false), "mesh 0 is on bit 1");
+            assert_eq!(m.shown(&m.meshes[1]), Some(true));
+            let set = main + m.bit_set.unwrap() as usize;
+            assert_eq!(b[set], 0b01);
+            let p = m.materials[0].params.as_ref().unwrap();
+            let at = main + p.at as usize;
+            assert_eq!(
+                crate::header::u32_at(&b, at + 96),
+                Some(p.colors[2]),
+                "the diffuse word"
+            );
+            let (list, words) = p.list;
+            let commands = bch.span(Section::Commands).offset as usize;
+            let found =
+                crate::command_words(&b, commands + list as usize, words as usize, 0xC3).unwrap();
+            assert_eq!(found.len(), 1, "{compat:#x}");
+            assert_eq!(
+                crate::header::u32_at(&b, found[0].at),
+                Some(p.stages[0].constant)
+            );
+        }
     }
 }

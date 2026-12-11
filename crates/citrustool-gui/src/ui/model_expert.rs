@@ -230,9 +230,9 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
     }
     branch(ui, "meshes", "Meshes", model.meshes.len(), true, |ui| {
         let waiting = open.pending.is_some();
-        let editable = !joined && !waiting && !open.read_only;
-        let why = if open.read_only {
-            crate::model::READ_ONLY
+        let editable = !joined && !waiting && !open.materials_unread;
+        let why = if open.materials_unread {
+            crate::model::NO_MATERIALS
         } else if joined {
             "All models is only a view: choose one model to change it"
         } else {
@@ -1091,9 +1091,9 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
             .wrap(),
         );
     }
-    let editable = !joined && !waiting && !open.read_only;
-    if open.read_only {
-        ui.label(RichText::new(crate::model::READ_ONLY).color(roles.on_surface_variant));
+    let editable = !joined && !waiting && !open.materials_unread;
+    if open.materials_unread {
+        ui.label(RichText::new(crate::model::NO_MATERIALS).color(roles.on_surface_variant));
     }
     group(ui, &format!("Texture combiner, {}", m.name));
     let cache = material_cache(open, model, i);
@@ -1101,7 +1101,11 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     group(ui, "Colours");
     ui.add_enabled_ui(editable, |ui| colours(ui, i, m, &mut out));
     group(ui, "Texture maps");
-    texture_maps(ui, roles, open, model, i, editable, &mut out);
+    if open.bch && !open.materials_unread && model.materials[i].maps.iter().any(Option::is_some) {
+        ui.label(RichText::new(crate::model::NO_MAPS).color(roles.on_surface_variant));
+    }
+    let maps_editable = editable && !open.bch;
+    texture_maps(ui, roles, open, model, i, maps_editable, &mut out);
     group(ui, "Fragment lighting");
     lighting(ui, roles, open, m, &cache.plots);
     group(ui, "Drawing");
@@ -1721,7 +1725,7 @@ fn map_picture(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
 fn save_row(ui: &mut Ui, roles: &Roles, open: &OpenModel, out: &mut EditAction) {
     let t = crate::look::of(ui);
     let unsaved = !open.edits.is_empty();
-    ui.add_enabled_ui(open.pending.is_none() && !open.read_only, |ui| {
+    ui.add_enabled_ui(open.pending.is_none(), |ui| {
         ui.horizontal_wrapped(|ui| {
             out.save = ui
                 .add_enabled(
@@ -2767,14 +2771,14 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     {
         o.flip_v = Some(flipped);
     }
-    let hover = if open.read_only {
-        crate::model::READ_ONLY
+    let hover = if open.bch {
+        crate::model::NO_IMPORT
     } else {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
     };
     if ui
         .add_enabled(
-            !open.read_only,
+            !open.bch,
             widgets::tonal(&t, "Import mesh…").icon(Icon::Upload),
         )
         .on_hover_text(hover)
@@ -4205,6 +4209,73 @@ mod tests {
         assert_eq!(super::hex([0.5, 0.25, 0.75, 0.5]), "#8040BF80");
         assert_eq!(super::parse_hex("00ff00", 0.5), Some([0.0, 1.0, 0.0, 0.5]));
         assert_eq!(super::parse_hex("#00ff0", 1.0), None);
+    }
+
+    #[test]
+    fn bch_edit_tab_changes_a_colour() {
+        use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = fixture();
+            let file = "0000/romfs/Model/thing.bch";
+            let path = f.dir.path().join("project").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let before = citrustool_h3d::testing::bch_model();
+            std::fs::write(&path, &before).unwrap();
+            let mut h = super::super::tests::harness(state_at(&f, "project/"));
+            h.state_mut().theme = match theme {
+                egui::Theme::Light => egui::ThemePreference::Light,
+                egui::Theme::Dark => egui::ThemePreference::Dark,
+            };
+            h.ctx.set_theme(theme);
+            h.run();
+            h.get_by_label("Files (F)").click();
+            h.run();
+            h.get_by_label("thing.bch").click();
+            h.run();
+            expert(&mut h);
+            h.get_by_label("Materials").click();
+            h.run();
+            // the material, and its copy for the second layer: the first
+            h.get_all_by_label("skin").next().unwrap().click();
+            h.run();
+            assert_eq!(open(&h).chosen, Some(Part::Material(0)));
+            assert_eq!(h.ctx.theme(), theme);
+            // texture transforms are not read yet: their fields stay closed, and so the import
+            assert!(
+                h.query_by_label_contains("texture transforms: not read yet")
+                    .is_some()
+            );
+            let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+            // the word 0xFF804020, R in the low byte
+            assert_eq!(node.value().as_deref(), Some("#204080"));
+            node.set_text_value_accesskit("#FF0000");
+            h.run();
+            let expect = Edits {
+                colors: vec![ColorEdit {
+                    material: "skin".into(),
+                    slot: ColorSlot::Diffuse,
+                    rgba: [1.0, 0.0, 0.0, 1.0],
+                }],
+                ..Edits::default()
+            };
+            assert_eq!(open(&h).edits, expect, "{theme:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "not yet saved");
+            h.get_by_label("Save to project").click_accesskit();
+            h.run();
+            assert!(open(&h).edits.is_empty(), "{:?}", open(&h).status);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                citrustool_model::bch_write::edit(&before, "thing", &expect).unwrap(),
+                "{theme:?}: the same bytes as the patch"
+            );
+            assert_eq!(
+                open(&h).models[0].materials[0].diffuse,
+                [1.0, 0.0, 0.0, 1.0]
+            );
+            h.get_by_label("Restore original").click_accesskit();
+            h.run();
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{theme:?}");
+        }
     }
 
     #[test]

@@ -558,8 +558,9 @@ fn write_streamed(
     copy_streamed(target, head, &source, skip, force)
 }
 
-/// [`write_streamed`] from an open file.
-fn copy_streamed(
+/// [`write_streamed`] from an open file: `head`, then `source` past `skip`, to `target`
+/// (atomically), the rest streamed. Shared with the model project's BCH saves.
+pub fn copy_streamed(
     target: &Path,
     head: &[u8],
     mut source: &std::fs::File,
@@ -587,7 +588,7 @@ fn copy_streamed(
 }
 
 /// Whether the open file starts with `bytes`, compared in pieces.
-fn starts_with(mut f: &std::fs::File, bytes: &[u8]) -> std::io::Result<bool> {
+pub fn starts_with(mut f: &std::fs::File, bytes: &[u8]) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     f.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0u8; 1 << 16];

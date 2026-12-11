@@ -56,6 +56,10 @@ pub struct H3dMaterial {
 pub struct H3dParams {
     /// Their own name (+264).
     pub name: String,
+    /// Where they lie in main.
+    pub at: u32,
+    /// Their command list (+200): its start in the command section and its word count.
+    pub list: (u32, u32),
     /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte).
     pub colors: [u32; 5],
     pub constants: [u32; 6],
@@ -207,6 +211,7 @@ fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
         .list(p + 200)?
         .ok_or_else(|| bad("its parameters have no command list"))?;
     let registers: Vec<(u16, u32)> = list.iter().map(|w| (w.register, w.value)).collect();
+    let list_at = (ctx.word(p + 200)?, ctx.word(p + 204)?);
     let mut stages = [H3dStage::default(); 6];
     for (s, stage) in stages.iter_mut().enumerate() {
         let get = |k: u16| {
@@ -232,6 +237,8 @@ fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
         .ok_or_else(|| bad("its parameters have no name"))?;
     Ok(H3dParams {
         name,
+        at: p,
+        list: list_at,
         colors,
         constants,
         blend_color: ctx.word(p + 132)?,

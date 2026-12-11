@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use citrus_core::output::{Cancel, WriteOptions, write_file_atomic};
 use citrustool_model::anim::Animation;
+use citrustool_model::bch_write;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::gltf_in;
 use citrustool_model::import::{ImportOptions, import};
@@ -321,7 +322,7 @@ pub fn parse_color_edit(text: &str) -> Result<ColorEdit, String> {
         .rsplit_once('.')
         .ok_or("expected MATERIAL.SLOT=RRGGBBAA")?;
     let slot = ColorSlot::parse(slot).ok_or(format!(
-        "{slot} is no colour: emission, ambient, diffuse, specular0, specular1 or constant0 to 5"
+        "{slot} is no colour: emission, ambient, diffuse, specular0, specular1, constant0 to 5 or blend"
     ))?;
     if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("a colour is eight hex digits, RRGGBBAA".to_string());
@@ -359,13 +360,13 @@ pub fn parse_map_edit(text: &str) -> Result<MapEdit, String> {
     })
 }
 
-/// The plain bytes of the model file `file`, which must be one that can be changed: a BCH is
-/// read-only.
-fn writable(project: &ModelProject, file: &str) -> Result<Vec<u8>> {
+/// The plain bytes of the model file `file`, which must be one meshes can be imported into: a
+/// BCH's are not written yet.
+fn importable(project: &ModelProject, file: &str) -> Result<Vec<u8>> {
     use citrustool_model::project::SceneKind;
     let bytes = project.read(file)?;
     if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
-        bail!("BCH is read-only for now");
+        bail!("BCH mesh import: not written yet");
     }
     Ok(bytes)
 }
@@ -392,9 +393,15 @@ pub fn edit_model(
             .cloned()
             .ok_or_else(|| anyhow!("{file} holds no model"))?,
     };
-    let bytes = writable(&project, file)?;
-    let new = patch::edit(&bytes, &name, edits)?;
-    let what = format!(
+    let bytes = project.read(file)?;
+    let (new, notes) = match SceneKind::of(&bytes) {
+        Some(SceneKind::Bch) => {
+            let done = bch_write::edit_noted(&bytes, &name, edits)?;
+            (done.bytes, done.notes)
+        }
+        _ => (patch::edit(&bytes, &name, edits)?, Vec::new()),
+    };
+    let mut what = format!(
         "{name}: {}, {}, {}",
         count(edits.colors.len(), "colour", "colours"),
         count(edits.maps.len(), "texture transform", "texture transforms"),
@@ -404,6 +411,9 @@ pub fn edit_model(
             "meshes shown or hidden"
         ),
     );
+    for note in notes {
+        what.push_str(&format!("\n  {note}"));
+    }
     if dry_run {
         return Ok(format!(
             "{what}\nWould change {file}; nothing written; --apply writes it.\n"
@@ -454,7 +464,7 @@ pub fn import_model(
             .next()
             .ok_or_else(|| anyhow!("{file} holds no model"))?,
     };
-    let bytes = writable(&project, file)?;
+    let bytes = importable(&project, file)?;
     let read =
         gltf_in::read_file(gltf).with_context(|| format!("cannot read {}", gltf.display()))?;
     let options = ImportOptions {
@@ -910,7 +920,22 @@ mod tests {
     }
 
     #[test]
-    fn edit_and_import_refuse_a_bch_as_read_only() {
+    fn import_into_a_bch_is_refused() {
+        use citrustool_h3d::testing::bch_model;
+        let file = "0000/romfs/a/m.bch";
+        let dir = project(&BTreeMap::from([(file, bch_model())]));
+        let glb = dir.path().join("none.glb");
+        let err = import_model(dir.path(), file, None, &glb, &ImportFlags::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "BCH mesh import: not written yet",
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
+    }
+
+    #[test]
+    fn model_edit_changes_a_bch_colour() {
         use citrustool_h3d::testing::bch_model;
         let file = "0000/romfs/a/m.bch";
         let dir = project(&BTreeMap::from([(file, bch_model())]));
@@ -918,14 +943,58 @@ mod tests {
             colors: vec![parse_color_edit("skin.diffuse=FF800040").unwrap()],
             ..Edits::default()
         };
-        for dry_run in [true, false] {
-            let err = edit_model(dir.path(), file, None, &edits, dry_run).unwrap_err();
-            assert_eq!(err.to_string(), "BCH is read-only for now", "{err:#}");
-        }
-        let glb = dir.path().join("none.glb");
-        let err = import_model(dir.path(), file, None, &glb, &ImportFlags::default()).unwrap_err();
-        assert_eq!(err.to_string(), "BCH is read-only for now", "{err:#}");
+        let text = edit_model(dir.path(), file, None, &edits, true).unwrap();
+        assert!(text.contains("Would change"), "{text}");
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
+        let text = edit_model(dir.path(), file, None, &edits, false).unwrap();
+        assert!(text.contains("Changed"), "{text}");
+        let project = ModelProject::open(dir.path()).unwrap();
+        let model = project.models(file).unwrap().remove(0);
+        let want = [0xFFu8, 0x80, 0x00, 0x40].map(|b| f32::from(b) / 255.0);
+        assert_eq!(model.materials[0].diffuse, want);
+        // a stale stage constant is reported, a texture transform refused
+        let blend = Edits {
+            colors: vec![parse_color_edit("skin.blend=00FF00FF").unwrap()],
+            ..Edits::default()
+        };
+        edit_model(dir.path(), file, None, &blend, false).unwrap();
+        let maps = Edits {
+            maps: vec![parse_map_edit("skin.0=1,1,0,0,0").unwrap()],
+            ..Edits::default()
+        };
+        let err = edit_model(dir.path(), file, None, &maps, false).unwrap_err();
+        assert!(
+            err.to_string().contains("texture transforms: not read yet"),
+            "{err:#}"
+        );
+        assert!(project.restore(file).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
+    }
+
+    #[test]
+    fn model_edit_names_what_it_left() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        let file = "0000/romfs/a/m.bch";
+        let mut s = model_scene();
+        s.models[0].materials[0].selector = 0;
+        let mut b = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        // stage 1's constant no longer holds constant 0
+        let old = s.models[0].materials[0].constants[0].to_le_bytes();
+        let stage1 = b
+            .windows(8)
+            .enumerate()
+            .filter(|(_, w)| w[..4] == old)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert!(stage1.len() >= 3, "item, stage 0 and stage 1 and on");
+        b[stage1[2]..stage1[2] + 4].copy_from_slice(&[1, 2, 3, 4]);
+        let dir = project(&BTreeMap::from([(file, b)]));
+        let edits = Edits {
+            colors: vec![parse_color_edit("skin.constant0=0000FFFF").unwrap()],
+            ..Edits::default()
+        };
+        let text = edit_model(dir.path(), file, None, &edits, true).unwrap();
+        assert!(text.contains("left as it was"), "{text}");
     }
 
     #[test]

@@ -570,9 +570,33 @@ pub(crate) fn read_scene_file(path: &Path) -> Result<Vec<u8>, ModelError> {
     }
 }
 
-/// What every write path says of a BCH.
+/// What the shader write paths say of a BCH.
 pub(crate) fn read_only() -> ModelError {
     ModelError::Export("BCH is read-only for now".into())
+}
+
+/// Why a BCH cannot become another file, nor another file a BCH.
+fn stays_bch() -> ModelError {
+    ModelError::Export("a BCH is written back as a BCH only".into())
+}
+
+/// The whole plain file a BCH of `raw` (a file or member as stored: plain, or packed whole)
+/// becomes when its extent `old`, as read, changes to `new`: what followed the extent stays
+/// after it, and a packed file is packed again with its own codec.
+fn bch_whole(path: &str, raw: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, ModelError> {
+    let changed = || ModelError::Export(format!("{path} changed since it was read: not written"));
+    if raw.starts_with(old) {
+        let mut out = new.to_vec();
+        out.extend_from_slice(&raw[old.len()..]);
+        return Ok(out);
+    }
+    let full = lz11::decompress(raw)?;
+    if !full.starts_with(old) {
+        return Err(changed());
+    }
+    let mut out = new.to_vec();
+    out.extend_from_slice(&full[old.len()..]);
+    Ok(lz11::repack(raw, out)?)
 }
 
 /// How many folders two paths share, counted from the root.
@@ -1174,16 +1198,66 @@ impl ModelProject {
     }
 
     /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it. A BCH
-    /// member, or BCH bytes, are refused as read-only.
+    /// member takes BCH bytes only, and keeps what follows its extent.
     fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
         self.member_paths(path)?;
-        let now = self.member_bytes(path)?.and_then(|b| scene_bytes("", b));
-        if SceneKind::of(bytes) == Some(SceneKind::Bch)
-            || now.is_some_and(|(k, _)| k == SceneKind::Bch)
-        {
-            return Err(read_only());
+        let raw = self.member_bytes(path)?;
+        let now = raw.clone().and_then(|b| scene_bytes("", b));
+        let was_bch = now.as_ref().is_some_and(|(k, _)| *k == SceneKind::Bch);
+        if was_bch != (SceneKind::of(bytes) == Some(SceneKind::Bch)) {
+            return Err(stays_bch());
+        }
+        // a BCH was read by its extent: what follows it goes back after the change
+        if let (Some(raw), Some((SceneKind::Bch, old))) = (&raw, &now) {
+            if h3d::Bch::parse(bytes).is_err() {
+                return Err(ModelError::Export(format!(
+                    "{path}: the changed BCH would not read back"
+                )));
+            }
+            let out = bch_whole(path, raw, old, bytes)?;
+            return Ok(members::write(&self.root, path, &out)?);
         }
         Ok(members::write(&self.root, path, bytes)?)
+    }
+
+    /// Writes a changed BCH (its extent, as [`ModelProject::read`] gave it) at `path`, keeping
+    /// the first original. A plain file's tail is copied from one open handle, never held, and
+    /// only while the file still starts as it was read; a packed one is packed again.
+    fn save_bch(&self, path: &str, old: &[u8], new: &[u8]) -> Result<(), ModelError> {
+        use citrustool_texture::project::{copy_streamed, starts_with};
+        let target = self.inside(&self.root.join(path), path)?;
+        let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
+        let io = |source| ModelError::Io {
+            path: target.clone(),
+            source,
+        };
+        let first = members::first_original(&self.root, path)?.is_none();
+        if let texture_bch::Plain::Bch(..) =
+            texture_bch::read_plain(&target, MAX_FILE).map_err(io)?
+        {
+            let source = std::fs::File::open(&target).map_err(io)?;
+            if !starts_with(&source, old).map_err(io)? {
+                return Err(ModelError::Export(format!(
+                    "{path} changed since it was read: not written"
+                )));
+            }
+            if first {
+                copy_streamed(&backup, &[], &source, 0, false)?;
+            }
+            copy_streamed(&target, new, &source, old.len() as u64, true)?;
+            return Ok(());
+        }
+        let raw = read_bounded(&target)?;
+        let out = bch_whole(path, &raw, old, new)?;
+        if out.len() as u64 > MAX_FILE {
+            return Err(ModelError::Export(format!(
+                "{path} would be larger than 64 MiB"
+            )));
+        }
+        if first {
+            self.write_file(&backup, &raw, false)?;
+        }
+        self.write_file(&target, &out, true)
     }
 
     fn inside(&self, full: &Path, path: &str) -> Result<PathBuf, ModelError> {
@@ -1220,18 +1294,28 @@ impl ModelProject {
         .map_err(|e| ModelError::Export(e.to_string()))
     }
 
-    /// Writes a changed CGFX file at `path`, packed as the file there is. The first change keeps the
-    /// original. The same bytes change nothing.
+    /// Writes a changed CGFX or BCH file at `path`, packed as the file there is. The first
+    /// change keeps the original. The same bytes change nothing. A BCH is its extent as
+    /// [`ModelProject::read`] gives it: what follows the extent stays.
     pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<(), ModelError> {
         let now = self.read(path)?;
         if now == cgfx {
             return Ok(());
         }
-        if SceneKind::of(&now) == Some(SceneKind::Bch) {
-            return Err(read_only());
-        }
+        let bch = SceneKind::of(&now) == Some(SceneKind::Bch);
         if members::is_member(&self.root, path) {
             return self.save_member(path, cgfx).map(|_| ());
+        }
+        if bch {
+            if SceneKind::of(cgfx) != Some(SceneKind::Bch) {
+                return Err(stays_bch());
+            }
+            if h3d::Bch::parse(cgfx).is_err() {
+                return Err(ModelError::Export(format!(
+                    "{path}: the changed BCH would not read back"
+                )));
+            }
+            return self.save_bch(path, &now, cgfx);
         }
         let target = self.inside(&self.root.join(path), path)?;
         let raw = read_bounded(&target)?;
@@ -1279,9 +1363,13 @@ impl ModelProject {
         // archive's original from member changes the earlier one: both go, the earlier last
         let own = backup.is_file();
         if own {
-            let original = read_bounded(&backup)?;
+            // streamed: a BCH original may carry a tail past what one read holds
             let target = self.inside(&self.root.join(path), path)?;
-            self.write_file(&target, &original, true)?;
+            let source = std::fs::File::open(&backup).map_err(|source| ModelError::Io {
+                path: backup.clone(),
+                source,
+            })?;
+            citrustool_texture::project::copy_streamed(&target, &[], &source, 0, true)?;
             std::fs::remove_file(&backup).map_err(|source| ModelError::Io {
                 path: backup.clone(),
                 source,
@@ -2916,5 +3004,90 @@ mod tests {
             Some(citrustool_archive::wrap::Wrap::Lz10)
         );
         assert_eq!(p.read(path).unwrap(), changed);
+    }
+
+    /// A diffuse edit of the BCH fixture's material.
+    fn bch_diffuse(plain: &[u8]) -> Vec<u8> {
+        use crate::patch::{ColorEdit, ColorSlot, Edits};
+        let e = Edits {
+            colors: vec![ColorEdit {
+                material: "skin".into(),
+                slot: ColorSlot::Diffuse,
+                rgba: [1.0, 0.0, 0.0, 1.0],
+            }],
+            ..Edits::default()
+        };
+        crate::bch_write::edit(plain, "thing", &e).unwrap()
+    }
+
+    #[test]
+    fn a_bch_edit_saves_with_its_tail_and_restores() {
+        use citrustool_archive::members;
+        use citrustool_archive::testing::narc_bytes;
+        let plain = citrustool_h3d::testing::bch_model();
+        let mut tailed = plain.clone();
+        tailed.extend([0x3Cu8; 40]);
+        let packed = lz11::compress(&tailed);
+        let camelot = citrustool_archive::camelot::compress(&tailed).unwrap();
+        let inner = narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", b"sibling".as_slice()), ("b", &camelot)],
+        );
+        let outer = narc_bytes(
+            false,
+            false,
+            4,
+            &[("x", b"other".as_slice()), ("y", &inner)],
+        );
+        let files = [
+            ("0000/romfs/a/plain.bch", tailed.clone(), None),
+            ("0000/romfs/a/packed.bin", packed, None),
+            (
+                "0000/romfs/a/one.narc",
+                inner.clone(),
+                Some("0000/romfs/a/one.narc::1"),
+            ),
+            (
+                "0000/romfs/a/two.narc",
+                outer,
+                Some("0000/romfs/a/two.narc::1::1"),
+            ),
+        ];
+        for (file, bytes, member) in files {
+            let dir = project(&BTreeMap::from([(file, bytes.clone())]));
+            let root = dir.path();
+            let p = ModelProject::open(root).unwrap();
+            let path = member.unwrap_or(file);
+            let now = p.read(path).unwrap();
+            assert_eq!(now, plain, "{path}: read by its extent");
+            let new = bch_diffuse(&now);
+            p.save(path, &new).unwrap();
+            let again = ModelProject::open(root).unwrap();
+            assert_eq!(again.read(path).unwrap(), new, "{path}");
+            // the whole plain file: the tail stays after the changed extent
+            let whole = match member {
+                Some(m) => members::read(root, m).unwrap(),
+                None => std::fs::read(root.join(file)).unwrap(),
+            };
+            let whole = if whole.starts_with(b"BCH") {
+                whole
+            } else {
+                lz11::decompress(&whole).unwrap()
+            };
+            assert_eq!(whole.len(), tailed.len(), "{path}");
+            assert_eq!(
+                &whole[plain.len()..],
+                &tailed[plain.len()..],
+                "{path}: tail"
+            );
+            if member.is_some() {
+                let sibling = format!("{}::0", path.rsplit_once("::").unwrap().0);
+                assert_eq!(members::read(root, &sibling).unwrap(), b"sibling", "{path}");
+            }
+            assert!(again.restore(path).unwrap(), "{path}");
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), bytes, "{path}");
+        }
     }
 }

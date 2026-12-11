@@ -1639,7 +1639,15 @@ mod tests {
                 );
                 assert_eq!(mb.borders, [0xFF00_0001, 0xFF00_0011, 0xFF00_0021]);
                 if params {
-                    assert_eq!(ma.params, mb.params, "{compat:#x}");
+                    // the same values; where they lie differs by layout
+                    let placeless = |p: &Option<H3dParams>| {
+                        p.clone().map(|p| H3dParams {
+                            at: 0,
+                            list: (0, 0),
+                            ..p
+                        })
+                    };
+                    assert_eq!(placeless(&ma.params), placeless(&mb.params), "{compat:#x}");
                 } else {
                     assert!(ma.params.is_some() && mb.params.is_none(), "{compat:#x}");
                 }

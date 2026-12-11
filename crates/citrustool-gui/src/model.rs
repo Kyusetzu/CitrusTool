@@ -10,6 +10,7 @@ use citrustool::front::model::{batch_summary, export_summary, import_summary};
 use citrustool::front::settings::ModelView;
 use citrustool_model::ModelError;
 use citrustool_model::anim::Animation;
+use citrustool_model::bch_write;
 use citrustool_model::export::{Clip, Options, Target, export, export_with, safe_name};
 use citrustool_model::gltf_in;
 use citrustool_model::image::encode_apng;
@@ -160,8 +161,14 @@ impl Painter {
 /// Why nothing changes while an import waits.
 pub const PENDING: &str = "Save or let go of the mesh import first.";
 
-/// Why a BCH's models cannot be changed or imported into.
-pub const READ_ONLY: &str = "BCH is read-only for now";
+/// Why meshes cannot be imported into a BCH.
+pub const NO_IMPORT: &str = "BCH mesh import: not written yet";
+
+/// Why a BCH's texture transforms cannot be changed.
+pub const NO_MAPS: &str = "texture transforms: not read yet";
+
+/// Why a BCH whose material parameters are not read (0x04) takes no change.
+pub const NO_MATERIALS: &str = "materials: not read yet";
 
 /// The tabs of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,8 +279,11 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
-    /// A BCH: its models are shown, not changed ([`READ_ONLY`]).
-    pub read_only: bool,
+    /// A BCH: colours and visibility change, texture transforms ([`NO_MAPS`]) and imports
+    /// ([`NO_IMPORT`]) do not.
+    pub bch: bool,
+    /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
+    pub materials_unread: bool,
     /// The file's blocks and dictionaries.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes.
@@ -514,8 +524,11 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
-    /// A BCH: no edit, no import ([`READ_ONLY`]).
-    pub read_only: bool,
+    /// A BCH: colours and visibility change, texture transforms ([`NO_MAPS`]) and imports
+    /// ([`NO_IMPORT`]) do not.
+    pub bch: bool,
+    /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
+    pub materials_unread: bool,
     /// The file's blocks and dictionaries, as last read.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes, as last read.
@@ -846,8 +859,12 @@ fn load(
     let animation_files = animations_files(&animations, path);
     // a CGFX file: its shaders count in these bytes, as `shader_bytes` would give them; a BCH's
     // are not read yet
-    let read_only = SceneKind::of(&bytes) == Some(SceneKind::Bch);
-    let shaders = if read_only {
+    let bch = SceneKind::of(&bytes) == Some(SceneKind::Bch);
+    let materials_unread = bch
+        && list
+            .iter()
+            .any(|m| m.notes.iter().any(|n| n == NO_MATERIALS));
+    let shaders = if bch {
         0
     } else {
         citrustool_model::shader::programs(&bytes).len()
@@ -863,7 +880,8 @@ fn load(
         cameras: known.cameras(path),
         similar,
         shaders,
-        read_only,
+        bch,
+        materials_unread,
         sections,
         head,
         texture_files,
@@ -1057,7 +1075,8 @@ impl ModelPane {
             open.cameras = loaded.cameras;
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
-            open.read_only = loaded.read_only;
+            open.bch = loaded.bch;
+            open.materials_unread = loaded.materials_unread;
             open.sections = loaded.sections;
             open.head = loaded.head;
             open.section_holds = loaded.section_holds;
@@ -1199,7 +1218,8 @@ impl ModelPane {
             sampled: 0,
             reads: 0,
             shaders: loaded.shaders,
-            read_only: loaded.read_only,
+            bch: loaded.bch,
+            materials_unread: loaded.materials_unread,
             sections: loaded.sections,
             head: loaded.head,
             section_holds: loaded.section_holds,
@@ -1278,8 +1298,8 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected).cloned() else {
             return;
         };
-        if open.read_only {
-            open.status = Some(Status::Error(READ_ONLY.to_string()));
+        if open.bch {
+            open.status = Some(Status::Error(NO_IMPORT.to_string()));
             return;
         }
         if model.name == ALL_MODELS {
@@ -1374,8 +1394,8 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected) else {
             return;
         };
-        if open.read_only {
-            open.status = Some(Status::Error(READ_ONLY.to_string()));
+        if open.materials_unread {
+            open.status = Some(Status::Error(NO_MATERIALS.to_string()));
             return;
         }
         if model.name == ALL_MODELS {
@@ -1385,11 +1405,18 @@ impl ModelPane {
             return;
         }
         let saved = self.models.read(&open.path).and_then(|bytes| {
-            let new = patch::edit(&bytes, &model.name, &open.edits)?;
-            self.models.save(&open.path, &new)
+            let (new, notes) = if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
+                let done = bch_write::edit_noted(&bytes, &model.name, &open.edits)?;
+                (done.bytes, done.notes)
+            } else {
+                (patch::edit(&bytes, &model.name, &open.edits)?, Vec::new())
+            };
+            self.models.save(&open.path, &new)?;
+            Ok(notes)
         });
         open.status = Some(match &saved {
-            Ok(()) => Status::Info(format!("Saved to {}", open.path)),
+            Ok(notes) if notes.is_empty() => Status::Info(format!("Saved to {}", open.path)),
+            Ok(notes) => Status::Info(format!("Saved to {}. {}", open.path, notes.join("; "))),
             Err(e) => Status::Error(format!("Cannot save: {e}")),
         });
         if saved.is_ok() {
@@ -1931,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bch_is_shown_but_not_changed() {
+    fn a_bch_takes_edits_and_refuses_an_import() {
         use citrustool_model::testing::project;
         let path = "0000/romfs/Model/thing.bch";
         let bch = citrustool_h3d::testing::bch_model();
@@ -1940,16 +1967,41 @@ mod tests {
         pane.choose(path, false);
         let open = pane.open.as_mut().unwrap();
         assert_eq!(open.models[0].name, "thing");
-        assert!(open.read_only);
+        assert!(open.bch && !open.materials_unread);
         // no DVLB scan over a BCH's bytes
         assert_eq!(open.shaders, 0);
         open.edits.shown.push(("arm".into(), false));
         pane.save_edits(false);
-        let status = pane.open.as_ref().unwrap().status.clone();
-        assert!(matches!(status, Some(Status::Error(e)) if e == READ_ONLY));
+        let open = pane.open.as_ref().unwrap();
+        assert!(
+            matches!(&open.status, Some(Status::Info(s)) if s.starts_with("Saved to")),
+            "{:?}",
+            open.status
+        );
+        assert!(!open.models[0].meshes[0].visible, "read back from the file");
+        assert_ne!(std::fs::read(dir.path().join(path)).unwrap(), bch);
         pane.start_import(&dir.path().join("x.glb"));
         let status = pane.open.as_ref().unwrap().status.clone();
-        assert!(matches!(status, Some(Status::Error(e)) if e == READ_ONLY));
+        assert!(matches!(status, Some(Status::Error(e)) if e == NO_IMPORT));
+        pane.restore_original(false);
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
+    }
+
+    #[test]
+    fn a_0x04_bch_is_shown_but_its_materials_not_changed() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        use citrustool_model::testing::project;
+        let path = "0000/romfs/Model/old.bch";
+        let bch = scene(0x04, 15, &[("tex", 8, 8, 0, 1)], &model_scene());
+        let dir = project(&std::collections::BTreeMap::from([(path, bch.clone())]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_mut().unwrap();
+        assert!(open.bch && open.materials_unread);
+        open.edits.shown.push(("arm".into(), false));
+        pane.save_edits(false);
+        let status = pane.open.as_ref().unwrap().status.clone();
+        assert!(matches!(status, Some(Status::Error(e)) if e == NO_MATERIALS));
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
     }
 
