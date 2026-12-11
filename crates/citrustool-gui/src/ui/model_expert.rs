@@ -263,6 +263,23 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
                     } else {
                         "Whether the game shows this mesh; kept with Save to project".to_string()
                     };
+                    // a BCH mesh whose bit is not read cannot be shown or hidden
+                    let unbitted = open
+                        .without_bit
+                        .iter()
+                        .find(|(name, _)| *name == model.name)
+                        .is_some_and(|(_, v)| {
+                            model
+                                .meshes
+                                .iter()
+                                .enumerate()
+                                .any(|(j, m)| m.name == mesh.name && v.contains(&j))
+                        });
+                    let (editable, why) = if unbitted && editable {
+                        (false, "its visibility bit is not read")
+                    } else {
+                        (editable, why)
+                    };
                     let response = ui
                         .add_enabled(editable, egui::Checkbox::without_text(&mut shown))
                         .on_hover_text(hover)
@@ -4252,6 +4269,26 @@ mod tests {
         h.get_all_by_label("skin").next().unwrap().click();
         h.run();
         (f, path, h)
+    }
+
+    #[test]
+    fn a_mesh_without_a_bit_read_has_no_checkbox_to_change() {
+        let bytes = crate::model::tests::no_bits();
+        let f = fixture();
+        let file = "0000/romfs/Model/thing.bch";
+        let path = f.dir.path().join("project").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (bytes, disabled) in [(bytes, true), (citrustool_h3d::testing::bch_model(), false)] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut h = super::super::tests::harness(state_at(&f, "project/"));
+            h.get_by_label("Files (F)").click();
+            h.run();
+            h.get_by_label("thing.bch").click();
+            h.run();
+            expert(&mut h);
+            let node = h.get_by_label("Show body");
+            assert_eq!(node.accesskit_node().is_disabled(), disabled);
+        }
     }
 
     #[test]

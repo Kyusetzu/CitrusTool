@@ -803,6 +803,27 @@ fn model(body: &[u8], m: H3dModel) -> Result<Model, ModelError> {
     })
 }
 
+/// Per model that reads, by name, the meshes whose visibility bit is not read (their
+/// visibility cannot change). None of them in a compat value whose bits are not read: there no
+/// mesh's visibility changes at all.
+pub fn meshes_without_bit(bytes: &[u8]) -> Result<Vec<(String, Vec<usize>)>, ModelError> {
+    let bch = Bch::parse(bytes).map_err(err)?;
+    if bch.header().compat != 0x22 || !gate(&bch)? {
+        return Ok(Vec::new());
+    }
+    Ok(h3d::models(&bch)
+        .map_err(err)?
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let unread = (0..m.meshes.len())
+                .filter(|&i| m.shown(&m.meshes[i]).is_none())
+                .collect();
+            (m.name, unread)
+        })
+        .collect())
+}
+
 /// The name of mesh `i` of `m`: its visibility bit's, or "mesh i" where the bit has none.
 pub(crate) fn mesh_name(m: &H3dModel, i: usize) -> String {
     m.meshes

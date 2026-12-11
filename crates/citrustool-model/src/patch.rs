@@ -307,10 +307,9 @@ pub fn apply_to_model(model: &mut crate::scene::Model, edits: &Edits) {
                 ColorSlot::Specular0 => m.specular = e.rgba,
                 ColorSlot::Specular1 => m.specular2 = e.rgba,
                 ColorSlot::Constant(_) => {}
-                ColorSlot::Blend => {
-                    m.blend.color = e.rgba;
-                    continue;
-                }
+                // refused by the CGFX save, and a BCH is shown from its saved bytes
+                // ([`crate::bch_write::preview`])
+                ColorSlot::Blend => continue,
             }
             let number = e.slot.stage_number() as usize;
             for stage in m.stages.iter_mut().filter(|s| s.constant_source == number) {
@@ -529,6 +528,24 @@ mod tests {
         let mut shown = cgfx::models(&bytes).unwrap().remove(0);
         apply_to_model(&mut shown, &edits);
         assert_eq!(shown, saved);
+    }
+
+    #[test]
+    fn a_blend_change_is_not_shown_on_a_cgfx() {
+        let bytes = testing::cgfx_model();
+        let mut model = cgfx::models(&bytes).unwrap().remove(0);
+        let was = model.materials[0].blend.color;
+        let e = Edits {
+            colors: vec![ColorEdit {
+                material: "skin_material".into(),
+                slot: ColorSlot::Blend,
+                rgba: [0.0, 1.0, 0.0, 1.0],
+            }],
+            ..Edits::default()
+        };
+        apply_to_model(&mut model, &e);
+        assert_eq!(model.materials[0].blend.color, was, "its save refuses it");
+        assert!(edit(&bytes, "thing", &e).is_err());
     }
 
     #[test]
