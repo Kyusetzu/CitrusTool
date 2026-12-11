@@ -279,11 +279,21 @@ fn gf_text_edit_and_restore_in_the_samples() {
         if project.gf_font().is_some() {
             t.add("projects with a font for GF text", 1);
         }
+        let tree = TextProject::open(&root, None).map(|p| p.leave_nested_to_tree());
+        if tree.is_ok_and(|p| p.gf_font().is_some()) {
+            t.add("projects with a font for GF text (tree mode)", 1);
+        }
         if let (Ok(Some(original)), Ok(base)) = (project.original(&path), project.gf_box(&path)) {
+            use citrustool_text::checks::{Rule, gf_limits};
             t.add("boxes from originals", 1);
-            let found =
-                citrustool_text::checks::gf_limits(&again, &original, &base, project.gf_font());
-            t.add("edits over the file's widest line", found.len() as u64);
+            let found = gf_limits(&again, &original, &base, project.gf_font());
+            for (rule, name) in [
+                (Rule::BoxWidth, "edits over the file's widest line"),
+                (Rule::BoxLines, "edits over the file's fullest page"),
+                (Rule::MissingGlyph, "edits with glyphs the font lacks"),
+            ] {
+                t.add(name, found.iter().filter(|v| v.rule == rule).count() as u64);
+            }
         }
         if project.restore_file(&path).is_ok() && std::fs::read(&garc).unwrap() == before {
             t.add("restores byte-identical", 1);

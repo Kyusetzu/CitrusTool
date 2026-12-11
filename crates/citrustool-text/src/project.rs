@@ -358,11 +358,22 @@ impl TextProject {
                 for rel in found {
                     // a look at the start first: most files are no archives, and models are large;
                     // a GARC only for its Game Freak text (its other members come from the tree)
-                    let garc = self.all_containers && is_garc(&romfs.join(&rel));
+                    let file = format!("{folder}/romfs/{rel}");
+                    let any_garc = is_garc(&romfs.join(&rel));
+                    if any_garc && !self.all_containers {
+                        // the tree lists the GARC's text; only its fonts are looked for here
+                        let _ = members::walk(&self.root, &file, &mut |m| {
+                            if m.head.starts_with(b"CFNT") {
+                                self.gf_fonts.lock().unwrap().push(m.address.to_string());
+                            }
+                            members::Step::Skip
+                        });
+                        continue;
+                    }
+                    let garc = self.all_containers && any_garc;
                     if !garc && !members::may_walk(&romfs.join(&rel)) {
                         continue;
                     }
-                    let file = format!("{folder}/romfs/{rel}");
                     if !self.all_containers
                         && !members::list(&self.root, &file)
                             .is_ok_and(|(kind, _)| kind == container::Kind::Darc)

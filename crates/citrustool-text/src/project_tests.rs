@@ -1439,3 +1439,20 @@ fn a_line_with_an_unknown_code_restores() {
         }
     );
 }
+
+#[test]
+fn gf_text_is_measured_with_the_font_of_its_garcs_in_both_index_modes() {
+    use citrustool_archive::testing::garc_bytes;
+    let gf = crate::testing::gf_text(&["ab", "Bye"]);
+    let font = crate::testing::bcfnt_bytes(&[('a', 10), ('b', 5)]);
+    let garc = garc_bytes(0x0600, 4, &[vec![(0, gf, 0)], vec![(0, font, 0)]]);
+    let dir = project_with(&[(GF_GARC, garc)]);
+    for tree in [false, true] {
+        let mut project = TextProject::open(dir.path(), None).unwrap();
+        if tree {
+            project = project.leave_nested_to_tree();
+        }
+        let font = project.gf_font().expect("the GARC's font");
+        assert_eq!(font.advance('a'), 10, "tree mode {tree}");
+    }
+}
