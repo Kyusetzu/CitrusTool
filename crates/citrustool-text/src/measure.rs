@@ -144,6 +144,12 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                 }
             }
             Token::End { .. } => {}
+            // Game Freak codes and private-use characters: no box measures them yet
+            Token::Gf { .. } | Token::Pua(_) => {
+                let shown = crate::markup::print(std::slice::from_ref(token), profile);
+                let shown = shown.trim_start_matches('{').trim_end_matches('}');
+                push_run(&mut runs, shown, color, percent, true);
+            }
         }
     }
     // the last line, unless the message ended right after a page break

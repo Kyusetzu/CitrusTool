@@ -16,6 +16,14 @@ pub enum Token {
         group: u16,
         kind: u16,
     },
+    /// A Game Freak command: its code and parameters (Game Freak text only).
+    Gf {
+        code: u16,
+        params: Vec<u16>,
+    },
+    /// A private-use character, shown as `{pua:XXXX}` (Game Freak text only; an MSBT writes it as
+    /// its character).
+    Pua(u16),
 }
 
 /// How a file stores its characters.
@@ -66,6 +74,19 @@ impl Message {
             self.tokens = tokens;
             self.raw = None;
         }
+    }
+
+    /// A message read as `tokens` from the stored bytes `raw`, which it keeps until an edit.
+    pub(crate) fn read_as(tokens: Vec<Token>, raw: Vec<u8>) -> Message {
+        Message {
+            tokens,
+            raw: Some(raw),
+        }
+    }
+
+    /// The stored bytes, while the message is unchanged.
+    pub(crate) fn raw_bytes(&self) -> Option<&[u8]> {
+        self.raw.as_deref()
     }
 
     /// Whether the message is written fresh rather than as it was read.
@@ -215,6 +236,16 @@ pub fn encode(tokens: &[Token], encoding: Encoding) -> Vec<u8> {
                 field(*group, &mut out);
                 field(*kind, &mut out);
             }
+            Token::Pua(u) => {
+                let c = char::from_u32(u32::from(*u)).unwrap_or('?');
+                match encoding {
+                    Encoding::Utf16 => out.extend_from_slice(&u.to_le_bytes()),
+                    Encoding::Utf8 => out.extend_from_slice(c.to_string().as_bytes()),
+                    Encoding::Latin1 => out.push(b'?'),
+                }
+            }
+            // an MSBT has no place for it; a save refuses it first (`TextFile::foreign_token`)
+            Token::Gf { .. } => {}
         }
     }
     unit(0, &mut out);
@@ -280,6 +311,16 @@ pub struct Msbt {
     tail: Vec<u8>,
     /// The header's file size minus the end of the last section, as read.
     size_beyond: i64,
+    /// For Game Freak text, what its lines keep besides their messages; then the LMS fields
+    /// above are empty.
+    gf: Option<GfKept>,
+}
+
+/// What a Game Freak text file keeps per line besides its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GfKept {
+    extras: Vec<u16>,
+    stated: Vec<usize>,
 }
 
 impl Msbt {
@@ -417,10 +458,64 @@ impl Msbt {
             messages,
             tail: bytes.get(at..).unwrap_or(&[]).to_vec(),
             size_beyond: i64::from(read_u32(bytes, 0x12).unwrap_or(0)) - at as i64,
+            gf: None,
         })
     }
 
+    /// Whether this part is Game Freak text rather than an MSBT.
+    pub fn is_gf(&self) -> bool {
+        self.gf.is_some()
+    }
+
+    /// Game Freak text as a part: one message per line, no labels.
+    fn from_gf(file: crate::gftext::GfFile) -> Msbt {
+        let n = file.messages.len();
+        Msbt {
+            header: [0; HEADER],
+            sections: Vec::new(),
+            txt: 0,
+            encoding: Encoding::Utf16,
+            labels: vec![None; n],
+            messages: file.messages,
+            tail: Vec::new(),
+            size_beyond: 0,
+            gf: Some(GfKept {
+                extras: file.extras,
+                stated: file.stated,
+            }),
+        }
+    }
+
+    /// The Game Freak file of a Game Freak part.
+    fn as_gf(&self) -> Option<crate::gftext::GfFile> {
+        let kept = self.gf.as_ref()?;
+        Some(crate::gftext::GfFile {
+            messages: self.messages.clone(),
+            extras: kept.extras.clone(),
+            stated: kept.stated.clone(),
+        })
+    }
+
+    /// Why this part cannot be written as it is: a token its format has no place for, or (Game
+    /// Freak text) a line too long or a changed line count.
+    pub fn problem(&self) -> Option<String> {
+        if let Some(gf) = self.as_gf() {
+            return gf.to_bytes().err().map(|e| e.to_string());
+        }
+        self.messages.iter().enumerate().find_map(|(i, m)| {
+            m.tokens()
+                .iter()
+                .any(|t| matches!(t, Token::Gf { .. }))
+                .then(|| format!("message {i}: a Game Freak code has no place in an MSBT"))
+        })
+    }
+
+    /// The part's bytes. A part with a [`Msbt::problem`] writes nothing useful; callers check
+    /// that first.
     pub fn to_bytes(&self) -> Vec<u8> {
+        if let Some(gf) = self.as_gf() {
+            return gf.to_bytes().unwrap_or_default();
+        }
         let mut out = self.header.to_vec();
         for (i, section) in self.sections.iter().enumerate() {
             let rebuilt;
@@ -567,6 +662,25 @@ impl TextFile {
             umsbt,
             table,
         })
+    }
+
+    /// Reads Game Freak text: one part, one message per line.
+    pub fn parse_gf(bytes: &[u8]) -> Result<TextFile, TextError> {
+        Ok(TextFile {
+            parts: vec![Msbt::from_gf(crate::gftext::GfFile::parse(bytes)?)],
+            umsbt: false,
+            table: 0,
+        })
+    }
+
+    /// Whether the file is Game Freak text.
+    pub fn is_gf(&self) -> bool {
+        self.parts.first().is_some_and(Msbt::is_gf)
+    }
+
+    /// Why the file cannot be written as it is (see [`Msbt::problem`]).
+    pub fn problem(&self) -> Option<String> {
+        self.parts.iter().find_map(Msbt::problem)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

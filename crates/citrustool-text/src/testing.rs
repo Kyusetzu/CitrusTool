@@ -422,3 +422,32 @@ pub fn flow_bytes(nodes: &[TestNode], cases: &[u16], entries: &[(&str, u32)]) ->
     out[0x12..0x16].copy_from_slice(&total.to_le_bytes());
     out
 }
+
+/// Game Freak text with one line per `lines` entry: each a plain text with its terminator, zero
+/// pad, extra field 0, encrypted with the key.
+pub fn gf_text(lines: &[&str]) -> Vec<u8> {
+    let start = 4 + 8 * lines.len();
+    let mut table = Vec::new();
+    let mut data = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let offset = start + data.len();
+        let mut words: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        crate::gftext::crypt(&mut words, i);
+        table.extend_from_slice(&(offset as u32).to_le_bytes());
+        table.extend_from_slice(&(words.len() as u16).to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    let length = (start + data.len()) as u32;
+    let mut out = Vec::new();
+    for v in [1u16, lines.len() as u16] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [length, 0, 0x10, length] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend(table);
+    out.extend(data);
+    out
+}

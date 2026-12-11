@@ -189,7 +189,7 @@ impl<'a> Checker<'a> {
                 let (group, kind, closing) = match token {
                     Token::Tag { group, kind, .. } => (*group, *kind, ""),
                     Token::End { group, kind } => (*group, *kind, "/"),
-                    Token::Text(_) => continue,
+                    Token::Text(_) | Token::Gf { .. } | Token::Pua(_) => continue,
                 };
                 if !known.contains(&(group, kind)) && seen.insert((group, kind)) {
                     add(

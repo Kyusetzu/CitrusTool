@@ -63,9 +63,57 @@ pub fn print(tokens: &[Token], profile: &Profile) -> String {
                 Some(named) => out.push_str(&format!("{{/{}}}", named.name)),
                 None => out.push_str(&format!("{{/{group}.{kind}}}")),
             },
+            Token::Gf { code, params } => out.push_str(&format!("{{{}}}", gf_body(*code, params))),
+            Token::Pua(u) => out.push_str(&format!("{{pua:{u:04X}}}")),
         }
     }
     out
+}
+
+/// `gf:XXXX` or `gf:XXXX:p1,p2,…`, every number in hex.
+fn gf_body(code: u16, params: &[u16]) -> String {
+    let mut out = format!("gf:{code:04X}");
+    for (k, p) in params.iter().enumerate() {
+        out.push(if k == 0 { ':' } else { ',' });
+        out.push_str(&format!("{p:X}"));
+    }
+    out
+}
+
+/// A Game Freak token from a tag body starting with `gf:` or `pua:` (names no profile may take);
+/// `None` for any other body.
+fn parse_gf(body: &str) -> Option<Result<Token, String>> {
+    let number = |text: &str, what: &str| -> Result<u16, String> {
+        if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("`{text}` is not a {what} (1 to 4 hex digits)"));
+        }
+        u16::from_str_radix(text, 16).map_err(|e| e.to_string())
+    };
+    if let Some(rest) = body.strip_prefix("pua:") {
+        return Some(number(rest, "character").and_then(|u| {
+            if crate::gftext::PUA.contains(&u) {
+                Ok(Token::Pua(u))
+            } else {
+                Err(format!("U+{u:04X} is not a private-use character"))
+            }
+        }));
+    }
+    let rest = body.strip_prefix("gf:")?;
+    Some((|| {
+        let (code, params) = match rest.split_once(':') {
+            Some((c, p)) => (c, Some(p)),
+            None => (rest, None),
+        };
+        let code = number(code, "code")?;
+        let params = match params {
+            None => Vec::new(),
+            Some(p) => p
+                .split(',')
+                .map(|x| number(x, "parameter"))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(Token::Gf { code, params })
+    })())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -267,6 +315,9 @@ fn tag_id(head: &str, profile: &Profile) -> Result<(u16, u16, bool), String> {
 }
 
 fn parse_tag(body: &str, profile: &Profile) -> Result<Token, String> {
+    if let Some(token) = parse_gf(body) {
+        return token;
+    }
     if let Some(head) = body.strip_prefix('/') {
         let (group, kind, _) = tag_id(head, profile)?;
         return Ok(Token::End { group, kind });
@@ -363,6 +414,8 @@ pub fn print_raw(tokens: &[Token]) -> String {
                 params,
             } => out.push_str(&format!("[{group}.{kind}:{}]", hex(params))),
             Token::End { group, kind } => out.push_str(&format!("[/{group}.{kind}]")),
+            Token::Gf { code, params } => out.push_str(&format!("[{}]", gf_body(*code, params))),
+            Token::Pua(u) => out.push_str(&format!("[pua:{u:04X}]")),
         }
     }
     out
@@ -433,6 +486,9 @@ pub fn parse_raw(text: &str) -> Result<Vec<Token>, MarkupError> {
 
 /// `group.type`, `group.type:hex` or `/group.type`.
 fn parse_raw_tag(body: &str) -> Result<Token, String> {
+    if let Some(token) = parse_gf(body) {
+        return token;
+    }
     let numbers = |head: &str| -> Result<(u16, u16), String> {
         head.split_once('.')
             .filter(|(g, k)| [g, k].iter().all(|n| n.bytes().all(|b| b.is_ascii_digit())))

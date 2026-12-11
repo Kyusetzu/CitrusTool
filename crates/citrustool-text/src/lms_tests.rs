@@ -304,3 +304,40 @@ fn section_data_by_magic() {
     assert_eq!(read_u32(atr, 0), Some(msbt.messages.len() as u32));
     assert!(msbt.section_data(b"TSY1").is_none());
 }
+
+#[test]
+fn a_gf_text_file_round_trips_through_text_file() {
+    let bytes = crate::gftext::tests::sample();
+    let mut file = TextFile::parse_gf(&bytes).unwrap();
+    assert!(file.is_gf());
+    assert_eq!(file.parts[0].messages.len(), 3);
+    assert_eq!(file.parts[0].labels, vec![None, None, None]);
+    assert_eq!(file.to_bytes(), bytes);
+    // an edit writes what the codec writes for the same edit
+    let mut gf = crate::gftext::GfFile::parse(&bytes).unwrap();
+    gf.messages[1].set_tokens(vec![Token::Text("new".into())]);
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("new".into())]);
+    assert_eq!(file.problem(), None);
+    assert_eq!(file.to_bytes(), gf.to_bytes().unwrap());
+    // an MSBT tag has no place in it
+    file.parts[0].messages[1].set_tokens(vec![Token::Tag {
+        group: 0,
+        kind: 0,
+        params: vec![],
+    }]);
+    assert!(file.problem().is_some());
+}
+
+#[test]
+fn an_msbt_refuses_a_gf_token() {
+    let bytes = crate::testing::msbt_bytes(&[("a", "one"), ("b", "two")]);
+    let mut file = TextFile::parse(&bytes, false).unwrap();
+    assert!(!file.is_gf());
+    assert_eq!(file.problem(), None);
+    assert_eq!(file.to_bytes(), bytes);
+    file.parts[0].messages[0].set_tokens(vec![Token::Gf {
+        code: 1,
+        params: vec![],
+    }]);
+    assert!(file.problem().unwrap().contains("no place in an MSBT"));
+}

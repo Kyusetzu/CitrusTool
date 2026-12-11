@@ -8,6 +8,8 @@ pub mod checks;
 pub mod csv_io;
 pub mod diff;
 pub mod flow;
+pub mod gfcodes;
+pub mod gftext;
 pub mod lms;
 pub mod markup;
 pub mod measure;

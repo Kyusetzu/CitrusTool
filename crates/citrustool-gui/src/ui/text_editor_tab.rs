@@ -1507,7 +1507,7 @@ pub(super) fn inspector(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, caret: 
                         params,
                     } => (*group, *kind, params.clone(), false),
                     Token::End { group, kind } => (*group, *kind, Vec::new(), true),
-                    Token::Text(_) => return,
+                    Token::Text(_) | Token::Gf { .. } | Token::Pua(_) => return,
                 };
                 let info = catalogue.as_deref().and_then(|c| {
                     c.groups

@@ -222,3 +222,43 @@ fn raw_form_rebuilds_a_file_byte_for_byte() {
     }
     assert_eq!(file.to_bytes(), bytes);
 }
+
+#[test]
+fn gf_markup_round_trips() {
+    let gf = |code: u16, params: &[u16]| Token::Gf {
+        code,
+        params: params.to_vec(),
+    };
+    let tokens = vec![
+        Token::Text("a {b} ".into()),
+        gf(0xBE01, &[]),
+        gf(0x0100, &[7]),
+        gf(0x1100, &[0xFFFF, 2]),
+        gf(0xBD00, &[1, 2, 3]),
+        Token::Pua(0xE07F),
+    ];
+    for p in [Profile::generic(), acnl()] {
+        let shown = print(&tokens, p);
+        assert_eq!(
+            shown,
+            "a {{b}} {gf:BE01}{gf:0100:7}{gf:1100:FFFF,2}{gf:BD00:1,2,3}{pua:E07F}"
+        );
+        assert_eq!(parse(&shown, p).unwrap(), tokens);
+        assert_eq!(parse_raw(&print_raw(&tokens)).unwrap(), tokens);
+    }
+}
+
+#[test]
+fn bad_gf_markup_is_refused() {
+    let p = Profile::generic();
+    for bad in [
+        "{pua:0041}",
+        "{pua:}",
+        "{gf:}",
+        "{gf:12345}",
+        "{gf:01:x}",
+        "{gf:01:1,}",
+    ] {
+        assert!(parse(bad, p).is_err(), "{bad}");
+    }
+}
