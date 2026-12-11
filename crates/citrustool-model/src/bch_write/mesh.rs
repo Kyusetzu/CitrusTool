@@ -1498,6 +1498,15 @@ fn import_within(
             notes,
         });
     }
+    if report
+        .done
+        .iter()
+        .any(|m| matches!(m.level, Level::Appended(_)))
+    {
+        report
+            .notes
+            .push("Whether the game takes a grown BCH is not tested yet.".to_string());
+    }
     let out = patch.finish().map_err(h3d_err)?;
     super::checked(bytes, &out)?;
     same_except(bytes, &out, name, &touched)

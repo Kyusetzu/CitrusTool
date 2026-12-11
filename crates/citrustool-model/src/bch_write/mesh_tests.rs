@@ -1183,6 +1183,12 @@ fn a_grown_file_grows_again() {
     larger(&mut gltf, 0, 4);
     let once = run(&b, &gltf);
     assert!(matches!(once.report.done[0].level, Level::Appended(_)));
+    let caution = "Whether the game takes a grown BCH is not tested yet.";
+    assert!(
+        once.report.notes.iter().any(|n| n == caution),
+        "{:?}",
+        once.report
+    );
     let first = scene_meshes(&once.bytes);
     // the second import grows "b": "a" keeps reading from its appended buffers
     let mut gltf = only(exported(&once.bytes), &[1]);

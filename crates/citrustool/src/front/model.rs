@@ -287,13 +287,6 @@ pub fn import_summary(report: &ImportReport) -> String {
     for note in &report.notes {
         out.push_str(&format!("{note}\n"));
     }
-    if report
-        .done
-        .iter()
-        .any(|m| matches!(m.level, Level::Appended(_)))
-    {
-        out.push_str("Whether the game takes a grown BCH is not tested yet.\n");
-    }
     out
 }
 
@@ -307,27 +300,6 @@ mod tests {
         assert_eq!(parse_size("64 X 32"), Some((64, 32)));
         assert_eq!(parse_size("0x720"), None);
         assert_eq!(parse_size("wide"), None);
-    }
-
-    #[test]
-    fn a_grown_file_carries_the_caution() {
-        let mesh = |level| citrustool_model::import::MeshReport {
-            name: "m".into(),
-            vertices: (3, 3),
-            triangles: (1, 1),
-            level,
-            notes: vec![],
-        };
-        let mut report = ImportReport::default();
-        report.done.push(mesh(Level::InPlace));
-        let plain = import_summary(&report);
-        assert!(!plain.contains("not tested yet"), "{plain}");
-        report.done.push(mesh(Level::Appended(0x80)));
-        let grown = import_summary(&report);
-        assert!(
-            grown.contains("Whether the game takes a grown BCH is not tested yet"),
-            "{grown}"
-        );
     }
 
     #[test]
