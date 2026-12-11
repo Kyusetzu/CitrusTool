@@ -349,7 +349,7 @@ fn a_mesh_on_the_games_skeleton_keeps_its_skinning_kind() {
 
 #[test]
 fn a_mesh_that_does_not_fit_is_refused_on_versions_that_cannot_grow() {
-    for compat in [0x21u8, 0x07, 0x22] {
+    for compat in [0x21u8, 0x07] {
         let b = file(compat, &plain_scene());
         let mut gltf = only(exported(&b), &[0]);
         // one more triangle and vertex than the buffers hold
@@ -364,15 +364,10 @@ fn a_mesh_that_does_not_fit_is_refused_on_versions_that_cannot_grow() {
         assert_eq!(done.bytes, b, "{compat:#x}: nothing written");
         assert!(done.report.done.is_empty());
         let why = &done.report.refused[0].1;
-        if compat == 0x22 {
-            // Task 6 grows it
-            assert!(why.contains("growth is not written yet"), "{why}");
-        } else {
-            assert!(
-                why.contains(&format!("compat 0x{compat:02x} cannot grow yet")),
-                "{why}"
-            );
-        }
+        assert!(
+            why.contains(&format!("compat 0x{compat:02x} cannot grow yet")),
+            "{why}"
+        );
     }
 }
 
@@ -436,8 +431,13 @@ fn a_shared_buffer_grows_instead_of_overwriting() {
     // 0x22: never written over (a flag-4 word inside the vertices, or a second mesh)
     let mut b = file(0x22, &plain_scene());
     sharing_vertices(&mut b);
-    let done = run(&b, &only(exported(&b), &[0]));
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 4);
+    let done = run(&b, &gltf);
     assert_eq!(done.bytes, b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("another mesh (b)"), "{why}");
+    assert!(!why.contains("grow"), "{why}");
     let mut s = plain_scene();
     let plain = file(0x22, &s);
     let (_, offset) = meshes(&plain)[0].places.buffer.unwrap();
@@ -1016,4 +1016,294 @@ fn the_report_counts_the_vertices_written() {
     }
     let done = run(&b, &gltf);
     assert_eq!(done.report.done[0].vertices, (4, 4), "{:?}", done.report);
+}
+
+/// Mesh 0 of `gltf` with one vertex more and `extra` triangles more, all on that vertex.
+fn larger(gltf: &mut GltfFile, source: usize, extra: usize) {
+    let m = gltf
+        .meshes
+        .iter_mut()
+        .find(|m| m.source == Some(source))
+        .unwrap();
+    let last = m.positions.len() as u32;
+    let p = m.positions[0];
+    m.positions.push([p[0] + 0.5, p[1] + 0.5, p[2]]);
+    m.normals.push([0.0, 0.0, 1.0]);
+    for uv in &mut m.uvs {
+        uv.push([0.5, 0.5]);
+    }
+    for _ in 0..extra {
+        m.indices.extend([0, 1, last]);
+    }
+}
+
+/// The data's file offset and length.
+fn data_of(b: &[u8]) -> (usize, usize) {
+    let d = Bch::parse(b).unwrap().span(Section::Data);
+    (d.offset as usize, d.len as usize)
+}
+
+/// The value word of mesh `i`'s 0x203 (its vertex buffer offset): its file position.
+fn vertex_word(b: &[u8], i: usize) -> usize {
+    let commands = Bch::parse(b).unwrap().span(Section::Commands).offset as usize;
+    commands + meshes(b)[i].places.vertex_word as usize
+}
+
+/// Asserts what growth by `n` may change: before the old data end only `words` and the
+/// `ranges`; the bytes past it (padding, extended data, relocation table, tail) the same,
+/// `n` later.
+fn grown_only(old: &[u8], new: &[u8], ranges: &[std::ops::Range<usize>]) -> usize {
+    let n = new.len() - old.len();
+    assert!(n > 0 && n % 0x80 == 0, "grown by {n}");
+    let (data, len) = data_of(old);
+    let end = data + len;
+    let outside: Vec<usize> = (0..end)
+        .filter(|&k| old[k] != new[k] && !ranges.iter().any(|r| r.contains(&k)))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "changed before the data end: {outside:x?}"
+    );
+    // the padding, the extended data, the relocation table and the tail move whole
+    assert!(
+        old[end..] == new[end + n..],
+        "the bytes past the data end changed"
+    );
+    let check = h3d::reloc_check(new).unwrap();
+    assert_eq!(check.outside, 0);
+    assert_eq!(check.entries, h3d::reloc_check(old).unwrap().entries);
+    n
+}
+
+/// The header words growth changes, as ranges.
+fn header_words() -> Vec<std::ops::Range<usize>> {
+    [0x18, 0x1C, 0x2C].iter().map(|&a| a..a + 4).collect()
+}
+
+#[test]
+fn a_larger_mesh_appends_buffers_in_0x22() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 20);
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    let level = &done.report.done[0].level;
+    assert!(matches!(level, Level::Appended(n) if *n > 0), "{level:?}");
+    let new = &done.bytes;
+    let (data, old_len) = data_of(&b);
+    let (vertex_at, (index_old, index_at)) = (vertex_word(&b, 0), first_draw(&b, 0));
+    let old_vertex = meshes(&b)[0].places.buffer.unwrap().1;
+    // the 0x203 and 0x227 words name the new buffers, past the old data, aligned
+    let v = word(new, vertex_at);
+    let i = word(new, index_at);
+    assert!(v as usize >= old_len && v % 4 == 0, "{v:#x}");
+    assert!(i as usize >= old_len && i % 2 == 0, "{i:#x}");
+    assert_eq!(meshes(new)[0].places.buffer.unwrap().1, v);
+    assert_eq!(first_draw(new, 0).0, i);
+    // the old buffers keep their bytes
+    let stride = meshes(&b)[0].layout.stride as usize;
+    let old_v = data + old_vertex as usize;
+    assert_eq!(new[old_v..old_v + 4 * stride], b[old_v..old_v + 4 * stride]);
+    let old_i = data + index_old as usize;
+    assert_eq!(new[old_i..old_i + 12], b[old_i..old_i + 12]);
+    // only the words that say where and how many, the box and the header changed
+    let mut ranges = allowed(&b, 0, &[vertex_at, index_at]);
+    ranges.retain(|r| r.start < data || r.start >= data + old_len);
+    ranges.extend(header_words());
+    let n = grown_only(&b, new, &ranges);
+    assert_eq!(data_of(new).1, old_len + n);
+    // it reads back with the new triangles; "b" as it was
+    let read = scene_meshes(new);
+    assert_eq!(read[0].indices.len(), 6 + 60);
+    assert_eq!(read[0].positions.len(), 5);
+    assert_eq!(
+        format!("{:?}", read[1]),
+        format!("{:?}", scene_meshes(&b)[1])
+    );
+}
+
+#[test]
+fn a_mesh_that_fits_stays_in_place_in_0x22() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    gltf.meshes[0].indices.truncate(3);
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done[0].level, Level::InPlace);
+    assert_eq!(done.bytes.len(), b.len());
+}
+
+#[test]
+fn growth_keeps_the_tail_byte_for_byte() {
+    let b = file(0x22, &plain_scene());
+    let tail: Vec<u8> = (0..300u32).map(|k| (k * 7 + 3) as u8).collect();
+    let mut with_tail = b.clone();
+    with_tail.extend(&tail);
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 4);
+    let done = run(&with_tail, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    let new = &done.bytes;
+    let extent = h3d::stated_extent(new).unwrap() as usize;
+    assert_eq!(&new[extent..], &tail[..]);
+    assert_eq!(new.len(), with_tail.len() + (extent - b.len()));
+    assert_eq!(h3d::reloc_check(new).unwrap().outside, 0);
+}
+
+#[test]
+fn growth_past_64_mib_is_refused_with_its_reason() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 4);
+    // a limit just above the file: the growth passes it
+    let limit = b.len() as u64 + 0x40;
+    let done = import_within(&b, "thing", &gltf, &ImportOptions::default(), limit).unwrap();
+    assert_eq!(done.bytes, b);
+    assert!(done.report.done.is_empty());
+    let why = &done.report.refused[0].1;
+    assert!(why.contains(&format!("larger than {limit} bytes")), "{why}");
+    // the import's own limit, said as such
+    assert_eq!(MAX_BCH, 64 << 20);
+    assert!(too_large(MAX_BCH).contains("larger than 64 MiB"));
+    // under the limit it grows
+    let done = import_within(
+        &b,
+        "thing",
+        &gltf,
+        &ImportOptions::default(),
+        limit + 0x1000,
+    )
+    .unwrap();
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+}
+
+#[test]
+fn a_grown_file_grows_again() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 4);
+    let once = run(&b, &gltf);
+    assert!(matches!(once.report.done[0].level, Level::Appended(_)));
+    let first = scene_meshes(&once.bytes);
+    // the second import grows "b": "a" keeps reading from its appended buffers
+    let mut gltf = only(exported(&once.bytes), &[1]);
+    larger(&mut gltf, 1, 4);
+    let twice = run(&once.bytes, &gltf);
+    assert!(twice.report.refused.is_empty(), "{:?}", twice.report);
+    assert!(matches!(twice.report.done[0].level, Level::Appended(_)));
+    assert!(twice.bytes.len() > once.bytes.len());
+    let second = scene_meshes(&twice.bytes);
+    assert_eq!(format!("{:?}", second[0]), format!("{:?}", first[0]));
+    assert_eq!(second[1].indices.len(), 3 + 12);
+    assert_eq!(h3d::reloc_check(&twice.bytes).unwrap().outside, 0);
+    // and "a" grows a second time
+    let mut gltf = only(exported(&twice.bytes), &[0]);
+    larger(&mut gltf, 0, 4);
+    let thrice = run(&twice.bytes, &gltf);
+    assert!(thrice.report.refused.is_empty(), "{:?}", thrice.report);
+    assert_eq!(scene_meshes(&thrice.bytes)[0].indices.len(), 18 + 12);
+}
+
+#[test]
+fn a_moved_flag_7_index_buffer_takes_its_main_word_along() {
+    let mut s = plain_scene();
+    s.index_pairs = vec![0];
+    let b = file(0x22, &s);
+    let bch = Bch::parse(&b).unwrap();
+    let main = bch.span(Section::Main).offset as usize;
+    let seven = bch
+        .relocs()
+        .iter()
+        .find(|r| r.source() == 0 && r.flag == 7)
+        .map(|r| main + r.position() as usize)
+        .unwrap();
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 20);
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    let (offset, _) = first_draw(&done.bytes, 0);
+    assert_ne!(offset, first_draw(&b, 0).0);
+    assert_eq!(word(&done.bytes, seven), offset, "the flag-7 word follows");
+    assert_eq!(word(&done.bytes, seven + 4), 66, "its count too");
+    assert_eq!(h3d::reloc_check(&done.bytes).unwrap().outside, 0);
+}
+
+#[test]
+fn growth_is_refused_where_a_flag_4_value_is_the_data_end() {
+    let mut s = plain_scene();
+    s.extended = vec![0x5A; 0x40];
+    s.data_pointers = vec![DataPointer::DataEnd];
+    let b = file(0x22, &s);
+    let mut gltf = only(exported(&b), &[0]);
+    larger(&mut gltf, 0, 4);
+    let done = run(&b, &gltf);
+    assert_eq!(done.bytes, b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("equal the data length"), "{why}");
+}
+
+/// Moves mesh 1's vertex buffer into the extended data (flag 43, offset 0).
+fn vertices_in_ext(s: &mut testing::Scene) -> Vec<u8> {
+    let plain = file(0x22, s);
+    let h = &meshes(&plain)[1];
+    let start = h.layout.start.unwrap() as usize;
+    let len = (h.vertices * h.layout.stride) as usize;
+    s.extended = plain[start..start + len].to_vec();
+    let mut b = file(0x22, s);
+    let bch = Bch::parse(&b).unwrap();
+    let vertex_word = meshes(&b)[1].places.vertex_word;
+    let table = word(&b, 0x1C) as usize;
+    let entries = word(&b, 0x34) as usize / 4;
+    let commands = bch.span(Section::Commands).offset as usize;
+    drop(bch);
+    let mut found = false;
+    for k in 0..entries {
+        let at = table + 4 * k;
+        let r = h3d::reloc::Reloc::from_entry(word(&b, at));
+        if r.source() == 2 && r.position() == vertex_word {
+            let entry = (r.word & 0x1FF_FFFF) | (43 << 25);
+            b[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+            found = true;
+        }
+    }
+    assert!(found);
+    let at = commands + vertex_word as usize;
+    b[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        meshes(&b)[1].places.buffer,
+        Some((Section::Extended, 0)),
+        "mesh b reads the extended data"
+    );
+    b
+}
+
+#[test]
+fn a_vertex_buffer_in_the_extended_data_moves_not_but_takes_writes_after_growth() {
+    let b = vertices_in_ext(&mut plain_scene());
+    // too large in the extended data: moving it would change its relocation kind
+    let mut gltf = only(exported(&b), &[1]);
+    larger(&mut gltf, 1, 2);
+    let done = run(&b, &gltf);
+    assert_eq!(done.bytes, b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("extended data"), "{why}");
+    // "a" grows, then "b" is written in place in the extended data, moved by the growth
+    let mut gltf = only(exported(&b), &[0, 1]);
+    larger(&mut gltf, 0, 4);
+    let m = gltf
+        .meshes
+        .iter_mut()
+        .find(|m| m.source == Some(1))
+        .unwrap();
+    for p in &mut m.positions {
+        p[0] += 0.5;
+    }
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    assert_eq!(done.report.done.len(), 2);
+    let read = scene_meshes(&done.bytes);
+    let old = scene_meshes(&b);
+    for (p, q) in read[1].positions.iter().zip(&old[1].positions) {
+        assert!(near(*p, [q[0] + 0.5, q[1], q[2]]), "{p:?} {q:?}");
+    }
+    assert_eq!(h3d::reloc_check(&done.bytes).unwrap().outside, 0);
 }

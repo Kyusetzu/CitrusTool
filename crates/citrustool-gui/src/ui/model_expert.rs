@@ -2583,7 +2583,7 @@ fn file(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, model: &Model, threads
                 2 => {
                     heading(ui, "Writing back");
                     let meshes = if open.bch {
-                        "Meshes from glTF: in their own buffers; a BCH does not grow yet."
+                        "Meshes from glTF: in their own buffers; a 0x22 BCH appends what does not fit."
                     } else {
                         "Meshes from glTF: same buffers or appended at the end of the file."
                     };

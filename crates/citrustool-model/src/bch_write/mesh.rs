@@ -1,5 +1,5 @@
-//! Meshes from glTF back into a BCH, in place (level A: no length or pointer changes), to the
-//! layouts of survey B (`docs/research/2026-11-30-bch-struct-survey.md`, §5.2 and §12).
+//! Meshes from glTF back into a BCH, in place (level A: no length or pointer changes) or, in
+//! 0x22, in new buffers at the data's end (level B, survey §12.6), to the layouts of survey B (`docs/research/2026-11-30-bch-struct-survey.md`, §5.2 and §12).
 //!
 //! - **Layout:** each mesh keeps its vertex layout as its vertex-setup list states it: the
 //!   attribute types and counts (0x201/0x202), their order, padding and stride (0x204/0x205),
@@ -16,8 +16,13 @@
 //! - **Room** (§12.4): a buffer holds what fits in the gap to the next relocated data address
 //!   (GPU addresses and main words into the data). A buffer a main word reaches is refused,
 //!   except an index buffer named by a 0x22 flag-7/8 pair, whose count word follows along. A
-//!   buffer or command list another item uses too is refused. What does not fit is refused: in
-//!   0x22 until growth is written, elsewhere because those files cannot grow.
+//!   buffer or command list another item uses too is refused, in 0x22 as well.
+//! - **Growth** (0x22 only, §12.5–§12.7): a vertex or index buffer that does not fit goes to the
+//!   data's end, at 4 (vertices), 2 (16-bit) or 1 (8-bit indices), in one growth per mesh; its
+//!   0x203 or 0x227 word (and a flag-7/8 main word naming the index buffer) follows, the old
+//!   bytes stay where they were, and the patch's own check re-reads the relocation table. A
+//!   vertex buffer in the extended data does not move (its relocation kind would change), nor
+//!   does the BCH grow past 64 MiB. Other compat values do not grow.
 //! - **Box:** the type-4 box keeps its axes and takes the new positions' extent along them; the
 //!   mesh's centre (+32) follows. A rigid (kind 2) mesh's box stays as it was.
 //! - **Versions:** 0x22, 0x21 and 0x07. 0x08 is refused (skinned positions not checked), 0x04
@@ -42,15 +47,31 @@ use crate::scene::Model;
 
 use super::{h3d_err, refuse};
 
-/// Why a 0x22 mesh that does not fit is refused until growth comes.
-const NO_GROWTH_YET: &str = "growth is not written yet";
+/// The 0x22 header word that holds the data's length (survey §12.6).
+const DATA_LEN: usize = 0x2C;
+
+/// The largest BCH an import grows to: the size the project reads a BCH whole up to.
+const MAX_BCH: u64 = 64 << 20;
+
+/// "larger than" the limit, in MiB where it is whole MiB.
+fn too_large(limit: u64) -> String {
+    if limit % (1 << 20) == 0 {
+        format!("larger than {} MiB", limit >> 20)
+    } else {
+        format!("larger than {limit} bytes")
+    }
+}
 
 /// Inputs whose meaning the survey reads (§5.2): position, normal, colour, two texture
 /// coordinates, bone index and bone weight.
 const READ_INPUTS: [u8; 7] = [0, 1, 3, 4, 5, 7, 8];
 
 fn broken() -> ModelError {
-    refuse("the file is not as its model says")
+    refuse(broken_text())
+}
+
+fn broken_text() -> &'static str {
+    "the file is not as its model says"
 }
 
 /// Why the whole file takes no mesh, by its compat value.
@@ -66,10 +87,11 @@ fn file_refusal(compat: u8) -> Option<String> {
     }
 }
 
-/// What does not fit, or what another item shares, in the file's compat value.
+/// What does not fit, or what another item shares, in the file's compat value: 0x22 grows
+/// but never moves a buffer another reader shares.
 fn cannot_grow(compat: u8, why: &str) -> String {
     if compat == 0x22 {
-        format!("{why}, and {NO_GROWTH_YET}")
+        format!("{why}: it is not written")
     } else {
         format!("{why}, and {}", h3d::H3dError::NoGrowth { compat })
     }
@@ -97,6 +119,10 @@ struct Room {
     flag3: Vec<usize>,
     /// The meshes of the models that read, with what they name.
     owners: Vec<Owner>,
+    /// The file's length as read (the BCH and its tail): what growth added is the difference.
+    whole: usize,
+    /// The largest extent growth may give the BCH.
+    limit: u64,
 }
 
 /// A mesh that reads, and the buffers, lists and box it names.
@@ -136,6 +162,8 @@ impl Room {
             lists: Vec::new(),
             flag3: Vec::new(),
             owners: Vec::new(),
+            whole: bch.body().len() + bch.tail_len() as usize,
+            limit: MAX_BCH,
         };
         // the extended data's start, as a data-relative offset (flag 4 reaches on into it)
         let ext_rel = (ext.len > 0).then(|| ext.offset.wrapping_sub(data.offset));
@@ -1001,7 +1029,17 @@ fn floats(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Writes one mesh into its buffers in place, or says why not (the patch is then as it was).
+/// A buffer that does not fit where it is: its new bytes, the alignment of its kind (§12.5) and
+/// the file positions of the words that name it (0x203 or 0x227, and a flag-7/8 main word).
+struct Moved {
+    bytes: Vec<u8>,
+    align: u32,
+    words: Vec<usize>,
+}
+
+/// Writes one mesh into its buffers, or says why not (the patch is then as it was). What does
+/// not fit goes to new buffers at the data's end in 0x22 (survey §12.6): the bytes the file
+/// grew by for it (padding included), 0 when it went in place.
 #[allow(clippy::too_many_arguments)]
 fn write_mesh(
     patch: &mut BchPatch,
@@ -1011,8 +1049,9 @@ fn write_mesh(
     subs: &[Sub],
     e: &Encoded,
     notes: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let compat = room.compat;
+    let grows = compat == 0x22;
     let main = bch.span(Section::Main).offset as usize;
     let commands = bch.span(Section::Commands).offset as usize;
     let at = main + h.places.at as usize;
@@ -1033,6 +1072,10 @@ fn write_mesh(
                 .to_string(),
         );
     }
+    // in place: (section, offset, bytes); moved: what goes to the data's end; then the words
+    let mut in_place: Vec<(usize, u32, &[u8])> = Vec::new();
+    let mut moved: Vec<Moved> = Vec::new();
+    let mut counts: Vec<(usize, u32)> = Vec::new();
     // vertices
     let (section, offset) = h.places.buffer.ok_or("it has no vertex buffer to write")?;
     let k = section_index(section).ok_or("its vertex buffer is not in the data")?;
@@ -1050,17 +1093,25 @@ fn write_mesh(
             &format!("{who} reads its vertex buffer too"),
         ));
     }
-    if e.vertices.len() > gap as usize {
+    if e.vertices.len() <= gap as usize {
+        in_place.push((k, offset, &e.vertices));
+    } else if !grows {
         return Err(cannot_grow(compat, "it is larger than its vertex buffer"));
+    } else if k == 1 {
+        return Err(
+            "it is larger than its vertex buffer, which lies in the extended data: a new buffer \
+             in the data changes its relocation kind (flag 43 to 38), which is not written"
+                .to_string(),
+        );
+    } else {
+        moved.push(Moved {
+            bytes: e.vertices.clone(),
+            align: 4,
+            words: vec![commands + h.places.vertex_word as usize],
+        });
     }
-    let start = usize::try_from(u64::from(room.spans[k].0) + u64::from(offset))
-        .ok()
-        .filter(|&s| s <= u32::MAX as usize)
-        .ok_or("its vertex buffer lies past what the file can address")?;
-    patch
-        .put(start, &e.vertices)
-        .map_err(|err| err.to_string())?;
     // indices, and the words that say how many
+    let mut index_bytes: Vec<Vec<u8>> = Vec::new();
     for (sub, (s, list)) in h.places.submeshes.iter().zip(&e.indices).enumerate() {
         let d = s.draws[0];
         let old = h.submeshes[sub].draws[0].indices.len() as u32;
@@ -1069,7 +1120,7 @@ fn write_mesh(
         let mut pair = None;
         for (flag, word_at, value) in room.reached(0, d.offset, gap) {
             if matches!((compat, flag), (0x22, 7 | 8)) && value == d.offset && pair.is_none() {
-                pair = Some(word_at + 4);
+                pair = Some(word_at);
             } else {
                 return Err(
                     "a main word reads its index buffer (survey §12.4): it is not written"
@@ -1095,15 +1146,16 @@ fn write_mesh(
         } else {
             list.iter().map(|v| *v as u8).collect()
         };
-        if data.len() > gap as usize {
+        let fits = data.len() <= gap as usize;
+        if !fits && !grows {
             return Err(cannot_grow(compat, "it is larger than its index buffer"));
         }
-        let counts = h3d::command_words(patch.bytes(), index_list, words as usize, 0x228)
+        let found = h3d::command_words(patch.bytes(), index_list, words as usize, 0x228)
             .map_err(|err| err.to_string())?;
-        let [count] = counts[..] else {
+        let [count] = found[..] else {
             return Err(format!(
                 "its part {sub} sets its index count {} times: not written",
-                counts.len()
+                found.len()
             ));
         };
         if !count.whole() || word(patch.bytes(), count.at) != Some(old) {
@@ -1111,33 +1163,94 @@ fn write_mesh(
                 "its part {sub}'s index count word (0x228) is not as its draw says"
             ));
         }
-        if let Some(copy) = pair
-            && word(patch.bytes(), copy) != Some(old)
+        if let Some(main_word) = pair
+            && word(patch.bytes(), main_word + 4) != Some(old)
         {
             return Err(format!(
                 "its part {sub}'s main copy of the index count is not as its draw says"
             ));
         }
         let new = list.len() as u32;
-        patch
-            .put(
-                usize::try_from(u64::from(room.spans[0].0) + u64::from(d.offset))
-                    .map_err(|_| "its index buffer lies past what the file can address")?,
-                &data,
-            )
-            .map_err(|err| err.to_string())?;
-        patch
-            .put(count.at, &new.to_le_bytes())
-            .map_err(|err| err.to_string())?;
-        if let Some(copy) = pair {
-            patch
-                .put(copy, &new.to_le_bytes())
-                .map_err(|err| err.to_string())?;
+        counts.push((count.at, new));
+        if let Some(main_word) = pair {
+            counts.push((main_word + 4, new));
         }
+        if fits {
+            index_bytes.push(data);
+            continue;
+        }
+        index_bytes.push(Vec::new());
+        // the 0x227 word, and the flag-7/8 word that names the same buffer (§12.4)
+        let mut words = vec![commands + d.address as usize];
+        words.extend(pair);
+        moved.push(Moved {
+            bytes: data,
+            align: u32::from(width),
+            words,
+        });
+    }
+    for (s, data) in h.places.submeshes.iter().zip(&index_bytes) {
+        if !data.is_empty() {
+            in_place.push((0, s.draws[0].offset, data));
+        }
+    }
+    // the new buffers, at the data's end (§12.5, §12.6)
+    let mut appended = 0;
+    if !moved.is_empty() {
+        let mut places = Vec::with_capacity(moved.len());
+        let mut total = 0u64;
+        for m in &moved {
+            let local = total.next_multiple_of(u64::from(m.align));
+            places.push(local);
+            total = local + m.bytes.len() as u64;
+        }
+        let bytes = patch.bytes();
+        let old_len = word(bytes, DATA_LEN).ok_or(broken_text())?;
+        let extent = h3d::stated_extent(bytes).ok_or(broken_text())?;
+        let n = (u64::from(old_len).next_multiple_of(4) - u64::from(old_len) + total)
+            .next_multiple_of(0x80);
+        if u64::from(extent) + n > room.limit {
+            return Err(format!(
+                "it would make the BCH {}: it is not written",
+                too_large(room.limit)
+            ));
+        }
+        let total = usize::try_from(total).map_err(|_| "it is too large to append")?;
+        let before = patch.bytes().len();
+        let start = patch.grow_data(total, 4).map_err(|err| err.to_string())?;
+        appended = patch.bytes().len() - before;
+        let data = room.spans[0].0 as usize;
+        for (m, local) in moved.iter().zip(places) {
+            let offset = u32::try_from(u64::from(start) + local)
+                .map_err(|_| "its new buffer lies past what the file can address")?;
+            patch
+                .put(data + offset as usize, &m.bytes)
+                .map_err(|err| err.to_string())?;
+            for &w in &m.words {
+                patch
+                    .put(w, &offset.to_le_bytes())
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+    }
+    // what stays in place: past the data's end the bytes moved with each growth so far
+    let shift = patch.bytes().len() - room.whole;
+    for (k, offset, data) in in_place {
+        let base = u64::from(room.spans[k].0) + if k == 1 { shift as u64 } else { 0 };
+        let start = usize::try_from(base + u64::from(offset))
+            .ok()
+            .filter(|&s| s <= u32::MAX as usize)
+            .ok_or("its buffer lies past what the file can address")?;
+        patch.put(start, data).map_err(|err| err.to_string())?;
+    }
+    for (count_at, new) in counts {
+        patch
+            .put(count_at, &new.to_le_bytes())
+            .map_err(|err| err.to_string())?;
     }
     // the box the game culls by, as it was where the positions are
     if e.stored_positions {
-        return Ok(());
+        return Ok(appended);
     }
     match (h.bounds, h.places.box_at) {
         (Some(old), Some(values)) => {
@@ -1165,7 +1278,7 @@ fn write_mesh(
         }
         _ => notes.push("it has no box: its centre stays as it was".to_string()),
     }
-    Ok(())
+    Ok(appended)
 }
 
 /// The model `name` of a BCH and its place among the file's models.
@@ -1228,13 +1341,25 @@ fn sub_refusal(subs: &[Sub]) -> Option<String> {
     })
 }
 
-/// Brings the file's meshes into the model `name` of a BCH, in place. Meshes that cannot go in
-/// are in the report and leave the file as it was; the others are done.
+/// Brings the file's meshes into the model `name` of a BCH: in place, or in 0x22 in new
+/// buffers at the data's end. Meshes that cannot go in are in the report and leave the file as
+/// it was; the others are done.
 pub fn import(
     bytes: &[u8],
     name: &str,
     file: &GltfFile,
     options: &ImportOptions,
+) -> Result<Imported, ModelError> {
+    import_within(bytes, name, file, options, MAX_BCH)
+}
+
+/// [`import`], growing the BCH to an extent of at most `limit` bytes.
+fn import_within(
+    bytes: &[u8],
+    name: &str,
+    file: &GltfFile,
+    options: &ImportOptions,
+    limit: u64,
 ) -> Result<Imported, ModelError> {
     let bch = Bch::parse(bytes).map_err(h3d_err)?;
     let compat = bch.header().compat;
@@ -1289,7 +1414,8 @@ pub fn import(
         });
     }
     check_skeleton(&model, file, back, &bone_names, &mut report);
-    let room = Room::new(&bch);
+    let mut room = Room::new(&bch);
+    room.limit = limit;
     let mut patch = BchPatch::new(bytes).map_err(h3d_err)?;
     let mut touched = Vec::new();
     let mut expected: Vec<(usize, usize)> = Vec::new();
@@ -1349,18 +1475,25 @@ pub fn import(
         let written = encoded.vertices.len() / (hm.layout.stride as usize).max(1);
         // a mesh that cannot be written leaves the file as it was
         let snapshot = patch.clone();
-        if let Err(why) = write_mesh(&mut patch, &bch, &room, hm, &subs, &encoded, &mut notes) {
-            patch = snapshot;
-            refused(&mut report, why);
-            continue;
-        }
+        let appended = match write_mesh(&mut patch, &bch, &room, hm, &subs, &encoded, &mut notes) {
+            Ok(n) => n,
+            Err(why) => {
+                patch = snapshot;
+                refused(&mut report, why);
+                continue;
+            }
+        };
         touched.push(place);
         expected.push((place, mesh.indices.len()));
         report.done.push(MeshReport {
             name: mesh.name.clone(),
             vertices: (vertices.0, written),
             triangles,
-            level: Level::InPlace,
+            level: if appended == 0 {
+                Level::InPlace
+            } else {
+                Level::Appended(appended)
+            },
             notes,
         });
     }

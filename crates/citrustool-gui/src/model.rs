@@ -280,7 +280,7 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (in place) change, texture transforms
+    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
     /// ([`NO_MAPS`]) do not.
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
@@ -533,7 +533,7 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (in place) change, texture transforms
+    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
     /// ([`NO_MAPS`]) do not.
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).

@@ -15,6 +15,9 @@
 //! same index count, the other meshes as they were, and only that mesh's buffers, count words
 //! and box may differ; refusals are counted by reason. Only counts are printed: no names, paths
 //! or addresses.
+//!
+//! The growth check (0x22): the first mesh comes back with one triangle more; it grows or fits,
+//! reads back with it, and the grown file passes the relocation check.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -794,4 +797,164 @@ fn corners(
             None => t.add(format!("{c} read back with {what}")),
         }
     }
+}
+
+/// The growth check (0x22, survey §12.6/§12.7): in every distinct 0x22 BCH whose models read, the
+/// first model with a mesh is exported to GLB and its first mesh imported back with one more
+/// triangle (a copy of its first). It must grow by a multiple of 0x80 or fit in place, read back
+/// with the extra triangle and the other meshes as they were, keep every byte past the old data
+/// end (moved whole), and pass the relocation check with as many entries as before.
+fn grow_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
+    if b.get(4) != Some(&0x22) || !seen.lock().unwrap().insert(hash_of(b)) {
+        return;
+    }
+    let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    let b = &b[..extent];
+    let Ok(bch) = h3d::Bch::parse(b) else {
+        return t.add("0x22 does not parse");
+    };
+    let Ok(models) = h3d::models(&bch) else {
+        return t.add("0x22 model slot not read");
+    };
+    let Some(hm) = models.iter().flatten().find(|m| !m.meshes.is_empty()) else {
+        return t.add("0x22 files without a mesh");
+    };
+    let Ok(read) = citrustool_model::bch::read(b) else {
+        return t.fail("0x22 scene not read");
+    };
+    let Some(model) = read.models.iter().find(|s| s.name == hm.name) else {
+        return t.fail("0x22 model not in the scene");
+    };
+    t.add("0x22 files");
+    let options = Options {
+        format: Format::Glb,
+        textures: false,
+        hidden_meshes: true,
+        ..Options::default()
+    };
+    let Ok((out, _)) = citrustool_model::export::files(model, &Textures::default(), &options, &[])
+    else {
+        return t.add("0x22 first mesh not exported");
+    };
+    let glb = &out[0].bytes;
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let Ok(mut gltf) =
+        citrustool_model::gltf_in::parse(&glb[20..20 + json_len], &glb[20 + json_len + 8..])
+    else {
+        return t.add("0x22 first mesh not exported");
+    };
+    gltf.meshes.retain(|m| m.source == Some(0));
+    let Some(m) = gltf.meshes.first_mut() else {
+        return t.add("0x22 first mesh not in the export (no triangles)");
+    };
+    let first: Vec<u32> = m.indices[..3].to_vec();
+    m.indices.extend(first);
+    let done = match import(b, &hm.name, &gltf, &ImportOptions::default()) {
+        Ok(d) => d,
+        Err(e) => {
+            return t.fail(format!(
+                "0x22 import: {}",
+                scrub_names(&e.to_string(), model)
+            ));
+        }
+    };
+    for (_, why) in &done.report.refused {
+        t.add(format!("0x22 refused: {}", scrub_names(why, model)));
+    }
+    let Some(report) = done.report.done.first() else {
+        if done.bytes != b {
+            t.fail("0x22 refused, yet bytes changed");
+        }
+        return;
+    };
+    let new = &done.bytes;
+    match report.level {
+        Level::InPlace if new.len() == b.len() => t.add("0x22 fit in place"),
+        Level::Appended(n) if n > 0 && n % 0x80 == 0 && new.len() == b.len() + n => {
+            t.add("0x22 grew");
+            let data = bch.span(Section::Data);
+            let end = (data.offset + data.len) as usize;
+            // past the old data end only the first mesh's vertex buffer, where it lies in the
+            // extended data and is written in place
+            let x = &hm.meshes[0];
+            let own = match x.places.buffer {
+                Some((Section::Extended, o)) => {
+                    let s = (bch.span(Section::Extended).offset + o) as usize;
+                    s..s + (x.vertices * x.layout.stride) as usize
+                }
+                _ => 0..0,
+            };
+            if own.start > 0 {
+                t.add("0x22 grew, its vertex buffer written in place in the extended data");
+            }
+            let outside = (end..b.len())
+                .filter(|&k| b[k] != new[k + n] && !own.contains(&k))
+                .count();
+            if outside > 0 {
+                return t.fail("0x22 bytes past the old data end changed");
+            }
+            let Ok(after) = h3d::Bch::parse(new) else {
+                return t.fail("0x22 does not parse after growth");
+            };
+            if after.span(Section::Data).len != data.len + n as u32 {
+                return t.fail("0x22 data length not grown by n");
+            }
+        }
+        _ => return t.fail("0x22 level and length disagree"),
+    }
+    match (h3d::reloc_check(b), h3d::reloc_check(new)) {
+        (Ok(x), Ok(y)) if y.outside == 0 && x.entries == y.entries => {
+            t.add("0x22 relocation check clean")
+        }
+        _ => return t.fail("0x22 relocation check not clean"),
+    }
+    let Some(back) = citrustool_model::bch::read(new)
+        .ok()
+        .and_then(|r| r.models.into_iter().find(|m| m.name == hm.name))
+    else {
+        return t.fail("0x22 scene not read after");
+    };
+    let (old, now) = (&model.meshes[0], &back.meshes[0]);
+    if now.indices.len() != old.indices.len() + 3 {
+        return t.fail("0x22 extra triangle not read back");
+    }
+    // the triangles at the first one's corners: one more than before (a part may draw it)
+    let scale = old
+        .positions
+        .iter()
+        .flat_map(|p| p.iter().map(|v| v.abs()))
+        .fold(1.0f32, f32::max);
+    let first: Vec<[f32; 3]> = (0..3)
+        .map(|k| old.positions[old.indices[k] as usize])
+        .collect();
+    let copies = |m: &citrustool_model::scene::Mesh| {
+        m.indices
+            .chunks_exact(3)
+            .filter(|tri| {
+                tri.iter().zip(&first).all(|(&i, q)| {
+                    let p = m.positions[i as usize];
+                    p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-3 * scale)
+                })
+            })
+            .count()
+    };
+    if copies(now) != copies(old) + 1 {
+        return t.fail("0x22 extra triangle not where its copy is");
+    }
+    t.add("0x22 extra triangle read back");
+    for (k, (p, q)) in model.meshes.iter().zip(&back.meshes).enumerate().skip(1) {
+        if format!("{p:?}") != format!("{q:?}") {
+            return t.fail(format!("0x22 mesh {k} changed"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_meshes_grow_in_0x22_in_the_samples() {
+    let Some(t) = run(grow_check) else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    report(&t);
 }
