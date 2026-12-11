@@ -216,3 +216,80 @@ fn gf_text_round_trips_in_the_samples() {
     assert_eq!(get("files"), get("identical as a text file"));
     assert_eq!(get("lines that do not re-encode"), 0);
 }
+
+/// One GF member per project (in the overlay only: it writes): a character appended to the
+/// first line with text saves, reads back, and the restore brings the GARC back byte for byte.
+/// Counts only.
+#[test]
+#[ignore]
+fn gf_text_edit_and_restore_in_the_samples() {
+    use citrustool_text::project::TextProject;
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    let projects = PathBuf::from(dir).join("projects");
+    let mut roots: Vec<PathBuf> = std::fs::read_dir(&projects)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    roots.sort();
+    let mut t = Tally::default();
+    for root in roots {
+        // the Game Freak titles keep their GARCs under romfs/a
+        if !root.join("0000/romfs/a").is_dir() {
+            continue;
+        }
+        t.add("projects with romfs/a", 1);
+        let Ok(project) = TextProject::open(&root, None) else {
+            t.add("projects that do not open", 1);
+            continue;
+        };
+        // the first GF member with a line of text
+        let found = project
+            .files()
+            .into_iter()
+            .filter(|e| e.path.contains("::"))
+            .find_map(|e| {
+                let file = project.load(&e.path).ok().filter(TextFile::is_gf)?;
+                let i = file.parts[0]
+                    .messages
+                    .iter()
+                    .position(|m| !m.plain_text().is_empty())?;
+                Some((e.path, file, i))
+            });
+        let Some((path, mut file, i)) = found else {
+            continue;
+        };
+        t.add("projects with GF text", 1);
+        let garc = root.join(path.split("::").next().unwrap());
+        let before = std::fs::read(&garc).unwrap();
+        let old = file.parts[0].messages[i].plain_text();
+        let mut tokens = file.parts[0].messages[i].tokens().to_vec();
+        tokens.push(Token::Text("x".into()));
+        file.parts[0].messages[i].set_tokens(tokens);
+        if project.save(&path, &file).is_err() {
+            t.add("saves refused", 1);
+            continue;
+        }
+        let again = project.load(&path).unwrap();
+        if again.parts[0].messages[i].plain_text() == format!("{old}x") {
+            t.add("edits read back", 1);
+        }
+        if project.restore_file(&path).is_ok() && std::fs::read(&garc).unwrap() == before {
+            t.add("restores byte-identical", 1);
+        }
+    }
+    for (k, v) in &t.counts {
+        println!("{k}: {v}");
+    }
+    let n = t.counts.get("projects with GF text").copied().unwrap_or(0);
+    assert!(n > 0, "no GF text found");
+    assert_eq!(t.counts.get("edits read back").copied().unwrap_or(0), n);
+    assert_eq!(
+        t.counts
+            .get("restores byte-identical")
+            .copied()
+            .unwrap_or(0),
+        n
+    );
+}
