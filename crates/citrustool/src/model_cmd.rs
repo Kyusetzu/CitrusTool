@@ -891,7 +891,7 @@ mod tests {
         for file in [member, "0000/romfs/a/l.bch"] {
             let err = run_shader_import(dir.path(), file, &text, 0, true).unwrap_err();
             assert!(
-                format!("{err:#}").contains("BCH is read-only for now"),
+                format!("{err:#}").contains("a BCH's shaders are read-only for now"),
                 "{file}: {err:#}"
             );
         }
@@ -902,7 +902,8 @@ mod tests {
         changed[at + 0x40] ^= 1;
         let err = p.save_shader(member, &changed).unwrap_err();
         assert!(
-            err.to_string().contains("BCH is read-only for now"),
+            err.to_string()
+                .contains("a BCH's shaders are read-only for now"),
             "{err}"
         );
         assert_eq!(

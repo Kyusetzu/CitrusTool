@@ -572,7 +572,7 @@ pub(crate) fn read_scene_file(path: &Path) -> Result<Vec<u8>, ModelError> {
 
 /// What the shader write paths say of a BCH.
 pub(crate) fn read_only() -> ModelError {
-    ModelError::Export("BCH is read-only for now".into())
+    ModelError::Export("a BCH's shaders are read-only for now".into())
 }
 
 /// Why a BCH cannot become another file, nor another file a BCH.
@@ -590,7 +590,8 @@ fn bch_whole(path: &str, raw: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, 
         out.extend_from_slice(&raw[old.len()..]);
         return Ok(out);
     }
-    let full = lz11::decompress(raw)?;
+    // not plain, and not packed with LZ11 either: the file is no longer what was read
+    let full = lz11::decompress(raw).map_err(|_| changed())?;
     if !full.starts_with(old) {
         return Err(changed());
     }
@@ -3183,6 +3184,85 @@ mod tests {
     }
 
     #[test]
+    fn a_file_packed_when_read_and_plain_now_is_changed_not_a_format_error() {
+        let plain = citrustool_h3d::testing::bch_model();
+        let packed = lz11::compress(&plain);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/p.bin", packed)]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = "0000/romfs/a/p.bin";
+        let read = p.read(path).unwrap();
+        assert_eq!(read, plain);
+        // something else made the file plain between the read and the save
+        std::fs::write(dir.path().join(path), cgfx_model()).unwrap();
+        let err = p.save_bch(path, &read, &bch_diffuse(&read)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("changed since it was read"), "{text}");
+        assert!(!text.contains("LZ11"), "{text}");
+    }
+
+    #[test]
+    fn a_texture_save_then_a_mesh_growth_restore_from_either_tool() {
+        use citrustool_archive::members;
+        use citrustool_archive::testing::narc_bytes;
+        use citrustool_texture::project::TextureProject;
+        let plain = citrustool_h3d::testing::bch_model();
+        let mut tailed = plain.clone();
+        tailed.extend([0x3Cu8; 40]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", b"sibling".as_slice()), ("b", &tailed)],
+        );
+        let files = [
+            ("0000/romfs/a/plain.bch", tailed.clone(), None),
+            (
+                "0000/romfs/a/one.narc",
+                narc,
+                Some("0000/romfs/a/one.narc::1"),
+            ),
+        ];
+        for by_texture in [false, true] {
+            for (file, bytes, member) in &files {
+                let dir = project(&BTreeMap::from([(*file, bytes.clone())]));
+                let root = dir.path();
+                let path = member.unwrap_or(file);
+                let tag = format!(
+                    "{path} (restore by {})",
+                    if by_texture { "texture" } else { "model" }
+                );
+                // 1: a texture, 2: a grown mesh buffer
+                bch_white(root, path);
+                let p = ModelProject::open(root).unwrap();
+                let grown = bch_grown(&p.read(path).unwrap());
+                p.save(path, &grown).unwrap();
+                assert!(ModelProject::open(root).unwrap().is_changed(path), "{tag}");
+                let restored = if by_texture {
+                    TextureProject::open(root).unwrap().restore(path).unwrap()
+                } else {
+                    ModelProject::open(root).unwrap().restore(path).unwrap()
+                };
+                assert!(restored, "{tag}");
+                let back = match member {
+                    Some(m) => members::read(root, m).unwrap(),
+                    None => std::fs::read(root.join(file)).unwrap(),
+                };
+                assert_eq!(back, tailed, "{tag}");
+                assert_eq!(
+                    std::fs::read(root.join(file)).unwrap(),
+                    if member.is_some() {
+                        bytes.clone()
+                    } else {
+                        tailed.clone()
+                    },
+                    "{tag}: the file"
+                );
+                assert!(!ModelProject::open(root).unwrap().is_changed(path), "{tag}");
+            }
+        }
+    }
+
+    #[test]
     fn shaders_of_a_bch_stay_read_only() {
         let lit = citrustool_h3d::testing::bch_lit();
         let dir = project(&BTreeMap::from([("0000/romfs/a/l.bch", lit.clone())]));
@@ -3190,12 +3270,14 @@ mod tests {
         let path = "0000/romfs/a/l.bch";
         let err = p.shader_bytes(path).unwrap_err();
         assert!(
-            err.to_string().contains("BCH is read-only for now"),
+            err.to_string()
+                .contains("a BCH's shaders are read-only for now"),
             "{err}"
         );
         let err = p.save_shader(path, &lit).unwrap_err();
         assert!(
-            err.to_string().contains("BCH is read-only for now"),
+            err.to_string()
+                .contains("a BCH's shaders are read-only for now"),
             "{err}"
         );
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), lit);

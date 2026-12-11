@@ -321,6 +321,9 @@ pub struct TextureEntry {
     pub inner: Option<String>,
     /// The texture's name (a CGFX texture's, or the image file's name without `.bclim`/`.bflim`).
     pub name: String,
+    /// The texture's position in its file's texture list (0 where a file holds one picture or
+    /// names are unique): tells apart two textures of one name.
+    pub index: usize,
     pub width: usize,
     pub height: usize,
     pub format: Format,
@@ -1511,6 +1514,7 @@ impl TextureProject {
                 return Ok(smdh::read_icons(&bytes)?
                     .into_iter()
                     .map(|(name, image)| TextureEntry {
+                        index: 0,
                         file: path.to_string(),
                         inner: Some(name.to_string()),
                         name: name.to_string(),
@@ -1523,6 +1527,7 @@ impl TextureProject {
             }
             Holder::Pattern => {
                 return Ok(vec![TextureEntry {
+                    index: 0,
                     file: path.to_string(),
                     inner: None,
                     name: stem_of(path),
@@ -1535,6 +1540,7 @@ impl TextureProject {
             Holder::Clim | Holder::Flim => {
                 let c = layout_image(&bytes)?;
                 return Ok(vec![TextureEntry {
+                    index: 0,
                     file: path.to_string(),
                     inner: None,
                     name: stem_of(path),
@@ -1549,6 +1555,7 @@ impl TextureProject {
                     TextureError::format("image", "not the size of a square image")
                 })?;
                 return Ok(vec![TextureEntry {
+                    index: 0,
                     file: path.to_string(),
                     inner: None,
                     name: stem_of(path),
@@ -1562,6 +1569,7 @@ impl TextureProject {
                 return Ok(ptcl::images(&bytes)?
                     .into_iter()
                     .map(|(name, i)| TextureEntry {
+                        index: 0,
                         file: path.to_string(),
                         inner: Some(name.clone()),
                         name,
@@ -1578,6 +1586,7 @@ impl TextureProject {
                     .map(|i| {
                         let name = sheet_name(i);
                         TextureEntry {
+                            index: 0,
                             file: path.to_string(),
                             inner: Some(name.clone()),
                             name,
@@ -1596,6 +1605,7 @@ impl TextureProject {
                     for t in cgfx::textures(&unpacked)? {
                         let name = format!("{}/{}", part.label(), t.name);
                         out.push(TextureEntry {
+                            index: 0,
                             file: path.to_string(),
                             inner: Some(name.clone()),
                             name,
@@ -1614,10 +1624,12 @@ impl TextureProject {
         if holder.by_name() {
             return Ok(named(holder, &bytes)?
                 .into_iter()
-                .map(|t| TextureEntry {
+                .enumerate()
+                .map(|(index, t)| TextureEntry {
                     file: path.to_string(),
                     inner: None,
                     name: t.name,
+                    index,
                     width: t.width,
                     height: t.height,
                     format: t.format,
@@ -1631,6 +1643,7 @@ impl TextureProject {
             .map(|f| {
                 let c = layout_image(&archive[f.offset..f.offset + f.size])?;
                 Ok(TextureEntry {
+                    index: 0,
                     file: path.to_string(),
                     name: image_name(&f.path),
                     inner: Some(f.path),
@@ -1875,9 +1888,10 @@ impl TextureProject {
                 let textures = bch::textures(&full[..extent])?;
                 let mut out = full;
                 for (entry, image) in changes {
+                    // by its place in the list: two textures may share a name
                     let t = textures
-                        .iter()
-                        .find(|t| t.name == entry.name)
+                        .get(entry.index)
+                        .filter(|t| t.name == entry.name)
                         .ok_or_else(|| {
                             TextureError::NotTexture(format!("{path}: {}", entry.name))
                         })?;

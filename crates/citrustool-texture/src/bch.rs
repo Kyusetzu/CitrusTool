@@ -487,6 +487,34 @@ mod tests {
     }
 
     #[test]
+    fn the_second_of_two_textures_of_one_name_is_targeted() {
+        const PATH: &str = "0000/romfs/m.bch";
+        let b = bch(0x22, &[("same", 16, 16, 0, 1), ("same", 16, 16, 0, 1)]);
+        let list = textures(&b).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_ne!(list[0].offset, list[1].offset);
+        let dir = project_with(&[(PATH, b.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let entries = p.entries(PATH).unwrap();
+        assert_eq!((entries[0].index, entries[1].index), (0, 1));
+        let (second, _) = p.images(PATH).unwrap().remove(1);
+        assert_eq!(second.index, 1);
+        p.replace(PATH, &[(second, gradient(16, 16))]).unwrap();
+        let now = std::fs::read(dir.path().join(PATH)).unwrap();
+        let (a, c) = (&list[0], &list[1]);
+        assert_eq!(
+            now[a.offset..a.offset + a.size],
+            b[a.offset..a.offset + a.size],
+            "the first one stays"
+        );
+        assert_ne!(
+            now[c.offset..c.offset + c.size],
+            b[c.offset..c.offset + c.size],
+            "the second one changed"
+        );
+    }
+
+    #[test]
     fn a_shared_texture_is_refused() {
         const PATH: &str = "0000/romfs/m.bch";
         // the same address, and one 128 bytes into the other's pixels

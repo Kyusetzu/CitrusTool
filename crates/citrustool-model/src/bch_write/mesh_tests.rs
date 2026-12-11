@@ -412,7 +412,7 @@ fn sharing_vertices(b: &mut [u8]) {
 }
 
 #[test]
-fn a_shared_buffer_grows_instead_of_overwriting() {
+fn a_shared_buffer_is_refused_not_overwritten() {
     // below 0x22: refused, naming why; 0x22's growth is Task 6's
     for compat in [0x21u8, 0x07] {
         let mut b = file(compat, &plain_scene());
