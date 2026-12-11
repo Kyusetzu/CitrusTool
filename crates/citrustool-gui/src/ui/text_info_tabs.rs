@@ -178,7 +178,13 @@ pub(super) fn gf_codes_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     );
     ui.add_space(4.0);
     let w = ui.available_width() - 8.0;
-    let widths = [56.0, w * 0.22, w * 0.42, w * 0.2, w * 0.16 - 56.0];
+    let widths = [
+        56.0,
+        w * 0.22,
+        w * 0.42,
+        w * 0.2,
+        (w * 0.16 - 56.0).max(24.0),
+    ];
     column_names(
         ui,
         roles,

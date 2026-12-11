@@ -280,4 +280,14 @@ fn names_parse_like_their_code() {
             .to_string()
             .contains("no code is called")
     );
+    // what looks like a number is judged as one
+    for bad in ["{gf:}", "{gf:0FF00}"] {
+        assert!(
+            parse(bad, p)
+                .unwrap_err()
+                .to_string()
+                .contains("hex digits"),
+            "{bad}"
+        );
+    }
 }

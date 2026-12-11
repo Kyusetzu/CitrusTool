@@ -105,8 +105,8 @@ fn parse_gf(body: &str) -> Option<Result<Token, String>> {
             None => (rest, None),
         };
         // hex first (every file written so far holds it), then a name
-        let hex =
-            !code.is_empty() && code.len() <= 4 && code.bytes().all(|b| b.is_ascii_hexdigit());
+        // what looks like a number is judged as one, so its error names the digits
+        let hex = code.bytes().all(|b| b.is_ascii_hexdigit());
         let code = if hex {
             number(code, "code")?
         } else {

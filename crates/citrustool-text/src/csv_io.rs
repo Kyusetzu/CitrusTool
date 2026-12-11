@@ -285,6 +285,11 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
             }
         };
         message.set_tokens(tokens);
+        // what has no place in the file says so before any encoding question
+        if let Some(why) = file.parts[part].problem() {
+            fail(why, &mut bad, true);
+            continue;
+        }
         if !file.parts[part]
             .encoding
             .can_encode(&file.parts[part].messages[index].plain_text())

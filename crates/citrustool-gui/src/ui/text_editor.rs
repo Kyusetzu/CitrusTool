@@ -110,6 +110,12 @@ fn gf_code(tag: &str) -> Option<u16> {
 /// What a Game Freak tag's mark says under the pointer: its meaning, or its group, with the code.
 pub(crate) fn gf_tip(tag: &str) -> Option<String> {
     use citrustool_text::gfcodes;
+    if let Ok(tokens) =
+        citrustool_text::markup::parse(tag, citrustool_text::profile::Profile::generic())
+        && let [citrustool_text::lms::Token::Pua(u)] = tokens.as_slice()
+    {
+        return gfcodes::glyph(*u).map(|g| format!("{g} ({u:04X})"));
+    }
     let code = gf_code(tag)?;
     Some(match gfcodes::name(code) {
         Some((_, meaning)) => format!("{meaning} ({code:04X})"),
@@ -391,10 +397,8 @@ pub(crate) fn chip_editor(
         .filter(|(_, r)| clip.intersects(*r))
         .collect();
     let shown = output.galley.text();
-    let symbols: Vec<Option<Icon>> = tag_bytes(shown)
-        .into_iter()
-        .map(|r| symbol(&shown[r]))
-        .collect();
+    let tags = tag_bytes(shown);
+    let symbols: Vec<Option<Icon>> = tags.iter().map(|r| symbol(&shown[r.clone()])).collect();
     let icon_size = symbol_room(size) + 2.0;
     let mut before = None;
     let mut over = Vec::new();
@@ -465,7 +469,7 @@ pub(crate) fn chip_editor(
         .ctx()
         .pointer_hover_pos()
         .and_then(|p| marks.iter().find(|(_, r)| r.contains(p)))
-        .and_then(|(n, _)| tag_bytes(shown).get(*n).cloned())
+        .and_then(|(n, _)| tags.get(*n).cloned())
         .and_then(|r| gf_tip(&shown[r]));
     let mut response = output.response.response;
     if let Some(tip) = tip {
@@ -606,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn gf_marks_have_tips() {
+    fn gf_marks_have_symbols_and_tips() {
         assert_eq!(gf_tip("{gf:0100}").as_deref(), Some("Trainer name (0100)"));
         assert_eq!(
             gf_tip("{gf:wait_clear}").as_deref(),
@@ -614,6 +618,8 @@ mod tests {
         );
         assert_eq!(gf_tip("{gf:01A3:1}").as_deref(), Some("Word 01A3"));
         assert_eq!(gf_tip("{page}"), None);
+        assert_eq!(gf_tip("{pua:E08E}").as_deref(), Some("\u{2642} (E08E)"));
+        assert_eq!(gf_tip("{pua:E000}"), None);
         // the pointer over a mark shows its tip
         let mut h = field("Hi {gf:0100} you", false);
         let mark = h.state().marks[0];

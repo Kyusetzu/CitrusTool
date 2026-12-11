@@ -91,6 +91,12 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
             *width = 0.0;
         };
     for token in tokens {
+        // a known private-use character is measured and shown as its glyph
+        let glyph = match token {
+            Token::Pua(u) => crate::gfcodes::glyph(*u).map(|g| Token::Text(g.to_string())),
+            _ => None,
+        };
+        let token = glyph.as_ref().unwrap_or(token);
         match token {
             Token::Text(text) => {
                 for c in text.chars() {
@@ -205,6 +211,16 @@ mod tests {
             .iter()
             .map(|p| p.iter().map(|l| l.width).collect())
             .collect()
+    }
+
+    #[test]
+    fn known_private_use_characters_show_as_glyphs() {
+        let f = fit("a{pua:E08E}b{pua:E000}", Some(3), 320);
+        assert!(
+            f.pages[0][0].text.starts_with("a\u{2642}b"),
+            "{:?}",
+            f.pages[0][0].text
+        );
     }
 
     #[test]
