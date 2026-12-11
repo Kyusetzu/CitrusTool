@@ -104,7 +104,14 @@ fn parse_gf(body: &str) -> Option<Result<Token, String>> {
             Some((c, p)) => (c, Some(p)),
             None => (rest, None),
         };
-        let code = number(code, "code")?;
+        // hex first (every file written so far holds it), then a name
+        let hex =
+            !code.is_empty() && code.len() <= 4 && code.bytes().all(|b| b.is_ascii_hexdigit());
+        let code = if hex {
+            number(code, "code")?
+        } else {
+            crate::gfcodes::by_name(code).ok_or_else(|| format!("no code is called `{code}`"))?
+        };
         let params = match params {
             None => Vec::new(),
             Some(p) => p

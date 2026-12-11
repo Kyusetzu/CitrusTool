@@ -262,3 +262,22 @@ fn bad_gf_markup_is_refused() {
         assert!(parse(bad, p).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn names_parse_like_their_code() {
+    let p = crate::profile::Profile::generic();
+    let by_name = parse("a{gf:colour:2}b{gf:trainer_name}", p).unwrap();
+    let by_hex = parse("a{gf:FF00:2}b{gf:0100}", p).unwrap();
+    assert_eq!(by_name, by_hex);
+    // printed as hex, as before
+    assert_eq!(print(&by_name, p), "a{gf:FF00:2}b{gf:0100}");
+    let raw = parse_raw("[gf:wait_clear]").unwrap();
+    assert_eq!(raw, parse_raw("[gf:BE01]").unwrap());
+    // hex wins over a name; an unknown name is refused
+    assert!(
+        parse("{gf:no_such_code}", p)
+            .unwrap_err()
+            .to_string()
+            .contains("no code is called")
+    );
+}

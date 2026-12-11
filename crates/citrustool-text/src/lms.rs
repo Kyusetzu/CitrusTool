@@ -94,15 +94,17 @@ impl Message {
         self.raw.is_none()
     }
 
-    /// The text without tags.
+    /// The text without tags; a known Game Freak private-use character as its glyph.
     pub fn plain_text(&self) -> String {
-        self.tokens
-            .iter()
-            .filter_map(|t| match t {
-                Token::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect()
+        let mut out = String::new();
+        for t in &self.tokens {
+            match t {
+                Token::Text(text) => out.push_str(text),
+                Token::Pua(u) => out.extend(crate::gfcodes::glyph(*u)),
+                _ => {}
+            }
+        }
+        out
     }
 
     fn parse(raw: &[u8], encoding: Encoding) -> Result<Message, TextError> {

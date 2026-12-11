@@ -161,6 +161,103 @@ pub const KNOWN: &[(u16, &[u8])] = &[
     (0xFF00, &[1]),
 ];
 
+/// The codes whose meaning is known (code numbers from the open-source tool pk3DS, names and
+/// words our own), sorted by code: code, name for markup, meaning.
+pub const NAMED: &[(u16, &str, &str)] = &[
+    (0x0100, "trainer_name", "Trainer name"),
+    (0x0101, "pokemon_name", "Pokémon name"),
+    (0x0102, "nickname", "Pokémon nickname"),
+    (0x0103, "type", "Type name"),
+    (0x0105, "location", "Location name"),
+    (0x0106, "ability", "Ability name"),
+    (0x0107, "move", "Move name"),
+    (0x0108, "item", "Item name"),
+    (0x0109, "item_alt", "Item name (second form)"),
+    (0x010A, "bag_pocket", "Bag pocket name"),
+    (0x010B, "box", "Box name"),
+    (0x010D, "ev_stat", "EV stat"),
+    (0x0110, "o_power", "O-Power"),
+    (0x0127, "ribbon", "Ribbon name"),
+    (0x0134, "mii_name", "Mii name"),
+    (0x013E, "weather", "Weather name"),
+    (0x0189, "trainer_nickname", "Trainer nickname"),
+    (
+        0x018A,
+        "trainer_initial",
+        "First character of the trainer name",
+    ),
+    (0x018B, "shout_out", "Shout-out"),
+    (0x018E, "berry", "Berry name"),
+    (0x018F, "memory_feeling", "Remembered feeling"),
+    (0x0190, "memory_quality", "Remembered quality"),
+    (0x0191, "website", "Website"),
+    (0x0192, "private_phrase", "Private ID phrase"),
+    (0x0193, "battle_test", "Battle test"),
+    (0x0195, "general_location", "General location"),
+    (0x0199, "food_choice", "Food choice"),
+    (0x019A, "hotel_item", "Hotel item"),
+    (0x019B, "taxi_stop", "Taxi stop"),
+    (0x019C, "costume_choice", "Costume choice"),
+    (0x019F, "maison_title", "Battle Maison title"),
+    (0x01A1, "game_sync_id", "Game Sync ID"),
+    (0x0200, "number_1", "Number slot 1"),
+    (0x0201, "number_2", "Number slot 2"),
+    (0x0202, "number_3", "Number slot 3"),
+    (0x0203, "number_4", "Number slot 4"),
+    (0x0204, "number_5", "Number slot 5"),
+    (0x0205, "number_6", "Number slot 6"),
+    (0x0206, "number_7", "Number slot 7"),
+    (0x0207, "number_8", "Number slot 8"),
+    (0x0208, "number_9", "Number slot 9"),
+    (0x1000, "item_plural", "Item plural form"),
+    (0x1001, "item_plural_alt", "Item plural form (second)"),
+    (0x1100, "gender_branch", "Text by gender"),
+    (0x1101, "number_branch", "Text by number (one or many)"),
+    (0x1302, "colour_alt", "Colour (second form)"),
+    (0x1303, "colour_alt_2", "Colour (third form)"),
+    (0xBDFF, "empty_line", "Empty line; parameter: the line"),
+    (0xBE00, "wait_scroll", "Wait for a button, then scroll"),
+    (0xBE01, "wait_clear", "Wait for a button, then clear"),
+    (0xBE02, "wait", "Wait; parameter: the time"),
+    (0xFF00, "colour", "Text colour; parameter: the colour"),
+];
+
+/// The name and meaning of `code`, if they are known.
+pub fn name(code: u16) -> Option<(&'static str, &'static str)> {
+    NAMED
+        .binary_search_by_key(&code, |(c, ..)| *c)
+        .ok()
+        .map(|k| (NAMED[k].1, NAMED[k].2))
+}
+
+/// The code called `name`.
+pub fn by_name(name: &str) -> Option<u16> {
+    NAMED.iter().find(|(_, n, _)| *n == name).map(|(c, ..)| *c)
+}
+
+/// The group of `code`, by its high byte: what kind of command it is when its name is unknown.
+pub fn group(code: u16) -> &'static str {
+    match code >> 8 {
+        0x01 => "Word",
+        0x02 => "Number",
+        0x10..=0x19 => "Grammar",
+        0xBD | 0xBE => "Control",
+        0xFF => "Style",
+        _ => "Code",
+    }
+}
+
+/// The glyph a known private-use character stands for.
+pub fn glyph(pua: u16) -> Option<char> {
+    Some(match pua {
+        0xE07F => '\u{202F}',
+        0xE08D => '\u{2026}',
+        0xE08E => '\u{2642}',
+        0xE08F => '\u{2640}',
+        _ => return None,
+    })
+}
+
 /// The parameter counts `code` takes, if it is known.
 pub fn arity(code: u16) -> Option<&'static [u8]> {
     KNOWN
@@ -250,5 +347,50 @@ mod tests {
         );
         assert!(check_new(none, &[Token::Pua(0x0041)]).is_err());
         assert!(check_new(none, &[Token::Pua(0xE07F)]).is_ok());
+    }
+
+    #[test]
+    fn named_codes_are_known_unique_and_not_hex() {
+        assert_eq!(NAMED.len(), 52);
+        assert!(NAMED.windows(2).all(|w| w[0].0 < w[1].0), "sorted by code");
+        let mut names = std::collections::HashSet::new();
+        for &(code, name, meaning) in NAMED {
+            assert!(arity(code).is_some(), "{code:04X} is in the samples");
+            assert!(names.insert(name), "{name} once");
+            assert!(!name.is_empty() && !meaning.is_empty());
+            assert!(
+                name.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            );
+            // a name never reads as a hex code
+            assert!(!(name.len() <= 4 && name.bytes().all(|b| b.is_ascii_hexdigit())));
+            assert_eq!(by_name(name), Some(code));
+        }
+        assert_eq!(name(0x0100).map(|n| n.0), Some("trainer_name"));
+        assert_eq!(name(0x01A3), None);
+        assert_eq!(group(0x01A3), "Word");
+        assert_eq!(group(0x0205), "Number");
+        assert_eq!(group(0x1400), "Grammar");
+        assert_eq!(group(0xBE05), "Control");
+        assert_eq!(group(0xFF00), "Style");
+        assert_eq!(group(0x7700), "Code");
+    }
+
+    #[test]
+    fn known_private_use_characters_show_their_glyph() {
+        assert_eq!(glyph(0xE08E), Some('\u{2642}'));
+        assert_eq!(glyph(0xE08F), Some('\u{2640}'));
+        assert_eq!(glyph(0xE08D), Some('\u{2026}'));
+        assert_eq!(glyph(0xE07F), Some('\u{202F}'));
+        assert_eq!(glyph(0xE000), None);
+        let m = crate::lms::Message::read_as(
+            vec![
+                Token::Text("a".into()),
+                Token::Pua(0xE08E),
+                Token::Pua(0xE000),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(m.plain_text(), "a\u{2642}");
     }
 }
