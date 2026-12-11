@@ -368,7 +368,11 @@ pub(super) fn gf_offers() -> Vec<Offer> {
                 .join(" or ");
             Offer {
                 id: format!("{code:04x}"),
-                name: format!("Code {code:04X}"),
+                // found by its meaning and its name
+                name: match citrustool_text::gfcodes::name(code) {
+                    Some((name, meaning)) => format!("{meaning} · {name}"),
+                    None => format!("{} {code:04X}", citrustool_text::gfcodes::group(code)),
+                },
                 params: format!("{takes} parameters"),
                 markup: citrustool_text::markup::print(
                     std::slice::from_ref(&token),
@@ -381,7 +385,7 @@ pub(super) fn gf_offers() -> Vec<Offer> {
 }
 
 /// The offers whose name or id contain `filter` (any case).
-fn filtered<'a>(offers: &'a [Offer], filter: &str) -> Vec<&'a Offer> {
+pub(super) fn filtered<'a>(offers: &'a [Offer], filter: &str) -> Vec<&'a Offer> {
     let needle = filter.to_lowercase();
     offers
         .iter()

@@ -178,8 +178,24 @@ pub(super) fn gf_codes_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     );
     ui.add_space(4.0);
     let w = ui.available_width() - 8.0;
-    let widths = [w * 0.3, w * 0.4, w * 0.3];
-    column_names(ui, roles, &widths, &["Code", "Parameters", "Used"]);
+    let widths = [56.0, w * 0.22, w * 0.42, w * 0.2, w * 0.16 - 56.0];
+    column_names(
+        ui,
+        roles,
+        &widths,
+        &["Code", "Name", "Meaning", "Parameters", "Used"],
+    );
+    let named = |c: u16| {
+        citrustool_text::gfcodes::name(c).map_or_else(
+            || {
+                (
+                    "-".to_string(),
+                    citrustool_text::gfcodes::group(c).to_string(),
+                )
+            },
+            |(n, m)| (n.to_string(), m.to_string()),
+        )
+    };
     let rows: Vec<(String, String, usize, bool)> = known
         .iter()
         .map(|(c, counts)| {
@@ -210,8 +226,11 @@ pub(super) fn gf_codes_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         .auto_shrink([false, false])
         .show_rows(ui, height, rows.len(), |ui, range| {
             for (i, (code, takes, used, warn)) in rows[range.clone()].iter().enumerate() {
+                let (name, meaning) = u16::from_str_radix(code, 16).map(named).unwrap_or_default();
                 let cells = [
                     (code.clone(), false),
+                    (name, false),
+                    (meaning, false),
                     (takes.clone(), *warn),
                     (used.to_string(), false),
                 ];

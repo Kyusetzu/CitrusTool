@@ -97,10 +97,44 @@ pub(crate) fn out_of_tags(caret: usize, before: Option<usize>, tags: &[Range<usi
 /// The room between a mark and the text beside it, in points.
 const GAP: f32 = 5.0;
 
+/// The code of a Game Freak tag (`{gf:0100}`, `{gf:trainer_name:1}`).
+fn gf_code(tag: &str) -> Option<u16> {
+    let tokens =
+        citrustool_text::markup::parse(tag, citrustool_text::profile::Profile::generic()).ok()?;
+    match tokens.as_slice() {
+        [citrustool_text::lms::Token::Gf { code, .. }] => Some(*code),
+        _ => None,
+    }
+}
+
+/// What a Game Freak tag's mark says under the pointer: its meaning, or its group, with the code.
+pub(crate) fn gf_tip(tag: &str) -> Option<String> {
+    use citrustool_text::gfcodes;
+    let code = gf_code(tag)?;
+    Some(match gfcodes::name(code) {
+        Some((_, meaning)) => format!("{meaning} ({code:04X})"),
+        None => format!("{} {code:04X}", gfcodes::group(code)),
+    })
+}
+
+/// The symbol of a Game Freak code whose meaning is known.
+fn gf_symbol(tag: &str) -> Option<Icon> {
+    Some(match gf_code(tag)? {
+        0x0100 | 0x0101 | 0x0102 | 0x0134 | 0x0189 | 0x018A => Icon::Person,
+        0x0108 | 0x0109 | 0x1000 | 0x1001 => Icon::Inventory2,
+        0xFF00 | 0x1302 | 0x1303 => Icon::Palette,
+        0xBE00 => Icon::PauseCircle,
+        0xBE01 => Icon::Draft,
+        0xBE02 => Icon::HourglassTop,
+        _ => return None,
+    })
+}
+
 /// The symbol of a tag (`{color:2}`) whose meaning is known by its name.
 pub(crate) fn symbol(tag: &str) -> Option<Icon> {
     let name = crate::text::tag_name(tag).trim_start_matches('/');
     Some(match name {
+        "gf" => return gf_symbol(tag),
         "page" => Icon::Draft,
         "wait_button" => Icon::PauseCircle,
         "size" => Icon::FontDownload,
@@ -426,7 +460,17 @@ pub(crate) fn chip_editor(
         let font = FontId::new(icon_size, family);
         painter.text(at, egui::Align2::LEFT_CENTER, ch, font, ink);
     }
+    // a Game Freak code names itself under the pointer
+    let tip = ui
+        .ctx()
+        .pointer_hover_pos()
+        .and_then(|p| marks.iter().find(|(_, r)| r.contains(p)))
+        .and_then(|(n, _)| tag_bytes(shown).get(*n).cloned())
+        .and_then(|r| gf_tip(&shown[r]));
     let mut response = output.response.response;
+    if let Some(tip) = tip {
+        response = response.on_hover_text_at_pointer(tip);
+    }
     if let Some(label) = opts.label {
         response = response.labelled_by(label);
     }
@@ -562,6 +606,25 @@ mod tests {
     }
 
     #[test]
+    fn gf_marks_have_tips() {
+        assert_eq!(gf_tip("{gf:0100}").as_deref(), Some("Trainer name (0100)"));
+        assert_eq!(
+            gf_tip("{gf:wait_clear}").as_deref(),
+            Some("Wait for a button, then clear (BE01)")
+        );
+        assert_eq!(gf_tip("{gf:01A3:1}").as_deref(), Some("Word 01A3"));
+        assert_eq!(gf_tip("{page}"), None);
+        // the pointer over a mark shows its tip
+        let mut h = field("Hi {gf:0100} you", false);
+        let mark = h.state().marks[0];
+        h.hover_at(mark.center());
+        for _ in 0..30 {
+            h.run();
+        }
+        h.get_by_label("Trainer name (0100)");
+    }
+
+    #[test]
     fn codes_render_as_marks_with_symbol() {
         for (tag, icon) in [
             ("{page}", Some(Icon::Draft)),
@@ -570,7 +633,11 @@ mod tests {
             ("{color:65535}", Some(Icon::FormatColorReset)),
             ("{player_name}", Some(Icon::Person)),
             ("{5.8:00}", None),
-            ("{gf:0100:7}", None),
+            ("{gf:0100}", Some(Icon::Person)),
+            ("{gf:trainer_name}", Some(Icon::Person)),
+            ("{gf:BE01}", Some(Icon::Draft)),
+            ("{gf:FF00:2}", Some(Icon::Palette)),
+            ("{gf:01A3}", None),
             ("{pua:E07F}", None),
         ] {
             let h = field(&format!("Hi {tag} you"), false);

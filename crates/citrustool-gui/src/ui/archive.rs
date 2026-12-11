@@ -1621,6 +1621,14 @@ mod tests {
         assert_eq!(offers.len(), citrustool_text::gfcodes::KNOWN.len());
         assert!(offers.iter().any(|o| o.markup == "{gf:BE01}"));
         assert!(offers.iter().any(|o| o.markup == "{gf:FF00:0}"));
+        // found by name and by meaning
+        let found = super::super::text_editor_tab::filtered(&offers, "trainer name");
+        assert_eq!(
+            found.first().map(|o| o.markup.as_str()),
+            Some("{gf:0100:0}")
+        );
+        let found = super::super::text_editor_tab::filtered(&offers, "wait_clear");
+        assert_eq!(found.first().map(|o| o.markup.as_str()), Some("{gf:BE01}"));
         for light in [false, true] {
             let gf = citrustool_text::testing::gf_text(&["Hello", "Bye"]);
             let f = garc_fixture(&garc_bytes(0x0400, 4, &[one(gf)]));
@@ -1642,6 +1650,7 @@ mod tests {
             };
             tab(&mut h, ExpertTab::Tags);
             h.get_by_label_contains("152 known Game Freak codes");
+            h.get_by_label("0100, trainer_name, Trainer name, 1, 0");
             for t in [ExpertTab::Source, ExpertTab::Languages, ExpertTab::Limits] {
                 tab(&mut h, t);
                 h.get_by_label("Not for Game Freak text.");
