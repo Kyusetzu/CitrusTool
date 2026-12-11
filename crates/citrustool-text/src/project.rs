@@ -336,6 +336,8 @@ impl TextProject {
         let own = self.clone();
         std::thread::spawn(move || {
             own.archive_members();
+            // the font Game Freak text is measured with, chosen here, not on a caller's thread
+            own.gf_font();
         });
     }
 
@@ -1128,6 +1130,11 @@ impl TextProject {
                     .max_by_key(FontWidths::glyph_count)
             })
             .as_ref()
+    }
+
+    /// [`TextProject::gf_font`] once it is chosen, `None` before: never waits for the index.
+    pub fn gf_font_ready(&self) -> Option<&FontWidths> {
+        self.gf_font.get().and_then(Option::as_ref)
     }
 
     /// The yardstick of the Game Freak text at `path`, from its original, and the font it is in.

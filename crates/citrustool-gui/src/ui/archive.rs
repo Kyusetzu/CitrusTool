@@ -1664,6 +1664,24 @@ mod tests {
             tab(&mut h, ExpertTab::Limits);
             let wide = "wider than any original line of this file (22 > 5 characters)";
             assert!(h.query_all_by_label_contains(wide).next().is_some());
+            // the yardstick is stated, not an MSBT box
+            h.get_by_label("Widest original line: 5 characters");
+            h.get_by_label("Fullest original page: 1 line");
+            // a draft that does not parse hides nothing else
+            h.state_mut().texts[0]
+                .open
+                .as_mut()
+                .unwrap()
+                .set_draft((0, 0), "{gf:".into());
+            h.run();
+            h.run();
+            assert!(h.query_all_by_label_contains(wide).next().is_some());
+            assert_eq!(h.state_mut().texts[0].unparsed(), 1);
+            h.state_mut().texts[0]
+                .open
+                .as_mut()
+                .unwrap()
+                .remove_draft((0, 0));
             h.state_mut().texts[0]
                 .open
                 .as_mut()

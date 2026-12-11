@@ -562,7 +562,40 @@ pub(super) fn limits_tab(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height
 }
 
 /// The limits the profile states for the open file, and what is checked without one.
+/// What Game Freak text is measured against: the file's own originals.
+fn gf_limits_stated(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
+    heading(ui, "Measured against this file's originals");
+    muted(
+        ui,
+        roles,
+        "No box size can be read from the game: a changed line should be no wider than the \
+         widest original line and a page no fuller than the fullest original page.",
+    );
+    match pane.gf_yardstick() {
+        Some(Ok(b)) => {
+            let unit = if b.pixels { "px" } else { "characters" };
+            ui.label(format!("Widest original line: {} {unit}", b.width));
+            ui.label(format!(
+                "Fullest original page: {}",
+                count(b.lines as usize, "line", "lines")
+            ));
+            ui.label(match pane.text.gf_font_ready() {
+                Some(f) => format!("Font: the game's ({} glyphs)", f.glyph_count()),
+                None => "Font: none in the project, so characters are counted".into(),
+            });
+        }
+        Some(Err(why)) => {
+            ui.label(RichText::new(why).color(roles.warning));
+        }
+        None => {}
+    }
+}
+
 fn limits_stated(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
+    if pane.is_gf() {
+        gf_limits_stated(ui, roles, pane);
+        return;
+    }
     let profile = pane.text.profile;
     let class = pane.open.as_ref().and_then(|o| o.class);
     let heap = class.and_then(|c| c.heap_limit);

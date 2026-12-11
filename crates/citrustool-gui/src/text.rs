@@ -383,8 +383,10 @@ pub struct TextPane {
     checks: Option<Checks>,
     /// Game Freak text: its original with the yardstick taken from it (read once per file), and
     /// the rules its changed lines break, by the edits' generation.
-    gf_base: Option<Arc<(TextFile, citrustool_text::checks::GfBox)>>,
-    gf_checks: Option<(u64, Vec<citrustool_text::checks::Violation>)>,
+    /// `Err` when the original cannot be read.
+    gf_base: Option<Result<Arc<(TextFile, citrustool_text::checks::GfBox)>, String>>,
+    /// (generation, findings, drafts that do not parse).
+    gf_checks: Option<(u64, Vec<citrustool_text::checks::Violation>, usize)>,
     /// The find bar's compiled pattern and its counts per message.
     find_cache: Option<FindCache>,
     /// What the last Replace all changed: (message, markup before, markup after).
@@ -1311,39 +1313,73 @@ impl TextPane {
             })
     }
 
-    /// The rules the changed lines of the open Game Freak text break against its originals.
+    /// The rules the changed lines of the open Game Freak text break against its originals, with
+    /// the drafts that parse applied (those that do not are counted, [`TextPane::unparsed`]).
     fn gf_violations(&mut self, generation: u64) -> &[citrustool_text::checks::Violation] {
-        if self
-            .gf_checks
-            .as_ref()
-            .is_none_or(|(g, _)| *g != generation)
-        {
+        // the font is picked by the index thread: never waited for here, taken once it is there
+        let font = self.text.gf_font_ready();
+        let stale = match &self.gf_base {
+            None => true,
+            Some(Ok(base)) => !base.1.pixels && font.is_some(),
+            Some(Err(_)) => false,
+        };
+        if stale {
             let path = self
                 .open
                 .as_ref()
                 .map(|o| o.path.clone())
                 .unwrap_or_default();
-            if self.gf_base.is_none() {
-                let original = self
-                    .text
-                    .original(&path)
-                    .ok()
-                    .flatten()
-                    .or_else(|| self.open.as_ref().map(|o| o.file.clone()));
-                self.gf_base = original.map(|o| {
-                    let b = citrustool_text::checks::gf_box(&o, self.text.gf_font());
-                    Arc::new((o, b))
-                });
-            }
-            let found = match (&self.gf_base, self.file_now()) {
-                (Some(base), Some(file)) => {
-                    citrustool_text::checks::gf_limits(&file, &base.0, &base.1, self.text.gf_font())
+            let original = match self.text.original(&path) {
+                Ok(Some(original)) => Ok(original),
+                Ok(None) => self
+                    .open
+                    .as_ref()
+                    .map(|o| o.file.clone())
+                    .ok_or_else(|| "no file is open".to_string()),
+                Err(err) => Err(format!("its original cannot be read: {err}")),
+            };
+            self.gf_base = Some(original.map(|o| {
+                let b = citrustool_text::checks::gf_box(&o, font);
+                Arc::new((o, b))
+            }));
+            self.gf_checks = None;
+        }
+        if self
+            .gf_checks
+            .as_ref()
+            .is_none_or(|(g, ..)| *g != generation)
+        {
+            let mut unparsed = 0;
+            let file = self.open.as_ref().map(|open| {
+                let mut file = open.file.clone();
+                for (&(part, index), draft) in &open.drafts {
+                    match markup::parse(draft, self.text.profile) {
+                        Ok(tokens) => file.parts[part].messages[index].set_tokens(tokens),
+                        Err(_) => unparsed += 1,
+                    }
+                }
+                file
+            });
+            let found = match (&self.gf_base, file) {
+                (Some(Ok(base)), Some(file)) => {
+                    citrustool_text::checks::gf_limits(&file, &base.0, &base.1, font)
                 }
                 _ => Vec::new(),
             };
-            self.gf_checks = Some((generation, found));
+            self.gf_checks = Some((generation, found, unparsed));
         }
-        self.gf_checks.as_ref().map_or(&[], |(_, v)| v.as_slice())
+        self.gf_checks
+            .as_ref()
+            .map_or(&[], |(_, v, _)| v.as_slice())
+    }
+
+    /// The yardstick of the open Game Freak text, or why there is none.
+    pub fn gf_yardstick(&mut self) -> Option<Result<citrustool_text::checks::GfBox, String>> {
+        self.violations();
+        match self.gf_base.as_ref()? {
+            Ok(base) => Some(Ok(base.1)),
+            Err(why) => Some(Err(why.clone())),
+        }
     }
 
     /// The rules the open file breaks with its unsaved edits, in the order `checks::check`
@@ -1488,6 +1524,9 @@ impl TextPane {
     /// How many messages the checks skip because their edit does not parse.
     pub fn unparsed(&mut self) -> usize {
         self.violations();
+        if self.is_gf() {
+            return self.gf_checks.as_ref().map_or(0, |(.., n)| *n);
+        }
         self.checks.as_ref().map_or(0, |c| c.unparsed)
     }
 

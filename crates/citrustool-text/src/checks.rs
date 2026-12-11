@@ -451,6 +451,12 @@ pub fn gf_limits(
         }
         let mut missing = Vec::new();
         let (widths, pages) = gf_measure(m.tokens(), font, &mut missing);
+        // what the original line already lacked is no finding of the edit
+        if let Some(was) = was {
+            let mut before = Vec::new();
+            gf_measure(was.tokens(), font, &mut before);
+            missing.retain(|c| !before.contains(c));
+        }
         let mut add = |rule, detail: String| {
             out.push(Violation {
                 part: Some(0),

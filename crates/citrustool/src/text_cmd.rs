@@ -353,6 +353,8 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
     let project = open(dir)?;
     let mut out = String::new();
     let (mut files, mut wide, mut sizes, mut unreadable) = (0, 0, 0, false);
+    // Game Freak text only: pages fuller than the file's fullest, glyphs the font lacks
+    let (mut full, mut glyphs) = (0, 0);
     for entry in project.files() {
         let Some(entry_class) = entry.class.as_ref().filter(|c| c.editable) else {
             continue;
@@ -398,22 +400,26 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
         }
         // Game Freak text: changed lines against the file's own originals
         if text.is_gf() && entry.changed {
-            match (project.original(&entry.path), project.gf_box(&entry.path)) {
-                (Ok(Some(original)), Ok(base)) => {
-                    use citrustool_text::checks::{Rule, gf_limits};
-                    for v in gf_limits(&text, &original, &base, project.gf_font()) {
-                        if matches!(v.rule, Rule::BoxWidth | Rule::BoxLines) {
-                            wide += 1;
+            match project.original(&entry.path) {
+                Ok(Some(original)) => {
+                    use citrustool_text::checks::{Rule, gf_box, gf_limits};
+                    let font = project.gf_font();
+                    let base = gf_box(&original, font);
+                    for v in gf_limits(&text, &original, &base, font) {
+                        match v.rule {
+                            Rule::BoxWidth => wide += 1,
+                            Rule::BoxLines => full += 1,
+                            _ => glyphs += 1,
                         }
                         let i = v.message.unwrap_or(0);
                         out.push_str(&format!("{} #{i}: {}\n", entry.path, v.detail));
                     }
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                Err(err) => {
                     out.push_str(&format!("error: {}: its original: {err}\n", entry.path));
                     unreadable = true;
                 }
-                _ => {}
+                Ok(None) => {}
             }
         }
         if entry.changed {
@@ -431,8 +437,25 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
             }
         }
     }
+    let mut gf = String::new();
+    if full > 0 {
+        gf.push_str(&format!(
+            ", {}",
+            count(full, "page too full", "pages too full")
+        ));
+    }
+    if glyphs > 0 {
+        gf.push_str(&format!(
+            ", {}",
+            count(
+                glyphs,
+                "line with missing glyphs",
+                "lines with missing glyphs"
+            )
+        ));
+    }
     out.push_str(&format!(
-        "checked {}: {} too wide, {}\n",
+        "checked {}: {} too wide{gf}, {}\n",
         count(files, "file", "files"),
         count(wide, "line", "lines"),
         count(sizes, "size warning", "size warnings")

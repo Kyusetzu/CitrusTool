@@ -308,4 +308,10 @@ fn only_changed_gf_lines_are_judged() {
         found.iter().map(|v| v.rule).collect::<Vec<_>>(),
         [Rule::MissingGlyph]
     );
+    // a glyph the original line already lacked is no finding of the edit
+    let original = gf_file(&["zq"]);
+    let base = gf_box(&original, Some(&font));
+    let mut file = original.clone();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("qz".into())]);
+    assert!(gf_limits(&file, &original, &base, Some(&font)).is_empty());
 }
