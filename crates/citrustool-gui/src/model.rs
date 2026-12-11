@@ -161,9 +161,6 @@ impl Painter {
 /// Why nothing changes while an import waits.
 pub const PENDING: &str = "Save or let go of the mesh import first.";
 
-/// Why meshes cannot be imported into a BCH.
-pub const NO_IMPORT: &str = "BCH mesh import: not written yet";
-
 /// Why a BCH's texture transforms cannot be changed.
 pub const NO_MAPS: &str = "texture transforms: not read yet";
 
@@ -283,8 +280,8 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
-    /// A BCH: colours and visibility change, texture transforms ([`NO_MAPS`]) and imports
-    /// ([`NO_IMPORT`]) do not.
+    /// A BCH: colours, visibility and meshes (in place) change, texture transforms
+    /// ([`NO_MAPS`]) do not.
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
@@ -536,8 +533,8 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
-    /// A BCH: colours and visibility change, texture transforms ([`NO_MAPS`]) and imports
-    /// ([`NO_IMPORT`]) do not.
+    /// A BCH: colours, visibility and meshes (in place) change, texture transforms
+    /// ([`NO_MAPS`]) do not.
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
@@ -1356,10 +1353,6 @@ impl ModelPane {
         let Some(model) = open.models.get(open.selected).cloned() else {
             return;
         };
-        if open.bch {
-            open.status = Some(Status::Error(NO_IMPORT.to_string()));
-            return;
-        }
         if model.name == ALL_MODELS {
             open.status = Some(Status::Error(
                 "All models is only a view: choose one model to import into.".to_string(),
@@ -1373,9 +1366,14 @@ impl ModelPane {
             return;
         }
         let options = open.import_options;
+        let bch = open.bch;
         let result = gltf_in::read_file(file).and_then(|read| {
             let source = self.models.read(&open.path)?;
-            let done = import(&source, &model.name, &read, &options)?;
+            let done = if bch {
+                citrustool_model::bch_write::import(&source, &model.name, &read, &options)?
+            } else {
+                import(&source, &model.name, &read, &options)?
+            };
             Ok((source, done))
         });
         match result {
@@ -1383,7 +1381,12 @@ impl ModelPane {
                 open.pristine = Some((open.selected, model.clone()));
                 let summary = import_summary(&done.report);
                 // shown as a saved file would read
-                if let Ok(list) = citrustool_model::cgfx::models(&done.bytes)
+                let list = if bch {
+                    citrustool_model::bch::models(&done.bytes)
+                } else {
+                    citrustool_model::cgfx::models(&done.bytes)
+                };
+                if let Ok(list) = list
                     && let Some(new) = list.into_iter().find(|m| m.name == model.name)
                     && let Some(slot) = open.models.get_mut(open.selected)
                 {
@@ -2020,7 +2023,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_bch_takes_edits_and_refuses_an_import() {
+    fn a_bch_takes_edits_and_an_import() {
+        use citrustool_model::export::{Format, Options, files};
         use citrustool_model::testing::project;
         let path = "0000/romfs/Model/thing.bch";
         let bch = citrustool_h3d::testing::bch_model();
@@ -2041,10 +2045,52 @@ pub(crate) mod tests {
             open.status
         );
         assert!(!open.models[0].meshes[0].visible, "read back from the file");
-        assert_ne!(std::fs::read(dir.path().join(path)).unwrap(), bch);
-        pane.start_import(&dir.path().join("x.glb"));
-        let status = pane.open.as_ref().unwrap().status.clone();
-        assert!(matches!(status, Some(Status::Error(e)) if e == NO_IMPORT));
+        let saved = std::fs::read(dir.path().join(path)).unwrap();
+        assert_ne!(saved, bch);
+        // the arm exported, then brought back at half its size: shown first as it will read
+        let options = Options {
+            format: Format::Glb,
+            textures: false,
+            hidden_meshes: true,
+            scale: 2.0,
+            ..Options::default()
+        };
+        let (out, _) = files(&open.models[0], &open.textures, &options, &[]).unwrap();
+        let glb = dir.path().join("x.glb");
+        std::fs::write(&glb, &out[0].bytes).unwrap();
+        pane.open.as_mut().unwrap().import_options.scale = Some(4.0);
+        pane.start_import(&glb);
+        let open = pane.open.as_ref().unwrap();
+        let pending = open.pending.as_ref().expect("an import waits");
+        assert!(pending.summary.contains("arm"), "{}", pending.summary);
+        assert!(!pending.report.refused.is_empty(), "the strip is refused");
+        let arm = &open.models[0].meshes[0];
+        let before = citrustool_model::bch::read(&saved).unwrap().models[0].meshes[0].clone();
+        assert!(
+            (arm.positions[1][0] - before.positions[1][0] / 2.0).abs() < 1e-3,
+            "the view shows the import: {:?}",
+            arm.positions
+        );
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), saved);
+        pane.open
+            .as_mut()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap()
+            .without_refused = true;
+        let bytes = pane
+            .open
+            .as_ref()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .bytes
+            .clone();
+        pane.save_import(false);
+        assert!(pane.open.as_ref().unwrap().pending.is_none());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
         pane.restore_original(false);
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
     }

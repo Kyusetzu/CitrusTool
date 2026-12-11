@@ -197,7 +197,7 @@ fn read_shape(r: &Reader, at: usize) -> Option<Shape> {
 }
 
 /// The places of a name: the exact one if any, else what it was before an editor's suffix.
-fn find_name(names: &[String], wanted: &str) -> Vec<usize> {
+pub(crate) fn find_name(names: &[String], wanted: &str) -> Vec<usize> {
     let of = |name: &str| -> Vec<usize> {
         names
             .iter()
@@ -253,7 +253,7 @@ fn broken() -> ModelError {
 }
 
 /// A glTF name as it was before an editor made it unique.
-fn without_editor_suffix(name: &str) -> &str {
+pub(crate) fn without_editor_suffix(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
         _ => name,
@@ -261,29 +261,29 @@ fn without_editor_suffix(name: &str) -> &str {
 }
 
 /// How the export spelled names, so that they can be found again.
-fn exported_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+pub(crate) fn exported_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     unique(names.map(safe_name))
 }
 
 /// From the file's axes and size to the game's.
 #[derive(Clone, Copy)]
-struct Back {
-    up_z: bool,
-    scale: f32,
+pub(crate) struct Back {
+    pub(crate) up_z: bool,
+    pub(crate) scale: f32,
 }
 
 impl Back {
-    fn direction(self, p: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn direction(self, p: [f32; 3]) -> [f32; 3] {
         if self.up_z { [p[0], p[2], -p[1]] } else { p }
     }
 
-    fn point(self, p: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn point(self, p: [f32; 3]) -> [f32; 3] {
         self.direction(p).map(|v| v / self.scale)
     }
 }
 
 /// An inverse of a texture transform.
-fn inverted_map(m: &[[f32; 3]; 2]) -> Option<[[f32; 3]; 2]> {
+pub(crate) fn inverted_map(m: &[[f32; 3]; 2]) -> Option<[[f32; 3]; 2]> {
     let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
     if det.abs() < 1e-9 || !det.is_finite() {
         return None;
@@ -296,7 +296,7 @@ fn inverted_map(m: &[[f32; 3]; 2]) -> Option<[[f32; 3]; 2]> {
 }
 
 /// The UV channels an export wrote for a material, as UV set and transform.
-fn channels_of(material: &scene::Material) -> Vec<(usize, [[f32; 3]; 2])> {
+pub(crate) fn channels_of(material: &scene::Material) -> Vec<(usize, [[f32; 3]; 2])> {
     let mut own = Vec::new();
     for map in material.maps.iter().flatten() {
         if map.mapping == Mapping::Uv {
@@ -1024,43 +1024,7 @@ pub fn import(
     let tail = Tail::new(&r).ok();
     let buffers = all_buffers(&r).ok_or_else(broken)?;
     let mut unused = 0;
-    // nodes of one mesh, as an editor can split it by material, come together under their target
-    let mut wanted: Vec<(usize, GltfMesh)> = Vec::new();
-    for mesh in &file.meshes {
-        // what the export wrote, if the name still goes with it: an export numbers names alike
-        let source = mesh.source.filter(|i| {
-            let plain = without_editor_suffix(&mesh.name);
-            let numbered = plain
-                .rsplit_once('_')
-                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .map_or(plain, |(base, _)| base);
-            mesh_names
-                .get(*i)
-                .is_some_and(|n| n == plain || n == numbered)
-        });
-        let found = source.map_or_else(|| find_name(&mesh_names, &mesh.name), |i| vec![i]);
-        let place = match found[..] {
-            [place] => place,
-            [] => {
-                report.refused.push((
-                    mesh.name.clone(),
-                    "the model has no mesh of this name".to_string(),
-                ));
-                continue;
-            }
-            _ => {
-                report.refused.push((
-                    mesh.name.clone(),
-                    "several meshes of the model have this name".to_string(),
-                ));
-                continue;
-            }
-        };
-        match wanted.iter_mut().find(|(p, _)| *p == place) {
-            Some((_, known)) => join(known, mesh),
-            None => wanted.push((place, mesh.clone())),
-        }
-    }
+    let wanted = wanted_meshes(file, &mesh_names, &mut report);
     check_skeleton(&model, file, back, &bone_names, &mut report);
     let mut done = vec![false; model.meshes.len()];
     let mut touched = Vec::new();
@@ -1234,7 +1198,54 @@ pub fn import(
     Ok(Imported { bytes: out, report })
 }
 
-fn join(known: &mut GltfMesh, more: &GltfMesh) {
+/// The file's meshes by the model's mesh they go to (the names as the export spelled them):
+/// nodes of one mesh, as an editor can split it by material, come together under their target.
+/// A mesh without a single target is refused in the report.
+pub(crate) fn wanted_meshes(
+    file: &GltfFile,
+    mesh_names: &[String],
+    report: &mut ImportReport,
+) -> Vec<(usize, GltfMesh)> {
+    let mut wanted: Vec<(usize, GltfMesh)> = Vec::new();
+    for mesh in &file.meshes {
+        // what the export wrote, if the name still goes with it: an export numbers names alike
+        let source = mesh.source.filter(|i| {
+            let plain = without_editor_suffix(&mesh.name);
+            let numbered = plain
+                .rsplit_once('_')
+                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(plain, |(base, _)| base);
+            mesh_names
+                .get(*i)
+                .is_some_and(|n| n == plain || n == numbered)
+        });
+        let found = source.map_or_else(|| find_name(mesh_names, &mesh.name), |i| vec![i]);
+        let place = match found[..] {
+            [place] => place,
+            [] => {
+                report.refused.push((
+                    mesh.name.clone(),
+                    "the model has no mesh of this name".to_string(),
+                ));
+                continue;
+            }
+            _ => {
+                report.refused.push((
+                    mesh.name.clone(),
+                    "several meshes of the model have this name".to_string(),
+                ));
+                continue;
+            }
+        };
+        match wanted.iter_mut().find(|(p, _)| *p == place) {
+            Some((_, known)) => join(known, mesh),
+            None => wanted.push((place, mesh.clone())),
+        }
+    }
+    wanted
+}
+
+pub(crate) fn join(known: &mut GltfMesh, more: &GltfMesh) {
     let start = known.positions.len();
     let count = more.positions.len();
     /// Only what covers all of `more` and carries on from all before: anything else would land on
@@ -1261,7 +1272,7 @@ fn join(known: &mut GltfMesh, more: &GltfMesh) {
 }
 
 /// Says so if the file's skeleton stands elsewhere than the game's: the game uses its own.
-fn check_skeleton(
+pub(crate) fn check_skeleton(
     model: &Model,
     file: &GltfFile,
     back: Back,

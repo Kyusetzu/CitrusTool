@@ -17,8 +17,12 @@
 //! - **Shared lists:** a stage word that another material's command list reaches (the same
 //!   list or an overlapping one, by slot 1) is left as it was and reported.
 //! - **Texture transforms** (§12.2): their meaning is `raw`, so every edit of one is refused.
+//! - **Meshes** from glTF go back in place through [`import`] (§12.3, §12.4).
 
 use citrustool_h3d::{self as h3d, Bch, BchPatch, H3dError, Section, Slot};
+
+mod mesh;
+pub use mesh::import;
 
 use crate::ModelError;
 use crate::bch::mesh_name;

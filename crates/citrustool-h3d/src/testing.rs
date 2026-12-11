@@ -59,6 +59,9 @@ pub struct Scene {
     /// Command words put after every list, named by no item: for tests that read a list of their
     /// own making at the end of the command section.
     pub raw_commands: Vec<u32>,
+    /// Meshes (numbered over all models, in order) whose index buffer a main word of flag 7
+    /// (16-bit) or 8 (8-bit) names, followed by a word holding its index count (0x22, §12.3).
+    pub index_pairs: Vec<usize>,
 }
 
 /// Where a flag-4 word ([`Scene::data_pointers`]) points, relative to the data start.
@@ -360,6 +363,10 @@ pub struct MeshSpec {
     pub bones: Vec<[u8; 2]>,
     /// Two weights per vertex (v8, ubyte × 0.01); empty for none.
     pub weights: Vec<[u8; 2]>,
+    /// Normals (v1, signed bytes × 1/127); empty for none.
+    pub normals: Vec<[i8; 3]>,
+    /// Four bytes of padding at the end of each vertex (component order nibble 12).
+    pub padding: bool,
     /// A fixed colour (v3).
     pub color: Option<[f32; 4]>,
     pub skinning: u16,
@@ -406,6 +413,8 @@ pub fn f24(v: f32) -> u32 {
 /// relocations: (source, kind, byte position).
 #[derive(Default)]
 struct Out {
+    /// Each mesh's index buffer as written: data offset, index count, 16-bit.
+    index_buffers: Vec<(u32, u32, bool)>,
     main: Vec<u8>,
     strings: Vec<u8>,
     commands: Vec<u32>,
@@ -791,6 +800,14 @@ pub fn scene(
         o.put(at, value);
         o.relocs.push((0, 4, at as u32));
     }
+    for &mesh in &scene.index_pairs {
+        assert!(compat == 0x22, "flags 7 and 8 are 0x22's");
+        let (offset, count, wide) = o.index_buffers[mesh];
+        let at = o.alloc(8);
+        o.put(at, offset);
+        o.put(at + 4, count);
+        o.relocs.push((0, if wide { 7 } else { 8 }, at as u32));
+    }
     o.commands.extend(&scene.raw_commands);
 
     let commands: Vec<u8> = o.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1031,6 +1048,9 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     o.main[at + 7] = m.layer;
     // attributes: (format nibble, input register, bytes per vertex, fixed value)
     let mut attrs: Vec<(u32, u32, usize, Option<[f32; 4]>)> = vec![(2 | 2 << 2, 0, 6, None)];
+    if !m.normals.is_empty() {
+        attrs.push((2 << 2, 1, 3, None));
+    }
     if !m.uvs.is_empty() {
         attrs.push((3 | 1 << 2, 4, 8, None));
     }
@@ -1049,6 +1069,9 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
         for p in m.positions[v] {
             raw.extend(p.to_le_bytes());
         }
+        if !m.normals.is_empty() {
+            raw.extend(m.normals[v].map(|n| n as u8));
+        }
         if !m.uvs.is_empty() {
             raw.resize(raw.len().next_multiple_of(4), 0);
             for c in m.uvs[v] {
@@ -1062,6 +1085,9 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
             raw.extend(m.weights[v]);
         }
         raw.resize(raw.len().next_multiple_of(4), 0);
+        if m.padding {
+            raw.extend([0; 4]);
+        }
     }
     let stride = raw.len() / m.positions.len().max(1);
     o.data.resize(o.data.len().next_multiple_of(4), 0);
@@ -1079,6 +1105,11 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
             order |= (i as u32) << (4 * components);
             components += 1;
         }
+    }
+    if m.padding {
+        // the aligned attributes end on a word: the padding follows at once
+        order |= 12 << (4 * components);
+        components += 1;
     }
     let mut cmds = vec![
         cmd(0x201, low),
@@ -1110,7 +1141,12 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     cmds.extend(upload(6, &c6));
     // colours by 1 when fixed (as the samples have it), by 1/255 when stored as bytes
     let colour = if m.color.is_some() { 1.0 } else { 1.0 / 255.0 };
-    let c78 = [colour, 0.0, 1.0, m.scale, 0.01, 0.0, 1.0, 1.0].map(f32::to_bits);
+    let normal = if m.normals.is_empty() {
+        1.0
+    } else {
+        1.0 / 127.0
+    };
+    let c78 = [colour, 0.0, normal, m.scale, 0.01, 0.0, 1.0, 1.0].map(f32::to_bits);
     cmds.extend(upload(7, &c78));
     o.list(at + 8, &cmds);
     // the submesh
@@ -1125,6 +1161,8 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     }
     o.data.resize(o.data.len().next_multiple_of(4), 0);
     let indices = o.data.len() as u32;
+    o.index_buffers
+        .push((indices, m.indices.len() as u32, m.wide));
     if m.wide {
         o.data
             .extend(m.indices.iter().flat_map(|i| i.to_le_bytes()));

@@ -8,7 +8,13 @@
 //! changed in turn (stale stage constants counted); the blend colour is changed where 0x103 is
 //! set; and the first mesh with a visibility bit is toggled (0x22; elsewhere refused). Each edit, in memory, must read
 //! back, and only the words it names may differ. The meshes hidden at load and those with no
-//! bit read are counted. Only counts are printed: no names, paths or addresses.
+//! bit read are counted.
+//!
+//! The mesh check: in every distinct BCH whose models read, the first model with a mesh is
+//! exported to GLB and its first mesh imported back from it. In place, it must read back with the
+//! same index count, the other meshes as they were, and only that mesh's buffers, count words
+//! and box may differ; refusals are counted by reason. Only counts are printed: no names, paths
+//! or addresses.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -20,8 +26,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use citrustool_archive::members::{self, Hooks, MAX_MEMBER, Seen, Step};
 use citrustool_archive::wrap;
 use citrustool_h3d::{self as h3d, Section, Slot, Support};
-use citrustool_model::bch_write::edit_noted;
+use citrustool_model::bch_write::{edit_noted, import};
+use citrustool_model::export::{Format, Options};
+use citrustool_model::import::{ImportOptions, Level};
 use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
+use citrustool_model::render::Textures;
 
 fn files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -323,7 +332,10 @@ fn scrub(why: &str, m: &h3d::H3dModel, x: &h3d::H3dMaterial) -> String {
 }
 
 /// Every BCH of one project file: the file itself (plain or behind a codec) and every member.
+type Check = fn(&[u8], &Mutex<HashSet<(u64, usize)>>, &mut Tally);
+
 fn visit(
+    check: Check,
     root: &Path,
     rel: &str,
     path: &Path,
@@ -364,17 +376,13 @@ fn visit(
     });
 }
 
-#[test]
-#[ignore = "real check over the sample projects"]
-fn bch_material_edits_write_back_in_place_in_the_samples() {
-    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
-        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
-        return;
-    };
+/// Runs `check` over every distinct BCH of the sample projects; None without them.
+fn run(check: Check) -> Option<Tally> {
+    let dir = std::env::var_os("CITRUSTOOL_CIA_DIR")?;
     let projects = Path::new(&dir).join("projects");
     if !projects.is_dir() {
         eprintln!("no projects in CITRUSTOOL_CIA_DIR; skipped");
-        return;
+        return None;
     }
     let mut roots: Vec<PathBuf> = std::fs::read_dir(&projects)
         .unwrap()
@@ -413,7 +421,7 @@ fn bch_material_edits_write_back_in_place_in_the_samples() {
                         let Some((i, rel, path, len)) = jobs.get(k) else {
                             break;
                         };
-                        visit(&roots[*i], rel, path, *len, &seen, &mut t);
+                        visit(check, &roots[*i], rel, path, *len, &seen, &mut t);
                     }
                     t
                 })
@@ -424,6 +432,11 @@ fn bch_material_edits_write_back_in_place_in_the_samples() {
         }
     });
     println!("{} project files", jobs.len());
+    Some(t)
+}
+
+/// Prints the counts and fails on any failure.
+fn report(t: &Tally) {
     for (k, v) in &t.counts {
         println!("{v:>10}  {k}");
     }
@@ -436,6 +449,217 @@ fn bch_material_edits_write_back_in_place_in_the_samples() {
         .filter(|(k, _)| k.ends_with(" files"))
         .map(|(_, v)| v)
         .sum();
-    assert!(files > 0, "no BCH with materials found");
+    assert!(files > 0, "no BCH found");
     assert!(t.errors.is_empty(), "{:#?}", t.errors);
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_material_edits_write_back_in_place_in_the_samples() {
+    let Some(t) = run(check) else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    report(&t);
+}
+
+/// An import report's reason without the model's, its meshes' or its bones' names (whole
+/// words only).
+fn scrub_names(why: &str, m: &citrustool_model::scene::Model) -> String {
+    let mut names: Vec<&str> = std::iter::once(m.name.as_str())
+        .chain(m.meshes.iter().map(|x| x.name.as_str()))
+        .chain(m.bones.iter().map(|b| b.name.as_str()))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut why = why.to_string();
+    for n in names {
+        let mut out = String::new();
+        let mut rest = why.as_str();
+        while let Some(at) = rest.find(n) {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + n.len()..].chars().next();
+            out.push_str(&rest[..at]);
+            if word(before) || word(after) {
+                out.push_str(n);
+            } else {
+                out.push_str("<name>");
+            }
+            rest = &rest[at + n.len()..];
+        }
+        out.push_str(rest);
+        why = out;
+    }
+    why
+}
+
+/// One BCH: its first model with a mesh exported to GLB, and that model's first mesh brought
+/// back from it. In place, it must read back with the same index count, and only its buffers,
+/// count words and box may change.
+fn mesh_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
+    let Some(compat) = b.get(4).copied() else {
+        return;
+    };
+    if h3d::support(compat, Slot::Models) != Support::Read {
+        return;
+    }
+    if !seen.lock().unwrap().insert(hash_of(b)) {
+        return;
+    }
+    let c = format!("{compat:#04x}");
+    let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    let b = &b[..extent];
+    let Ok(bch) = h3d::Bch::parse(b) else {
+        return t.add(format!("{c} does not parse"));
+    };
+    let Ok(models) = h3d::models(&bch) else {
+        return t.add(format!("{c} model slot not read"));
+    };
+    let Some(hm) = models.iter().flatten().find(|m| !m.meshes.is_empty()) else {
+        return t.add(format!("{c} files without a mesh"));
+    };
+    let Ok(read) = citrustool_model::bch::read(b) else {
+        return t.fail(format!("{c} scene not read"));
+    };
+    let Some(model) = read.models.iter().find(|s| s.name == hm.name) else {
+        return t.fail(format!("{c} model not in the scene"));
+    };
+    t.add(format!("{c} files"));
+    let options = Options {
+        format: Format::Glb,
+        textures: false,
+        hidden_meshes: true,
+        ..Options::default()
+    };
+    let glb = match citrustool_model::export::files(model, &Textures::default(), &options, &[]) {
+        Ok((out, _)) => out.into_iter().next().unwrap().bytes,
+        // the export's own refusal (a model without triangles), outside the import: counted
+        Err(e) => {
+            return t.add(format!(
+                "{c} first mesh not exported: {}",
+                scrub_names(&e.to_string(), model)
+            ));
+        }
+    };
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let mut gltf = match citrustool_model::gltf_in::parse(
+        &glb[20..20 + json_len],
+        &glb[20 + json_len + 8..],
+    ) {
+        Ok(g) => g,
+        Err(_) => {
+            return t.add(format!(
+                "{c} first mesh not exported: its glTF does not parse"
+            ));
+        }
+    };
+    gltf.meshes.retain(|m| m.source == Some(0));
+    if gltf.meshes.is_empty() {
+        return t.add(format!("{c} first mesh not in the export (no triangles)"));
+    }
+    let done = match import(b, &hm.name, &gltf, &ImportOptions::default()) {
+        Ok(d) => d,
+        Err(e) => {
+            return t.fail(format!(
+                "{c} import: {}",
+                scrub_names(&e.to_string(), model)
+            ));
+        }
+    };
+    for (_, why) in &done.report.refused {
+        t.add(format!("{c} refused: {}", scrub_names(why, model)));
+    }
+    if done.report.done.is_empty() {
+        if done.bytes != b {
+            t.fail(format!("{c} refused, yet bytes changed"));
+        }
+        return;
+    }
+    if done.report.done.iter().any(|m| m.level != Level::InPlace) || done.bytes.len() != b.len() {
+        return t.fail(format!("{c} not in place"));
+    }
+    // what may differ: the first mesh's buffers, its count words (and their main copies), its
+    // box and centre
+    let Ok(after) = h3d::Bch::parse(&done.bytes) else {
+        return t.fail(format!("{c} does not parse after"));
+    };
+    let Some(new_hm) = h3d::models(&after)
+        .ok()
+        .and_then(|v| v.into_iter().flatten().find(|m| m.name == hm.name))
+    else {
+        return t.fail(format!("{c} model gone after"));
+    };
+    let main = bch.span(Section::Main).offset as usize;
+    let commands = bch.span(Section::Commands).offset as usize;
+    let data = bch.span(Section::Data).offset as usize;
+    let (x, y) = (&hm.meshes[0], &new_hm.meshes[0]);
+    let mut allowed: Vec<std::ops::Range<usize>> = Vec::new();
+    if let Some(s) = y.layout.start {
+        let s = s as usize;
+        allowed.push(s..s + (y.vertices * y.layout.stride) as usize);
+    }
+    for (p, sub) in y.places.submeshes.iter().zip(&y.submeshes) {
+        for (d, draw) in p.draws.iter().zip(&sub.draws) {
+            let s = data + d.offset as usize;
+            allowed.push(s..s + draw.indices.len() * usize::from(d.width));
+        }
+        if let Some((list, words)) = p.list
+            && let Ok(found) =
+                h3d::command_words(b, commands + list as usize, words as usize, 0x228)
+        {
+            allowed.extend(found.iter().map(|w| w.at..w.at + 4));
+        }
+    }
+    for r in bch.relocs() {
+        if r.source() == 0 && matches!(r.flag, 7 | 8) {
+            let at = main + r.position() as usize + 4;
+            allowed.push(at..at + 4);
+        }
+    }
+    if let Some(v) = x.places.box_at {
+        allowed.push(main + v as usize..main + v as usize + 60);
+    }
+    let at = main + x.places.at as usize;
+    allowed.push(at + 32..at + 44);
+    let outside = (0..b.len())
+        .filter(|&k| b[k] != done.bytes[k] && !allowed.iter().any(|r| r.contains(&k)))
+        .count();
+    if outside > 0 {
+        return t.fail(format!("{c} bytes changed outside the mesh"));
+    }
+    if done.bytes == b {
+        t.add(format!("{c} re-imported byte for byte"));
+    }
+    let Some(back) = citrustool_model::bch::read(&done.bytes)
+        .ok()
+        .and_then(|r| r.models.into_iter().find(|m| m.name == hm.name))
+    else {
+        return t.fail(format!("{c} scene not read after"));
+    };
+    let (old, new) = (&model.meshes[0], &back.meshes[0]);
+    if old.indices.len() != new.indices.len() {
+        return t.fail(format!("{c} index count differs"));
+    }
+    t.add(format!("{c} first mesh re-imported in place"));
+    match new.positions.len().cmp(&old.positions.len()) {
+        std::cmp::Ordering::Equal => t.add(format!("{c} vertex count read back the same")),
+        std::cmp::Ordering::Less => t.add(format!("{c} vertex count lower: alike vertices merged")),
+        std::cmp::Ordering::Greater => t.fail(format!("{c} vertex count higher")),
+    }
+    for (k, (p, q)) in model.meshes.iter().zip(&back.meshes).enumerate().skip(1) {
+        if format!("{p:?}") != format!("{q:?}") {
+            return t.fail(format!("{c} mesh {k} changed"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_meshes_come_back_in_place_in_the_samples() {
+    let Some(t) = run(mesh_check) else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    report(&t);
 }

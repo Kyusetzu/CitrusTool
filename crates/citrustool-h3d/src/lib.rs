@@ -47,7 +47,8 @@ pub use light::{H3dLight, lights};
 pub use lut::{H3dLut, luts};
 pub use material::{H3dMaterial, H3dParams, H3dStage};
 pub use model::{
-    H3dAttribute, H3dBox, H3dDraw, H3dMesh, H3dModel, H3dSubmesh, H3dVertexLayout, models,
+    H3dAttribute, H3dBox, H3dDraw, H3dDrawPlace, H3dMesh, H3dMeshPlaces, H3dModel, H3dSubmesh,
+    H3dSubmeshPlaces, H3dVertexLayout, models,
 };
 pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Listing, Section, Slot, Support, animation_listing, support};
@@ -734,6 +735,52 @@ mod tests {
         assert_eq!(rigid.size, [1.0, 1.0, 0.0]);
         assert_eq!(rigid.excess([1.0, 0.0, 0.0]), 0.0);
         assert!(rigid.excess([2.0, 0.0, 0.0]) > 0.4);
+    }
+
+    #[test]
+    fn a_mesh_gives_the_places_a_writer_patches() {
+        for compat in [0x04u8, 0x07, 0x08, 0x20, 0x21, 0x22] {
+            let b = testing::scene(compat, 15, &[("tex", 8, 8, 0, 1)], &testing::model_scene());
+            let bch = Bch::parse(&b).unwrap();
+            let m = models(&bch).unwrap().remove(0).unwrap();
+            let main = bch.span(Section::Main).offset as usize;
+            let commands = bch.span(Section::Commands).offset as usize;
+            let data = bch.span(Section::Data).offset;
+            let item = model_item(&b, 0);
+            for (i, mesh) in m.meshes.iter().enumerate() {
+                let p = &mesh.places;
+                assert_eq!(
+                    main + p.at as usize,
+                    main + u32_at(&b, item + 64) as usize + 56 * i,
+                    "{compat:#x}"
+                );
+                let at = main + p.at as usize;
+                assert_eq!(p.list, (u32_at(&b, at + 8), u32_at(&b, at + 12)));
+                let (section, offset) = p.buffer.unwrap();
+                assert_eq!(section, Section::Data);
+                assert_eq!(mesh.layout.start, Some(data + offset));
+                // the 0x203 word holds the buffer's offset
+                assert_eq!(u32_at(&b, commands + p.vertex_word as usize), offset);
+                let values = p.box_at.unwrap();
+                assert_eq!(
+                    f32::from_bits(u32_at(&b, main + values as usize)),
+                    mesh.bounds.unwrap().center[0]
+                );
+                assert_eq!(p.submeshes.len(), mesh.submeshes.len());
+                for (s, sub) in p.submeshes.iter().zip(&mesh.submeshes) {
+                    let list = s.list.unwrap();
+                    assert_eq!(s.draws.len(), sub.draws.len());
+                    for (d, draw) in s.draws.iter().zip(&sub.draws) {
+                        assert_eq!(u32_at(&b, commands + d.address as usize), d.offset);
+                        assert_eq!(d.width, if draw.wide { 2 } else { 1 });
+                        let words =
+                            command_words(&b, commands + list.0 as usize, list.1 as usize, 0x228)
+                                .unwrap();
+                        assert_eq!(u32_at(&b, words[0].at), draw.indices.len() as u32);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -2797,17 +2797,14 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
         o.flip_v = Some(flipped);
     }
     let hover = if open.bch {
-        crate::model::NO_IMPORT
+        "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
+         saved. A BCH takes meshes that fit their buffers"
     } else {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
     };
     if ui
-        .add_enabled(
-            !open.bch,
-            widgets::tonal(&t, "Import mesh…").icon(Icon::Upload),
-        )
+        .add(widgets::tonal(&t, "Import mesh…").icon(Icon::Upload))
         .on_hover_text(hover)
-        .on_disabled_hover_text(hover)
         .clicked()
     {
         out.import = rfd::FileDialog::new()
@@ -4330,6 +4327,62 @@ mod tests {
     }
 
     #[test]
+    fn bch_import_shows_first_and_saves() {
+        use citrustool_model::export::{Format, Options, files};
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let before = citrustool_h3d::testing::bch_model();
+            let (f, path, mut h) = bch_material(theme, &before);
+            assert_eq!(h.ctx.theme(), theme);
+            h.get_by_label("File").click();
+            h.run();
+            let button = h.get_by_label("Import mesh…");
+            assert!(!button.accesskit_node().is_disabled(), "{theme:?}");
+            // the model exported at twice its size, read back as if at four times
+            let glb = f.dir.path().join("back.glb");
+            let o = open(&h);
+            let options = Options {
+                format: Format::Glb,
+                textures: false,
+                hidden_meshes: true,
+                scale: 2.0,
+                ..Options::default()
+            };
+            let (out, _) = files(&o.models[0], &o.textures, &options, &[]).unwrap();
+            std::fs::write(&glb, &out[0].bytes).unwrap();
+            let pane = &mut h.state_mut().model_panes[0];
+            pane.open.as_mut().unwrap().import_options.scale = Some(4.0);
+            pane.start_import(&glb);
+            h.run();
+            let (summary, bytes) = {
+                let pending = open(&h).pending.as_ref().expect("an import waits");
+                (pending.summary.clone(), pending.bytes.clone())
+            };
+            assert!(h.query_by_label(&summary).is_some(), "the report shows");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "not yet saved");
+            let pane = &mut h.state_mut().model_panes[0];
+            pane.open
+                .as_mut()
+                .unwrap()
+                .pending
+                .as_mut()
+                .unwrap()
+                .without_refused = true;
+            h.run();
+            h.get_by_label("Save to project").click_accesskit();
+            h.run();
+            assert!(open(&h).pending.is_none(), "{:?}", open(&h).status);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "{theme:?}: the import's bytes"
+            );
+            h.get_by_label("Restore original").click_accesskit();
+            h.run();
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{theme:?}");
+        }
+    }
+
+    #[test]
     fn bch_edit_tab_changes_a_colour() {
         use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -4337,7 +4390,7 @@ mod tests {
             let (_f, path, mut h) = bch_material(theme, &before);
             assert_eq!(open(&h).chosen, Some(Part::Material(0)));
             assert_eq!(h.ctx.theme(), theme);
-            // texture transforms are not read yet: their fields stay closed, and so the import
+            // texture transforms are not read yet: their fields stay closed
             assert!(
                 h.query_by_label_contains("texture transforms: not read yet")
                     .is_some()

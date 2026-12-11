@@ -69,6 +69,47 @@ pub struct H3dMesh {
     /// +0 high half, +4 byte 2, the reset list and its word count (+24, +28), +48 and the
     /// metadata dict's offset (+52), as (offset, word).
     pub raw: Vec<(u32, u32)>,
+    /// Where a writer finds the mesh's parts in the file.
+    pub places: H3dMeshPlaces,
+}
+
+/// Where a mesh's parts lie: main offsets, command-section offsets of command lists and of
+/// their parameter words, and section-relative buffer offsets.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct H3dMeshPlaces {
+    /// The 56-byte mesh item, in main.
+    pub at: u32,
+    /// The vertex-setup list (mesh +8, +12): its start in the command section and its words.
+    pub list: (u32, u32),
+    /// The command-section offset of the 0x203 word (the vertex buffer's offset); 0 without one.
+    pub vertex_word: u32,
+    /// The vertex buffer: its section (data or extended data) and its offset there.
+    pub buffer: Option<(Section, u32)>,
+    /// The 15 floats of the type-4 box (centre, axes, size), in main.
+    pub box_at: Option<u32>,
+    pub submeshes: Vec<H3dSubmeshPlaces>,
+}
+
+/// Where a submesh's parts lie.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct H3dSubmeshPlaces {
+    /// The 52-byte submesh item, in main.
+    pub at: u32,
+    /// The index list (submesh +44, +48): its start in the command section and its words.
+    pub list: Option<(u32, u32)>,
+    /// One per draw, in the order of [`H3dSubmesh::draws`].
+    pub draws: Vec<H3dDrawPlace>,
+}
+
+/// Where a draw's index buffer lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3dDrawPlace {
+    /// The command-section offset of the 0x227 word.
+    pub address: u32,
+    /// The index buffer's offset in the data.
+    pub offset: u32,
+    /// Bytes per index: 2 or 1.
+    pub width: u8,
 }
 
 /// A mesh's box (survey §5.2, type-4 metadata): its centre, a 3×3 matrix whose columns are its
@@ -428,6 +469,15 @@ fn mesh(
         .list(at + 8)?
         .ok_or_else(|| bad("mesh", "it has no vertex list"))?;
     let layout = layout(ctx, compat, &list)?;
+    let mut places = H3dMeshPlaces {
+        at,
+        list: (ctx.word(at + 8)?, ctx.word(at + 12)?),
+        ..H3dMeshPlaces::default()
+    };
+    if let Some(w) = list.iter().find(|w| w.register == 0x203) {
+        places.vertex_word = w.at;
+        places.buffer = buffer_of(ctx, compat, &list).ok();
+    }
     // submeshes (52 bytes each)
     let count = ctx.word(at + 20)?;
     let mut submeshes = Vec::new();
@@ -437,7 +487,9 @@ fn mesh(
             .ok_or_else(|| bad("mesh", "its submeshes have no offset"))?;
         ctx.array(base, count, 52, "submeshes")?;
         for i in 0..count {
-            submeshes.push(submesh(ctx, compat, base + 52 * i, budget)?);
+            let (sub, place) = submesh(ctx, compat, base + 52 * i, budget)?;
+            submeshes.push(sub);
+            places.submeshes.push(place);
         }
     }
     let highest = submeshes
@@ -472,7 +524,10 @@ fn mesh(
         submeshes,
         vertices,
         bounds: match ctx.offset(at + 52)? {
-            Some(dict) => bounds(ctx, dict)?,
+            Some(dict) => bounds(ctx, dict)?.map(|(b, values)| {
+                places.box_at = Some(values);
+                b
+            }),
             None => None,
         },
         raw: vec![
@@ -483,12 +538,13 @@ fn mesh(
             (48, ctx.word(at + 48)?),
             (52, ctx.word(at + 52)?),
         ],
+        places,
     })
 }
 
 /// The type-4 entry of a mesh's metadata dict (survey §5.2): an offset to 12-byte entries, their
 /// count and a name tree; each entry a name, a u16 type, a u16 count and an offset to its values.
-fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<H3dBox>, H3dError> {
+fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<(H3dBox, u32)>, H3dError> {
     ctx.item(dict, 12, "mesh metadata")?;
     let count = ctx.word(dict + 4)?;
     if count == 0 {
@@ -507,11 +563,14 @@ fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<H3dBox>, H3dError> {
             .offset(e + 8)?
             .ok_or_else(|| bad("mesh box", "its values have no offset"))?;
         ctx.item(values, 60, "mesh box")?;
-        return Ok(Some(H3dBox {
-            center: ctx.floats(values)?,
-            axes: ctx.floats(values + 12)?,
-            size: ctx.floats(values + 48)?,
-        }));
+        return Ok(Some((
+            H3dBox {
+                center: ctx.floats(values)?,
+                axes: ctx.floats(values + 12)?,
+                size: ctx.floats(values + 48)?,
+            },
+            values,
+        )));
     }
     Ok(None)
 }
@@ -645,7 +704,12 @@ fn layout(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<H3dVertexLayout, H3dE
     })
 }
 
-fn submesh(ctx: &mut Ctx, compat: u8, at: u32, budget: &mut u64) -> Result<H3dSubmesh, H3dError> {
+fn submesh(
+    ctx: &mut Ctx,
+    compat: u8,
+    at: u32,
+    budget: &mut u64,
+) -> Result<(H3dSubmesh, H3dSubmeshPlaces), H3dError> {
     ctx.take(at, "submesh")?;
     let skinning = ctx.half(at)?;
     let n = ctx.half(at + 2)?;
@@ -656,7 +720,12 @@ fn submesh(ctx: &mut Ctx, compat: u8, at: u32, budget: &mut u64) -> Result<H3dSu
         .map(|i| ctx.half(at + 4 + 2 * i))
         .collect::<Result<Vec<_>, _>>()?;
     let mut draws = Vec::new();
+    let mut places = H3dSubmeshPlaces {
+        at,
+        ..H3dSubmeshPlaces::default()
+    };
     if let Some(list) = ctx.list(at + 44)? {
+        places.list = Some((ctx.word(at + 44)?, ctx.word(at + 48)?));
         let (mut address, mut count, mut mode) = (None, 0u32, 0u8);
         let mut drawn = false;
         for w in list.iter() {
@@ -666,7 +735,9 @@ fn submesh(ctx: &mut Ctx, compat: u8, at: u32, budget: &mut u64) -> Result<H3dSu
                 0x25E => mode = ((w.value >> 8) & 3) as u8,
                 0x22F => {
                     if let Some(a) = address {
-                        draws.push(draw(ctx, compat, a, count, mode, budget)?);
+                        let (d, place) = draw(ctx, compat, a, count, mode, budget)?;
+                        draws.push(d);
+                        places.draws.push(place);
                         drawn = true;
                     }
                 }
@@ -674,14 +745,19 @@ fn submesh(ctx: &mut Ctx, compat: u8, at: u32, budget: &mut u64) -> Result<H3dSu
             }
         }
         if !drawn && let Some(a) = address {
-            draws.push(draw(ctx, compat, a, count, mode, budget)?);
+            let (d, place) = draw(ctx, compat, a, count, mode, budget)?;
+            draws.push(d);
+            places.draws.push(place);
         }
     }
-    Ok(H3dSubmesh {
-        skinning,
-        bones,
-        draws,
-    })
+    Ok((
+        H3dSubmesh {
+            skinning,
+            bones,
+            draws,
+        },
+        places,
+    ))
 }
 
 fn draw(
@@ -691,7 +767,7 @@ fn draw(
     count: u32,
     mode: u8,
     budget: &mut u64,
-) -> Result<H3dDraw, H3dError> {
+) -> Result<(H3dDraw, H3dDrawPlace), H3dError> {
     let width = match ctx
         .gpu_flag(address.at)
         .and_then(|f| mesh_address(compat, f))
@@ -723,11 +799,18 @@ fn draw(
     } else {
         bytes.iter().map(|&b| u32::from(b)).collect()
     };
-    Ok(H3dDraw {
-        mode,
-        wide: width == 2,
-        indices,
-    })
+    Ok((
+        H3dDraw {
+            mode,
+            wide: width == 2,
+            indices,
+        },
+        H3dDrawPlace {
+            address: address.at,
+            offset,
+            width: width as u8,
+        },
+    ))
 }
 
 #[cfg(test)]

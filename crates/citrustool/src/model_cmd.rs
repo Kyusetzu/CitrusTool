@@ -360,17 +360,6 @@ pub fn parse_map_edit(text: &str) -> Result<MapEdit, String> {
     })
 }
 
-/// The plain bytes of the model file `file`, which must be one meshes can be imported into: a
-/// BCH's are not written yet.
-fn importable(project: &ModelProject, file: &str) -> Result<Vec<u8>> {
-    use citrustool_model::project::SceneKind;
-    let bytes = project.read(file)?;
-    if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
-        bail!("BCH mesh import: not written yet");
-    }
-    Ok(bytes)
-}
-
 /// Changes a model of `file`; with `dry_run` only says what would change.
 pub fn edit_model(
     dir: &Path,
@@ -464,7 +453,7 @@ pub fn import_model(
             .next()
             .ok_or_else(|| anyhow!("{file} holds no model"))?,
     };
-    let bytes = importable(&project, file)?;
+    let bytes = project.read(file)?;
     let read =
         gltf_in::read_file(gltf).with_context(|| format!("cannot read {}", gltf.display()))?;
     let options = ImportOptions {
@@ -472,7 +461,10 @@ pub fn import_model(
         scale: flags.scale,
         flip_v: flags.flip_v.then_some(true),
     };
-    let done = import(&bytes, &name, &read, &options)?;
+    let done = match SceneKind::of(&bytes) {
+        Some(SceneKind::Bch) => bch_write::import(&bytes, &name, &read, &options)?,
+        _ => import(&bytes, &name, &read, &options)?,
+    };
     let mut text = import_summary(&done.report);
     if flags.dry_run {
         text.push_str("Nothing written; --apply writes it.\n");
@@ -920,17 +912,66 @@ mod tests {
     }
 
     #[test]
-    fn import_into_a_bch_is_refused() {
+    fn import_into_a_bch_goes_in_place_and_restores() {
         use citrustool_h3d::testing::bch_model;
         let file = "0000/romfs/a/m.bch";
         let dir = project(&BTreeMap::from([(file, bch_model())]));
-        let glb = dir.path().join("none.glb");
-        let err = import_model(dir.path(), file, None, &glb, &ImportFlags::default()).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "BCH mesh import: not written yet",
-            "{err:#}"
-        );
+        let out = tempfile::tempdir().unwrap();
+        let flags = ExportFlags {
+            target: None,
+            format: Some(Format::Glb),
+            up: None,
+            scale: None,
+            flip_v: false,
+            no_skeleton: false,
+            no_normals: false,
+            no_colors: false,
+            no_textures: true,
+            alpha: None,
+            hidden: true,
+        };
+        export_models(
+            dir.path(),
+            file,
+            None,
+            out.path(),
+            &flags,
+            &ExportAnimation::default(),
+        )
+        .unwrap();
+        let glb = out.path().join("thing.glb");
+        // the arm goes in place; the body is a strip, whose mode is not written
+        let dry = ImportFlags {
+            dry_run: true,
+            ..ImportFlags::default()
+        };
+        let text = import_model(dir.path(), file, None, &glb, &dry).unwrap();
+        assert!(text.contains("arm: 3 to 3 vertices"), "{text}");
+        assert!(text.contains("primitive mode"), "{text}");
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
+        // read as exported at twice the size: the arm comes back at half its size
+        let skip = ImportFlags {
+            skip_refused: true,
+            scale: Some(2.0),
+            ..ImportFlags::default()
+        };
+        let text = import_model(dir.path(), file, None, &glb, &skip).unwrap();
+        assert!(text.contains("Changed"), "{text}");
+        let read = citrustool_model::gltf_in::read_file(&glb).unwrap();
+        let expect = citrustool_model::bch_write::import(
+            &bch_model(),
+            "thing",
+            &read,
+            &citrustool_model::import::ImportOptions {
+                scale: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(expect.bytes, bch_model());
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), expect.bytes);
+        let said = restore_model(dir.path(), file).unwrap();
+        assert!(said.contains("restored"), "{said}");
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
     }
 
