@@ -240,8 +240,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
 /// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA". 5: a
 /// BCH by its counts of models, textures and animations. 6: a BCH that ends before its counts
-/// is not readable.
-pub const VERDICT_JUDGE: u32 = 6;
+/// is not readable. 7: Game Freak text by its header and size.
+pub const VERDICT_JUDGE: u32 = 7;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -489,6 +489,9 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"CRAG" => garc(head),
         b"BG4\0" if citrustool_archive::bg4::is_bg4(head, len) => {
             container_kind(citrustool_archive::Kind::Bg4, head, len)?
+        }
+        _ if citrustool_text::gftext::head_says_gf(head, len) => {
+            FileKind::new(Category::Text, "GF text")
         }
         _ if is_cia(head, len) => FileKind::new(Category::Archive, "CIA"),
         _ => match (footer(tail, len), ext) {
@@ -1103,6 +1106,17 @@ mod tests {
 
     fn kind(name: &str, head: &[u8]) -> Option<FileKind> {
         detect_bytes(name, head, &[], head.len() as u64)
+    }
+
+    #[test]
+    fn gf_text_is_tagged_by_its_header_and_size() {
+        let bytes = citrustool_text::testing::gf_text(&["one", "two"]);
+        let k = kind("0", &bytes).unwrap();
+        assert_eq!((k.category, k.format), (Category::Text, "GF text"));
+        // one byte more, and the size no longer matches
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(kind("0", &longer).is_none_or(|k| k.format != "GF text"));
     }
 
     #[test]
@@ -1829,9 +1843,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                11,
-                9,
-                6,
+                12,
+                10,
+                7,
                 "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
                  07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
                  08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \

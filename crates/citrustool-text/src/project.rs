@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::TextError;
 use crate::bcfnt::FontWidths;
+use crate::gftext;
 use crate::lms::TextFile;
 use crate::profile::{FileClass, Profile};
 
@@ -35,6 +36,32 @@ fn split_member(path: &str) -> (&str, Option<&str>) {
 }
 
 /// The extension a file's magic gives it, for a text file under another name (an MSBT as `.dat`).
+/// The extension a Game Freak text file is named with (it has none of its own): its class's
+/// glob in the generic profile.
+const GF_EXT: &str = "gftext";
+
+/// Whether the file at `path` is a GARC, by its magic.
+fn is_garc(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).is_ok_and(|mut f| f.read_exact(&mut magic).is_ok())
+        && &magic == b"CRAG"
+}
+
+/// Whether `bytes`, read at `path`, are Game Freak text: a file named no MSBT that passes the
+/// strict check.
+fn is_gf(path: &str, bytes: &[u8]) -> bool {
+    umsbt_or_msbt(path).is_none() && gftext::is_gf_text(bytes)
+}
+
+/// The text file of `bytes` read at `path`: Game Freak text, an MSBT or a UMSBT.
+fn parse_text(path: &str, bytes: &[u8]) -> Result<TextFile, TextError> {
+    if is_gf(path, bytes) {
+        return TextFile::parse_gf(bytes);
+    }
+    TextFile::parse(bytes, umsbt_or_msbt(path) == Some(true))
+}
+
 fn content_ext(head: &[u8]) -> Option<&'static str> {
     match head.get(..8)? {
         b"MsgStdBn" => Some("msbt"),
@@ -321,8 +348,10 @@ impl TextProject {
                 let mut found = Vec::new();
                 walk_all(&romfs, "", &mut found);
                 for rel in found {
-                    // a look at the start first: most files are no archives, and models are large
-                    if !members::may_walk(&romfs.join(&rel)) {
+                    // a look at the start first: most files are no archives, and models are large;
+                    // a GARC only for its Game Freak text (its other members come from the tree)
+                    let garc = self.all_containers && is_garc(&romfs.join(&rel));
+                    if !garc && !members::may_walk(&romfs.join(&rel)) {
                         continue;
                     }
                     let file = format!("{folder}/romfs/{rel}");
@@ -336,10 +365,30 @@ impl TextProject {
                     let _ = members::walk(&self.root, &file, &mut |m| {
                         let member = &m.address[file.len() + IN_ARCHIVE.len()..];
                         let name = member.rsplit(IN_ARCHIVE).next().unwrap_or(member);
+                        if garc {
+                            // Game Freak text sits right in its GARC, by the strict check
+                            if gftext::head_says_gf(m.head, m.len)
+                                && self
+                                    .bytes_at(&self.root, m.address)
+                                    .is_ok_and(|b| gftext::is_gf_text(&b))
+                            {
+                                let named = with_ext(member, Some(GF_EXT));
+                                out.push((
+                                    folder.clone(),
+                                    rel.clone(),
+                                    member.to_string(),
+                                    m.len,
+                                    named,
+                                ));
+                            }
+                            return members::Step::Skip;
+                        }
                         let ext = if listed_ext(name) {
                             None
                         } else {
-                            match content_ext(m.head) {
+                            match content_ext(m.head)
+                                .or_else(|| gftext::head_says_gf(m.head, m.len).then_some(GF_EXT))
+                            {
                                 Some(ext) => Some(ext),
                                 None => return members::Step::Enter,
                             }
@@ -455,7 +504,9 @@ impl TextProject {
         let bytes = self.bytes_at(&self.root, path)?;
         // a numbered member is messages or a flow only by its content
         if self.by_content(path)
-            && !(bytes.starts_with(b"MsgStdBn") || bytes.starts_with(b"MsgFlwBn"))
+            && !(bytes.starts_with(b"MsgStdBn")
+                || bytes.starts_with(b"MsgFlwBn")
+                || gftext::is_gf_text(&bytes))
         {
             return Err(TextError::NotText(path.to_string()));
         }
@@ -560,7 +611,7 @@ impl TextProject {
             return Err(TextError::NotText(path.to_string()));
         }
         let bytes = self.read(path)?;
-        TextFile::parse(&bytes, umsbt_or_msbt(path) == Some(true))
+        parse_text(path, &bytes)
     }
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
@@ -640,7 +691,7 @@ impl TextProject {
     /// The file as unpacked, if CitrusTool-Text saved it since.
     pub fn original(&self, path: &str) -> Result<Option<TextFile>, TextError> {
         match self.original_bytes(path)? {
-            Some(bytes) => TextFile::parse(&bytes, umsbt_or_msbt(path) == Some(true)).map(Some),
+            Some(bytes) => parse_text(path, &bytes).map(Some),
             None => Ok(None),
         }
     }
@@ -692,6 +743,24 @@ impl TextProject {
 
     /// Writes `file` to `path`, keeping the file as it was before the first save.
     pub fn save(&self, path: &str, file: &TextFile) -> Result<SaveReport, TextError> {
+        if let Some(why) = file.problem() {
+            return Err(TextError::Project(format!("{path}: {why}")));
+        }
+        if file.is_gf() {
+            // a code may be typed new only when known, with its arity
+            let now = self.load(path)?;
+            for (index, message) in file.parts[0].messages.iter().enumerate() {
+                let old = now.parts[0]
+                    .messages
+                    .get(index)
+                    .map_or(&[][..], |m| m.tokens());
+                if message.is_edited() {
+                    crate::gfcodes::check_new(old, message.tokens()).map_err(|why| {
+                        TextError::Project(format!("{path}, line {index}: {why}"))
+                    })?;
+                }
+            }
+        }
         for (p, part) in file.parts.iter().enumerate() {
             for (index, message) in part.messages.iter().enumerate() {
                 if message.is_edited() && !part.encoding.can_encode(&message.plain_text()) {
@@ -1009,7 +1078,10 @@ impl TextProject {
             Ok(full) if member.is_none() => return with_ext(path, sniff_ext(&full)),
             Ok(_) => self.bytes_at(&self.root, path).unwrap_or_default(),
         };
-        with_ext(path, content_ext(&head))
+        with_ext(
+            path,
+            content_ext(&head).or_else(|| gftext::is_gf_text(&head).then_some(GF_EXT)),
+        )
     }
 
     /// The font a class's text box is measured with, from the first content that has it.

@@ -39,14 +39,14 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// particle sets apart from its models, CRI audio only in a CPK. 9: a limit on the bytes
 /// unpacked per archive ([`Limits::decoded`]). 10: a BCH by its counts of models, textures and
 /// animations, the note only where it is not read. 11: a BCH that ends before its counts is
-/// not readable.
-const RULES: u32 = 11;
+/// not readable. 12: Game Freak text by its header and size.
+const RULES: u32 = 12;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
 /// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8. 7: as `RULES` 9. 8: as
-/// `RULES` 10. 9: as `RULES` 11.
-const NESTED_RULES: u32 = 9;
+/// `RULES` 10. 9: as `RULES` 11. 10: as `RULES` 12.
+const NESTED_RULES: u32 = 10;
 
 /// [`RULES`] and [`NESTED_RULES`], for the test that pins them to the BCH gate table.
 #[cfg(test)]

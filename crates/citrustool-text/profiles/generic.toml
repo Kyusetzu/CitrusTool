@@ -11,6 +11,11 @@ label = "Messages"
 globs = ["**/*.msbt", "**/*.umsbt"]
 
 [[class]]
+id = "gf-text"
+label = "Game Freak text"
+globs = ["**/*.gftext"]
+
+[[class]]
 id = "flow"
 label = "Message flow"
 globs = ["**/*.msbf"]

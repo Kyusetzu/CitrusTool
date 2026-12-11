@@ -734,6 +734,23 @@ mod restore_tests {
     use super::*;
 
     #[test]
+    fn gf_text_shows_sets_and_checks_by_address() {
+        let garc = "0000/romfs/a/0/7/1";
+        let gf = citrustool_text::testing::gf_text(&["Hello", "Bye"]);
+        let bytes = citrustool_archive::testing::garc_bytes(0x0600, 4, &[vec![(0, gf, 0)]]);
+        let dir = citrustool_text::testing::project_with(&[(garc, bytes)]);
+        let path = format!("{garc}::0000");
+        let shown = show_text(dir.path(), &path, None, None).unwrap();
+        assert!(shown.contains("Bye"), "{shown}");
+        set_text(dir.path(), &path, None, &Which::Index(1), "Later{pua:E07F}").unwrap();
+        let shown = show_text(dir.path(), &path, None, None).unwrap();
+        assert!(shown.contains("Later{pua:E07F}"), "{shown}");
+        assert!(set_text(dir.path(), &path, None, &Which::Index(1), "{gf:7777}").is_err());
+        let (report, _) = check_text(dir.path(), None).unwrap();
+        assert!(!report.to_ascii_lowercase().contains("box"), "{report}");
+    }
+
+    #[test]
     fn restore_brings_a_plain_text_file_back() {
         let file = "0000/romfs/face/E00_m.txt";
         let bytes = b"// \x96\xda\r\nA=1\r\n".to_vec();

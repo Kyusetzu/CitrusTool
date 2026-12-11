@@ -1279,3 +1279,142 @@ fn with_the_tree_listing_containers_only_darc_members_are_indexed() {
         "SARC and NARC come from the file tree"
     );
 }
+
+const GF_GARC: &str = "0000/romfs/a/0/7/1";
+
+/// A GARC whose entry 0 is Game Freak text and entry 1 is not text.
+fn gf_project() -> (tempfile::TempDir, TextProject) {
+    use citrustool_archive::testing::garc_bytes;
+    let gf = crate::testing::gf_text(&["Hello", "Bye"]);
+    let garc = garc_bytes(
+        0x0600,
+        4,
+        &[vec![(0, gf, 0)], vec![(0, b"not text at all".to_vec(), 0)]],
+    );
+    let dir = project_with(&[(GF_GARC, garc)]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    (dir, project)
+}
+
+#[test]
+fn gf_members_are_listed_and_read() {
+    let (_dir, project) = gf_project();
+    let gf: Vec<TextEntry> = project
+        .files()
+        .into_iter()
+        .filter(|e| e.path.starts_with(GF_GARC))
+        .collect();
+    assert_eq!(gf.len(), 1, "{gf:?}");
+    assert_eq!(gf[0].path, format!("{GF_GARC}::0000"));
+    assert_eq!(gf[0].class.as_ref().map(|c| c.id.as_str()), Some("gf-text"));
+    assert!(gf[0].editable());
+    let file = project.load(&gf[0].path).unwrap();
+    assert!(file.is_gf());
+    assert_eq!(file.parts[0].messages[1].plain_text(), "Bye");
+    assert!(project.load(&format!("{GF_GARC}::0001")).is_err());
+}
+
+#[test]
+fn a_grown_gf_member_saves_and_restores_in_its_garc() {
+    let (dir, project) = gf_project();
+    let before = std::fs::read(dir.path().join(GF_GARC)).unwrap();
+    let path = format!("{GF_GARC}::0000");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![
+        Token::Text("Hello, a much longer line ".into()),
+        Token::Pua(0xE07F),
+    ]);
+    project.save(&path, &file).unwrap();
+    let again = project.load(&path).unwrap();
+    assert_eq!(
+        again.parts[0].messages[0].tokens(),
+        file.parts[0].messages[0].tokens()
+    );
+    assert_eq!(again.parts[0].messages[1].plain_text(), "Bye");
+    let sibling = citrustool_archive::members::read(dir.path(), &format!("{GF_GARC}::0001"));
+    assert_eq!(sibling.unwrap(), b"not text at all");
+    assert!(project.restore_file(&path).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(GF_GARC)).unwrap(), before);
+}
+
+#[test]
+fn a_refused_markup_edit_saves_nothing() {
+    let (dir, project) = gf_project();
+    let before = std::fs::read(dir.path().join(GF_GARC)).unwrap();
+    let path = format!("{GF_GARC}::0000");
+    for tokens in [
+        vec![Token::Gf {
+            code: 0x7777,
+            params: vec![],
+        }],
+        vec![Token::Tag {
+            group: 0,
+            kind: 3,
+            params: vec![],
+        }],
+    ] {
+        let mut file = project.load(&path).unwrap();
+        file.parts[0].messages[0].set_tokens(tokens);
+        assert!(project.save(&path, &file).is_err());
+    }
+    assert_eq!(std::fs::read(dir.path().join(GF_GARC)).unwrap(), before);
+    assert!(
+        !dir.path()
+            .join(citrustool_archive::members::ORIGINALS)
+            .join(GF_GARC)
+            .exists()
+    );
+}
+
+/// The CSV of the GF project with line `index`'s text cell set to `text`.
+fn gf_csv(project: &TextProject, dir: &std::path::Path, index: &str, text: &str) -> PathBuf {
+    use crate::csv_io::{COLUMNS, Scope, export, read_records, write_record};
+    let out = dir.join("gf.csv");
+    let exported = export(project, &Scope::default(), &out, true).unwrap();
+    assert_eq!(exported.rows, 2);
+    let rows = read_records(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let mut csv = write_record(&COLUMNS);
+    for (_, mut row) in rows.into_iter().skip(1) {
+        if row[3] == index {
+            row[5] = text.into();
+        }
+        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        csv.push_str(&write_record(&cells));
+    }
+    std::fs::write(&out, csv).unwrap();
+    out
+}
+
+#[test]
+fn csv_export_and_import_round_trip_gf_text() {
+    let (dir, project) = gf_project();
+    let far = tempfile::tempdir().unwrap();
+    let path = format!("{GF_GARC}::0000");
+    let csv = gf_csv(&project, far.path(), "1", "Bye now{pua:E07F}");
+    crate::csv_io::import(&project, &csv, true).unwrap();
+    let file = project.load(&path).unwrap();
+    assert_eq!(file.parts[0].messages[0].plain_text(), "Hello");
+    assert_eq!(
+        file.parts[0].messages[1].tokens(),
+        [Token::Text("Bye now".into()), Token::Pua(0xE07F)]
+    );
+    // a code typed new must be known
+    let before = std::fs::read(dir.path().join(GF_GARC)).unwrap();
+    let csv = gf_csv(&project, far.path(), "0", "Hi{gf:7777}");
+    let _ = crate::csv_io::import(&project, &csv, true);
+    assert_eq!(std::fs::read(dir.path().join(GF_GARC)).unwrap(), before);
+}
+
+#[test]
+fn search_reaches_gf_text() {
+    let (_dir, project) = gf_project();
+    let mut hits = Vec::new();
+    let query = crate::search::Query {
+        text: "bye".into(),
+        class: None,
+        part: None,
+        markup: false,
+    };
+    crate::search::search(&project, &query, &|| false, &mut |h| hits.push(h));
+    assert_eq!(hits.len(), 1);
+}
