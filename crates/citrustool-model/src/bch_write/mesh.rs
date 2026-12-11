@@ -616,13 +616,21 @@ fn encode(
             "its part {empty} would draw nothing: a draw of no indices is not written"
         ));
     }
-    let (mut more, mut lost) = (0, 0);
+    let (mut more, mut lost, mut whole) = (0, 0, 0);
     for ((i, sub), (places, _)) in &taken {
         let v = &vertices[*i as usize];
         if !subs[*sub].palette.is_empty() && v.count > places.len() {
             more += 1;
             lost = lost.max(v.count);
         }
+        if subs[*sub].kind == 1 && v.count == 0 && !mesh.joints.is_empty() {
+            whole += 1;
+        }
+    }
+    if whole > 0 {
+        notes.push(format!(
+            "{whole} vertices have no weights: they follow their part's one bone whole"
+        ));
     }
     if more > 0 {
         notes.push(format!(

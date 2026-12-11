@@ -463,31 +463,46 @@ fn bch_material_edits_write_back_in_place_in_the_samples() {
     report(&t);
 }
 
-/// An import report's reason without the model's, its meshes' or its bones' names (whole
-/// words only).
+/// An import report's reason without the model's, its meshes' or its bones' names: the slots
+/// the reasons put a name in, then every longer name as a whole word.
 fn scrub_names(why: &str, m: &citrustool_model::scene::Model) -> String {
+    let mut why = why.to_string();
+    for (before, ends) in [
+        ("the bone ", &[' ', ','][..]),
+        ("another mesh (", &[')'][..]),
+    ] {
+        let mut out = String::new();
+        let mut rest = why.as_str();
+        while let Some(at) = rest.find(before) {
+            let from = at + before.len();
+            let Some(len) = rest[from..].find(ends) else {
+                break;
+            };
+            out.push_str(&rest[..from]);
+            out.push_str("<name>");
+            rest = &rest[from + len..];
+        }
+        out.push_str(rest);
+        why = out;
+    }
+    if let Some(at) = why.find(" has no mesh to export") {
+        why = format!("<name>{}", &why[at..]);
+    }
     let mut names: Vec<&str> = std::iter::once(m.name.as_str())
         .chain(m.meshes.iter().map(|x| x.name.as_str()))
         .chain(m.bones.iter().map(|b| b.name.as_str()))
-        // short plain words ("a", "box", "back") say nothing of a game and would scrub the
-        // reason's own words
-        .filter(|n| !n.is_empty() && !(n.len() <= 5 && n.bytes().all(|b| b.is_ascii_lowercase())))
+        .filter(|n| n.len() > 5)
         .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let mut why = why.to_string();
     for n in names {
         let mut out = String::new();
         let mut rest = why.as_str();
         while let Some(at) = rest.find(n) {
-            let before = rest[..at].chars().next_back();
-            let after = rest[at + n.len()..].chars().next();
+            let whole =
+                !word(rest[..at].chars().next_back()) && !word(rest[at + n.len()..].chars().next());
             out.push_str(&rest[..at]);
-            if word(before) || word(after) {
-                out.push_str(n);
-            } else {
-                out.push_str("<name>");
-            }
+            out.push_str(if whole { "<name>" } else { n });
             rest = &rest[at + n.len()..];
         }
         out.push_str(rest);
@@ -729,20 +744,41 @@ fn corners(
             }
         }
         if off(&old.normals, &new.normals, i, j, 0.02) {
-            seen.insert(match old.normals.get(i) {
-                Some(n) if !unit(n) => "normals made unit length (the file's were not)",
+            seen.insert(match (old.normals.get(i), new.normals.get(j)) {
+                (Some(n), Some(m)) if !unit(n) => {
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    if len < 1e-6 {
+                        "normals of zero length came back with a direction"
+                    } else if n.iter().zip(m).all(|(n, m)| (n / len - m).abs() <= 0.02) {
+                        "normals made unit length (the file's were not)"
+                    } else {
+                        "FAIL normals"
+                    }
+                }
                 _ => "FAIL normals",
             });
         }
         let (x, y) = (pairs(old, i), pairs(new, j));
-        if x.is_empty() && y.len() == 1 && !old.joints.is_empty() {
-            // every weight of the file's vertex zero: glTF gives it its first bone whole
-            seen.insert("weights made to sum to one (the file's were all zero)");
+        if x.is_empty() && !old.joints.is_empty() {
+            // every weight of the file's vertex zero: the import puts it on its part's one bone
+            // whole, and says so
+            let first = old.joints[i][0];
+            seen.insert(
+                if y.len() == 1 && y[0].0 == first && (y[0].1 - 1.0).abs() < 0.02 {
+                    "weights all zero, now whole on the part's bone"
+                } else {
+                    "FAIL joints"
+                },
+            );
         } else if x.iter().map(|p| p.0).ne(y.iter().map(|p| p.0)) {
             seen.insert("FAIL joints");
         } else if x.iter().zip(&y).any(|(x, y)| (x.1 - y.1).abs() > 0.02) {
             let sum: f32 = x.iter().map(|p| p.1).sum();
-            seen.insert(if (sum - 1.0).abs() > 0.02 {
+            let scaled = x
+                .iter()
+                .zip(&y)
+                .all(|(x, y)| (x.1 / sum - y.1).abs() <= 0.02);
+            seen.insert(if (sum - 1.0).abs() > 0.02 && scaled {
                 "weights made to sum to one (the file's did not)"
             } else {
                 "FAIL weights"

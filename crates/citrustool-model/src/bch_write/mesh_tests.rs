@@ -763,3 +763,39 @@ fn a_mesh_without_weights_keeps_to_one_bone() {
         done.report
     );
 }
+
+#[test]
+fn a_vertex_without_weights_is_said() {
+    // a smooth mesh on one bone, one vertex's weights all zero in the glTF
+    let mut s = skinned_scene();
+    s.models[0].meshes[1].palette = vec![1];
+    s.models[0].meshes[1].bones = vec![[0, 0]; s.models[0].meshes[1].positions.len()];
+    let b = file(0x22, &s);
+    let mut gltf = only(exported(&b), &[1]);
+    gltf.meshes[0].weights[0] = [0.0; 4];
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    assert!(
+        done.report.done[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("1 vertices have no weights")),
+        "{:?}",
+        done.report
+    );
+}
+
+#[test]
+fn a_part_that_sets_its_count_twice_is_refused() {
+    // the 0x25E command after 0x228 turned into a second 0x228 with the same count
+    let mut b = file(0x22, &plain_scene());
+    let at = count_word(&b, 0);
+    let count = word(&b, at);
+    b[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
+    let header = word(&b, at + 12) & !0xFFFF | 0x228;
+    b[at + 12..at + 16].copy_from_slice(&header.to_le_bytes());
+    let done = run(&b, &only(exported(&b), &[0]));
+    assert!(done.bytes == b);
+    let why = &done.report.refused[0].1;
+    assert!(why.contains("sets its index count 2 times"), "{why}");
+}
