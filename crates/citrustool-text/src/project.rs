@@ -185,6 +185,10 @@ pub struct TextProject {
     /// Whether the index goes into SARC and NARC files too, or into DARCs only (a front end
     /// whose file tree lists the other containers' members by their kinds).
     all_containers: bool,
+    /// The fonts the GARC walk of [`TextProject::archive_members`] met (their addresses), and the
+    /// one with the most glyphs, read once: what Game Freak text is measured with.
+    gf_fonts: Arc<Mutex<Vec<String>>>,
+    gf_font: Arc<OnceLock<Option<FontWidths>>>,
     /// How often an archive was unpacked.
     #[cfg(test)]
     unpacks: Arc<std::sync::atomic::AtomicUsize>,
@@ -228,6 +232,8 @@ impl TextProject {
             in_archives: Arc::default(),
             all_containers: true,
             last_archives: Arc::default(),
+            gf_fonts: Arc::default(),
+            gf_font: Arc::default(),
             #[cfg(test)]
             unpacks: Arc::default(),
         })
@@ -366,6 +372,11 @@ impl TextProject {
                         let member = &m.address[file.len() + IN_ARCHIVE.len()..];
                         let name = member.rsplit(IN_ARCHIVE).next().unwrap_or(member);
                         if garc {
+                            // a font beside it: what the text is measured with
+                            if m.head.starts_with(b"CFNT") {
+                                self.gf_fonts.lock().unwrap().push(m.address.to_string());
+                                return members::Step::Skip;
+                            }
                             // Game Freak text sits right in its GARC, by the strict check
                             if gftext::head_says_gf(m.head, m.len)
                                 && self
@@ -1104,6 +1115,30 @@ impl TextProject {
     }
 
     /// The font a class's text box is measured with, from the first content that has it.
+    /// The font Game Freak text is measured with: of the fonts in the project's GARCs, the one with
+    /// the most glyphs; `None` when the project has none (Gen 7 titles use the console's).
+    pub fn gf_font(&self) -> Option<&FontWidths> {
+        self.gf_font
+            .get_or_init(|| {
+                self.archive_members();
+                let fonts = self.gf_fonts.lock().unwrap().clone();
+                fonts
+                    .iter()
+                    .filter_map(|a| FontWidths::parse(&self.bytes_at(&self.root, a).ok()?).ok())
+                    .max_by_key(FontWidths::glyph_count)
+            })
+            .as_ref()
+    }
+
+    /// The yardstick of the Game Freak text at `path`, from its original, and the font it is in.
+    pub fn gf_box(&self, path: &str) -> Result<crate::checks::GfBox, TextError> {
+        let original = match self.original(path)? {
+            Some(original) => original,
+            None => self.load(path)?,
+        };
+        Ok(crate::checks::gf_box(&original, self.gf_font()))
+    }
+
     pub fn font(&self, class: &FileClass) -> Option<FontWidths> {
         let font = &class.text_box.as_ref()?.font;
         self.folders.iter().find_map(|folder| {

@@ -396,6 +396,26 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
                 }
             }
         }
+        // Game Freak text: changed lines against the file's own originals
+        if text.is_gf() && entry.changed {
+            match (project.original(&entry.path), project.gf_box(&entry.path)) {
+                (Ok(Some(original)), Ok(base)) => {
+                    use citrustool_text::checks::{Rule, gf_limits};
+                    for v in gf_limits(&text, &original, &base, project.gf_font()) {
+                        if matches!(v.rule, Rule::BoxWidth | Rule::BoxLines) {
+                            wide += 1;
+                        }
+                        let i = v.message.unwrap_or(0);
+                        out.push_str(&format!("{} #{i}: {}\n", entry.path, v.detail));
+                    }
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    out.push_str(&format!("error: {}: its original: {err}\n", entry.path));
+                    unreadable = true;
+                }
+                _ => {}
+            }
+        }
         if entry.changed {
             match project.report(&entry.path, &text) {
                 Ok(report) => {
@@ -795,6 +815,12 @@ mod restore_tests {
         assert!(set_text(dir.path(), &path, None, &Which::Index(1), "{gf:7777}").is_err());
         let (report, _) = check_text(dir.path(), None).unwrap();
         assert!(!report.to_ascii_lowercase().contains("box"), "{report}");
+        // the changed line is wider than any original line of its file (in characters: no font)
+        assert!(
+            report.contains("#1: wider than any original line of this file (6 > 5 characters)"),
+            "{report}"
+        );
+        assert!(report.contains("1 line too wide"), "{report}");
     }
 
     #[test]

@@ -83,7 +83,10 @@ fn measure(file: &GfFile, font: &FontWidths, g: &mut Garc) {
                     }
                     width += font.advance(c);
                 }
-                Token::Gf { code: 0xBE00 | 0xBE01, .. } => {
+                Token::Gf {
+                    code: 0xBE00 | 0xBE01,
+                    ..
+                } => {
                     end_line(&mut width, &mut variable, g);
                     g.pages.push(lines);
                     lines = 1;

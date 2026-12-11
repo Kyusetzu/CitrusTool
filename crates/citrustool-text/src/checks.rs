@@ -351,6 +351,149 @@ fn label_rules(labels: &[Option<String>], part: usize, found: &mut Vec<Violation
     }
 }
 
+/// The yardstick of a Game Freak text file, from its original: no box size can be read from the
+/// game's data, so a changed line is measured against the file's own lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GfBox {
+    /// The widest original line, in pixels with a font, else in characters.
+    pub width: u32,
+    /// The most lines on one original page.
+    pub lines: u32,
+    /// Whether `width` is in pixels.
+    pub pixels: bool,
+}
+
+/// The widths of the lines of one Game Freak message and the line counts of its pages; the
+/// characters `font` lacks go to `missing`. Word and number codes count nothing; `\n` ends a
+/// line, 0xBE00 and 0xBE01 a line and a page.
+fn gf_measure(
+    tokens: &[Token],
+    font: Option<&FontWidths>,
+    missing: &mut Vec<char>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut put = |c: char, width: &mut u32| {
+        if let Some(f) = font {
+            if !f.has(c) && !missing.contains(&c) {
+                missing.push(c);
+            }
+            *width += f.advance(c);
+        } else {
+            *width += 1;
+        }
+    };
+    let (mut widths, mut pages) = (Vec::new(), Vec::new());
+    let (mut width, mut lines) = (0, 1);
+    for t in tokens {
+        match t {
+            Token::Text(s) => {
+                for c in s.chars() {
+                    if c == '\n' {
+                        widths.push(std::mem::take(&mut width));
+                        lines += 1;
+                    } else {
+                        put(c, &mut width);
+                    }
+                }
+            }
+            Token::Pua(u) => {
+                let c = crate::gfcodes::glyph(*u)
+                    .or_else(|| char::from_u32(u32::from(*u)))
+                    .unwrap_or('?');
+                put(c, &mut width);
+            }
+            Token::Gf {
+                code: 0xBE00 | 0xBE01,
+                ..
+            } => {
+                widths.push(std::mem::take(&mut width));
+                pages.push(std::mem::replace(&mut lines, 1));
+            }
+            _ => {}
+        }
+    }
+    widths.push(width);
+    pages.push(lines);
+    (widths, pages)
+}
+
+/// The yardstick of `original` (a Game Freak text file): its widest line and fullest page.
+pub fn gf_box(original: &TextFile, font: Option<&FontWidths>) -> GfBox {
+    let mut b = GfBox {
+        width: 0,
+        lines: 0,
+        pixels: font.is_some(),
+    };
+    for m in original.parts.iter().flat_map(|p| &p.messages) {
+        let (widths, pages) = gf_measure(m.tokens(), font, &mut Vec::new());
+        b.width = b.width.max(widths.into_iter().max().unwrap_or(0));
+        b.lines = b.lines.max(pages.into_iter().max().unwrap_or(0));
+    }
+    b
+}
+
+/// The rules the changed lines of the Game Freak text `file` break against `base` (from
+/// [`gf_box`] of `original`): wider than any original line, more lines on a page than any original
+/// page, and with a font, characters it lacks. Lines as in the original are not judged.
+pub fn gf_limits(
+    file: &TextFile,
+    original: &TextFile,
+    base: &GfBox,
+    font: Option<&FontWidths>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    let Some(part) = file.parts.first() else {
+        return out;
+    };
+    for (i, m) in part.messages.iter().enumerate() {
+        let was = original.parts.first().and_then(|p| p.messages.get(i));
+        if was.is_some_and(|w| w.tokens() == m.tokens()) {
+            continue;
+        }
+        let mut missing = Vec::new();
+        let (widths, pages) = gf_measure(m.tokens(), font, &mut missing);
+        let mut add = |rule, detail: String| {
+            out.push(Violation {
+                part: Some(0),
+                message: Some(i),
+                rule,
+                detail,
+            })
+        };
+        let unit = if base.pixels { "px" } else { "characters" };
+        let wide = widths.into_iter().max().unwrap_or(0);
+        if wide > base.width {
+            add(
+                Rule::BoxWidth,
+                format!(
+                    "wider than any original line of this file ({wide} > {} {unit})",
+                    base.width
+                ),
+            );
+        }
+        let full = pages.into_iter().max().unwrap_or(0);
+        if full > base.lines {
+            add(
+                Rule::BoxLines,
+                format!(
+                    "more lines on a page than any original page of this file ({full} > {})",
+                    base.lines
+                ),
+            );
+        }
+        if !missing.is_empty() {
+            let list: Vec<String> = missing
+                .iter()
+                .map(|c| format!("{c} (U+{:04X})", u32::from(*c)))
+                .collect();
+            add(
+                Rule::MissingGlyph,
+                format!("the font has no glyph for {}", list.join(", ")),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "checks_tests.rs"]
 mod tests;

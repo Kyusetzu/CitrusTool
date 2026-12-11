@@ -223,3 +223,89 @@ fn tag_uses_counts() {
         .collect();
     assert_eq!(uses, vec![(0, 3, 2), (0, 4, 1), (9, 9, 3)]);
 }
+
+/// A GF text file of `lines` (markup) as a text file.
+fn gf_file(lines: &[&str]) -> TextFile {
+    let p = crate::profile::Profile::generic();
+    let mut file = TextFile::parse_gf(&crate::testing::gf_text(&vec![""; lines.len()])).unwrap();
+    for (m, l) in file.parts[0].messages.iter_mut().zip(lines) {
+        m.set_tokens(crate::markup::parse(l, p).unwrap());
+    }
+    // as read: the edits are the original now
+    TextFile::parse_gf(&file.to_bytes()).unwrap()
+}
+
+#[test]
+fn the_gf_box_comes_from_the_original() {
+    let original = gf_file(&["ab\nabc{gf:BE01}a\nb\nc", "x{gf:0100:0}"]);
+    // without a font: characters; the variable counts nothing
+    let b = gf_box(&original, None);
+    assert_eq!(
+        b,
+        GfBox {
+            width: 3,
+            lines: 3,
+            pixels: false
+        }
+    );
+    let font = FontWidths::parse(&crate::testing::bcfnt_bytes(&[
+        ('?', 9),
+        ('a', 10),
+        ('b', 5),
+        ('c', 7),
+        ('x', 4),
+    ]))
+    .unwrap();
+    let b = gf_box(&original, Some(&font));
+    assert_eq!(
+        b,
+        GfBox {
+            width: 22,
+            lines: 3,
+            pixels: true
+        }
+    );
+}
+
+#[test]
+fn only_changed_gf_lines_are_judged() {
+    let original = gf_file(&["abc", "ab\nab", "zz"]);
+    let base = gf_box(&original, None);
+    let mut file = original.clone();
+    // as wide and as full as the original: fine
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("cba".into())]);
+    assert!(gf_limits(&file, &original, &base, None).is_empty());
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("abcd".into())]);
+    file.parts[0].messages[1].set_tokens(vec![Token::Text("a\nb\nc".into())]);
+    let found = gf_limits(&file, &original, &base, None);
+    assert_eq!(
+        found
+            .iter()
+            .map(|v| (v.message, v.rule))
+            .collect::<Vec<_>>(),
+        [(Some(0), Rule::BoxWidth), (Some(1), Rule::BoxLines)]
+    );
+    assert!(
+        found[0].detail.contains("4 > 3 characters"),
+        "{}",
+        found[0].detail
+    );
+    assert!(found[1].detail.contains("3 > 2"), "{}", found[1].detail);
+    // a glyph the font lacks, only with a font
+    let font = FontWidths::parse(&crate::testing::bcfnt_bytes(&[
+        ('?', 9),
+        ('a', 10),
+        ('b', 5),
+        ('c', 7),
+        ('z', 4),
+    ]))
+    .unwrap();
+    let base = gf_box(&original, Some(&font));
+    let mut file = original.clone();
+    file.parts[0].messages[2].set_tokens(vec![Token::Text("zq".into())]);
+    let found = gf_limits(&file, &original, &base, Some(&font));
+    assert_eq!(
+        found.iter().map(|v| v.rule).collect::<Vec<_>>(),
+        [Rule::MissingGlyph]
+    );
+}

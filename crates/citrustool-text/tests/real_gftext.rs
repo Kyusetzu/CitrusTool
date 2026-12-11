@@ -275,6 +275,16 @@ fn gf_text_edit_and_restore_in_the_samples() {
         if again.parts[0].messages[i].plain_text() == format!("{old}x") {
             t.add("edits read back", 1);
         }
+        // the limits of the edit, against the file's own originals
+        if project.gf_font().is_some() {
+            t.add("projects with a font for GF text", 1);
+        }
+        if let (Ok(Some(original)), Ok(base)) = (project.original(&path), project.gf_box(&path)) {
+            t.add("boxes from originals", 1);
+            let found =
+                citrustool_text::checks::gf_limits(&again, &original, &base, project.gf_font());
+            t.add("edits over the file's widest line", found.len() as u64);
+        }
         if project.restore_file(&path).is_ok() && std::fs::read(&garc).unwrap() == before {
             t.add("restores byte-identical", 1);
         }

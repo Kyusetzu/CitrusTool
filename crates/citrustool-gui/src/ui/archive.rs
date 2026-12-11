@@ -1651,10 +1651,24 @@ mod tests {
             tab(&mut h, ExpertTab::Tags);
             h.get_by_label_contains("152 known Game Freak codes");
             h.get_by_label("0100, trainer_name, Trainer name, 1, 0");
-            for t in [ExpertTab::Source, ExpertTab::Languages, ExpertTab::Limits] {
+            for t in [ExpertTab::Source, ExpertTab::Languages] {
                 tab(&mut h, t);
                 h.get_by_label("Not for Game Freak text.");
             }
+            // Limits: a changed line against the file's own originals
+            h.state_mut().texts[0]
+                .open
+                .as_mut()
+                .unwrap()
+                .set_draft((0, 1), "Bye, and a longer line".into());
+            tab(&mut h, ExpertTab::Limits);
+            let wide = "wider than any original line of this file (22 > 5 characters)";
+            assert!(h.query_all_by_label_contains(wide).next().is_some());
+            h.state_mut().texts[0]
+                .open
+                .as_mut()
+                .unwrap()
+                .remove_draft((0, 1));
             tab(&mut h, ExpertTab::Format);
             h.get_by_label("Game Freak text, 2 lines, 0 commands");
             if light {
