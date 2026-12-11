@@ -1582,7 +1582,19 @@ mod tests {
             b21[4] = 0x21;
             b21[5] = 0x21;
             let (bch21, bch22) = (Bch::parse(&b21).unwrap(), Bch::parse(&b22).unwrap());
-            assert_eq!(models(&bch21).unwrap(), models(&bch22).unwrap());
+            // the same, but for the visibility bits: read in 0x22 alone (survey §12.1)
+            let unbitted = |bch: &Bch| -> Vec<H3dModel> {
+                models(bch)
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| H3dModel {
+                        bits: Vec::new(),
+                        bit_set: None,
+                        ..m.unwrap()
+                    })
+                    .collect()
+            };
+            assert_eq!(unbitted(&bch21), unbitted(&bch22));
             assert_eq!(luts(&bch21).unwrap(), luts(&bch22).unwrap());
             for slot in [8, 9] {
                 assert_eq!(

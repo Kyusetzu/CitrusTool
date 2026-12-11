@@ -167,6 +167,10 @@ pub const NO_IMPORT: &str = "BCH mesh import: not written yet";
 /// Why a BCH's texture transforms cannot be changed.
 pub const NO_MAPS: &str = "texture transforms: not read yet";
 
+/// Why a BCH other than 0x22 takes no visibility change: what its bits mean is proven for 0x22
+/// alone.
+pub const NO_VISIBILITY: &str = "visibility: not read yet";
+
 /// Why a BCH whose material parameters are not read (0x04) takes no change.
 pub const NO_MATERIALS: &str = "materials: not read yet";
 
@@ -284,6 +288,9 @@ pub struct Loaded {
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
+    /// A BCH whose visibility bits are not read: no mesh is shown or hidden
+    /// ([`NO_VISIBILITY`]).
+    pub visibility_unread: bool,
     /// The file's blocks and dictionaries.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes.
@@ -529,6 +536,9 @@ pub struct OpenModel {
     pub bch: bool,
     /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
+    /// A BCH whose visibility bits are not read: no mesh is shown or hidden
+    /// ([`NO_VISIBILITY`]).
+    pub visibility_unread: bool,
     /// The file's blocks and dictionaries, as last read.
     pub sections: Vec<citrustool_model::inspect::Section>,
     /// The start of the file's bytes, as last read.
@@ -864,6 +874,7 @@ fn load(
         && list
             .iter()
             .any(|m| m.notes.iter().any(|n| n == NO_MATERIALS));
+    let visibility_unread = bch && bytes.get(4) != Some(&0x22);
     let shaders = if bch {
         0
     } else {
@@ -882,6 +893,7 @@ fn load(
         shaders,
         bch,
         materials_unread,
+        visibility_unread,
         sections,
         head,
         texture_files,
@@ -1077,6 +1089,7 @@ impl ModelPane {
             open.shaders = loaded.shaders;
             open.bch = loaded.bch;
             open.materials_unread = loaded.materials_unread;
+            open.visibility_unread = loaded.visibility_unread;
             open.sections = loaded.sections;
             open.head = loaded.head;
             open.section_holds = loaded.section_holds;
@@ -1220,6 +1233,7 @@ impl ModelPane {
             shaders: loaded.shaders,
             bch: loaded.bch,
             materials_unread: loaded.materials_unread,
+            visibility_unread: loaded.visibility_unread,
             sections: loaded.sections,
             head: loaded.head,
             section_holds: loaded.section_holds,
@@ -1284,8 +1298,26 @@ impl ModelPane {
         {
             open.pristine = Some((open.selected, model.clone()));
         }
+        // a BCH is shown as the saved file will read: a stale stage constant stays as it is
+        let bch = if open.bch {
+            let name = open.models.get(open.selected).map(|m| m.name.clone());
+            name.map(|name| {
+                self.models
+                    .read(&open.path)
+                    .and_then(|bytes| bch_write::preview(&bytes, &name, &open.edits))
+            })
+        } else {
+            None
+        };
         if let Some(model) = open.models.get_mut(open.selected) {
-            patch::apply_to_model(Arc::make_mut(model), &open.edits);
+            match bch {
+                Some(Ok(new)) => *model = Arc::new(new),
+                Some(Err(e)) => {
+                    open.status = Some(Status::Error(format!("Cannot show it: {e}")));
+                    patch::apply_to_model(Arc::make_mut(model), &open.edits);
+                }
+                None => patch::apply_to_model(Arc::make_mut(model), &open.edits),
+            }
         }
         open.map_picture = None;
     }
@@ -1396,6 +1428,10 @@ impl ModelPane {
         };
         if open.materials_unread {
             open.status = Some(Status::Error(NO_MATERIALS.to_string()));
+            return;
+        }
+        if open.visibility_unread && !open.edits.shown.is_empty() {
+            open.status = Some(Status::Error(NO_VISIBILITY.to_string()));
             return;
         }
         if model.name == ALL_MODELS {
@@ -1984,6 +2020,65 @@ mod tests {
         let status = pane.open.as_ref().unwrap().status.clone();
         assert!(matches!(status, Some(Status::Error(e)) if e == NO_IMPORT));
         pane.restore_original(false);
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
+    }
+
+    #[test]
+    fn a_bch_change_shows_what_the_save_will_hold() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        use citrustool_model::patch::{ColorEdit, ColorSlot};
+        use citrustool_model::testing::project;
+        let mut s = model_scene();
+        s.models[0].materials[0].selector = 0; // every stage on constant 0
+        let mut bch = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        // stage 1's constant word no longer holds constant 0
+        let stale = {
+            let parsed = citrustool_h3d::Bch::parse(&bch).unwrap();
+            let m = citrustool_h3d::models(&parsed).unwrap().remove(0).unwrap();
+            let p = m.materials[0].params.clone().unwrap();
+            let list = parsed.span(citrustool_h3d::Section::Commands).offset + p.list.0;
+            citrustool_h3d::command_words(&bch, list as usize, p.list.1 as usize, 0x0CB).unwrap()[0]
+                .at
+        };
+        bch[stale..stale + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let path = "0000/romfs/Model/thing.bch";
+        let dir = project(&std::collections::BTreeMap::from([(path, bch)]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        pane.change(|e| {
+            e.colors.push(ColorEdit {
+                material: "skin".into(),
+                slot: ColorSlot::Constant(0),
+                rgba: [0.0, 0.0, 1.0, 1.0],
+            })
+        });
+        let shown = pane.open.as_ref().unwrap().models[0].clone();
+        let old = 0x1234_5678u32.to_le_bytes().map(|v| f32::from(v) / 255.0);
+        assert_eq!(
+            shown.materials[0].stages[1].constant, old,
+            "left, as the save leaves it"
+        );
+        assert_eq!(shown.materials[0].stages[0].constant, [0.0, 0.0, 1.0, 1.0]);
+        pane.save_edits(false);
+        let saved = pane.open.as_ref().unwrap().models[0].clone();
+        assert_eq!(*shown, *saved);
+    }
+
+    #[test]
+    fn visibility_of_a_bch_other_than_0x22_is_not_read_yet() {
+        use citrustool_h3d::testing::{model_scene, scene};
+        use citrustool_model::testing::project;
+        let path = "0000/romfs/Model/thing.bch";
+        let bch = scene(0x21, 15, &[("tex", 8, 8, 0, 1)], &model_scene());
+        let dir = project(&std::collections::BTreeMap::from([(path, bch.clone())]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_mut().unwrap();
+        assert!(open.visibility_unread && !open.materials_unread);
+        open.edits.shown.push(("arm".into(), false));
+        pane.save_edits(false);
+        let status = pane.open.as_ref().unwrap().status.clone();
+        assert!(matches!(status, Some(Status::Error(e)) if e == NO_VISIBILITY));
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bch);
     }
 

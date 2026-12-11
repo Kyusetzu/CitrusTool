@@ -37,7 +37,8 @@ pub struct H3dModel {
     /// The names of the visibility bits, by bit (what a mesh's `visibility` indexes).
     pub visibility: Vec<String>,
     /// The stored visibility bits (survey §12.1: a set bit means the meshes on it are drawn);
-    /// empty where the set is not read (0x04, whose layout is derived, or a set past main).
+    /// read in 0x22 alone, whose meaning the code proves, and empty elsewhere or where the set
+    /// lies past main.
     pub bits: Vec<bool>,
     /// Where the bit set lies in main (bit k is bit `k & 7` of byte `k >> 3`).
     pub bit_set: Option<u32>,
@@ -366,7 +367,8 @@ impl Reader<'_> {
                 meshes.push(m);
             }
         }
-        let (bit_set, bits) = if compat == 0x04 {
+        // what a set bit means is proven for 0x22 alone (survey §12.1)
+        let (bit_set, bits) = if compat != 0x22 {
             (None, Vec::new())
         } else {
             bit_set(ctx, at + l.bits, bits)?
@@ -757,16 +759,20 @@ mod tests {
             let bch = Bch::parse(&b).unwrap();
             let m = models(&bch).unwrap().remove(0).unwrap();
             let main = bch.span(Section::Main).offset as usize;
+            if compat == 0x22 {
+                assert_eq!(m.bits, [true, false], "{compat:#x}");
+                assert_eq!(m.shown(&m.meshes[0]), Some(false), "mesh 0 is on bit 1");
+                assert_eq!(m.shown(&m.meshes[1]), Some(true));
+                let set = main + m.bit_set.unwrap() as usize;
+                assert_eq!(b[set], 0b01);
+            } else {
+                // the meaning of the bits is proven for 0x22 alone (survey §12.1)
+                assert!(m.bits.is_empty() && m.bit_set.is_none(), "{compat:#x}");
+                assert_eq!(m.shown(&m.meshes[0]), None);
+            }
             if compat == 0x04 {
-                // derived layout: not read
-                assert!(m.bits.is_empty() && m.bit_set.is_none());
                 continue;
             }
-            assert_eq!(m.bits, [true, false], "{compat:#x}");
-            assert_eq!(m.shown(&m.meshes[0]), Some(false), "mesh 0 is on bit 1");
-            assert_eq!(m.shown(&m.meshes[1]), Some(true));
-            let set = main + m.bit_set.unwrap() as usize;
-            assert_eq!(b[set], 0b01);
             let p = m.materials[0].params.as_ref().unwrap();
             let at = main + p.at as usize;
             assert_eq!(

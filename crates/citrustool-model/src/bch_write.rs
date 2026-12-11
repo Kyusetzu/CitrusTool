@@ -10,8 +10,8 @@
 //!   (nibble 11 in stages 4–5, a scene colour, is never touched), and 0x103 for the blend
 //!   colour. Only a word that holds the old colour is written; one that already differs (some
 //!   0x22 stage constants do) stays as it was and is reported.
-//! - **Visibility** (§12.1): mesh +4 picks a bit of the model's bit set; set means drawn. The
-//!   bit is shared by every mesh on it: all of them change, and a mesh of another name that
+//! - **Visibility** (§12.1, proven for 0x22 alone; elsewhere refused as not read yet): mesh +4
+//!   picks a bit of the model's bit set; set means drawn. The bit is shared by every mesh on it: all of them change, and a mesh of another name that
 //!   changes along is reported.
 //! - **Texture transforms** (§12.2): their meaning is `raw`, so every edit of one is refused.
 
@@ -168,6 +168,9 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
         if on.is_empty() {
             return Err(refuse(format!("{model} has no mesh {name}")));
         }
+        if compat != 0x22 {
+            return Err(refuse("visibility: not read yet"));
+        }
         // the meshes of other names that share a bit with these: they change too
         let mut along: Vec<String> = Vec::new();
         for i in on.iter().copied() {
@@ -211,6 +214,21 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
     let new = patch.finish().map_err(h3d_err)?;
     checked(bytes, &new)?;
     Ok(Edited { bytes: new, notes })
+}
+
+/// The model `model` as the file changed by `edits` will read: what the save leaves as it was
+/// (a stale stage constant) is shown as it was, and what it refuses is refused here.
+pub fn preview(
+    bytes: &[u8],
+    model: &str,
+    edits: &Edits,
+) -> Result<crate::scene::Model, ModelError> {
+    let new = edit(bytes, model, edits)?;
+    crate::bch::read(&new)?
+        .models
+        .into_iter()
+        .find(|m| m.name == model)
+        .ok_or_else(|| refuse(format!("the file holds no model {model}")))
 }
 
 /// Refuses new bytes whose models read worse than the old ones did.
@@ -479,6 +497,17 @@ mod tests {
         };
         for compat in READ {
             let b = file(compat, &testing::model_scene());
+            if compat != 0x22 {
+                // the meaning of the bits is proven for 0x22 alone (survey §12.1)
+                let why = edit(&b, "thing", &hide("arm", false))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    why.contains("visibility: not read yet"),
+                    "{compat:#x}: {why}"
+                );
+                continue;
+            }
             let set = {
                 let bch = Bch::parse(&b).unwrap();
                 bch.span(Section::Main).offset as usize + model_of(&b).bit_set.unwrap() as usize
@@ -507,14 +536,6 @@ mod tests {
         assert!(!read.meshes[0].visible && !read.meshes[1].visible);
         assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
         assert!(e.notes[0].contains("mesh 1"), "{:?}", e.notes);
-        // a 0x07 mesh whose word names no bit is refused
-        let mut b = file(0x07, &testing::model_scene());
-        let (_, mesh0) = model_places(&b);
-        b[mesh0 + 4..mesh0 + 6].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        let why = edit(&b, "thing", &hide("mesh 0", false))
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("visibility bit"), "{why}");
     }
 
     #[test]
@@ -559,6 +580,39 @@ mod tests {
         let mut shown = crate::bch::models(&b).unwrap().remove(0);
         crate::patch::apply_to_model(&mut shown, &edits);
         assert_eq!(shown, saved);
+    }
+
+    #[test]
+    fn the_preview_keeps_a_stale_stage_constant_as_the_save_does() {
+        let mut s = testing::model_scene();
+        s.models[0].materials[0].selector = 0; // every stage on constant 0
+        let mut b = file(0x22, &s);
+        let stale = register_words(&b, 0xCB)[0];
+        b[stale..stale + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let edits = colour("skin", ColorSlot::Constant(0), [0.0, 0.0, 1.0, 1.0]);
+        let saved = crate::bch::models(&edit(&b, "thing", &edits).unwrap())
+            .unwrap()
+            .remove(0);
+        let shown = preview(&b, "thing", &edits).unwrap();
+        assert_eq!(shown, saved);
+        let stage1 = shown.materials[0].stages[1].constant;
+        assert_eq!(
+            stage1,
+            0x1234_5678u32.to_le_bytes().map(|v| f32::from(v) / 255.0)
+        );
+        assert_eq!(shown.materials[0].stages[0].constant, [0.0, 0.0, 1.0, 1.0]);
+        // what the save refuses, the preview refuses
+        let maps = Edits {
+            maps: vec![MapEdit {
+                material: "skin".into(),
+                unit: 0,
+                scale: [2.0, 2.0],
+                rotation: 0.0,
+                translation: [0.0, 0.0],
+            }],
+            ..Edits::default()
+        };
+        assert!(preview(&b, "thing", &maps).is_err());
     }
 
     #[test]

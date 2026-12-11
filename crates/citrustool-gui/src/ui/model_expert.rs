@@ -230,9 +230,11 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
     }
     branch(ui, "meshes", "Meshes", model.meshes.len(), true, |ui| {
         let waiting = open.pending.is_some();
-        let editable = !joined && !waiting && !open.materials_unread;
+        let editable = !joined && !waiting && !open.materials_unread && !open.visibility_unread;
         let why = if open.materials_unread {
             crate::model::NO_MATERIALS
+        } else if open.visibility_unread {
+            crate::model::NO_VISIBILITY
         } else if joined {
             "All models is only a view: choose one model to change it"
         } else {
@@ -1099,7 +1101,8 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     let cache = material_cache(open, model, i);
     combiner_table(ui, roles, m, &cache.rows);
     group(ui, "Colours");
-    ui.add_enabled_ui(editable, |ui| colours(ui, i, m, &mut out));
+    let bch = open.bch;
+    ui.add_enabled_ui(editable, |ui| colours(ui, i, m, bch, &mut out));
     group(ui, "Texture maps");
     if open.bch && !open.materials_unread && model.materials[i].maps.iter().any(Option::is_some) {
         ui.label(RichText::new(crate::model::NO_MAPS).color(roles.on_surface_variant));
@@ -1364,8 +1367,9 @@ fn parse_hex(text: &str, alpha: f32) -> Option<[f32; 4]> {
 const HEX: f32 = 112.0;
 
 /// The material's colours, each a swatch with its hex beside it, both editable; `place` is the
-/// material's index, which keeps the hex typed apart from a material of the same name.
-fn colours(ui: &mut Ui, place: usize, m: &Material, out: &mut EditAction) {
+/// material's index, which keeps the hex typed apart from a material of the same name. A BCH
+/// (`bch`) adds its blend colour.
+fn colours(ui: &mut Ui, place: usize, m: &Material, bch: bool, out: &mut EditAction) {
     let mut slots = vec![
         ("Diffuse".to_string(), ColorSlot::Diffuse, m.diffuse),
         ("Ambient".to_string(), ColorSlot::Ambient, m.ambient),
@@ -1376,6 +1380,10 @@ fn colours(ui: &mut Ui, place: usize, m: &Material, out: &mut EditAction) {
         slots.push((format!("Constant {n}"), ColorSlot::Constant(n as u8), rgba));
     }
     slots.push(("Emission".to_string(), ColorSlot::Emission, m.emission));
+    // a BCH's blend colour is written (material +132 and 0x103); a CGFX's is not yet
+    if bch {
+        slots.push(("Blend".to_string(), ColorSlot::Blend, m.blend.color));
+    }
     let enabled = ui.is_enabled();
     egui::Grid::new("model-colours")
         .num_columns(3)
@@ -4180,6 +4188,10 @@ mod tests {
         assert!(h.query_by_label("Diffuse").is_some());
         let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
         assert_eq!(node.value().as_deref(), Some("#8040BF"));
+        assert!(
+            h.query_by_label("Blend, hex").is_none(),
+            "a CGFX has no blend row"
+        );
         node.set_text_value_accesskit("#FF0000");
         h.run();
         let o = open(&h);
@@ -4211,33 +4223,81 @@ mod tests {
         assert_eq!(super::parse_hex("#00ff0", 1.0), None);
     }
 
+    /// A BCH (`bytes`) open in the Materials tab in `theme`, its first material chosen; the
+    /// fixture, the file's path and the harness.
+    fn bch_material(
+        theme: egui::Theme,
+        bytes: &[u8],
+    ) -> (super::super::tests::Fixture, std::path::PathBuf, H) {
+        let f = fixture();
+        let file = "0000/romfs/Model/thing.bch";
+        let path = f.dir.path().join("project").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let mut h = super::super::tests::harness(state_at(&f, "project/"));
+        h.state_mut().theme = match theme {
+            egui::Theme::Light => egui::ThemePreference::Light,
+            egui::Theme::Dark => egui::ThemePreference::Dark,
+        };
+        h.ctx.set_theme(theme);
+        h.run();
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("thing.bch").click();
+        h.run();
+        expert(&mut h);
+        h.get_by_label("Materials").click();
+        h.run();
+        // the material, and its copy for the second layer: the first
+        h.get_all_by_label("skin").next().unwrap().click();
+        h.run();
+        (f, path, h)
+    }
+
+    #[test]
+    fn bch_blend_row_changes_the_blend_colour() {
+        use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
+        let mut s = citrustool_h3d::testing::model_scene();
+        s.models[0].materials[0].blend_register = true;
+        let before = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &s);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let (_f, path, mut h) = bch_material(theme, &before);
+            assert_eq!(h.ctx.theme(), theme);
+            let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Blend, hex");
+            // the word 0x80402010, R in the low byte
+            assert_eq!(node.value().as_deref(), Some("#10204080"));
+            node.set_text_value_accesskit("#00FF00FF");
+            h.run();
+            let expect = Edits {
+                colors: vec![ColorEdit {
+                    material: "skin".into(),
+                    slot: ColorSlot::Blend,
+                    rgba: [0.0, 1.0, 0.0, 1.0],
+                }],
+                ..Edits::default()
+            };
+            assert_eq!(open(&h).edits, expect, "{theme:?}");
+            h.get_by_label("Save to project").click_accesskit();
+            h.run();
+            assert!(open(&h).edits.is_empty(), "{:?}", open(&h).status);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                citrustool_model::bch_write::edit(&before, "thing", &expect).unwrap(),
+                "{theme:?}"
+            );
+            assert_eq!(
+                open(&h).models[0].materials[0].blend.color,
+                [0.0, 1.0, 0.0, 1.0]
+            );
+        }
+    }
+
     #[test]
     fn bch_edit_tab_changes_a_colour() {
         use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let f = fixture();
-            let file = "0000/romfs/Model/thing.bch";
-            let path = f.dir.path().join("project").join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let before = citrustool_h3d::testing::bch_model();
-            std::fs::write(&path, &before).unwrap();
-            let mut h = super::super::tests::harness(state_at(&f, "project/"));
-            h.state_mut().theme = match theme {
-                egui::Theme::Light => egui::ThemePreference::Light,
-                egui::Theme::Dark => egui::ThemePreference::Dark,
-            };
-            h.ctx.set_theme(theme);
-            h.run();
-            h.get_by_label("Files (F)").click();
-            h.run();
-            h.get_by_label("thing.bch").click();
-            h.run();
-            expert(&mut h);
-            h.get_by_label("Materials").click();
-            h.run();
-            // the material, and its copy for the second layer: the first
-            h.get_all_by_label("skin").next().unwrap().click();
-            h.run();
+            let (_f, path, mut h) = bch_material(theme, &before);
             assert_eq!(open(&h).chosen, Some(Part::Material(0)));
             assert_eq!(h.ctx.theme(), theme);
             // texture transforms are not read yet: their fields stay closed, and so the import

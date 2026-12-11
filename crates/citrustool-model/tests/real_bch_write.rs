@@ -6,7 +6,7 @@
 //! whose compat value has its materials read: in its first model with a material, the first
 //! material's diffuse colour is changed; every constant colour a stage's selector picks is
 //! changed in turn (stale stage constants counted); the blend colour is changed where 0x103 is
-//! set; and the first mesh with a visibility bit is toggled. Each edit, in memory, must read
+//! set; and the first mesh with a visibility bit is toggled (0x22; elsewhere refused). Each edit, in memory, must read
 //! back, and only the words it names may differ. The meshes hidden at load and those with no
 //! bit read are counted. Only counts are printed: no names, paths or addresses.
 
@@ -259,6 +259,19 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
                 }
             }
             Err(e) => t.fail(format!("{c} blend: {}", scrub(&e.to_string(), m, material))),
+        }
+    }
+    // visibility is read in 0x22 alone: elsewhere its edit is refused
+    if compat != 0x22 && !scene.meshes.is_empty() {
+        let e = Edits {
+            shown: vec![(scene.meshes[0].name.clone(), false)],
+            ..Edits::default()
+        };
+        match edit_noted(b, &m.name, &e) {
+            Err(e) if e.to_string().contains("visibility: not read yet") => {
+                t.add(format!("{c} visibility refused: not read yet"));
+            }
+            _ => t.fail(format!("{c} visibility: not refused")),
         }
     }
     // the first mesh with a bit, toggled

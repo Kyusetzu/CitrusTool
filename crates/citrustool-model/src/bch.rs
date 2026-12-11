@@ -18,7 +18,8 @@
 //!   neutral default: no light tables (which hardware table each LUT name feeds is `raw`), no
 //!   lighting switches, texture coordinates untransformed, no billboard.
 //! - **Visibility:** a mesh is shown where its bit of the model's bit set is set (survey
-//!   §12.1); where it names no bit read (0x04, 0x07's 0xFFFF), it is shown.
+//!   §12.1, proven for 0x22); in the other compat values, and where it names no bit read, it is
+//!   shown.
 
 use citrustool_h3d::{
     self as h3d, Bch, H3dError, H3dMaterial, H3dMesh, H3dModel, H3dParams, Slot, Support,
@@ -2189,8 +2190,8 @@ mod tests {
             s.models[0].hidden = vec![1];
             let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &s);
             let m = models(&b).unwrap().remove(0);
-            // mesh 0 is on bit 1 ("arm"); 0x04's bit set is not read: shown
-            let hidden = compat != 0x04;
+            // mesh 0 is on bit 1 ("arm"); the bits are read in 0x22 alone: elsewhere shown
+            let hidden = compat == 0x22;
             assert_eq!(m.meshes[0].visible, !hidden, "{compat:#x}");
             assert!(m.meshes[1].visible, "{compat:#x}");
         }
