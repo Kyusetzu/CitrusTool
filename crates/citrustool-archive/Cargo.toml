@@ -22,3 +22,6 @@ tempfile.workspace = true
 # the BLZ decoder of ExeFS code, to check the archive's against it
 citrus-core = { path = "../citrus-core" }
 citrustool-archive = { path = ".", features = ["test-support"] }
+# the CRI survey: what an ACB's StreamAwbHash hashes
+md-5 = "0.10"
+sha1 = "0.10"
