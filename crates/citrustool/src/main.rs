@@ -1120,6 +1120,8 @@ enum TextCommand {
         #[arg(long, value_name = "MARKUP", allow_hyphen_values = true)]
         text: String,
     },
+    /// The Game Freak text codes: number, name, group, parameter counts and meaning
+    Codes,
     /// Check every message against its text box and every saved file against its size
     Check {
         #[arg(value_name = "PROJECT")]
@@ -1717,6 +1719,7 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
             text_cmd::run_set(&project, &file, part.as_deref(), &which, &text)
         }
         TextCommand::Check { project, class } => text_cmd::run_check(&project, class.as_deref()),
+        TextCommand::Codes => text_cmd::run_codes(),
         TextCommand::Plain(command) => match command {
             PlainCommand::List { project } => text_cmd::run_plain_list(&project),
             PlainCommand::Show { project, file } => text_cmd::run_plain_show(&project, &file),

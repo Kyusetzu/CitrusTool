@@ -420,6 +420,33 @@ pub fn check_text(dir: &Path, class: Option<&str>) -> Result<(String, bool)> {
     Ok((out, unreadable))
 }
 
+/// One line per known Game Freak code: number, name (or `-`), group, parameter counts, meaning.
+pub fn codes_text() -> String {
+    use citrustool_text::gfcodes;
+    let mut out = String::new();
+    for &(code, counts) in gfcodes::KNOWN {
+        let (name, meaning) = gfcodes::name(code).unwrap_or(("-", ""));
+        let counts: Vec<String> = counts.iter().map(u8::to_string).collect();
+        let line = format!(
+            "{code:04X}  {name:<20} {:<8} {:<7} {meaning}",
+            gfcodes::group(code),
+            counts.join(" or ")
+        );
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{} codes, {} with a name\n",
+        gfcodes::KNOWN.len(),
+        gfcodes::NAMED.len()
+    ));
+    out
+}
+
+pub fn run_codes() -> Result<()> {
+    print(codes_text())
+}
+
 pub fn run_check(dir: &Path, class: Option<&str>) -> Result<()> {
     let (out, unreadable) = check_text(dir, class)?;
     print(out)?;
@@ -732,6 +759,26 @@ pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result
 #[cfg(test)]
 mod restore_tests {
     use super::*;
+
+    #[test]
+    fn text_codes_lists_every_known_code() {
+        let out = codes_text();
+        let known = citrustool_text::gfcodes::KNOWN.len();
+        assert_eq!(out.lines().count(), known + 1);
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("0100  trainer_name") && l.ends_with("Trainer name"))
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("1100  gender_branch") && l.contains("2 or 3"))
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("BE05  -") && l.contains("Control"))
+        );
+        assert!(out.ends_with(&format!("{known} codes, 52 with a name\n")));
+    }
 
     #[test]
     fn gf_text_shows_sets_and_checks_by_address() {
