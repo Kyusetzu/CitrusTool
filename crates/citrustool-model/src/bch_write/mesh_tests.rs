@@ -1307,3 +1307,35 @@ fn a_vertex_buffer_in_the_extended_data_moves_not_but_takes_writes_after_growth(
     }
     assert_eq!(h3d::reloc_check(&done.bytes).unwrap().outside, 0);
 }
+
+#[test]
+fn two_meshes_grow_in_one_import() {
+    let b = file(0x22, &plain_scene());
+    let mut gltf = only(exported(&b), &[0, 1]);
+    larger(&mut gltf, 0, 20);
+    larger(&mut gltf, 1, 20);
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    assert_eq!(done.report.done.len(), 2);
+    let grown: usize = done
+        .report
+        .done
+        .iter()
+        .map(|m| match m.level {
+            Level::Appended(n) => n,
+            Level::InPlace | Level::Hidden => panic!("{:?}", m.level),
+        })
+        .sum();
+    assert_eq!(done.bytes.len(), b.len() + grown);
+    let read = scene_meshes(&done.bytes);
+    assert_eq!(read[0].indices.len(), 6 + 60);
+    assert_eq!(read[1].indices.len(), 3 + 60);
+    // the two meshes' new buffers do not overlap
+    let after = meshes(&done.bytes);
+    let (a, b2) = (
+        after[0].places.buffer.unwrap().1,
+        after[1].places.buffer.unwrap().1,
+    );
+    assert_ne!(a, b2);
+    assert_eq!(h3d::reloc_check(&done.bytes).unwrap().outside, 0);
+}

@@ -3020,8 +3020,29 @@ mod tests {
         crate::bch_write::edit(plain, "thing", &e).unwrap()
     }
 
+    /// `plain` grown as a mesh import grows a 0x22 BCH (survey §12.6).
+    fn bch_grown(plain: &[u8]) -> Vec<u8> {
+        let mut patch = citrustool_h3d::BchPatch::new(plain).unwrap();
+        let at = patch.grow_data(10, 4).unwrap();
+        let data = citrustool_h3d::Bch::parse(patch.bytes())
+            .unwrap()
+            .span(citrustool_h3d::Section::Data)
+            .offset as usize;
+        patch.put(data + at as usize, &[0xA5; 10]).unwrap();
+        patch.finish().unwrap()
+    }
+
     #[test]
     fn a_bch_edit_saves_with_its_tail_and_restores() {
+        bch_saves_with_its_tail_and_restores(bch_diffuse);
+    }
+
+    #[test]
+    fn a_grown_bch_saves_with_its_tail_and_restores() {
+        bch_saves_with_its_tail_and_restores(bch_grown);
+    }
+
+    fn bch_saves_with_its_tail_and_restores(change: fn(&[u8]) -> Vec<u8>) {
         use citrustool_archive::members;
         use citrustool_archive::testing::narc_bytes;
         let plain = citrustool_h3d::testing::bch_model();
@@ -3062,7 +3083,7 @@ mod tests {
             let path = member.unwrap_or(file);
             let now = p.read(path).unwrap();
             assert_eq!(now, plain, "{path}: read by its extent");
-            let new = bch_diffuse(&now);
+            let new = change(&now);
             p.save(path, &new).unwrap();
             let again = ModelProject::open(root).unwrap();
             assert_eq!(again.read(path).unwrap(), new, "{path}");
@@ -3076,12 +3097,13 @@ mod tests {
             } else {
                 lz11::decompress(&whole).unwrap()
             };
-            assert_eq!(whole.len(), tailed.len(), "{path}");
             assert_eq!(
-                &whole[plain.len()..],
-                &tailed[plain.len()..],
-                "{path}: tail"
+                whole.len(),
+                tailed.len() + new.len() - plain.len(),
+                "{path}"
             );
+            assert_eq!(&whole[..new.len()], &new[..], "{path}");
+            assert_eq!(&whole[new.len()..], &tailed[plain.len()..], "{path}: tail");
             if member.is_some() {
                 let sibling = format!("{}::0", path.rsplit_once("::").unwrap().0);
                 assert_eq!(members::read(root, &sibling).unwrap(), b"sibling", "{path}");
