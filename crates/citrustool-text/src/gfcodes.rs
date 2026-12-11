@@ -176,7 +176,7 @@ pub fn check_new(old: &[Token], new: &[Token]) -> Result<(), String> {
     for token in new {
         match token {
             Token::Gf { code, params } => match arity(*code) {
-                Some(counts) if counts.contains(&(params.len() as u8)) => {}
+                Some(counts) if u8::try_from(params.len()).is_ok_and(|n| counts.contains(&n)) => {}
                 Some(counts) => {
                     let counts: Vec<String> = counts.iter().map(u8::to_string).collect();
                     return Err(format!(
@@ -227,6 +227,12 @@ mod tests {
 
     #[test]
     fn typed_codes_are_checked_for_arity_and_kind() {
+        // a count past 255 does not wrap round to a known one
+        let many = Token::Gf {
+            code: 0xBE01,
+            params: vec![0; 256],
+        };
+        assert!(check_new(&[], &[many]).is_err());
         let none: &[Token] = &[];
         assert!(check_new(none, &[gf(0x1100, &[1, 2])]).is_ok());
         assert!(check_new(none, &[gf(0x1100, &[1, 2, 3])]).is_ok());

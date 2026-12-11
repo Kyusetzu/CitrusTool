@@ -505,8 +505,8 @@ impl Msbt {
         self.messages.iter().enumerate().find_map(|(i, m)| {
             m.tokens()
                 .iter()
-                .any(|t| matches!(t, Token::Gf { .. }))
-                .then(|| format!("message {i}: a Game Freak code has no place in an MSBT"))
+                .any(|t| matches!(t, Token::Gf { .. } | Token::Pua(_)))
+                .then(|| format!("message {i}: a Game Freak mark has no place in an MSBT"))
         })
     }
 

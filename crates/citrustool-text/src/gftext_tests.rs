@@ -278,3 +278,32 @@ fn random_buffers_are_not_gf_text() {
     }
     assert_eq!(forced_ok, 0);
 }
+
+#[test]
+fn lines_must_follow_each_other_in_order() {
+    let mut bytes = sample();
+    // line 1 points back at line 0: an overlap, and no file the game wrote
+    let first: [u8; 4] = bytes[0x14..0x18].try_into().unwrap();
+    bytes[0x1C..0x20].copy_from_slice(&first);
+    assert!(GfFile::parse(&bytes).is_err());
+    assert!(!is_gf_text(&bytes));
+    // a gap of four bytes before line 1 reads, but would not rebuild as it was
+    let mut bytes = crate::testing::gf_text(&["ab", "cd"]);
+    assert!(is_gf_text(&bytes));
+    let at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let line1 = at(&bytes, 0x1C);
+    bytes.splice(0x10 + line1 as usize..0x10 + line1 as usize, [0u8; 4]);
+    bytes[0x1C..0x20].copy_from_slice(&(line1 + 4).to_le_bytes());
+    for o in [4, 0x10] {
+        let n = at(&bytes, o) + 4;
+        bytes[o..o + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    assert!(GfFile::parse(&bytes).is_err());
+}
+
+#[test]
+fn a_command_mark_or_nul_in_text_is_refused() {
+    for c in ['\u{0}', '\u{10}'] {
+        assert!(words_of(&[Token::Text(format!("a{c}b"))]).is_err(), "{c:?}");
+    }
+}

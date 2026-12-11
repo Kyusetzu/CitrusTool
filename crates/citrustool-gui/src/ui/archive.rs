@@ -1642,7 +1642,7 @@ mod tests {
             };
             tab(&mut h, ExpertTab::Tags);
             h.get_by_label_contains("152 known Game Freak codes");
-            for t in [ExpertTab::Languages, ExpertTab::Limits] {
+            for t in [ExpertTab::Source, ExpertTab::Languages, ExpertTab::Limits] {
                 tab(&mut h, t);
                 h.get_by_label("Not for Game Freak text.");
             }

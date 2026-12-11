@@ -55,7 +55,7 @@ pub(super) fn expert(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         let height = ui.available_height() - 14.0 - rows * 46.0;
         let gf = pane.is_gf();
         match pane.view.tab {
-            ExpertTab::Languages | ExpertTab::Limits if gf => {
+            ExpertTab::Source | ExpertTab::Languages | ExpertTab::Limits if gf => {
                 super::text_info_tabs::not_for_gf(ui, roles)
             }
             ExpertTab::Tags if gf => super::text_info_tabs::gf_codes_tab(ui, roles, pane),

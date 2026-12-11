@@ -1415,7 +1415,11 @@ impl TextPane {
                                 file.parts[part].messages[i].set_tokens(tokens);
                             }
                         }
-                        size_violation(file.to_bytes().len(), limit)
+                        // a file that cannot be written has no size to judge
+                        file.problem()
+                            .is_none()
+                            .then(|| size_violation(file.to_bytes().len(), limit))
+                            .flatten()
                     }
                     _ => None,
                 };
@@ -1518,8 +1522,16 @@ impl TextPane {
                         label: msbt.labels[i].clone().unwrap_or_else(|| format!("#{i}")),
                         first: open.preview_at(text, part, i),
                         lines: markup.split('\n').count(),
-                        bytes: tokens
-                            .map(|t| citrustool_text::lms::encode(&t, msbt.encoding).len()),
+                        bytes: tokens.and_then(|t| {
+                            if msbt.is_gf() {
+                                // the words as stored, terminator included
+                                citrustool_text::gftext::words_of(&t)
+                                    .ok()
+                                    .map(|w| 2 * w.len())
+                            } else {
+                                Some(citrustool_text::lms::encode(&t, msbt.encoding).len())
+                            }
+                        }),
                         changed: open.changed(i),
                         over: mine().any(|v| {
                             matches!(v.rule, Rule::BoxWidth | Rule::BoxLines | Rule::ChoiceWidth)

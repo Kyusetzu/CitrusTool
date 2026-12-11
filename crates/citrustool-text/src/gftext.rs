@@ -150,7 +150,16 @@ pub fn words_of(tokens: &[Token]) -> Result<Vec<u16>, TextError> {
     let mut out = Vec::new();
     for t in tokens {
         match t {
-            Token::Text(s) => out.extend(s.encode_utf16()),
+            Token::Text(s) => {
+                // NUL ends a line and U+0010 starts a command: neither reads back as text
+                if let Some(c) = s.chars().find(|c| matches!(c, '\u{0}' | '\u{10}')) {
+                    return Err(TextError::format(
+                        WHAT,
+                        format!("U+{:04X} has no place in the text of a line", c as u32),
+                    ));
+                }
+                out.extend(s.encode_utf16())
+            }
             Token::Pua(u) => out.push(*u),
             Token::Gf { code, params } => {
                 let n = u16::try_from(params.len() + 1)
@@ -180,15 +189,18 @@ impl GfFile {
         let mut messages = Vec::with_capacity(lines);
         let mut extras = Vec::with_capacity(lines);
         let mut stated = Vec::with_capacity(lines);
+        // each line starts where the one before it ends, so no byte is read twice or skipped
+        let mut next = table_end;
         for i in 0..lines {
             let outside = || TextError::format(WHAT, format!("line {i} lies outside the section"));
             let (offset, words, extra) = entry(section, i).ok_or_else(outside)?;
             let end = offset
                 .checked_add(2 * words)
-                .filter(|&e| offset >= table_end && e <= length)
+                .filter(|&e| offset == next && e <= length)
                 .ok_or_else(outside)?;
             // the pad up to the next 4 bytes belongs to the line
             let stored = (end.next_multiple_of(4)).min(length);
+            next = stored;
             let raw = &section[offset..stored];
             let mut plain: Vec<u16> = section[offset..end]
                 .chunks_exact(2)
@@ -204,6 +216,9 @@ impl GfFile {
             messages.push(Message::read_as(tokens, raw.to_vec()));
             extras.push(extra);
             stated.push(words);
+        }
+        if next != length {
+            return Err(TextError::format(WHAT, "the lines do not end the section"));
         }
         Ok(GfFile {
             messages,

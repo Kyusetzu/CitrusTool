@@ -386,9 +386,14 @@ impl TextProject {
                         let ext = if listed_ext(name) {
                             None
                         } else {
-                            match content_ext(m.head)
-                                .or_else(|| gftext::head_says_gf(m.head, m.len).then_some(GF_EXT))
-                            {
+                            // Game Freak text by the strict check, as in a GARC
+                            let gf = || {
+                                gftext::head_says_gf(m.head, m.len)
+                                    && self
+                                        .bytes_at(&self.root, m.address)
+                                        .is_ok_and(|b| gftext::is_gf_text(&b))
+                            };
+                            match content_ext(m.head).or_else(|| gf().then_some(GF_EXT)) {
                                 Some(ext) => Some(ext),
                                 None => return members::Step::Enter,
                             }
@@ -747,15 +752,23 @@ impl TextProject {
             return Err(TextError::Project(format!("{path}: {why}")));
         }
         if file.is_gf() {
-            // a code may be typed new only when known, with its arity
+            // a code may be typed new only when known, with its arity; one the line holds now or
+            // held in the original stays
             let now = self.load(path)?;
-            for (index, message) in file.parts[0].messages.iter().enumerate() {
-                let old = now.parts[0]
+            let original = self.original(path)?;
+            let line = |f: &TextFile, i: usize| {
+                f.parts[0]
                     .messages
-                    .get(index)
-                    .map_or(&[][..], |m| m.tokens());
+                    .get(i)
+                    .map_or(Vec::new(), |m| m.tokens().to_vec())
+            };
+            for (index, message) in file.parts[0].messages.iter().enumerate() {
                 if message.is_edited() {
-                    crate::gfcodes::check_new(old, message.tokens()).map_err(|why| {
+                    let mut old = line(&now, index);
+                    if let Some(original) = &original {
+                        old.extend(line(original, index));
+                    }
+                    crate::gfcodes::check_new(&old, message.tokens()).map_err(|why| {
                         TextError::Project(format!("{path}, line {index}: {why}"))
                     })?;
                 }
@@ -771,7 +784,13 @@ impl TextProject {
                 }
             }
         }
-        self.write_file(path, &file.to_bytes())?;
+        let bytes = file.to_bytes();
+        // what is written must read again
+        if file.is_gf() {
+            gftext::GfFile::parse(&bytes)
+                .map_err(|e| TextError::Project(format!("{path}: would not read again: {e}")))?;
+        }
+        self.write_file(path, &bytes)?;
         self.report(path, file)
     }
 

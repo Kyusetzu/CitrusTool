@@ -1418,3 +1418,24 @@ fn search_reaches_gf_text() {
     crate::search::search(&project, &query, &|| false, &mut |h| hits.push(h));
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn a_line_with_an_unknown_code_restores() {
+    let gf = crate::testing::gf_text(&["\u{10}\u{1}\u{7777}Hi", "Bye"]);
+    let bytes = citrustool_archive::testing::garc_bytes(0x0600, 4, &[vec![(0, gf, 0)]]);
+    let dir = crate::testing::project_with(&[(GF_GARC, bytes)]);
+    let project = TextProject::open(dir.path(), None).unwrap();
+    let path = format!("{GF_GARC}::0000");
+    let mut file = project.load(&path).unwrap();
+    file.parts[0].messages[0].set_tokens(vec![Token::Text("Hi".into())]);
+    project.save(&path, &file).unwrap();
+    // the code is gone from the line now, but the original holds it
+    project.restore_message(&path, 0, 0).unwrap();
+    assert_eq!(
+        project.load(&path).unwrap().parts[0].messages[0].tokens()[0],
+        Token::Gf {
+            code: 0x7777,
+            params: vec![]
+        }
+    );
+}

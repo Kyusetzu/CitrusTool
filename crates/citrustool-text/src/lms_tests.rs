@@ -340,4 +340,7 @@ fn an_msbt_refuses_a_gf_token() {
         params: vec![],
     }]);
     assert!(file.problem().unwrap().contains("no place in an MSBT"));
+    // nor a Game Freak private-use mark
+    file.parts[0].messages[0].set_tokens(vec![Token::Pua(0xE000)]);
+    assert!(file.problem().unwrap().contains("no place in an MSBT"));
 }
