@@ -62,9 +62,6 @@ pub enum TextureError {
     /// The action was cancelled.
     #[error("cancelled")]
     Cancelled,
-    /// Files of a kind this crate reads but does not change yet.
-    #[error("{0} is read-only for now")]
-    ReadOnly(&'static str),
 }
 
 impl From<citrustool_h3d::H3dError> for TextureError {

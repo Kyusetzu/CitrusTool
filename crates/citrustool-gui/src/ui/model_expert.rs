@@ -4388,6 +4388,41 @@ mod tests {
     }
 
     #[test]
+    fn the_gui_shows_no_read_only_note_where_bch_writes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let before = citrustool_h3d::testing::bch_model();
+            let (_f, _path, mut h) = bch_material(theme, &before);
+            assert_eq!(h.ctx.theme(), theme);
+            // writes: the colour field takes edits and the file's actions are on offer
+            let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
+            assert!(!node.accesskit_node().is_disabled(), "{theme:?}");
+            // what stays unwritten keeps its own reason
+            assert!(
+                h.query_by_label_contains("texture transforms: not read yet")
+                    .is_some(),
+                "{theme:?}"
+            );
+            h.get_by_label("File").click();
+            h.run();
+            assert!(
+                !h.get_by_label("Import mesh…")
+                    .accesskit_node()
+                    .is_disabled(),
+                "{theme:?}"
+            );
+            // no screen of the model says the file is read-only
+            assert!(
+                h.query_by_label_contains("read-only").is_none(),
+                "{theme:?}"
+            );
+            assert!(
+                h.query_by_label_contains("read only").is_none(),
+                "{theme:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bch_edit_tab_changes_a_colour() {
         use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {

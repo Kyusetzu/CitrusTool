@@ -3112,4 +3112,92 @@ mod tests {
             assert_eq!(std::fs::read(root.join(file)).unwrap(), bytes, "{path}");
         }
     }
+    /// The first image of the BCH at `path`, made white by the texture tool.
+    fn bch_white(root: &Path, path: &str) {
+        use citrustool_texture::project::TextureProject;
+        let t = TextureProject::open(root).unwrap();
+        let (entry, mut image) = t.images(path).unwrap().remove(0);
+        image.pixels.iter_mut().for_each(|px| *px = [255; 4]);
+        t.replace(path, &[(entry, image)]).unwrap();
+    }
+
+    #[test]
+    fn three_saves_then_restore_give_the_original() {
+        use citrustool_archive::members;
+        use citrustool_archive::testing::narc_bytes;
+        let plain = citrustool_h3d::testing::bch_model();
+        let mut tailed = plain.clone();
+        tailed.extend([0x3Cu8; 40]);
+        let narc = narc_bytes(
+            false,
+            false,
+            4,
+            &[("a", b"sibling".as_slice()), ("b", &tailed)],
+        );
+        let files = [
+            ("0000/romfs/a/plain.bch", tailed.clone(), None),
+            (
+                "0000/romfs/a/one.narc",
+                narc.clone(),
+                Some("0000/romfs/a/one.narc::1"),
+            ),
+        ];
+        for (file, bytes, member) in files {
+            let dir = project(&BTreeMap::from([(file, bytes.clone())]));
+            let root = dir.path();
+            let path = member.unwrap_or(file);
+            let p = ModelProject::open(root).unwrap();
+            // 1: a colour, 2: a grown mesh buffer, 3: a texture
+            let first = bch_diffuse(&p.read(path).unwrap());
+            p.save(path, &first).unwrap();
+            let second = bch_grown(&p.read(path).unwrap());
+            assert!(second.len() > first.len());
+            p.save(path, &second).unwrap();
+            bch_white(root, path);
+            let now = ModelProject::open(root).unwrap();
+            assert!(now.is_changed(path), "{path}");
+            let read = now.read(path).unwrap();
+            assert_eq!(
+                read.len(),
+                second.len(),
+                "{path}: the texture keeps the size"
+            );
+            assert_ne!(read, second, "{path}: the texture changed");
+            // one restore undoes all three
+            assert!(now.restore(path).unwrap(), "{path}");
+            let back = match member {
+                Some(m) => members::read(root, m).unwrap(),
+                None => std::fs::read(root.join(file)).unwrap(),
+            };
+            assert_eq!(back, tailed, "{path}");
+            if member.is_some() {
+                assert_eq!(
+                    std::fs::read(root.join(file)).unwrap(),
+                    bytes,
+                    "{path}: the archive"
+                );
+            }
+            assert!(!now.is_changed(path), "{path}");
+            assert!(!now.restore(path).unwrap(), "{path}");
+        }
+    }
+
+    #[test]
+    fn shaders_of_a_bch_stay_read_only() {
+        let lit = citrustool_h3d::testing::bch_lit();
+        let dir = project(&BTreeMap::from([("0000/romfs/a/l.bch", lit.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = "0000/romfs/a/l.bch";
+        let err = p.shader_bytes(path).unwrap_err();
+        assert!(
+            err.to_string().contains("BCH is read-only for now"),
+            "{err}"
+        );
+        let err = p.save_shader(path, &lit).unwrap_err();
+        assert!(
+            err.to_string().contains("BCH is read-only for now"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), lit);
+    }
 }
