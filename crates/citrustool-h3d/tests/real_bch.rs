@@ -1326,7 +1326,9 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
 /// applied (+16, +20; survey §9.3 bounds-only) and without them: colours (type 5) in 0–1, and
 /// rotations (type 4, channels 3–5) within ±4π.
 fn value_scale_stats(kind: u16, channel: usize, c: &h3d::H3dCurve, t: &mut Tally) {
-    if ![1u8, 2, 4, 5, 7].contains(&c.format) {
+    // one segment in 0x21 and 0x22, where these statistics were taken
+    let [seg] = &c.segments[..] else { return };
+    if ![1u8, 2, 4, 5, 7].contains(&seg.format) {
         return;
     }
     let what = match (kind, channel) {
@@ -1335,23 +1337,23 @@ fn value_scale_stats(kind: u16, channel: usize, c: &h3d::H3dCurve, t: &mut Tally
         _ => {
             t.add(format!(
                 "anim scale/offset other identity {}",
-                c.value_scale == 1.0 && c.value_offset == 0.0
+                seg.value_scale == 1.0 && seg.value_offset == 0.0
             ));
             return;
         }
     };
     t.add(format!(
         "anim scale/offset {what} identity {}",
-        c.value_scale == 1.0 && c.value_offset == 0.0
+        seg.value_scale == 1.0 && seg.value_offset == 0.0
     ));
     let fits = |v: f32| match what {
         "colour" => (-0.01..=1.01).contains(&v),
         _ => v.abs() <= 4.0 * std::f32::consts::PI,
     };
-    for k in &c.keys {
+    for k in &seg.keys {
         // the keys hold the value with them applied
-        let raw = if c.value_scale != 0.0 {
-            (k.value - c.value_offset) / c.value_scale
+        let raw = if seg.value_scale != 0.0 {
+            (k.value - seg.value_offset) / seg.value_scale
         } else {
             f32::NAN
         };
@@ -1382,20 +1384,26 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
             t.add("anim curve shared");
             return;
         }
-        t.add(format!("anim curve format {}", c.format));
-        t.add(format!("anim curve interpolation {}", c.interpolation));
+        for s in &c.segments {
+            t.add(format!("anim curve format {}", s.format));
+            t.add(format!("anim curve interpolation {}", s.interpolation));
+        }
+        t.add(format!("anim curve segments {}", c.segments.len()));
         t.add(format!("anim curve repeat {}/{}", c.before, c.after));
-        let sorted = c.keys.windows(2).all(|w| w[0].frame <= w[1].frame);
+        let keys: Vec<&h3d::H3dKey> = c.keys().collect();
+        let sorted = keys.windows(2).all(|w| w[0].frame <= w[1].frame);
         t.add(format!("anim keys sorted {sorted}"));
-        if c.keys.is_empty() {
+        if keys.is_empty() {
             t.add("anim curve without keys");
         }
-        let past = c.keys.iter().any(|k| k.frame > c.end + 1e-3);
+        let past = keys.iter().any(|k| k.frame > c.end + 1e-3);
         if past {
-            t.add(format!("anim keys past the end format {}", c.format));
+            t.add(format!(
+                "anim keys past the end format {}",
+                c.segments[0].format
+            ));
         }
-        let finite = c
-            .keys
+        let finite = keys
             .iter()
             .all(|k| k.frame.is_finite() && k.value.is_finite() && k.in_slope.is_finite());
         t.add(format!("anim keys finite {finite}"));

@@ -485,24 +485,26 @@ fn channel(
                 ..Curve::default()
             })
         }
-        h3d::Channel::Curve(c) if c.keys.is_empty() => None,
         h3d::Channel::Curve(c) => {
-            spend(budget, c.keys.len())?;
-            Some(Curve {
-                start: c.start,
-                end: c.end,
-                before: repeat(c.before),
-                after: repeat(c.after),
-                clamp,
-                segments: vec![Segment {
-                    // the one stretch covers every frame: its keys hold before the first
-                    start: f32::MIN,
-                    interpolation: match c.interpolation {
+            // a segment of no keys would play 0: the one before it goes on instead
+            let with_keys: Vec<&h3d::H3dSegment> =
+                c.segments.iter().filter(|s| !s.keys.is_empty()).collect();
+            if with_keys.is_empty() {
+                return Ok(None);
+            }
+            spend(budget, c.keys().count())?;
+            let segments = with_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| Segment {
+                    // the first stretch also covers the frames before it: its keys hold there
+                    start: if i == 0 { f32::MIN } else { s.start },
+                    interpolation: match s.interpolation {
                         0 => Interpolation::Step,
                         1 => Interpolation::Linear,
                         _ => Interpolation::Hermite,
                     },
-                    keys: c
+                    keys: s
                         .keys
                         .iter()
                         .map(|k| Key {
@@ -512,7 +514,15 @@ fn channel(
                             out_slope: k.out_slope,
                         })
                         .collect(),
-                }],
+                })
+                .collect();
+            Some(Curve {
+                start: c.start,
+                end: c.end,
+                before: repeat(c.before),
+                after: repeat(c.after),
+                clamp,
+                segments,
             })
         }
     })

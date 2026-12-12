@@ -92,19 +92,38 @@ pub enum Channel {
     Unmatched(u32),
 }
 
-/// A curve with its keys decoded: frames are absolute (start included), values scaled.
+/// A curve with its keys decoded: frames are absolute (each segment's start included), values
+/// scaled. 0x21 and 0x22 store one segment in the curve's own header; the older versions a list
+/// of segments that touch (survey §13.1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dCurve {
     pub start: f32,
     pub end: f32,
-    /// +8, +9: 2 plays odd rounds mirrored; 0 and 1 are `raw`.
+    /// +8, +9: the pre- and post-repeat modes, 0 hold, 1 repeat, 2 mirror (survey §13.2).
     pub before: u8,
     pub after: u8,
     pub index: u16,
+    /// At least one, in order; one in 0x21 and 0x22.
+    pub segments: Vec<H3dSegment>,
+}
+
+impl H3dCurve {
+    /// Every key of every segment, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &H3dKey> {
+        self.segments.iter().flat_map(|s| &s.keys)
+    }
+}
+
+/// A stretch of a curve with its own keys: the whole curve in 0x21 and 0x22.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dSegment {
+    pub start: f32,
+    pub end: f32,
     /// 0 step, 1 linear, 2 Hermite.
     pub interpolation: u8,
+    /// The key format 0–7, or 8: a constant (older versions), one key at the segment's start.
     pub format: u8,
-    /// +16 and +20 as stored: the value scale and offset of the quantised formats.
+    /// The value scale and offset of the quantised formats, as stored.
     pub value_scale: f32,
     pub value_offset: f32,
     pub keys: Vec<H3dKey>,
@@ -605,11 +624,15 @@ impl Reader<'_> {
             before: self.ctx.byte(at + 8)?,
             after: self.ctx.byte(at + 9)?,
             index: self.ctx.half(at + 10)?,
-            interpolation,
-            format,
-            value_scale: scale,
-            value_offset: offset,
-            keys,
+            segments: vec![H3dSegment {
+                start,
+                end,
+                interpolation,
+                format,
+                value_scale: scale,
+                value_offset: offset,
+                keys,
+            }],
         });
         self.curves.insert(at, c.clone());
         Ok(c)

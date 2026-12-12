@@ -34,7 +34,7 @@ pub mod write;
 
 pub use anim::{
     Channel, H3dAnimation, H3dAnimationItem, H3dBaked, H3dCurve, H3dElement, H3dElementHead,
-    H3dKey, H3dValue, Part, Track, animation_items, animations,
+    H3dKey, H3dSegment, H3dValue, Part, Track, animation_items, animations,
 };
 pub use command::{CommandWord, command_words};
 pub use error::H3dError;
@@ -1200,10 +1200,17 @@ mod tests {
         assert_eq!(t[3], Channel::Constant(0.0));
         assert_eq!(t[7], Channel::Constant(2.0));
         let turn = curve_of(&t[5]);
-        assert_eq!((turn.start, turn.end, turn.interpolation), (0.0, 20.0, 1));
-        assert_eq!(turn.keys.len(), 2);
-        assert_eq!(turn.keys[1].frame, 20.0);
-        assert_eq!(turn.keys[1].value, std::f32::consts::FRAC_PI_2);
+        assert_eq!((turn.start, turn.end), (0.0, 20.0));
+        // 0x22 holds one segment: the curve itself
+        assert_eq!(turn.segments.len(), 1);
+        let seg = &turn.segments[0];
+        assert_eq!(
+            (seg.start, seg.end, seg.interpolation, seg.format),
+            (0.0, 20.0, 1, 0)
+        );
+        assert_eq!(seg.keys.len(), 2);
+        assert_eq!(seg.keys[1].frame, 20.0);
+        assert_eq!(seg.keys[1].value, std::f32::consts::FRAC_PI_2);
         let H3dValue::Baked(baked) = &root.value else {
             panic!("{:?}", root.value)
         };
@@ -1230,7 +1237,7 @@ mod tests {
             panic!()
         };
         assert_eq!(red.len(), 4);
-        assert_eq!(curve_of(&red[0]).keys.len(), 2);
+        assert_eq!(curve_of(&red[0]).keys().count(), 2);
         assert!(red[1..].iter().all(|c| *c == Channel::Absent));
         assert_eq!(
             glow[0].elements[1].value,
@@ -1270,7 +1277,7 @@ mod tests {
         let H3dValue::Transform(t) = &a[0].elements[0].value else {
             panic!()
         };
-        curve_of(&t[5]).keys.clone()
+        curve_of(&t[5]).keys().copied().collect()
     }
 
     #[test]
