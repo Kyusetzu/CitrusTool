@@ -309,3 +309,106 @@ fn cri_codecs_decode_like_ffmpeg() {
     assert_eq!(t.0.get("adx compared: max diff 1"), None);
     assert_eq!(t.0.get("adx compared: max diff 2"), None);
 }
+
+fn snr(a: &[i16], b: &[i16]) -> f64 {
+    let s: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
+    let e: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum();
+    if e == 0.0 || s == 0.0 {
+        99.0
+    } else {
+        10.0 * (s / e).log10()
+    }
+}
+
+fn spread(name: &str, mut v: Vec<f64>) {
+    v.sort_by(f64::total_cmp);
+    if let (Some(lo), Some(hi)) = (v.first(), v.last()) {
+        println!(
+            "{name}: {} waves, SNR min {lo:.1} median {:.1} max {hi:.1} dB",
+            v.len(),
+            v[v.len() / 2]
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn cri_waves_reencode() {
+    use citrustool_audio::{adx, hca};
+    let (mut h, mut a) = (Vec::new(), Vec::new());
+    let (mut seen_h, mut seen_a) = (0u64, 0u64);
+    let mut t = Tally::default();
+    let ran = each_level(|level| {
+        for w in waves(level) {
+            if hca::is_hca(&w) {
+                seen_h += 1;
+                if seen_h % 250 != 1 || h.len() >= 100 {
+                    continue;
+                }
+                let (i, pcm) = hca::decode(&w).unwrap();
+                let b = hca::encode(&i, &pcm, i.looping()).unwrap();
+                let (j, back) = hca::decode(&b).expect("our HCA decodes, CRCs hold");
+                assert_eq!((j.looping(), j.samples()), (i.looping(), i.samples()));
+                let s = pcm
+                    .iter()
+                    .zip(&back)
+                    .map(|(x, y)| snr(x, y))
+                    .fold(f64::MAX, f64::min);
+                h.push(s);
+                if let Some(theirs) = ffmpeg("hca", &b) {
+                    let raw = hca::decode_untrimmed(&b, &j).unwrap();
+                    let ours: Vec<Vec<i16>> = raw
+                        .iter()
+                        .map(|c| c.iter().map(|&x| hca::to_i16(x)).collect())
+                        .collect();
+                    t.add(
+                        format!(
+                            "hca re-encoded, ffmpeg max diff {}",
+                            worst(&ours, &theirs).0.min(2)
+                        ),
+                        1,
+                    );
+                } else {
+                    t.add("hca re-encoded, ffmpeg failed", 1);
+                }
+            } else if adx::is_adx(&w) {
+                seen_a += 1;
+                if seen_a % 13 != 1 || a.len() >= 100 {
+                    continue;
+                }
+                let (i, pcm) = adx::decode(&w).unwrap();
+                let b = adx::encode(&w, &pcm, i.looping).unwrap();
+                let (j, back) = adx::decode(&b).unwrap();
+                assert_eq!((j.looping, j.samples), (i.looping, i.samples));
+                let s = pcm
+                    .iter()
+                    .zip(&back)
+                    .map(|(x, y)| snr(x, y))
+                    .fold(f64::MAX, f64::min);
+                a.push(s);
+                match ffmpeg("adx", &b) {
+                    Some(theirs) => t.add(
+                        format!(
+                            "adx re-encoded, ffmpeg max diff {}",
+                            worst(&back, &theirs).0.min(2)
+                        ),
+                        1,
+                    ),
+                    None => t.add("adx re-encoded, ffmpeg failed", 1),
+                }
+            }
+        }
+    });
+    if !ran {
+        return;
+    }
+    spread("hca", h);
+    spread("adx", a);
+    for (k, v) in &t.0 {
+        println!("{k}: {v}");
+    }
+}

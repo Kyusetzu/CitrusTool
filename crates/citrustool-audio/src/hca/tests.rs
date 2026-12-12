@@ -87,3 +87,103 @@ fn hca_stereo_pairs_and_hfr_groups() {
     b = header(1, 44_100, 0, 0x100, [1, 15, 1, 0, 128, 100, 20, 4]);
     assert_eq!(info(&b).unwrap().channel_types(), vec![0]);
 }
+
+fn snr(a: &[i16], b: &[i16]) -> f64 {
+    let s: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
+    let e: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum();
+    if e == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (s / e).log10()
+    }
+}
+
+#[test]
+fn hca_analysis_inverts_the_synthesis() {
+    let t = Imdct::new();
+    let y: Vec<f32> = (0..SUB * 6)
+        .map(|k| ((k * 37 % 101) as f32 / 101.0 - 0.5) * if k < SUB { 0.0 } else { 1.0 })
+        .collect();
+    let mut prev = [0f32; SUB];
+    let mut out = vec![0f32; SUB * 5];
+    for g in 0..5 {
+        let next = if g + 1 < 6 {
+            &y[(g + 1) * SUB..(g + 2) * SUB]
+        } else {
+            &[0f32; SUB][..]
+        };
+        let x = encode::analyze(&t, &y[g * SUB..(g + 1) * SUB], next);
+        t.run(&x, &mut prev, &mut out[g * SUB..(g + 1) * SUB]);
+    }
+    for k in 0..SUB * 5 {
+        assert!((out[k] - y[k]).abs() < 1e-4, "{k}: {} vs {}", out[k], y[k]);
+    }
+}
+
+fn like(channels: u8, frame_size: u16, comp: [u8; 8]) -> HcaInfo {
+    info(&header(channels, 32_000, 0, frame_size, comp)).unwrap()
+}
+
+#[test]
+fn hca_encode_round_trip() {
+    let n = 20_000;
+    for (name, sig) in crate::testing::signals(n) {
+        for (channels, fs) in [(1u8, 0x200u16), (2, 0x400)] {
+            let pcm: Vec<Vec<i16>> = (0..channels)
+                .map(|c| {
+                    if c == 0 {
+                        sig.clone()
+                    } else {
+                        sig.iter().map(|&x| x / 2).collect()
+                    }
+                })
+                .collect();
+            let b = encode(
+                &like(channels, fs, [1, 15, 1, 0, 128, 128, 0, 0]),
+                &pcm,
+                Some((500, 18_000)),
+            )
+            .unwrap();
+            let (i, out) = decode(&b).unwrap();
+            assert_eq!(i.looping(), Some((500, 18_000)));
+            assert_eq!(i.samples() as usize, n);
+            for c in 0..usize::from(channels) {
+                let s = snr(&pcm[c], &out[c]);
+                let floor = if name == "noise" { 12.0 } else { 20.0 };
+                assert!(
+                    name == "silence" || s >= floor,
+                    "{name} {channels}: {s:.1} dB"
+                );
+                if name == "silence" {
+                    assert!(out[c].iter().all(|&x| x == 0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hca_encode_with_intensity_stereo_and_hfr() {
+    let sig = crate::testing::signals(20_000).remove(0).1;
+    let pcm = vec![sig.clone(), sig.iter().map(|&x| x / 2).collect()];
+    let comp = [1, 15, 1, 0, 128, 100, 20, 4];
+    let b = encode(&like(2, 0x200, comp), &pcm, None).unwrap();
+    let (i, out) = decode(&b).unwrap();
+    assert_eq!((i.comp, i.loop_chunk), (comp, None));
+    for c in 0..2 {
+        let s = snr(&pcm[c], &out[c]);
+        assert!(s >= 20.0, "{c}: {s:.1} dB");
+    }
+}
+
+#[test]
+fn hca_encode_refuses_what_does_not_fit() {
+    let l = like(2, 0x200, [1, 15, 1, 0, 128, 128, 0, 0]);
+    assert!(encode(&l, &[vec![0; 10]], None).is_err());
+    assert!(encode(&l, &[vec![0; 10], vec![0; 9]], None).is_err());
+    assert!(encode(&l, &[vec![0; 10], vec![0; 10]], Some((5, 11))).is_err());
+}

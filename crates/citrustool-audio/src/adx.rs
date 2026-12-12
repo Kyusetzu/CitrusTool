@@ -167,6 +167,119 @@ pub fn decode(b: &[u8]) -> Result<(AdxInfo, Vec<Vec<i16>>), AudioError> {
     Ok((i, out))
 }
 
+/// Encodes `pcm` (one vector per channel, all as long) as ADX with the header of the ADX file
+/// `like`: its rate, cutoff, block size and header length; the sample count and the loop are
+/// set anew. A loop needs the long header form.
+pub fn encode(
+    like: &[u8],
+    pcm: &[Vec<i16>],
+    looping: Option<(u32, u32)>,
+) -> Result<Vec<u8>, AudioError> {
+    let i = info(like)?;
+    if pcm.len() != i.channels {
+        return Err(AudioError::Audio(format!(
+            "this wave has {} channels, not {}",
+            i.channels,
+            pcm.len()
+        )));
+    }
+    let n = pcm.first().map_or(0, Vec::len);
+    if pcm.iter().any(|c| c.len() != n) {
+        return Err(AudioError::Audio("the channels differ in length".into()));
+    }
+    let loop_at = match i.version {
+        3 => 0x18,
+        _ => 0x24,
+    };
+    let has_loop_field = loop_at + 0x14 <= i.data - 6;
+    if looping.is_some() && !has_loop_field {
+        return Err(AudioError::Audio("this wave has no loop field".into()));
+    }
+    let per = i.per_block();
+    let blocks = n.div_ceil(per);
+    let frame = i.block * i.channels;
+    let mut out = like[..i.data].to_vec();
+    out[12..16].copy_from_slice(&(n as u32).to_be_bytes());
+    if has_loop_field {
+        let words = match looping {
+            Some((s, e)) => {
+                let (s, e) = (s.min(n as u32), e.min(n as u32));
+                let at = |x: u32| (i.data + x as usize / per * frame) as u32;
+                let end = (i.data + (e as usize).div_ceil(per) * frame) as u32;
+                [1, s, at(s), e, end]
+            }
+            None => [0; 5],
+        };
+        for (k, w) in words.iter().enumerate() {
+            out[loop_at + 4 * k..loop_at + 4 * k + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+    let (c0, c1) = i.coeffs();
+    let mut hist = vec![(0i32, 0i32); i.channels];
+    for b in 0..blocks {
+        for (ch, h) in hist.iter_mut().enumerate() {
+            let x: Vec<i32> = (0..per)
+                .map(|k| pcm[ch].get(b * per + k).map_or(0, |&v| i32::from(v)))
+                .collect();
+            let (block, next) = encode_block(&x, *h, c0, c1);
+            *h = next;
+            out.extend(block);
+            out.resize(out.len() + i.block - 2 - per / 2, 0);
+        }
+    }
+    // the end block: a scale with its top bit set, the bytes that follow, then nothing
+    out.extend([0x80, 0x01, 0x00, 0x0E]);
+    out.extend([0u8; 14]);
+    Ok(out)
+}
+
+/// One block for samples `x` after history `h`: the scale with the least squared error among a
+/// few around the residual's peak, and the history after it.
+fn encode_block(x: &[i32], h: (i32, i32), c0: i32, c1: i32) -> (Vec<u8>, (i32, i32)) {
+    let run = |scale: i32, write: bool| -> (i64, (i32, i32), Vec<u8>) {
+        let (mut s1, mut s2) = h;
+        let mut err = 0i64;
+        let mut nib = Vec::with_capacity(x.len());
+        for &v in x {
+            let pred = (c0 * s1 + c1 * s2) >> COEFF_BITS;
+            let d = ((f64::from(v - pred) / f64::from(scale)).round() as i32).clamp(-8, 7);
+            let s0 = (d * scale + pred).clamp(-32768, 32767);
+            err += i64::from(v - s0).pow(2);
+            s2 = s1;
+            s1 = s0;
+            if write {
+                nib.push((d & 15) as u8);
+            }
+        }
+        let mut b = (scale as u16).to_be_bytes().to_vec();
+        b.extend(
+            nib.chunks(2)
+                .map(|p| p[0] << 4 | p.get(1).copied().unwrap_or(0)),
+        );
+        (err, (s1, s2), b)
+    };
+    // the residual against the input itself, as a first guess
+    let mut peak = 0i32;
+    let (mut p1, mut p2) = h;
+    for &v in x {
+        let pred = (c0 * p1 + c1 * p2) >> COEFF_BITS;
+        peak = peak.max((v - pred).abs());
+        p2 = p1;
+        p1 = v;
+    }
+    let guess = (peak + 6) / 7;
+    let mut best = (i64::MAX, 1i32);
+    for m in 8..=24 {
+        let scale = (guess * m / 16).clamp(1, 0x7FFF);
+        let (e, _, _) = run(scale, false);
+        if e < best.0 {
+            best = (e, scale);
+        }
+    }
+    let (_, next, block) = run(best.1, true);
+    (block, next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +339,72 @@ mod tests {
         let s1 = -2 + ((c0 * s0) >> 12);
         let s2 = (c0 * s1 + c1 * s0) >> 12;
         assert_eq!(&pcm[0][..3], &[s0 as i16, s1 as i16, s2 as i16]);
+    }
+
+    fn snr(a: &[i16], b: &[i16]) -> f64 {
+        let s: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
+        let e: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+            .sum();
+        if e == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (s / e).log10()
+        }
+    }
+
+    #[test]
+    fn adx_encode_round_trip() {
+        let n = 32_000;
+        for (name, sig) in crate::testing::signals(n) {
+            for channels in [1usize, 2] {
+                let pcm: Vec<Vec<i16>> = (0..channels)
+                    .map(|c| {
+                        if c == 0 {
+                            sig.clone()
+                        } else {
+                            sig.iter().map(|&x| x / 2).collect()
+                        }
+                    })
+                    .collect();
+                let mut like = header(0, None);
+                like[7] = channels as u8;
+                let b = encode(&like, &pcm, Some((1000, 30_000))).unwrap();
+                let (i, out) = decode(&b).unwrap();
+                assert_eq!(i.looping, Some((1000, 30_000)));
+                for c in 0..channels {
+                    let s = snr(&pcm[c], &out[c]);
+                    // white noise defeats the fixed predictor: 4 bits of an amplified residual
+                    let floor = if name == "noise" { 12.0 } else { 25.0 };
+                    assert!(
+                        name == "silence" || s >= floor,
+                        "{name} {channels}: {s:.1} dB"
+                    );
+                    if name == "silence" {
+                        assert!(out[c].iter().all(|&x| x == 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adx_loop_needs_the_long_header() {
+        let mut like = vec![0x80, 0, 0, 0, 3, 18, 4, 1];
+        like.extend(32_000u32.to_be_bytes());
+        like.extend(0u32.to_be_bytes());
+        like.extend(500u16.to_be_bytes());
+        like.extend([4, 0, 0, 0]);
+        like[2..4].copy_from_slice(&(0x1Cu16).to_be_bytes());
+        like.resize(0x1A, 0);
+        like.extend(b"(c)CRI");
+        assert_eq!(info(&like).unwrap().looping, None);
+        let pcm = vec![vec![0i16; 100]];
+        assert!(encode(&like, &pcm, None).is_ok());
+        let e = encode(&like, &pcm, Some((0, 50))).unwrap_err();
+        assert_eq!(e.to_string(), "this wave has no loop field");
     }
 
     #[test]

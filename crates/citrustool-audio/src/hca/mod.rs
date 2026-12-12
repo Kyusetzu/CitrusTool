@@ -9,9 +9,12 @@
 //! Every frame ends in a CRC16 (polynomial 0x8005) over itself that comes out zero.
 //!
 //! The decoder follows the public descriptions of the format (the tables in `tables.rs` are its
-//! facts).
+//! facts); the encoder ([`encode`]) is our own.
 
+mod encode;
 mod tables;
+
+pub use encode::encode;
 
 use crate::AudioError;
 use tables::*;

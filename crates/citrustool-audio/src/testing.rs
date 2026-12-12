@@ -863,3 +863,33 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
     }
     build("Header", &cols, 1)
 }
+
+/// Test signals of `n` samples: a 440 Hz sine, a sweep, white noise and silence (32 kHz).
+pub fn signals(n: usize) -> Vec<(&'static str, Vec<i16>)> {
+    let rate = 32_000.0f64;
+    let sine = (0..n)
+        .map(|k| ((k as f64 * 440.0 * std::f64::consts::TAU / rate).sin() * 12_000.0) as i16)
+        .collect();
+    let sweep = (0..n)
+        .map(|k| {
+            let t = k as f64 / rate;
+            let f = 50.0 + 8_000.0 * t / (n as f64 / rate);
+            ((t * f * std::f64::consts::PI).sin() * 10_000.0) as i16
+        })
+        .collect();
+    let mut x = 0x2545_F491u32;
+    let noise = (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 16) as i16 / 4
+        })
+        .collect();
+    vec![
+        ("sine", sine),
+        ("sweep", sweep),
+        ("noise", noise),
+        ("silence", vec![0; n]),
+    ]
+}
