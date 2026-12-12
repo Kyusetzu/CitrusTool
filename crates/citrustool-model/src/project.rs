@@ -283,8 +283,9 @@ const VERDICT_TOOL: &str = "model";
 /// shaders. 6: it reads 0x22 skeletal and material animations, and a BCH of them alone is a
 /// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
 /// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
-/// alone is no support file.
-const VERDICT_JUDGE: u32 = 8;
+/// alone is no support file. 9: the gate table of survey C (older versions' animations, 0x21
+/// lights, 0x04 materials).
+const VERDICT_JUDGE: u32 = 9;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -2083,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_bch_of_animations_alone_lists_them_as_not_played() {
+    fn an_older_bch_of_animations_alone_plays_slots_8_and_9() {
         use citrustool_h3d::testing::{animated_scene, scene};
         let mut only = animated_scene();
         only.models.clear();
@@ -2098,15 +2099,14 @@ mod tests {
         assert_eq!(
             support.animations,
             [
-                "wave (not played yet)",
-                "glow (not played yet)",
+                "wave",
+                "glow",
                 "blink (not played yet)",
                 "lamp (not read yet)",
                 "eye (not read yet)",
                 "haze (not read yet)"
             ]
         );
-        assert!(p.animation_index().is_empty(), "nothing to offer");
     }
 
     #[test]
@@ -2698,12 +2698,11 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                8,
-                "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
-                 07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
-                 08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \
-                 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 \
-                 22:9"
+                9,
+                "04:0 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
+                 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
+                 20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 \
+                 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );

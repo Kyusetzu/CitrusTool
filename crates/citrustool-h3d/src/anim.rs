@@ -18,16 +18,23 @@
 //!   routine takes the fourth float as the scalar);
 //! - type 8 (slot 10) is `raw`.
 //!
-//! A curve (36 bytes) holds the start and end frames (+0, +4), the pre- and post-repeat modes
-//! (+8, +9), its index (+10), the interpolation (+12: 0 step, 1 linear, 2 Hermite), the key
-//! format (+13, 0–7), the key count (+14), the value scale and offset (+16, +20), the frame
-//! scale (+24), 1 / (end − start) (+28) and a kind-0 offset to the keys (+32). The key layouts
-//! are in [`key`].
+//! A curve of 0x21 and 0x22 (36 bytes) holds the start and end frames (+0, +4), the pre- and
+//! post-repeat modes (+8, +9: 0 hold, 1 repeat, 2 mirror), its index (+10), the interpolation
+//! (+12: 0 step, 1 linear, 2 Hermite), the key format (+13, 0–7), the key count (+14), the
+//! value scale and offset (+16, +20), the frame scale (+24), 1 / (end − start) (+28) and a
+//! kind-0 offset to the keys (+32). The key layouts are in [`key`].
 //!
-//! Slots 8 (skeletal) and 9 (material) are read in 0x22 and 0x21 ([`crate::support`]); slot
-//! 10's payloads and slots 11–13 are `raw`. In 0x07, 0x20 and 0x04 the items of slots 8–10 are
-//! listed, in 0x08 with their elements' headers ([`animation_items`]); their curves are `raw`
-//! (0x08's sit behind a 20-byte wrapper the survey has not reconciled).
+//! In 0x08, 0x07, 0x04 and 0x20 (survey §13.1) a curve word points at a 20-byte wrapper: start
+//! and end (+0, +4), the repeat modes (+8, +9), the index (+10), a kind-0 offset to its
+//! segments (+12) and their count (+16). A segment (32 bytes) holds its start and end (+0, +4),
+//! interpolation (+8), key format (+9: 0–7 as above, or 8, a constant), key count (+10),
+//! 1 / (end − start) (+12), value scale, value offset and frame scale (+16–+24) and a kind-0
+//! offset to its keys (+28; the constant's f32 in format 8). Its key frames count from its own
+//! start; the segments touch, and a frame plays in the first one whose end lies past it.
+//!
+//! Slots 8 (skeletal) and 9 (material) are read in every version ([`crate::support`]); slot
+//! 10's payloads and slots 11–13 are `raw`. In 0x07, 0x20 and 0x04 the items of slot 10 are
+//! listed, in 0x08 with their elements' headers ([`animation_items`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -211,6 +218,7 @@ pub fn animation_items(bch: &Bch, slot: Slot) -> Result<Vec<NamedItem>, H3dError
         return Ok(Vec::new());
     }
     let mut r = Reader {
+        old: bch.header().compat < 0x21,
         ctx: Ctx::new(bch),
         budget: MAX_UNPACKED,
         frames: MAX_FRAMES,
@@ -258,6 +266,7 @@ pub fn animations(bch: &Bch, slot: Slot) -> Result<Vec<NamedAnimation>, H3dError
         return Ok(Vec::new());
     }
     let mut r = Reader {
+        old: bch.header().compat < 0x21,
         ctx: Ctx::new(bch),
         budget: MAX_UNPACKED,
         frames: if slot == Slot::Raw(8) {
@@ -290,6 +299,8 @@ fn signed12(v: u32) -> f32 {
 /// slot, and the curves and tracks decoded so far by offset (elements may share them).
 struct Reader<'a> {
     ctx: Ctx<'a>,
+    /// 0x04, 0x07, 0x08 and 0x20: curves behind a 20-byte wrapper (survey §13.1).
+    old: bool,
     budget: u64,
     frames: f32,
     curves: HashMap<u32, Arc<H3dCurve>>,
@@ -568,57 +579,35 @@ impl Reader<'_> {
         if let Some(c) = self.curves.get(&at) {
             return Ok(c.clone());
         }
+        let c = Arc::new(if self.old {
+            self.wrapped(at)?
+        } else {
+            self.single(at)?
+        });
+        self.curves.insert(at, c.clone());
+        Ok(c)
+    }
+
+    /// A 0x21 or 0x22 curve: one segment in a 36-byte header (survey §9.3).
+    fn single(&mut self, at: u32) -> Result<H3dCurve, H3dError> {
         let what = "animation curve";
-        let ctx = &self.ctx;
-        ctx.item(at, 36, what)?;
-        let (start, end) = (ctx.float(at)?, ctx.float(at + 4)?);
+        self.ctx.item(at, 36, what)?;
+        let (start, end) = (self.ctx.float(at)?, self.ctx.float(at + 4)?);
         if !start.is_finite() || !end.is_finite() {
             return Err(bad(what, format!("frames {start} to {end}")));
         }
-        let interpolation = ctx.byte(at + 12)?;
-        let format = ctx.byte(at + 13)?;
+        let interpolation = self.ctx.byte(at + 12)?;
+        let format = self.ctx.byte(at + 13)?;
         if interpolation > 2 || format > 7 {
             return Err(bad(
                 what,
                 format!("interpolation {interpolation}, key format {format}"),
             ));
         }
-        let count = u32::from(ctx.half(at + 14)?);
-        let [scale, offset, frame_scale] = ctx.floats::<3>(at + 16)?;
-        if ![scale, offset, frame_scale].iter().all(|v| v.is_finite()) {
-            return Err(bad(
-                what,
-                format!("value scale {scale}, offset {offset}, frame scale {frame_scale}"),
-            ));
-        }
-        let mut keys = Vec::new();
-        if count > 0 {
-            let first = ctx
-                .offset(at + 32)?
-                .ok_or_else(|| bad(what, "its keys have no offset"))?;
-            let size = KEY_SIZE[usize::from(format)];
-            ctx.array(first, count, size, what)?;
-            self.spend(u64::from(count))?;
-            let ctx = &self.ctx;
-            keys.reserve(count as usize);
-            for i in 0..count {
-                let k = key(
-                    ctx,
-                    first + i * size,
-                    format,
-                    start,
-                    [scale, offset, frame_scale],
-                )?;
-                if ![k.frame, k.value, k.in_slope, k.out_slope]
-                    .iter()
-                    .all(|v| v.is_finite())
-                {
-                    return Err(bad(what, format!("key {i} is not a number")));
-                }
-                keys.push(k);
-            }
-        }
-        let c = Arc::new(H3dCurve {
+        let count = u32::from(self.ctx.half(at + 14)?);
+        let q = self.scales(at + 16)?;
+        let keys = self.keys(at + 32, count, format, start, q)?;
+        Ok(H3dCurve {
             start,
             end,
             before: self.ctx.byte(at + 8)?,
@@ -629,13 +618,148 @@ impl Reader<'_> {
                 end,
                 interpolation,
                 format,
-                value_scale: scale,
-                value_offset: offset,
+                value_scale: q[0],
+                value_offset: q[1],
                 keys,
             }],
-        });
-        self.curves.insert(at, c.clone());
-        Ok(c)
+        })
+    }
+
+    /// An older version's curve (survey §13.1): the 20-byte wrapper and its 32-byte segments,
+    /// at least one, paid for before they are read, their starts in order.
+    fn wrapped(&mut self, at: u32) -> Result<H3dCurve, H3dError> {
+        let what = "animation curve";
+        self.ctx.item(at, 20, what)?;
+        let (start, end) = (self.ctx.float(at)?, self.ctx.float(at + 4)?);
+        if !start.is_finite() || !end.is_finite() {
+            return Err(bad(what, format!("frames {start} to {end}")));
+        }
+        let count = self.ctx.word(at + 16)?;
+        if count == 0 {
+            return Err(bad(what, "it has no segments"));
+        }
+        let first = self
+            .ctx
+            .offset(at + 12)?
+            .ok_or_else(|| bad(what, "its segments have no offset"))?;
+        self.ctx.array(first, count, 32, what)?;
+        self.spend(u64::from(count))?;
+        let mut segments: Vec<H3dSegment> = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let s = self.segment(first + 32 * i)?;
+            if segments.last().is_some_and(|p| s.start < p.start) {
+                return Err(bad(
+                    what,
+                    format!("segment {i} starts before the one before it"),
+                ));
+            }
+            segments.push(s);
+        }
+        Ok(H3dCurve {
+            start,
+            end,
+            before: self.ctx.byte(at + 8)?,
+            after: self.ctx.byte(at + 9)?,
+            index: self.ctx.half(at + 10)?,
+            segments,
+        })
+    }
+
+    /// A 32-byte segment: start and end (+0, +4), interpolation (+8), format 0–8 (+9), key
+    /// count (+10), 1 / (end − start) (+12, not needed), value scale, value offset and frame
+    /// scale (+16–+24), and the keys' offset (+28); format 8 holds its constant's f32 there.
+    /// Key frames count from the segment's own start.
+    fn segment(&mut self, at: u32) -> Result<H3dSegment, H3dError> {
+        let what = "animation curve segment";
+        let (start, end) = (self.ctx.float(at)?, self.ctx.float(at + 4)?);
+        if !start.is_finite() || !end.is_finite() {
+            return Err(bad(what, format!("frames {start} to {end}")));
+        }
+        let interpolation = self.ctx.byte(at + 8)?;
+        let format = self.ctx.byte(at + 9)?;
+        if interpolation > 2 || format > 8 {
+            return Err(bad(
+                what,
+                format!("interpolation {interpolation}, key format {format}"),
+            ));
+        }
+        let q = self.scales(at + 16)?;
+        let keys = if format == 8 {
+            if self.ctx.offset(at + 28)?.is_some() {
+                return Err(bad(what, "its constant is an offset"));
+            }
+            let value = self.ctx.float(at + 28)?;
+            if !value.is_finite() {
+                return Err(bad(what, "its constant is not a number"));
+            }
+            self.spend(1)?;
+            vec![H3dKey {
+                frame: start,
+                value,
+                in_slope: 0.0,
+                out_slope: 0.0,
+            }]
+        } else {
+            let count = u32::from(self.ctx.half(at + 10)?);
+            self.keys(at + 28, count, format, start, q)?
+        };
+        Ok(H3dSegment {
+            start,
+            end,
+            interpolation,
+            format,
+            value_scale: q[0],
+            value_offset: q[1],
+            keys,
+        })
+    }
+
+    /// The value scale, value offset and frame scale at `at`, each a number.
+    fn scales(&self, at: u32) -> Result<[f32; 3], H3dError> {
+        let q = self.ctx.floats::<3>(at)?;
+        if !q.iter().all(|v| v.is_finite()) {
+            let [scale, offset, frame_scale] = q;
+            return Err(bad(
+                "animation curve",
+                format!("value scale {scale}, offset {offset}, frame scale {frame_scale}"),
+            ));
+        }
+        Ok(q)
+    }
+
+    /// `count` keys of `format` at the kind-0 offset in word `list`, paid for before they are
+    /// read; their frames count from `start`.
+    fn keys(
+        &mut self,
+        list: u32,
+        count: u32,
+        format: u8,
+        start: f32,
+        q: [f32; 3],
+    ) -> Result<Vec<H3dKey>, H3dError> {
+        let what = "animation curve";
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let first = self
+            .ctx
+            .offset(list)?
+            .ok_or_else(|| bad(what, "its keys have no offset"))?;
+        let size = KEY_SIZE[usize::from(format)];
+        self.ctx.array(first, count, size, what)?;
+        self.spend(u64::from(count))?;
+        let mut keys = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let k = key(&self.ctx, first + i * size, format, start, q)?;
+            if ![k.frame, k.value, k.in_slope, k.out_slope]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                return Err(bad(what, format!("key {i} is not a number")));
+            }
+            keys.push(k);
+        }
+        Ok(keys)
     }
 }
 

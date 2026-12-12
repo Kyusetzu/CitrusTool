@@ -240,8 +240,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// chains as archives by their full check. 3: a CGFX's particle sets apart from its models.
 /// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA". 5: a
 /// BCH by its counts of models, textures and animations. 6: a BCH that ends before its counts
-/// is not readable. 7: Game Freak text by its header and size.
-pub const VERDICT_JUDGE: u32 = 7;
+/// is not readable. 7: Game Freak text by its header and size. 8: the BCH gate table of survey
+/// C (older versions' animations, 0x21 lights, 0x04 materials).
+pub const VERDICT_JUDGE: u32 = 8;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -1843,14 +1844,13 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                12,
-                10,
-                7,
-                "04:0 04:2 04:3 04:4 04:8Items 04:9Items 04:10Items 07:0 07:1 07:2 07:3 07:4 \
-                 07:8Items 07:9Items 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8Headers \
-                 08:9Headers 08:10Headers 20:0 20:1 20:2 20:3 20:8Items 20:9Items 20:10Items \
-                 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 22:2 22:3 22:4 22:5 22:7 22:8 \
-                 22:9"
+                13,
+                11,
+                8,
+                "04:0 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
+                 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
+                 20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:8 21:9 22:0 22:1 \
+                 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
             ),
             "the gate table changed: bump RULES, NESTED_RULES and VERDICT_JUDGE"
         );

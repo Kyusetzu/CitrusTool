@@ -60,22 +60,23 @@ pub enum Support {
     NotReadYet,
 }
 
-/// The gate table (survey B, table 9, "Read gate for `support()`"): `Read` exactly where the
-/// survey proves the layout for that compat value.
+/// The gate table (survey B, table 9, "Read gate for `support()`", and survey C, §13.10):
+/// `Read` exactly where the surveys prove the layout for that compat value.
 ///
 /// | Compat | Read |
 /// |---|---|
 /// | 0x22 | models, materials, shaders, textures, LUTs, lights (5), fog (7), animations 8 and 9 |
-/// | 0x21 | models, materials, shaders, textures, LUTs, animations 8 and 9 |
-/// | 0x07 | models (88-byte model material), materials, shaders, textures, LUTs |
-/// | 0x08 | models (88-byte model material), materials, shaders, textures, LUTs, lights, fog |
-/// | 0x20 | models (88-byte model material), materials, shaders, textures |
-/// | 0x04 | models (the derived 0x04 row), shaders, textures, LUTs |
+/// | 0x21 | models, materials, shaders, textures, LUTs, lights, animations 8 and 9 |
+/// | 0x07 | models (88-byte model material), materials, shaders, textures, LUTs, animations 8 and 9 |
+/// | 0x08 | models (88-byte model material), materials, shaders, textures, LUTs, lights, fog, animations 8 and 9 |
+/// | 0x20 | models (88-byte model material), materials, shaders, textures, animations 8 and 9 |
+/// | 0x04 | models (the derived 0x04 row), shaders, textures, LUTs, animations 8 and 9 |
 ///
-/// The skeleton is part of the models. The cameras (6), the scene (14), slot 10's payloads and
-/// slots 11–13 stay raw everywhere; 0x04's material parameters (their list lies at +196) and
-/// the curves of 0x07, 0x08, 0x20 and 0x04 stay raw. What of their animation slots is listed
-/// is [`animation_listing`]'s.
+/// The skeleton is part of the models. The animations of 0x07, 0x08, 0x20 and 0x04 hold their
+/// curves behind a 20-byte wrapper (survey §13.1). The cameras (6), the scene (14), slot 10's
+/// payloads and slots 11–13 stay raw everywhere, as do the lights of 0x07 (bounds-only) and the
+/// fog of 0x21 and 0x07 (no items to prove it); 0x04's material parameters (their list lies at
+/// +196) stay raw. What of slot 10 is listed is [`animation_listing`]'s.
 pub fn support(compat: u8, slot: Slot) -> Support {
     let read = match slot {
         Slot::Textures | Slot::Shaders | Slot::Models => {
@@ -86,7 +87,7 @@ pub fn support(compat: u8, slot: Slot) -> Support {
         // lights and fog
         Slot::Raw(5 | 7) => matches!(compat, 0x08 | 0x22),
         // skeletal and material animations: items, elements and curves
-        Slot::Raw(8 | 9) => matches!(compat, 0x21 | 0x22),
+        Slot::Raw(8 | 9) => matches!(compat, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22),
         Slot::Raw(_) => false,
     };
     if read {
@@ -106,13 +107,13 @@ pub enum Listing {
 }
 
 /// What of animation slot `slot` the survey's gate table reads in `compat` without playing
-/// it: the items of slots 8–10 in 0x07, 0x20 and 0x04, the items and element headers in 0x08.
-/// None elsewhere: 0x22 and 0x21 play slots 8 and 9 ([`support`]) and list slot 10 by its
-/// name tree.
+/// it: the items of slot 10 (visibility, whose payloads are raw) in 0x07, 0x20 and 0x04, the
+/// items and element headers in 0x08. None elsewhere: slots 8 and 9 play in every version
+/// ([`support`]), and 0x22 and 0x21 list slot 10 by its name tree.
 pub fn animation_listing(compat: u8, slot: Slot) -> Option<Listing> {
     match (slot, compat) {
-        (Slot::Raw(8..=10), 0x04 | 0x07 | 0x20) => Some(Listing::Items),
-        (Slot::Raw(8..=10), 0x08) => Some(Listing::Headers),
+        (Slot::Raw(10), 0x04 | 0x07 | 0x20) => Some(Listing::Items),
+        (Slot::Raw(10), 0x08) => Some(Listing::Headers),
         _ => None,
     }
 }

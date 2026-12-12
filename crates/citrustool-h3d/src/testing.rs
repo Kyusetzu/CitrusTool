@@ -133,6 +133,10 @@ pub struct CurveSpec {
     pub offset: f32,
     pub frame_scale: f32,
     pub keys: Vec<[u32; 4]>,
+    /// The segments after this one (older versions only, survey §13.1): each written with its
+    /// own start, end, interpolation, format, scales and keys; format 8 is a constant, the f32
+    /// bits of its value in its one key's value.
+    pub segments: Vec<CurveSpec>,
 }
 
 impl CurveSpec {
@@ -149,6 +153,7 @@ impl CurveSpec {
             offset: 0.0,
             frame_scale: 1.0,
             keys: keys.iter().map(|k| k.map(f32::to_bits)).collect(),
+            segments: Vec::new(),
         }
     }
 }
@@ -772,7 +777,7 @@ pub fn scene(
                 };
                 let at = o.alloc(size);
                 o.offset(tables[usize::from(slot)] + 4 * i, at);
-                write_animation(&mut o, at, a);
+                write_animation(&mut o, compat, at, a);
             }
         }
     }
@@ -1387,7 +1392,7 @@ fn anim_count(scene: &Scene, slot: u8) -> usize {
 }
 
 /// An animation item (survey §9.1), its elements and what their words point to.
-fn write_animation(o: &mut Out, at: usize, a: &AnimSpec) {
+fn write_animation(o: &mut Out, compat: u8, at: usize, a: &AnimSpec) {
     o.name(at, &a.name);
     o.floats(at + 8, &[a.frames]);
     let count = a.elements.len() + if a.elements.is_empty() { 0 } else { a.repeat };
@@ -1423,9 +1428,18 @@ fn write_animation(o: &mut Out, at: usize, a: &AnimSpec) {
                     o.offset(t + 12, list);
                     o.offset(w, t);
                 }
-                WordSpec::Curve(c) => {
+                WordSpec::Curve(c) if compat >= 0x21 => {
+                    assert!(
+                        c.segments.is_empty(),
+                        "0x21 and 0x22 curves are one segment"
+                    );
                     let t = o.alloc(36);
                     write_curve(o, t, c);
+                    o.offset(w, t);
+                }
+                WordSpec::Curve(c) => {
+                    let t = o.alloc(20);
+                    write_wrapper(o, t, c);
                     o.offset(w, t);
                 }
             }
@@ -1458,6 +1472,45 @@ fn write_curve(o: &mut Out, at: usize, c: &CurveSpec) {
     let keys = o.alloc(bytes.len().max(4));
     o.main[keys..keys + bytes.len()].copy_from_slice(&bytes);
     o.offset(at + 32, keys);
+}
+
+/// An older version's curve (survey §13.1): a 20-byte wrapper (start, end, repeat modes, index,
+/// a kind-0 offset to the segments and their count) and 32-byte segments, `c` the first and
+/// `c.segments` the rest. A segment holds its start and end, interpolation, format, key count,
+/// 1 / (end − start), value scale, value offset, frame scale and its keys' offset; format 8
+/// holds the f32 of its one key's value at +28 instead.
+fn write_wrapper(o: &mut Out, at: usize, c: &CurveSpec) {
+    let all: Vec<&CurveSpec> = std::iter::once(c).chain(&c.segments).collect();
+    let end = all.last().map_or(c.end, |s| s.end);
+    o.floats(at, &[c.start, end]);
+    o.main[at + 8] = c.repeat[0];
+    o.main[at + 9] = c.repeat[1];
+    o.put16(at + 10, c.index);
+    let first = o.alloc(32 * all.len());
+    o.offset(at + 12, first);
+    o.put(at + 16, all.len() as u32);
+    for (i, s) in all.into_iter().enumerate() {
+        let seg = first + 32 * i;
+        o.floats(seg, &[s.start, s.end]);
+        o.main[seg + 8] = s.interpolation;
+        o.main[seg + 9] = s.format;
+        o.put16(seg + 10, s.keys.len() as u16);
+        let span = s.end - s.start;
+        let inverse = if span == 0.0 { 0.0 } else { 1.0 / span };
+        o.floats(seg + 12, &[inverse, s.scale, s.offset, s.frame_scale]);
+        if s.format >= 8 {
+            o.put(seg + 28, s.keys[0][1]);
+            continue;
+        }
+        let bytes: Vec<u8> = s
+            .keys
+            .iter()
+            .flat_map(|k| key_bytes(s.format, *k))
+            .collect();
+        let keys = o.alloc(bytes.len().max(4));
+        o.main[keys..keys + bytes.len()].copy_from_slice(&bytes);
+        o.offset(seg + 28, keys);
+    }
 }
 
 /// A light item (survey §8.1).

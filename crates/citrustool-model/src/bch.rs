@@ -382,9 +382,10 @@ pub struct BchAnimations {
 /// Curves keep their keys as stored, those past the end frame included; they play within
 /// their frame range, held at its ends. Pre- and post-repeat mode 2 mirrors; modes 0 and 1
 /// are `raw` and do not repeat. The item's flags (+4) are `raw`, so no animation loops by
-/// itself. They play in 0x22 and 0x21; in 0x07, 0x08, 0x20 and 0x04, whose curves are not read,
-/// the items of slots 8–10 are listed by slot ("slot 8: not played yet"), the meaning of a slot
-/// being proven in 0x22 alone.
+/// itself. They play in every version: 0x07, 0x08, 0x20 and 0x04 store their curves as
+/// segments (survey §13.1), each a stretch of its own, and their slots 8 and 9 hold the
+/// element types of 0x22's (§13.1, table C3), so they take 0x22's slot and target meanings.
+/// There the items of slot 10 are listed ("slot 10: not played yet").
 pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
     let bch = Bch::parse(bytes).map_err(err)?;
     let mut out = BchAnimations::default();
@@ -2044,25 +2045,27 @@ mod tests {
     }
 
     #[test]
-    fn older_bch_animations_are_listed_not_played() {
+    fn older_bch_animations_play_as_0x22s() {
         use citrustool_h3d::testing::{animated_scene, scene};
+        let modern =
+            read_animations(&scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &animated_scene())).unwrap();
         for compat in [0x04, 0x07, 0x08, 0x20] {
             let b = scene(compat, 15, &[("tex", 8, 8, 0, 1)], &animated_scene());
             let read = read_animations(&b).unwrap();
-            assert!(read.animations.is_empty(), "{compat:#x}");
             assert!(read.failed.is_empty(), "{compat:#x}: {:?}", read.failed);
-            let want: Vec<(String, String)> = [
-                ("wave", "slot 8: not played yet"),
-                ("glow", "slot 9: not played yet"),
-                ("blink", "slot 10: not played yet"),
-                ("lamp", "slot 11: not read yet"),
-                ("eye", "slot 12: not read yet"),
-                ("haze", "slot 13: not read yet"),
-            ]
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .into();
-            assert_eq!(read.listed, want, "{compat:#x}");
-            assert!(animations(&b).unwrap().is_empty());
+            assert_eq!(read.animations, modern.animations, "{compat:#x}");
+            let want: Vec<(String, String)> = modern
+                .listed
+                .iter()
+                .filter(|(_, w)| !w.starts_with("visibility"))
+                .cloned()
+                .chain([("blink".to_string(), "slot 10: not played yet".to_string())])
+                .collect();
+            let mut got = read.listed.clone();
+            got.sort();
+            let mut want = want;
+            want.sort();
+            assert_eq!(got, want, "{compat:#x}");
         }
         // 0x21 plays its skeletal and material animations as 0x22 does
         let mut b = citrustool_h3d::testing::bch_animated();
@@ -2183,7 +2186,8 @@ mod tests {
         let read = read_animations(&b).unwrap();
         assert!(read.failed.is_empty(), "{:?}", read.failed);
         let slots: Vec<&str> = read.listed.iter().map(|(_, w)| w.as_str()).collect();
-        assert!(slots.contains(&"slot 8: not played yet"), "{slots:?}");
+        // slots 8 and 9 play
+        assert_eq!(read.animations.len(), 2, "{slots:?}");
         assert!(!slots.iter().any(|w| w.starts_with("slot 10")), "{slots:?}");
     }
 

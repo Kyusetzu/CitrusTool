@@ -3,10 +3,10 @@
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
 //! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
 //! Models, materials, the skeleton, lookup tables, lights, fog, shader items and the skeletal
-//! and material animations are read where survey B's gate table proves them ([`support`]): all
-//! of them in 0x22, fewer in 0x21, 0x07, 0x08, 0x20 and 0x04, whose animations are only listed
-//! ([`animation_listing`]). Cameras, the scene slot, the visibility animations' payloads and
-//! slots 11–13 stay unread.
+//! and material animations are read where the gate table of surveys B and C proves them
+//! ([`support`]): all of them in 0x22, fewer in 0x21, 0x07, 0x08, 0x20 and 0x04, whose
+//! visibility animations are only listed ([`animation_listing`]). Cameras, the scene slot, the
+//! visibility animations' payloads and slots 11–13 stay unread.
 //!
 //! A BCH is bounded by its header: it may sit in front of bytes that are not its own (a tail),
 //! and only its extent is read. Every offset and count is checked against that extent with
@@ -1184,7 +1184,7 @@ mod tests {
         let bch = Bch::parse(&b).unwrap();
         for slot in [8, 9] {
             assert_eq!(support(0x22, Slot::Raw(slot)), Support::Read);
-            assert_eq!(support(0x07, Slot::Raw(slot)), Support::NotReadYet);
+            assert_eq!(support(0x07, Slot::Raw(slot)), Support::Read);
         }
         let wave = read_slot(&bch, 8);
         assert_eq!(wave.len(), 1);
@@ -1247,7 +1247,7 @@ mod tests {
 
     /// A 0x22 file with one skeletal animation whose only element holds `curve` as its
     /// rotation z.
-    fn one_curve(curve: testing::CurveSpec) -> Vec<u8> {
+    fn one_curve(compat: u8, curve: testing::CurveSpec) -> Vec<u8> {
         use testing::{AnimSpec, ElementSpec, WordSpec};
         let mut words = vec![WordSpec::Zero; 9];
         words[5] = WordSpec::Curve(curve);
@@ -1267,17 +1267,26 @@ mod tests {
             }],
             ..testing::Scene::default()
         };
-        testing::scene(0x22, 15, &[], &scene)
+        testing::scene(compat, 15, &[], &scene)
     }
 
+    /// The keys `curve` reads as in 0x22; the older versions, which store it behind a wrapper
+    /// as one segment, read the same.
     fn keys_of(curve: testing::CurveSpec) -> Vec<H3dKey> {
-        let b = one_curve(curve);
-        let bch = Bch::parse(&b).unwrap();
-        let a = read_slot(&bch, 8);
-        let H3dValue::Transform(t) = &a[0].elements[0].value else {
-            panic!()
+        let read = |compat| {
+            let b = one_curve(compat, curve.clone());
+            let bch = Bch::parse(&b).unwrap();
+            let a = read_slot(&bch, 8);
+            let H3dValue::Transform(t) = &a[0].elements[0].value else {
+                panic!()
+            };
+            curve_of(&t[5]).keys().copied().collect::<Vec<_>>()
         };
-        curve_of(&t[5]).keys().copied().collect()
+        let keys = read(0x22);
+        for compat in [0x04, 0x07, 0x08, 0x20] {
+            assert_eq!(read(compat), keys, "{compat:#x}");
+        }
+        keys
     }
 
     #[test]
@@ -1299,6 +1308,7 @@ mod tests {
             offset: 1.0,
             frame_scale: 2.0,
             keys,
+            segments: Vec::new(),
         };
         let f = f32::to_bits;
         // format 0: f32 frame, value, in, out; the start is added to the frame
@@ -1487,7 +1497,7 @@ mod tests {
         // rotation z's word points to a curve, but its flags call it a constant
         let mut c = testing::CurveSpec::floats(0.0, 1.0, 1, &[[0.0, 1.0, 0.0, 0.0]]);
         c.index = 0;
-        let mut b = one_curve(c);
+        let mut b = one_curve(0x22, c);
         let item = slot_item(&b, 8, 0);
         let main = header(&b).unwrap().main.offset as usize;
         let element = main + u32_at(&b, main + u32_at(&b, item + 12) as usize) as usize;
@@ -1574,10 +1584,10 @@ mod tests {
     const GATE: [(u8, &[u8]); 6] = [
         (0x22, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
         (0x21, &[0, 1, 2, 3, 4, 8, 9]),
-        (0x07, &[0, 1, 2, 3, 4]),
-        (0x08, &[0, 1, 2, 3, 4, 5, 7]),
-        (0x20, &[0, 1, 2, 3]),
-        (0x04, &[0, 2, 3, 4]),
+        (0x07, &[0, 1, 2, 3, 4, 8, 9]),
+        (0x08, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
+        (0x20, &[0, 1, 2, 3, 8, 9]),
+        (0x04, &[0, 2, 3, 4, 8, 9]),
     ];
 
     fn slot_of(k: u8) -> Slot {
@@ -1803,49 +1813,47 @@ mod tests {
     }
 
     #[test]
-    fn older_versions_list_their_animation_items() {
+    fn older_versions_play_slots_8_and_9_and_list_slot_10() {
+        let modern = testing::scene(0x22, 15, &[], &testing::animated_scene());
+        let modern = Bch::parse(&modern).unwrap();
         for compat in [0x04, 0x07, 0x08, 0x20] {
             let b = testing::scene(compat, 15, &[], &testing::animated_scene());
             let bch = Bch::parse(&b).unwrap();
-            for slot in [8, 9, 10] {
-                let want = if compat == 0x08 {
-                    Listing::Headers
-                } else {
-                    Listing::Items
-                };
-                assert_eq!(animation_listing(compat, Slot::Raw(slot)), Some(want));
-                // the curves are not read
+            // the curves behind their wrappers read as 0x22's, element by element
+            for slot in [8, 9] {
+                assert_eq!(support(compat, Slot::Raw(slot)), Support::Read);
+                assert_eq!(animation_listing(compat, Slot::Raw(slot)), None);
+                assert_eq!(
+                    read_slot(&bch, slot),
+                    read_slot(&modern, slot),
+                    "{compat:#x}"
+                );
                 assert!(matches!(
-                    animations(&bch, Slot::Raw(slot)),
+                    animation_items(&bch, Slot::Raw(slot)),
                     Err(H3dError::NotReadYet { .. })
                 ));
-                let items = animation_items(&bch, Slot::Raw(slot)).unwrap();
-                assert_eq!(items.len(), 1, "{compat:#x} slot {slot}");
-                let (name, item) = &items[0];
-                let item = item.as_ref().unwrap();
-                assert_eq!(name, &item.name);
-                let (frames, elements) = match slot {
-                    8 => (20.0, 2),
-                    9 => (10.0, 5),
-                    _ => (4.0, 1),
-                };
-                assert_eq!((item.frames, item.count), (frames, elements));
-                match (compat, &item.elements) {
-                    (0x08, Some(heads)) => {
-                        assert_eq!(heads.len(), elements as usize);
-                        if slot == 8 {
-                            let arm = &heads[0];
-                            assert_eq!(
-                                (arm.name.as_deref(), arm.target, arm.kind),
-                                (Some("arm"), 0, 4)
-                            );
-                            assert_eq!(arm.flags & 0x70000, 0x70000);
-                            assert_eq!(heads[1].kind, 7);
-                        }
-                    }
-                    (0x08, None) => panic!("0x08 reads the element headers"),
-                    (_, e) => assert!(e.is_none(), "{compat:#x}"),
-                }
+            }
+            // slot 10 is listed: its payloads are raw
+            let want = if compat == 0x08 {
+                Listing::Headers
+            } else {
+                Listing::Items
+            };
+            assert_eq!(animation_listing(compat, Slot::Raw(10)), Some(want));
+            assert!(matches!(
+                animations(&bch, Slot::Raw(10)),
+                Err(H3dError::NotReadYet { .. })
+            ));
+            let items = animation_items(&bch, Slot::Raw(10)).unwrap();
+            assert_eq!(items.len(), 1, "{compat:#x}");
+            let (name, item) = &items[0];
+            let item = item.as_ref().unwrap();
+            assert_eq!(name, &item.name);
+            assert_eq!((item.frames, item.count), (4.0, 1));
+            match (compat, &item.elements) {
+                (0x08, Some(heads)) => assert_eq!(heads[0].kind, 8),
+                (0x08, None) => panic!("0x08 reads the element headers"),
+                (_, e) => assert!(e.is_none(), "{compat:#x}"),
             }
             // slots 11–13 are not listed so
             assert_eq!(animation_listing(compat, Slot::Raw(11)), None);
@@ -1857,6 +1865,100 @@ mod tests {
         // 0x22 and 0x21 play slots 8 and 9 and list none
         assert_eq!(animation_listing(0x22, Slot::Raw(8)), None);
         assert_eq!(animation_listing(0x21, Slot::Raw(10)), None);
+    }
+
+    /// An older version's file whose skeletal animation holds `curve` as rotation z.
+    fn old_curve(compat: u8, curve: testing::CurveSpec) -> Result<H3dCurve, H3dError> {
+        let b = one_curve(compat, curve);
+        let bch = Bch::parse(&b).unwrap();
+        let a = animations(&bch, Slot::Raw(8)).unwrap().remove(0).1?;
+        let H3dValue::Transform(t) = &a.elements[0].value else {
+            panic!()
+        };
+        Ok(curve_of(&t[5]).clone())
+    }
+
+    #[test]
+    fn older_curves_read_each_segment_from_its_own_start() {
+        let f = f32::to_bits;
+        // three segments: floats over 0–10, a constant over 10–15, 7-bit keys over 15–25
+        let mut c = testing::CurveSpec::floats(
+            0.0,
+            10.0,
+            1,
+            &[[0.0, 1.0, 0.0, 0.0], [10.0, 2.0, 0.0, 0.0]],
+        );
+        c.repeat = [1, 2];
+        c.index = 3;
+        let constant = testing::CurveSpec {
+            format: 8,
+            keys: vec![[0, f(5.0), 0, 0]],
+            ..testing::CurveSpec::floats(10.0, 15.0, 0, &[])
+        };
+        let quantised = testing::CurveSpec {
+            format: 7,
+            scale: 0.5,
+            offset: 1.0,
+            frame_scale: 2.0,
+            keys: vec![[0, 2, 0, 0], [5, 4, 0, 0]],
+            ..testing::CurveSpec::floats(15.0, 25.0, 0, &[])
+        };
+        c.segments = vec![constant, quantised];
+        for compat in [0x04, 0x07, 0x08, 0x20] {
+            let curve = old_curve(compat, c.clone()).unwrap();
+            assert_eq!((curve.start, curve.end), (0.0, 25.0), "{compat:#x}");
+            assert_eq!((curve.before, curve.after, curve.index), (1, 2, 3));
+            let spans: Vec<(f32, f32, u8)> = curve
+                .segments
+                .iter()
+                .map(|s| (s.start, s.end, s.format))
+                .collect();
+            assert_eq!(spans, [(0.0, 10.0, 0), (10.0, 15.0, 8), (15.0, 25.0, 7)]);
+            let keys: Vec<(f32, f32)> = curve.keys().map(|k| (k.frame, k.value)).collect();
+            // the frames of the third count from 15, its values × 0.5 + 1
+            assert_eq!(
+                keys,
+                [
+                    (0.0, 1.0),
+                    (10.0, 2.0),
+                    (10.0, 5.0),
+                    (15.0, 2.0),
+                    (25.0, 3.0)
+                ]
+            );
+        }
+        // a format past 8, an interpolation past 2, segments out of order and a constant that
+        // is no number are refused
+        let mut bad = c.clone();
+        bad.segments[1].format = 9;
+        assert!(old_curve(0x08, bad).is_err());
+        let mut bad = c.clone();
+        bad.segments[0].interpolation = 3;
+        assert!(old_curve(0x08, bad).is_err());
+        let mut bad = c.clone();
+        bad.segments[1].start = -1.0;
+        assert!(old_curve(0x08, bad).is_err());
+        let mut bad = c.clone();
+        bad.segments[0].keys[0][1] = f(f32::NAN);
+        assert!(old_curve(0x08, bad).is_err());
+    }
+
+    #[test]
+    fn a_hostile_segment_count_fails_without_allocating() {
+        let c = testing::CurveSpec::floats(0.0, 1.0, 1, &[[0.0, 1.0, 0.0, 0.0]]);
+        let b = one_curve(0x08, c);
+        let main = header(&b).unwrap().main.offset as usize;
+        let item = slot_item(&b, 8, 0);
+        let element = main + u32_at(&b, main + u32_at(&b, item + 12) as usize) as usize;
+        let wrapper = main + u32_at(&b, element + 12 + 5 * 4) as usize;
+        for count in [0, 1 << 20, u32::MAX] {
+            let mut bad = b.clone();
+            put_u32(&mut bad, wrapper + 16, count);
+            let bch = Bch::parse(&bad).unwrap();
+            let (r, peak) = peak_of(|| animations(&bch, Slot::Raw(8)).map(|l| l[0].1.is_err()));
+            assert_eq!(r, Ok(true), "{count}");
+            assert!(peak < 1 << 20, "{count}: {peak} bytes");
+        }
     }
 
     #[test]
@@ -1871,15 +1973,15 @@ mod tests {
             assert_eq!(r, Ok(true), "{compat:#x} +{at}");
             assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
         }
-        // an animation's element count, read as items and as headers
+        // a visibility animation's element count, read as items and as headers
         for compat in [0x07, 0x08] {
             let b = testing::scene(compat, 15, &[], &testing::animated_scene());
-            let item = slot_item(&b, 8, 0);
+            let item = slot_item(&b, 10, 0);
             let mut bad = b.clone();
             put_u32(&mut bad, item + 16, u32::MAX);
             let bch = Bch::parse(&bad).unwrap();
             let (r, peak) = peak_of(|| {
-                animation_items(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+                animation_items(&bch, Slot::Raw(10)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
             });
             assert_eq!(r, Ok(true), "{compat:#x}");
             assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
@@ -1890,7 +1992,7 @@ mod tests {
             put_u32(&mut bad, item + 16, 1 << 20);
             let bch = Bch::parse(&bad).unwrap();
             let (r, peak) = peak_of(|| {
-                animation_items(&bch, Slot::Raw(8)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
+                animation_items(&bch, Slot::Raw(10)).map(|l| l.into_iter().all(|(_, a)| a.is_err()))
             });
             assert_eq!(r, Ok(true), "{compat:#x} {first:#x}");
             assert!(peak < 64 << 10, "{compat:#x}: {peak} bytes allocated");
@@ -1925,7 +2027,7 @@ mod tests {
         let b = testing::scene(0x04, 14, &[], &testing::animated_scene());
         let bch = Bch::parse(&b).unwrap();
         for slot in [8, 9] {
-            assert_eq!(animation_items(&bch, Slot::Raw(slot)).unwrap().len(), 1);
+            assert_eq!(read_slot(&bch, slot).len(), 1);
         }
         assert!(matches!(
             animation_items(&bch, Slot::Raw(10)),
