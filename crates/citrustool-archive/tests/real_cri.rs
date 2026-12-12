@@ -503,3 +503,63 @@ fn cri_pairing_survey() {
         println!("{k}: {v}");
     }
 }
+
+/// Every CRILAYLA member of `blob` (a CPK) and of the CPKs inside it, through the encoder.
+fn packed_round_trip(blob: &[u8], t: &mut Tally, depth: u32) {
+    let len = blob.len() as u64;
+    let Ok(m) = container::list(Kind::Cpk, &mut Cursor::new(blob), len) else {
+        return;
+    };
+    for mem in &m {
+        let s = &blob[mem.range.start as usize..mem.range.end as usize];
+        let plain = if mem.stated == Stated::Packed(Wrap::Crilayla) {
+            let Ok(plain) = crilayla::decompress(s) else {
+                t.add("packed members that do not decode", 1);
+                continue;
+            };
+            let again = crilayla::compress(&plain);
+            t.add("packed members", 1);
+            t.add("bytes stored by CRI", s.len() as u64);
+            t.add("bytes stored by ours", again.len() as u64);
+            if crilayla::is_crilayla(&again, again.len() as u64) {
+                if crilayla::decompress(&again).ok().as_ref() == Some(&plain) {
+                    t.add("round trips", 1);
+                } else {
+                    t.add("ROUND TRIP FAILS", 1);
+                }
+            } else {
+                t.add("kept plain by ours (no gain)", 1);
+            }
+            plain
+        } else {
+            s.to_vec()
+        };
+        if plain.starts_with(cpk::MAGIC) && depth < 4 {
+            packed_round_trip(&plain, t, depth + 1);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn crilayla_encoder_round_trips() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        return;
+    };
+    let mut files = Vec::new();
+    walk(&PathBuf::from(dir).join("projects"), &mut files);
+    let mut t = Tally::default();
+    for path in files {
+        let mut magic = [0u8; 4];
+        if !File::open(&path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|_| &magic == cpk::MAGIC)
+        {
+            continue;
+        }
+        packed_round_trip(&fs::read(&path).unwrap(), &mut t, 0);
+    }
+    for (k, v) in &t.0 {
+        println!("{k}: {v}");
+    }
+}

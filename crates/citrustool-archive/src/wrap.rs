@@ -608,8 +608,8 @@ pub fn keep_header(wrap: Wrap, original: &[u8], mut packed: Vec<u8>) -> Vec<u8> 
 /// that cannot make `plain` smaller has no form (its delta is unsigned), so `plain` is stored as
 /// it is, as the reference tools do; it then reads back as not packed.
 /// NDCF refuses more than 64 MiB ([`ndcf::compress`]), which it could not read back, and Camelot
-/// 0x60 more than its 24-bit size states ([`camelot::compress`]). CRILAYLA has
-/// no encoder: `plain` comes back as it is, and its CPK stores it so (ExtractSize = FileSize).
+/// 0x60 more than its 24-bit size states ([`camelot::compress`]). CRILAYLA that cannot make
+/// `plain` smaller gives it back as it is, and its CPK stores it so (ExtractSize = FileSize).
 pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if plain.is_empty() {
         return Ok(plain);
@@ -622,8 +622,8 @@ pub fn pack(wrap: Wrap, plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
         Wrap::Blz => blz::compress(&plain).unwrap_or(plain),
         Wrap::Zlib => zlib::compress(&plain)?,
         Wrap::Ndcf => ndcf::compress(&plain)?,
-        // no encoder: the container stores the plain bytes ([`container::stored_as`])
-        Wrap::Crilayla => plain,
+        // plain when packing does not shrink it: the container stores it so ([`container::stored_as`])
+        Wrap::Crilayla => crilayla::compress(&plain),
         Wrap::Camelot => camelot::compress(&plain)?,
     })
 }
@@ -678,8 +678,7 @@ pub fn rewrap_with(
 }
 
 /// Whether `stored`, what [`rewrap`] made of a file packed with `wrap`, came out not packed: BLZ
-/// that could not shrink the new data stores it plain, and CRILAYLA, which has no encoder, always
-/// does (only unchanged plain bytes keep their stream).
+/// that could not shrink the new data stores it plain, and so does CRILAYLA.
 pub fn stored_unpacked(wrap: Option<Wrap>, stored: &[u8]) -> bool {
     match wrap {
         Some(Wrap::Blz) => !stored.is_empty() && detect(stored) != Some(Wrap::Blz),

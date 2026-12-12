@@ -413,6 +413,79 @@ impl Table {
     }
 }
 
+/// The table `b` with the data of `name` in `row` replaced by `new`, in place: the data cells
+/// after it in the pool move by the growth rounded up to `align` (zeros fill the gap), its length
+/// cell takes `new`'s length and the size field the new end; everything else stays byte for
+/// byte, bytes past the table too. With `new` no longer than the old place nothing moves.
+pub fn splice_data(
+    b: &[u8],
+    row: usize,
+    name: &str,
+    new: &[u8],
+    align: usize,
+) -> Result<Vec<u8>, ArchiveError> {
+    let t = read(b)?;
+    let bad = |why: &str| ArchiveError::format(WHAT, why.to_string());
+    let c = t
+        .column(name)
+        .filter(|c| c.ty == Type::Data && c.storage != Storage::Zero)
+        .ok_or_else(|| bad("no such data column"))?;
+    if c.storage == Storage::Constant && t.rows > 1 {
+        return Err(bad("a data constant shared by several rows"));
+    }
+    let cell = t.cell(row, name).ok_or_else(|| bad("no such row"))?;
+    let v = be(b, cell.start, 8).ok_or_else(|| bad("a cell outside the table"))?;
+    let (off, len) = ((v >> 32) as usize, (v & 0xFFFF_FFFF) as usize);
+    // every data cell of the table: (where the cell is, its offset)
+    let mut cells = Vec::new();
+    for col in t.columns.iter().filter(|c| c.ty == Type::Data) {
+        let places: Vec<usize> = match col.storage {
+            Storage::Zero => Vec::new(),
+            Storage::Constant => vec![col.at],
+            Storage::PerRow => (0..t.rows as usize)
+                .map(|r| t.rows_at + r * t.row_len + col.at)
+                .collect(),
+        };
+        for at in places {
+            let o = be(b, at, 4).ok_or_else(|| bad("a cell outside the table"))? as usize;
+            cells.push((at, o));
+        }
+    }
+    let pool = t.data.end - t.data.start;
+    let next = cells
+        .iter()
+        .map(|&(_, o)| o)
+        .filter(|&o| o > off)
+        .min()
+        .unwrap_or(pool)
+        .max(off + len);
+    let room = next - off;
+    let grow = new
+        .len()
+        .saturating_sub(room)
+        .next_multiple_of(align.max(1));
+    let size = t.data.end + grow;
+    if size - 8 > u32::MAX as usize || new.len() > u32::MAX as usize {
+        return Err(bad("the table would be larger than 4 GiB"));
+    }
+    let start = t.data.start + off;
+    let mut out = Vec::with_capacity(b.len() + grow);
+    out.extend_from_slice(&b[..start]);
+    out.extend_from_slice(new);
+    out.resize(start + room + grow, 0);
+    out.extend_from_slice(&b[t.data.start + next..]);
+    if grow > 0 {
+        for &(at, o) in &cells {
+            if o > off {
+                out[at..at + 4].copy_from_slice(&((o + grow) as u32).to_be_bytes());
+            }
+        }
+        out[4..8].copy_from_slice(&((size - 8) as u32).to_be_bytes());
+    }
+    out[cell.start + 4..cell.start + 8].copy_from_slice(&(new.len() as u32).to_be_bytes());
+    Ok(out)
+}
+
 /// A value to build a table with ([`build`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
@@ -514,6 +587,57 @@ pub fn build(name: &str, columns: &[Col], rows: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn splice_data_moves_what_follows() {
+        let cols = [
+            Col::new(
+                "Id",
+                Storage::PerRow,
+                Type::U16,
+                vec![Cell::Int(7), Cell::Int(8)],
+            ),
+            Col::new(
+                "Blob",
+                Storage::PerRow,
+                Type::Data,
+                vec![
+                    Cell::Data(b"first".to_vec()),
+                    Cell::Data(b"second".to_vec()),
+                ],
+            ),
+            Col::new(
+                "Tail",
+                Storage::Constant,
+                Type::Data,
+                vec![Cell::Data(b"tail".to_vec())],
+            ),
+        ];
+        let mut b = build("T", &cols, 2);
+        b.extend_from_slice(b"after");
+        let t = read(&b).unwrap();
+        let data = |b: &[u8], t: &Table, row, name| b[t.data(b, row, name).unwrap()].to_vec();
+        // the same bytes: nothing changes
+        assert_eq!(splice_data(&b, 0, "Blob", b"first", 32).unwrap(), b);
+        // shorter: in place, the length follows
+        let out = splice_data(&b, 0, "Blob", b"fir", 32).unwrap();
+        assert_eq!(out.len(), b.len());
+        let t2 = read(&out).unwrap();
+        assert_eq!(data(&out, &t2, 0, "Blob"), b"fir");
+        assert_eq!(data(&out, &t2, 1, "Blob"), b"second");
+        // longer: what follows moves by a multiple of 32, bytes past the table stay
+        let long = vec![5u8; 70];
+        let out = splice_data(&b, 0, "Blob", &long, 32).unwrap();
+        assert_eq!((out.len() - b.len()) % 32, 0);
+        let t3 = read(&out).unwrap();
+        assert_eq!(data(&out, &t3, 0, "Blob"), long);
+        assert_eq!(data(&out, &t3, 1, "Blob"), b"second");
+        assert_eq!(data(&out, &t3, 0, "Tail"), b"tail");
+        assert_eq!(t3.uint(&out, 1, "Id"), Some(8));
+        assert!(out.ends_with(b"after"));
+        assert_eq!(read(&out).unwrap().len(), t.len() + out.len() - b.len());
+        assert!(splice_data(&b, 0, "Id", b"x", 32).is_err());
+    }
+
     use super::*;
 
     const TYPES: [Type; 12] = [

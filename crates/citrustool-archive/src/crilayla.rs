@@ -1,4 +1,4 @@
-//! CRILAYLA: CRI's LZ wrapper inside CPK members, decoded only (there is no encoder here).
+//! CRILAYLA: CRI's LZ wrapper inside CPK members, decoded and packed ([`compress`]).
 //!
 //! The layout, derived from the Mario & Sonic CPKs (all 111,722 packed members decode by it to
 //! exactly their ExtractSize, with the checks below):
@@ -108,6 +108,141 @@ pub fn decompress_within(b: &[u8], max: u64) -> Result<Vec<u8>, ArchiveError> {
     .map_err(bad)
 }
 
+/// The shortest and longest match distance a token can state.
+const MIN_DIST: usize = 3;
+const MAX_DIST: usize = 8194;
+/// The fewest bytes a match makes.
+const MIN_LEN: usize = 3;
+/// How many earlier places of the same three bytes are tried per position.
+const CANDIDATES: usize = 256;
+
+/// `plain` packed as a CRILAYLA stream, or `plain` itself when that would not be smaller (or it
+/// holds no more than the stored prefix): a CPK then stores it plain (ExtractSize = FileSize).
+/// The stream reads back through [`decompress`]; it is not CRI's packer byte for byte.
+pub fn compress(plain: &[u8]) -> Vec<u8> {
+    if plain.len() <= PREFIX || plain.len() - PREFIX > u32::MAX as usize {
+        return plain.to_vec();
+    }
+    // the decoder makes the bytes after the prefix from the end backwards: LZ over them reversed
+    let r: Vec<u8> = plain[PREFIX..].iter().rev().copied().collect();
+    let m = r.len();
+    let mut w = BitWriter::default();
+    let key = |i: usize| {
+        let v = (usize::from(r[i]) << 16) | (usize::from(r[i + 1]) << 8) | usize::from(r[i + 2]);
+        (v.wrapping_mul(2_654_435_761) >> 16) & 0xFFFF
+    };
+    let mut head = vec![u32::MAX; 0x10000];
+    let mut prev = vec![u32::MAX; m];
+    let insert = |i: usize, head: &mut Vec<u32>, prev: &mut Vec<u32>| {
+        if i + 2 < m {
+            let k = key(i);
+            prev[i] = head[k];
+            head[k] = i as u32;
+        }
+    };
+    let mut q = 0;
+    while q < m {
+        let (mut best, mut dist) = (0, 0);
+        if q + MIN_LEN <= m {
+            let mut cand = head[key(q)];
+            let mut tries = 0;
+            while cand != u32::MAX && tries < CANDIDATES {
+                let c = cand as usize;
+                let d = q - c;
+                if d > MAX_DIST {
+                    break;
+                }
+                if d >= MIN_DIST {
+                    let mut l = 0;
+                    while q + l < m && r[c + l] == r[q + l] {
+                        l += 1;
+                    }
+                    if l > best {
+                        (best, dist) = (l, d);
+                    }
+                }
+                cand = prev[c];
+                tries += 1;
+            }
+        }
+        if best >= MIN_LEN {
+            w.put(1, 1);
+            w.put((dist - MIN_DIST) as u32, 13);
+            let mut rest = best - MIN_LEN;
+            let mut done = false;
+            for level in [2u32, 3, 5] {
+                let all = (1usize << level) - 1;
+                if rest < all {
+                    w.put(rest as u32, level);
+                    done = true;
+                    break;
+                }
+                w.put(all as u32, level);
+                rest -= all;
+            }
+            if !done {
+                while rest >= 0xFF {
+                    w.put(0xFF, 8);
+                    rest -= 0xFF;
+                }
+                w.put(rest as u32, 8);
+            }
+            for i in q..q + best {
+                insert(i, &mut head, &mut prev);
+            }
+            q += best;
+        } else {
+            w.put(0, 1);
+            w.put(u32::from(r[q]), 8);
+            insert(q, &mut head, &mut prev);
+            q += 1;
+        }
+    }
+    // the first bit read is the top bit of the stream's last byte
+    let mut stream = w.finish();
+    stream.reverse();
+    let total = HEADER + stream.len() + PREFIX;
+    if total >= plain.len() {
+        return plain.to_vec();
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(m as u32).to_le_bytes());
+    out.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+    out.extend_from_slice(&stream);
+    out.extend_from_slice(&plain[..PREFIX]);
+    out
+}
+
+/// Bits most significant first into bytes, in the order the decoder reads them.
+#[derive(Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    acc: u32,
+    used: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.acc = self.acc << 1 | (v >> i & 1);
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.acc as u8);
+                (self.acc, self.used) = (0, 0);
+            }
+        }
+    }
+
+    /// The bytes, the last one filled with zero bits.
+    fn finish(mut self) -> Vec<u8> {
+        if self.used > 0 {
+            self.bytes.push((self.acc << (8 - self.used)) as u8);
+        }
+        self.bytes
+    }
+}
+
 /// The backward bit reader over a stream.
 struct Bits<'a> {
     s: &'a [u8],
@@ -210,6 +345,49 @@ pub fn prefix_of(tail: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crilayla_round_trips() {
+        let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog; "
+            .iter()
+            .copied()
+            .cycle()
+            .take(5000)
+            .collect();
+        let mut x = 0x2545_F491_u32;
+        let noise: Vec<u8> = (0..3000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut pattern = vec![0u8; 0x100];
+        pattern.extend((0..20_000u32).map(|i| (i % 7) as u8 * 31));
+        for (name, plain, shrinks) in [
+            ("text", text, true),
+            ("zeros", vec![0u8; 70_000], true),
+            ("pattern", pattern, true),
+            ("noise", noise, false),
+            ("prefix only", vec![7u8; 0x100], false),
+            ("prefix and one", vec![7u8; 0x101], false),
+        ] {
+            let packed = compress(&plain);
+            if shrinks {
+                assert!(packed.len() < plain.len(), "{name}");
+            }
+            if is_crilayla(&packed, packed.len() as u64) {
+                assert_eq!(decompress(&packed).unwrap(), plain, "{name}");
+                assert!(
+                    packed.len() < plain.len(),
+                    "{name}: packed only when smaller"
+                );
+            } else {
+                assert_eq!(packed, plain, "{name}: kept plain");
+            }
+        }
+    }
+
     use super::*;
     use crate::testing::{CriToken, crilayla_bytes, crilayla_literals};
 

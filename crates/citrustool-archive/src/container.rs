@@ -704,13 +704,13 @@ pub fn rebuild_stated(
 }
 
 /// How the stored bytes `stored` that packing `plain_len` plain bytes with `w` gave
-/// ([`wrap::pack`]) are stored: [`Stated::Plain`] when BLZ could not shrink them and kept them as
-/// they are (its stream is always shorter than its plain bytes), else packed with `w`. Nothing
+/// ([`wrap::pack`]) are stored: [`Stated::Plain`] when BLZ or CRILAYLA could not shrink them and
+/// kept them as they are (their streams are always shorter than their plain bytes), else packed
+/// with `w`. Nothing
 /// packs to nothing ([`wrap::pack`]), and zero bytes are no BLZ stream: an empty member is plain,
 /// so a BG4's bit 31 never sits over bytes the game cannot unpack.
 pub fn stored_as(w: Wrap, plain_len: usize, stored: &[u8]) -> Stated {
-    // no CRILAYLA encoder: its "packed" bytes are the plain ones ([`wrap::pack`])
-    if w == Wrap::Crilayla || (w == Wrap::Blz && stored.len() >= plain_len) {
+    if matches!(w, Wrap::Crilayla | Wrap::Blz) && stored.len() >= plain_len {
         Stated::Plain
     } else {
         Stated::Packed(w)

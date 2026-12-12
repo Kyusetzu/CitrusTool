@@ -4914,10 +4914,14 @@ mod tests {
                 "outer kept"
             );
             let i_now = stored_members(&o_now[1]);
-            assert_eq!(i_now[0], new, "no CRILAYLA encoder: stored");
+            assert_eq!(
+                crate::crilayla::decompress(&i_now[0]).unwrap(),
+                new,
+                "packed again"
+            );
             assert_eq!(i_now[1], kept);
             let c = crate::cpk::read_head(&o_now[1], o_now[1].len() as u64).unwrap();
-            assert_eq!(c.entries[0].file_size, c.entries[0].extract_size);
+            assert!(c.entries[0].file_size < c.entries[0].extract_size);
             assert!(changed(root, &at("1")).unwrap());
             assert!(!changed(root, &at("0")).unwrap());
             assert!(restore(root, &at("1::0")).unwrap());

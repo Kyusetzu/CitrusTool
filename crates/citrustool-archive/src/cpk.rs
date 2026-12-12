@@ -962,8 +962,11 @@ mod tests {
         assert_eq!(stored(&out, &after[0]), &other[..], "member 0 kept");
         let inner_now = stored(&out, &after[1]);
         let im = listed(inner_now);
-        assert_eq!(im[1].stated, Stated::Plain, "stored");
-        assert_eq!(stored(inner_now, &im[1]), &new[..]);
+        assert_eq!(im[1].stated, Stated::Packed(Wrap::Crilayla), "packed again");
+        assert_eq!(
+            crilayla::decompress(stored(inner_now, &im[1])).unwrap(),
+            new
+        );
         assert_eq!(stored(inner_now, &im[0]), &parts[0][..]);
         assert_eq!(stored(inner_now, &im[2]), &parts[2][..]);
         // the header fields follow the content at both levels
@@ -980,7 +983,7 @@ mod tests {
             assert_eq!(header_uint(b, "EnabledPackedSize"), Some(extracts));
         }
         let inner_c = read_head(inner_now, inner_now.len() as u64).unwrap();
-        assert_eq!(inner_c.entries[1].file_size, new.len() as u64);
+        assert!(inner_c.entries[1].file_size < new.len() as u64);
         assert_eq!(inner_c.entries[1].extract_size, new.len() as u64);
         let outer = read_head(&out, out.len() as u64).unwrap();
         assert_eq!(outer.entries[1].file_size, inner_now.len() as u64);
@@ -992,18 +995,34 @@ mod tests {
     }
 
     #[test]
-    fn cpk_changed_crilayla_member_goes_back_stored() {
+    fn cpk_changed_crilayla_member_goes_back_packed() {
         let (b, parts) = three(128);
         let len = b.len() as u64;
-        // CRILAYLA has no encoder: packing gives the plain bytes, stored as they are
+        // packing makes a CRILAYLA stream that reads back as the new bytes
         let new = text(1200, 6);
-        assert_eq!(wrap::pack(Wrap::Crilayla, new.clone()).unwrap(), new);
+        let packed = wrap::pack(Wrap::Crilayla, new.clone()).unwrap();
+        assert!(crilayla::is_crilayla(&packed, packed.len() as u64));
+        assert!(packed.len() < new.len());
+        assert_eq!(crilayla::decompress(&packed).unwrap(), new);
+        assert!(!wrap::stored_unpacked(Some(Wrap::Crilayla), &packed));
+        assert!(!wrap::stored_unpacked(Some(Wrap::Crilayla), &parts[1]));
+        // bytes that do not shrink stay plain
+        let mut x = 0x2545_F491_u32;
+        let noise: Vec<u8> = (0..600)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let kept = wrap::pack(Wrap::Crilayla, noise.clone()).unwrap();
+        assert_eq!(kept, noise);
         assert_eq!(
-            container::stored_as(Wrap::Crilayla, new.len(), &new),
+            container::stored_as(Wrap::Crilayla, noise.len(), &noise),
             Stated::Plain
         );
-        assert!(wrap::stored_unpacked(Some(Wrap::Crilayla), &new));
-        assert!(!wrap::stored_unpacked(Some(Wrap::Crilayla), &parts[1]));
+        assert!(wrap::stored_unpacked(Some(Wrap::Crilayla), &noise));
         // unchanged plain bytes keep the original stream
         assert_eq!(
             wrap::rewrap(Some(Wrap::Crilayla), &parts[1], parts[3].clone()).unwrap(),
@@ -1028,15 +1047,11 @@ mod tests {
             .rebuild(Kind::Cpk, &mut Cursor::new(&b), &mut out, u64::MAX)
             .unwrap();
         let m = listed(&out);
-        assert_eq!(stored(&out, &m[1]), &new[..]);
-        assert_eq!(m[1].stated, Stated::Plain);
+        assert_eq!(stored(&out, &m[1]), &packed[..]);
+        assert_eq!(m[1].stated, Stated::Packed(Wrap::Crilayla));
         let c = read_head(&out, out.len() as u64).unwrap();
-        assert_eq!(c.entries[1].file_size, new.len() as u64);
-        assert_eq!(
-            c.entries[1].extract_size,
-            new.len() as u64,
-            "ExtractSize = FileSize"
-        );
+        assert_eq!(c.entries[1].file_size, packed.len() as u64);
+        assert_eq!(c.entries[1].extract_size, new.len() as u64);
         assert_eq!(stored(&out, &m[0]), &parts[0][..]);
         assert_eq!(stored(&out, &m[2]), &parts[2][..]);
         // the stream written back as it was: ExtractSize from its header, the file as it was
@@ -1221,7 +1236,8 @@ mod tests {
         assert!(crate::members::write(root, "d.cpk::1", &new).unwrap());
         let now = std::fs::read(root.join("d.cpk")).unwrap();
         let c = read_head(&now, now.len() as u64).unwrap();
-        assert_eq!(c.entries[1].extract_size, new.len() as u64, "stored");
+        assert_eq!(c.entries[1].extract_size, new.len() as u64, "packed again");
+        assert!(c.entries[1].file_size < new.len() as u64);
         assert_eq!(crate::members::read(root, "d.cpk::1").unwrap(), new);
         assert_eq!(crate::members::read(root, "d.cpk::2").unwrap(), parts[2]);
         // a restore puts the stream back with its ExtractSize: the file as it was
