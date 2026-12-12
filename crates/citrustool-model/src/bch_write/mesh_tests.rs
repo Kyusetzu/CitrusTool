@@ -412,28 +412,54 @@ fn old_versions_take_a_smaller_mesh_in_place() {
 }
 
 #[test]
-fn skinned_parts_of_old_versions_are_refused_per_mesh() {
-    for compat in [0x08u8, 0x04, 0x20] {
-        let b = file(compat, &skinned_scene());
-        let done = run(&b, &exported(&b));
-        assert_eq!(done.bytes, b, "{compat:#x}");
-        // k0 goes back; k1 (smooth) and k2 (rigid) are refused, naming why
-        assert_eq!(done.report.done.len(), 1, "{compat:#x}: {:?}", done.report);
-        assert_eq!(done.report.done[0].name, "k0");
-        assert_eq!(done.report.refused.len(), 2, "{compat:#x}");
-        let want = format!(
-            "BCH 0x{compat:02x}: skinned parts (kind 1 or 2): their positions' space is not proven"
-        );
-        for (_, why) in &done.report.refused {
-            assert!(why.contains(&want), "{why}");
-        }
-        // a changed k0 is written while k1 is refused
-        let mut gltf = only(exported(&b), &[0, 1]);
-        gltf.meshes[0].positions[1][0] += 0.5;
-        let done = run(&b, &gltf);
-        assert_eq!(done.report.done.len(), 1, "{compat:#x}");
-        assert_ne!(done.bytes, b, "{compat:#x}");
+fn skinned_parts_of_0x08_and_0x04_are_refused_per_mesh() {
+    for (compat, why) in [
+        (
+            0x08u8,
+            "BCH 0x08: skinned parts (kind {k}): their positions' space is not proven",
+        ),
+        (
+            0x04,
+            "BCH 0x04: skinned parts (kind {k}): they do not come back unchanged yet",
+        ),
+    ] {
+        refused_per_mesh(compat, why);
     }
+}
+
+fn refused_per_mesh(compat: u8, why_of: &str) {
+    let b = file(compat, &skinned_scene());
+    let done = run(&b, &exported(&b));
+    assert_eq!(done.bytes, b);
+    // k0 goes back; k1 (smooth) and k2 (rigid) are refused, naming why
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    assert_eq!(done.report.done[0].name, "k0");
+    assert_eq!(done.report.refused.len(), 2);
+    for ((_, why), k) in done.report.refused.iter().zip(["1", "2"]) {
+        assert!(why.contains(&why_of.replace("{k}", k)), "{why}");
+    }
+    // a changed k0 is written while k1 is refused
+    let mut gltf = only(exported(&b), &[0, 1]);
+    gltf.meshes[0].positions[1][0] += 0.5;
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done.len(), 1);
+    assert_ne!(done.bytes, b);
+}
+
+#[test]
+fn skinned_parts_of_0x20_go_back_in_0x22s_spaces() {
+    let b = file(0x20, &skinned_scene());
+    let done = run(&b, &exported(&b));
+    assert_eq!(done.report.done.len(), 3, "{:?}", done.report);
+    assert!(done.bytes == b);
+    // the rigid (kind 2) mesh moved: it reads back where it was put
+    let mut gltf = only(exported(&b), &[2]);
+    gltf.meshes[0].positions[1][0] += 0.5;
+    let want = gltf.meshes[0].positions[1];
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done.len(), 1);
+    let back = scene_meshes(&done.bytes)[2].positions[1];
+    assert!(near(back, want), "{back:?} {want:?}");
 }
 
 #[test]

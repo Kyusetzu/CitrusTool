@@ -29,8 +29,9 @@
 //!   axes transposed (survey §13.7): they go back transposed.
 //! - **Versions:** 0x22, 0x21, 0x07, 0x08, 0x04 and 0x20 (survey §13.7: extents, draw words and
 //!   scales proven). In 0x08 the count pairs are flags 8 (16-bit) and 9 (8-bit); in 0x20 main
-//!   flags 2 and 3 are command offsets, as in 0x22. Skinned parts (kinds 1 and 2) of 0x08, 0x04
-//!   and 0x20 are refused: their positions' space is not proven.
+//!   flags 2 and 3 are command offsets, as in 0x22. Skinned parts (kinds 1 and 2) of 0x08 and
+//!   0x04 are refused (0x08: their positions' space is not proven; 0x04: they did not come back
+//!   unchanged in the samples); 0x20's take 0x22's spaces.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -86,15 +87,32 @@ fn file_refusal(compat: u8) -> Option<String> {
 }
 
 /// Why a mesh with skinned parts takes nothing in its compat value: 0x08's kind 2 positions are
-/// `raw` and kind 1 `bounds-only` (survey §13.7); 0x04's and 0x20's skinned space is not
-/// surveyed.
+/// `raw` and kind 1 `bounds-only` (survey §13.7); in 0x04 the three skinned meshes of the samples
+/// did not come back byte for byte unchanged (survey §13.12). 0x20 takes them in 0x22's spaces,
+/// as the reader reads them: all 103 of the samples came back byte for byte (ledger ruling).
 fn skin_refusal(compat: u8, h: &H3dMesh) -> Option<String> {
-    let skinned = h.submeshes.iter().any(|s| matches!(s.skinning, 1 | 2));
-    (matches!(compat, 0x08 | 0x04 | 0x20) && skinned).then(|| {
-        format!(
-            "BCH {compat:#04x}: skinned parts (kind 1 or 2): their positions' space is not proven"
-        )
-    })
+    let mut kinds: Vec<u16> = h
+        .submeshes
+        .iter()
+        .map(|s| s.skinning)
+        .filter(|k| matches!(k, 1 | 2))
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let kinds = match kinds.as_slice() {
+        [] => return None,
+        [k] => format!("kind {k}"),
+        _ => "kinds 1 and 2".to_string(),
+    };
+    match compat {
+        0x08 => Some(format!(
+            "BCH 0x08: skinned parts ({kinds}): their positions' space is not proven"
+        )),
+        0x04 => Some(format!(
+            "BCH 0x04: skinned parts ({kinds}): they do not come back unchanged yet"
+        )),
+        _ => None,
+    }
 }
 
 /// Whether a main word of `flag` names a command list in `compat`: as the reader's table says,
