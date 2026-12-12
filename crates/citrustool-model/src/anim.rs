@@ -107,6 +107,20 @@ pub struct Curve {
     pub segments: Vec<Segment>,
     /// What it plays is held inside this range (BCH colours, as the game clamps them).
     pub clamp: Option<[f32; 2]>,
+    /// Where a BCH curve is stored, so that its keys can be written back; None for CGFX curves
+    /// and BCH constants.
+    pub origin: Option<CurveOrigin>,
+}
+
+/// A BCH curve's place: its slot (8 skeletal, 9 material), the animation's place in the slot,
+/// the element's place in the animation and the channel's place in the element, as
+/// [`citrustool_h3d::KeyEdit`] takes them. Its keys are counted as [`Curve::segments`] list them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CurveOrigin {
+    pub slot: u8,
+    pub animation: usize,
+    pub element: usize,
+    pub channel: usize,
 }
 
 /// Where a frame falls inside a range, and how many whole rounds lie before it.
@@ -781,6 +795,7 @@ mod tests {
             before,
             after,
             clamp: None,
+            origin: None,
             segments: vec![Segment {
                 start: 0.0,
                 interpolation,

@@ -21,6 +21,7 @@
 
 use citrustool_h3d::{self as h3d, Bch, BchPatch, H3dError, Section, Slot};
 
+pub mod anim;
 mod mesh;
 pub use mesh::import;
 

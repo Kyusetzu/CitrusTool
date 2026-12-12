@@ -28,8 +28,8 @@ use citrustool_h3d::{
 
 use crate::ModelError;
 use crate::anim::{
-    Animation, Axes, Baked, Curve, Element, Interpolation, Key, Kind, Repeat, Segment, Transform,
-    Value,
+    Animation, Axes, Baked, Curve, CurveOrigin, Element, Interpolation, Key, Kind, Repeat, Segment,
+    Transform, Value,
 };
 use crate::cgfx::{self, Lut};
 use crate::light::Light;
@@ -403,10 +403,14 @@ pub fn read_animations(bytes: &[u8]) -> Result<BchAnimations, ModelError> {
         if listing(slot) || !slot_read(&bch, Slot::Raw(slot))? {
             continue;
         }
-        for (name, a) in h3d::animations(&bch, Slot::Raw(slot)).map_err(err)? {
+        for (place, (name, a)) in h3d::animations(&bch, Slot::Raw(slot))
+            .map_err(err)?
+            .into_iter()
+            .enumerate()
+        {
             let mapped = a
                 .map_err(err)
-                .and_then(|a| animation(a, kind, &mut out.listed, &mut budget));
+                .and_then(|a| animation(a, (slot, place), kind, &mut out.listed, &mut budget));
             match mapped {
                 Ok(a) => out.animations.push(a),
                 Err(e) => out.failed.push((name, e.to_string())),
@@ -474,6 +478,7 @@ fn repeat(mode: u8) -> Repeat {
 fn channel(
     c: &h3d::Channel,
     colour: bool,
+    origin: CurveOrigin,
     budget: &mut usize,
 ) -> Result<Option<Curve>, ModelError> {
     let clamp = colour.then_some([0.0, 1.0]);
@@ -532,6 +537,7 @@ fn channel(
                 after: repeat(c.after),
                 clamp,
                 segments,
+                origin: Some(origin),
             })
         }
     })
@@ -540,9 +546,23 @@ fn channel(
 fn channels(
     list: &[h3d::Channel],
     colour: bool,
+    origin: CurveOrigin,
     budget: &mut usize,
 ) -> Result<Vec<Option<Curve>>, ModelError> {
-    list.iter().map(|c| channel(c, colour, budget)).collect()
+    list.iter()
+        .enumerate()
+        .map(|(k, c)| {
+            channel(
+                c,
+                colour,
+                CurveOrigin {
+                    channel: k,
+                    ..origin
+                },
+                budget,
+            )
+        })
+        .collect()
 }
 
 /// A type-7 part as [`Baked`] frames counted from frame 0: a track that starts later holds
@@ -610,6 +630,7 @@ fn material_target(material: &str, target: u16, kind: u16) -> Result<String, Str
 /// One animation of slot 8 or 9 as `anim` holds it; what it cannot hold goes to `listed`.
 fn animation(
     a: h3d::H3dAnimation,
+    (slot, place): (u8, usize),
     kind: Kind,
     listed: &mut Vec<(String, String)>,
     budget: &mut usize,
@@ -624,7 +645,13 @@ fn animation(
             more += 1;
         }
     };
-    for e in &a.elements {
+    for (element, e) in a.elements.iter().enumerate() {
+        let origin = CurveOrigin {
+            slot,
+            animation: place,
+            element,
+            channel: 0,
+        };
         if e.name.is_empty() {
             skip(format!("an element without a name (target {})", e.target));
             continue;
@@ -632,10 +659,14 @@ fn animation(
         let value = match (kind, &e.value) {
             (Kind::Skeletal, h3d::H3dValue::Transform(c)) => {
                 let mut axes = |from: usize| -> Result<Axes, ModelError> {
+                    let at = |k: usize| CurveOrigin {
+                        channel: from + k,
+                        ..origin
+                    };
                     Ok([
-                        channel(&c[from], false, budget)?,
-                        channel(&c[from + 1], false, budget)?,
-                        channel(&c[from + 2], false, budget)?,
+                        channel(&c[from], false, at(0), budget)?,
+                        channel(&c[from + 1], false, at(1), budget)?,
+                        channel(&c[from + 2], false, at(2), budget)?,
                     ])
                 };
                 Value::Transform(Box::new(Transform {
@@ -665,7 +696,7 @@ fn animation(
                     Ok(path) => {
                         elements.push(Element {
                             name: path,
-                            value: Value::Numbers(channels(c, e.kind == 5, budget)?),
+                            value: Value::Numbers(channels(c, e.kind == 5, origin, budget)?),
                         });
                         continue;
                     }
