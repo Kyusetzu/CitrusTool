@@ -586,25 +586,25 @@ impl TexturePane {
     /// Pixel (`x`, `y`) of the chosen level as stored: None when the file keeps its pixels in
     /// a way the view does not trace (icons, fonts, particles, banners, patterns).
     pub fn pixel(&mut self, x: usize, y: usize) -> Option<PinnedPixel> {
-        let (selected, level, format, visible) = self.open.as_ref().and_then(|o| {
+        let (selected, level, format, visible, bch) = self.open.as_ref().and_then(|o| {
             o.images.get(o.selected).map(|(e, _)| {
                 (
                     o.selected,
                     o.level.min(e.levels.saturating_sub(1)),
                     e.format,
                     (e.width, e.height),
+                    o.holder.is_some_and(|h| h.is_bch()),
                 )
             })
         })?;
         let (stored, _) = self.stored()?;
         let image = (*stored.images.get(selected)?)?;
-        // the levels before this one (`data_size` counts at least one)
-        let before = match level {
-            0 => 0,
-            n => pica::data_size(format, image.width, image.height, n),
-        };
+        let ((w, h), before) = pica::stored_level(bch, format, image.width, image.height, level);
+        // a BCH level under a whole tile is not traced pixel by pixel
+        if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 {
+            return None;
+        }
         let start = image.offset + before;
-        let (w, h) = pica::level_size(image.width, image.height, level);
         // the grid shows the visible image: a turned BFLIM (one level) keeps that pixel elsewhere
         let (x, y) = if image.swizzle == Swizzle::None {
             (x, y)

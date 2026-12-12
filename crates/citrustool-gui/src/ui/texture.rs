@@ -1179,9 +1179,14 @@ pub(super) fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
     }
 }
 
-/// "Level 1, 32×32".
-pub(super) fn level_name(entry: &citrustool_texture::project::TextureEntry, level: u32) -> String {
-    let (w, h) = citrustool_texture::pica::level_size(entry.width, entry.height, level);
+/// "Level 1, 32×32": a BCH's by halving alone, levels under a whole tile included.
+pub(super) fn level_name(
+    entry: &citrustool_texture::project::TextureEntry,
+    level: u32,
+    bch: bool,
+) -> String {
+    let ((w, h), _) =
+        citrustool_texture::pica::stored_level(bch, entry.format, entry.width, entry.height, level);
     format!("Level {}, {w}×{h}", level + 1)
 }
 

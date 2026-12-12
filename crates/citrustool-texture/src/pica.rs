@@ -147,6 +147,31 @@ pub fn level_size(width: usize, height: usize, level: u32) -> (usize, usize) {
     (shrink(width), shrink(height))
 }
 
+/// The stored size of level `level` and the bytes of the levels before it: a BCH's by halving
+/// alone (`bch`, levels under a whole tile included, ledger ruling), every other file's by
+/// [`level_size`].
+pub fn stored_level(
+    bch: bool,
+    format: Format,
+    width: usize,
+    height: usize,
+    level: u32,
+) -> ((usize, usize), usize) {
+    if !bch {
+        let before = if level == 0 {
+            0
+        } else {
+            data_size(format, width, height, level)
+        };
+        return (level_size(width, height, level), before);
+    }
+    let half = |v: usize, l: u32| v.checked_shr(l).unwrap_or(0);
+    let before = (0..level)
+        .map(|l| half(width, l) * half(height, l) * format.bits() / 8)
+        .sum();
+    ((half(width, level), half(height, level)), before)
+}
+
 /// The bytes of `levels` levels of a `width`×`height` texture.
 pub fn data_size(format: Format, width: usize, height: usize, levels: u32) -> usize {
     (0..levels.max(1))
@@ -753,6 +778,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stored_levels_halve_in_bch_and_floor_at_a_tile_elsewhere() {
+        // 16×16 RGBA8, level 2: BCH 4×4 after 1024 + 256 bytes; CGFX 8×8 after the same
+        assert_eq!(
+            stored_level(true, Format::Rgba8, 16, 16, 2),
+            ((4, 4), 1024 + 256)
+        );
+        assert_eq!(
+            stored_level(false, Format::Rgba8, 16, 16, 2),
+            ((8, 8), 1024 + 256)
+        );
+        assert_eq!(stored_level(true, Format::Rgba8, 16, 16, 0), ((16, 16), 0));
+        assert_eq!(stored_level(true, Format::L4, 8, 8, 4), ((0, 0), 42));
     }
 
     #[test]

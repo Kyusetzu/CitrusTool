@@ -193,10 +193,11 @@ fn level_combo(
     let t = crate::look::of(ui);
     let label = ui.label("Level");
     let current = open.level.min(entry.levels - 1);
-    let shown = level_name(entry, current);
+    let bch = open.holder.is_some_and(|h| h.is_bch());
+    let shown = level_name(entry, current, bch);
     widgets::select(ui, &t, id, &shown, 150.0, |ui| {
         for level in 0..entry.levels {
-            ui.selectable_value(&mut open.level, level, level_name(entry, level));
+            ui.selectable_value(&mut open.level, level, level_name(entry, level, bch));
         }
     })
     .labelled_by(label.id);
@@ -481,6 +482,11 @@ fn format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, threads: bool)
         return;
     };
     let selected = pane.open.as_ref().map_or(0, |o| o.selected);
+    let bch = pane
+        .open
+        .as_ref()
+        .and_then(|o| o.holder)
+        .is_some_and(|h| h.is_bch());
     heading(
         ui,
         &format!(
@@ -511,8 +517,12 @@ fn format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, threads: bool)
                     ui.end_row();
                     let mut at = image.map(|i| i.offset);
                     for level in 0..entry.levels.max(1) {
-                        let (w, h) = pica::level_size(sw, sh, level);
-                        let bytes = pica::data_size(entry.format, w, h, 1);
+                        let ((w, h), _) = pica::stored_level(bch, entry.format, sw, sh, level);
+                        let bytes = if bch {
+                            w * h * entry.format.bits() / 8
+                        } else {
+                            pica::data_size(entry.format, w, h, 1)
+                        };
                         ui.label((level + 1).to_string());
                         ui.label(format!("{w} × {h}"));
                         ui.label(bytes_text(bytes));
