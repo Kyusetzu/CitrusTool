@@ -159,3 +159,153 @@ fn cri_banks_and_sheets_rebuild() {
         }
     }
 }
+
+/// The waves of a level: the entries of its banks and of its sheets' memory banks.
+fn waves(level: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut bank = |b: &[u8]| {
+        if let Ok(a) = awb::read(b) {
+            out.extend(a.entries.iter().map(|r| b[r.clone()].to_vec()));
+        }
+    };
+    for m in level {
+        if awb::is_awb(m) {
+            bank(m);
+        } else if acb::is_acb(m) {
+            if let Ok(Some(acb::Memory::Awb(r))) = acb::read(m).map(|a| a.memory) {
+                bank(&m[r]);
+            }
+        }
+    }
+    out
+}
+
+/// ffmpeg's 16-bit samples (interleaved) of `b` read as `format`.
+fn ffmpeg(format: &str, b: &[u8]) -> Option<Vec<i16>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            format,
+            "-i",
+            "-",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = c.stdin.take()?;
+    let data = b.to_vec();
+    let w = std::thread::spawn(move || stdin.write_all(&data));
+    let out = c.wait_with_output().ok()?;
+    let _ = w.join();
+    out.status.success().then(|| {
+        out.stdout
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect()
+    })
+}
+
+/// Largest difference of ours (per channel) against ffmpeg's interleaved samples, over the
+/// length both have.
+fn worst(ours: &[Vec<i16>], theirs: &[i16]) -> (u32, usize) {
+    let ch = ours.len();
+    let n = ours[0].len().min(theirs.len() / ch);
+    let mut w = 0u32;
+    for k in 0..n {
+        for (c, o) in ours.iter().enumerate() {
+            w = w.max(o[k].abs_diff(theirs[k * ch + c]).into());
+        }
+    }
+    (w, n)
+}
+
+#[test]
+#[ignore]
+fn cri_codecs_decode_like_ffmpeg() {
+    use citrustool_audio::{adx, hca};
+    let mut t = Tally::default();
+    let (mut seen_hca, mut seen_adx) = (0u64, 0u64);
+    let ran = each_level(|level| {
+        for w in waves(level) {
+            if hca::is_hca(&w) {
+                seen_hca += 1;
+                let Ok(i) = hca::info(&w) else {
+                    t.add("hca header refused", 1);
+                    continue;
+                };
+                let Ok(raw) = hca::decode_untrimmed(&w, &i) else {
+                    t.add("hca frames refused", 1);
+                    continue;
+                };
+                t.add("hca decoded", 1);
+                if seen_hca % 25 != 1 {
+                    continue;
+                }
+                let ours: Vec<Vec<i16>> = raw
+                    .iter()
+                    .map(|c| c.iter().map(|&x| hca::to_i16(x)).collect())
+                    .collect();
+                let Some(theirs) = ffmpeg("hca", &w) else {
+                    t.add("hca compared: ffmpeg failed", 1);
+                    continue;
+                };
+                let (d, n) = worst(&ours, &theirs);
+                t.add(format!("hca compared: max diff {}", d.min(2)), 1);
+                if n != ours[0].len() {
+                    t.add("hca compared: lengths differ", 1);
+                }
+            } else if adx::is_adx(&w) {
+                seen_adx += 1;
+                let Ok((_, ours)) = adx::decode(&w) else {
+                    t.add("adx refused", 1);
+                    continue;
+                };
+                t.add("adx decoded", 1);
+                if seen_adx % 10 != 1 {
+                    continue;
+                }
+                let Some(theirs) = ffmpeg("adx", &w) else {
+                    t.add("adx compared: ffmpeg failed", 1);
+                    continue;
+                };
+                let (d, _) = worst(&ours, &theirs);
+                t.add(format!("adx compared: max diff {}", d.min(2)), 1);
+            } else {
+                let m: String = w
+                    .iter()
+                    .take(4)
+                    .map(|&c| {
+                        if c.is_ascii_alphanumeric() {
+                            c as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                t.add(format!("other waves: {m}"), 1);
+            }
+        }
+    });
+    if !ran {
+        return;
+    }
+    for (k, v) in &t.0 {
+        println!("{k}: {v}");
+    }
+    assert_eq!(t.0.get("hca header refused"), None);
+    assert_eq!(t.0.get("hca frames refused"), None);
+    assert_eq!(t.0.get("adx refused"), None);
+    assert_eq!(t.0.get("hca compared: max diff 2"), None);
+    assert_eq!(t.0.get("adx compared: max diff 1"), None);
+    assert_eq!(t.0.get("adx compared: max diff 2"), None);
+}

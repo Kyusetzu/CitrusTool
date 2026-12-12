@@ -4,6 +4,7 @@
 //! and imports a folder of WAV files. Front ends hold no format logic; they call this crate.
 
 pub mod acb;
+pub mod adx;
 pub mod awb;
 mod bin;
 pub mod csar;
@@ -14,6 +15,7 @@ pub mod decode;
 pub mod dsp;
 pub mod edit;
 pub mod folder;
+pub mod hca;
 pub mod inspect;
 pub mod project;
 pub mod resample;
