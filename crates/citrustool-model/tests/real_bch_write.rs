@@ -18,6 +18,8 @@
 //!
 //! The growth check (0x22): the first mesh comes back with one triangle more; it grows or fits,
 //! reads back with it, and the grown file passes the relocation check.
+//!
+//! The animation check (criterion 5): see [`anim_check`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1188,6 +1190,224 @@ fn grow_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
 #[ignore = "real check over the sample projects"]
 fn bch_meshes_grow_in_0x22_in_the_samples() {
     let Some(t) = run(grow_check) else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    report(&t);
+}
+
+/// A refusal's reason without its numbers.
+fn reason(why: &str) -> String {
+    why.chars()
+        .map(|c| if c.is_ascii_digit() { '#' } else { c })
+        .collect()
+}
+
+/// The curves of slots 8 and 9, each once (a curve several channels name is visited for the
+/// first): (slot, animation, element, channel, curve).
+fn anim_curves(bch: &h3d::Bch) -> Vec<(u8, usize, usize, usize, std::sync::Arc<h3d::H3dCurve>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for slot in [8u8, 9] {
+        let Ok(list) = h3d::animations(bch, Slot::Raw(slot)) else {
+            continue;
+        };
+        for (a, (_, anim)) in list.iter().enumerate() {
+            let Ok(anim) = anim else { continue };
+            for (e, el) in anim.elements.iter().enumerate() {
+                let channels: Vec<&h3d::Channel> = match &el.value {
+                    h3d::H3dValue::Transform(c) => c.iter().collect(),
+                    h3d::H3dValue::Channels(c) => c.iter().collect(),
+                    h3d::H3dValue::Baked(_) => continue,
+                };
+                for (ch, c) in channels.into_iter().enumerate() {
+                    if let h3d::Channel::Curve(curve) = c
+                        && seen.insert(std::sync::Arc::as_ptr(curve))
+                    {
+                        out.push((slot, a, e, ch, curve.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The format of each key of a curve, in order.
+fn key_formats(c: &h3d::H3dCurve) -> Vec<(u8, f32)> {
+    c.segments
+        .iter()
+        .flat_map(|s| s.keys.iter().map(move |_| (s.format, s.value_scale)))
+        .collect()
+}
+
+/// The animation check (criterion 5, survey §13.13): in every distinct BCH whose slot 8 or 9
+/// reads, (1) every key of every curve is set to its own value and frame in one patch: the
+/// file must come back byte for byte; (2) per animation one key (the middle one of its first
+/// curve that takes it) is moved by one step of its segment (1 in the f32 formats); (3) per
+/// animation one key of its first quantised curve is set past its segment's range, which
+/// re-quantises it. (2) and (3) must read back changed, with only the edited keys and scales
+/// different ([`citrustool_h3d::AnimPatch::finish`] checks both). Counted per version and key
+/// format; refusals by reason.
+fn anim_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
+    let Some(compat) = b.get(4).copied() else {
+        return;
+    };
+    if !matches!(compat, 0x22 | 0x21 | 0x08 | 0x07 | 0x04 | 0x20) {
+        return;
+    }
+    if !seen.lock().unwrap().insert(hash_of(b)) {
+        return;
+    }
+    let c = format!("{compat:#04x}");
+    let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    let b = &b[..extent];
+    let Ok(bch) = h3d::Bch::parse(b) else {
+        return;
+    };
+    if bch.header().relocated() {
+        return;
+    }
+    let curves = anim_curves(&bch);
+    if curves.is_empty() {
+        return;
+    }
+    t.add(format!("{c} files"));
+    let edit = |slot, animation, element, channel, key, value, frame| h3d::KeyEdit {
+        slot,
+        animation,
+        element,
+        channel,
+        key,
+        value,
+        frame,
+    };
+    // (1) every key to itself
+    let mut p = match h3d::AnimPatch::new(b) {
+        Ok(p) => p,
+        Err(e) => return t.fail(format!("{c} patch: {}", reason(&e.to_string()))),
+    };
+    for (slot, a, e, ch, curve) in &curves {
+        t.add(format!("{c} curves"));
+        let formats = key_formats(curve);
+        for (k, key) in curve.keys().enumerate() {
+            let f = formats[k].0;
+            match p.set(&edit(
+                *slot,
+                *a,
+                *e,
+                *ch,
+                k,
+                Some(key.value),
+                Some(key.frame),
+            )) {
+                Ok(n) => {
+                    t.add(format!("{c} format {f} keys rewritten"));
+                    if n.kept {
+                        t.add(format!(
+                            "{c} format {f} keys kept (rounding gave another raw)"
+                        ));
+                    }
+                }
+                Err(why) => {
+                    t.add(format!("{c} curves refused: {}", reason(&why.to_string())));
+                    break;
+                }
+            }
+        }
+    }
+    match p.finish() {
+        Ok(done) if done.bytes == b => t.add(format!("{c} files rewritten byte for byte")),
+        Ok(_) => t.fail(format!("{c} an unchanged rewrite changed bytes")),
+        Err(e) => t.fail(format!("{c} unchanged rewrite: {}", reason(&e.to_string()))),
+    }
+    // (2) one key per animation, one step on; (3) one quantised key per animation, past its range
+    for requantise in [false, true] {
+        let what = if requantise {
+            "re-quantised"
+        } else {
+            "changed"
+        };
+        let Ok(mut p) = h3d::AnimPatch::new(b) else {
+            return;
+        };
+        let mut done_for = HashSet::new();
+        let mut asked = Vec::new();
+        for (slot, a, e, ch, curve) in &curves {
+            if done_for.contains(&(*slot, *a)) {
+                continue;
+            }
+            let formats = key_formats(curve);
+            let keys: Vec<&h3d::H3dKey> = curve.keys().collect();
+            let k = keys.len() / 2;
+            let f = formats[k].0;
+            let quantised = matches!(f, 1 | 2 | 4 | 5 | 7);
+            // the key's segment, and the smallest and largest value there
+            let seg = curve
+                .segments
+                .iter()
+                .scan(0usize, |n, s| {
+                    let from = *n;
+                    *n += s.keys.len();
+                    Some((from, s))
+                })
+                .find(|(from, s)| (*from..*from + s.keys.len()).contains(&k))
+                .map(|(_, s)| s)
+                .unwrap();
+            let high = seg.keys.iter().map(|x| x.value).fold(f32::MIN, f32::max);
+            let low = seg.keys.iter().map(|x| x.value).fold(f32::MAX, f32::min);
+            let v = keys[k].value;
+            let value = if requantise {
+                if !quantised {
+                    continue;
+                }
+                // past the largest value by the whole span (or 1)
+                high + (high - low).max(1.0)
+            } else if quantised && high > low {
+                // inside the range: its middle, or its bottom for a key near the middle
+                let mid = low + (high - low) / 2.0;
+                if (v - mid).abs() > (high - low) / 8.0 {
+                    mid
+                } else {
+                    low
+                }
+            } else {
+                v + v.abs().max(1.0) * 1e-3
+            };
+            match p.set(&edit(*slot, *a, *e, *ch, k, Some(value), None)) {
+                Ok(n) => {
+                    done_for.insert((*slot, *a));
+                    asked.push((f, n, requantise));
+                }
+                Err(why) => t.add(format!("{c} {what} refused: {}", reason(&why.to_string()))),
+            }
+        }
+        match p.finish() {
+            Ok(_) => {
+                for (f, n, requantise) in asked {
+                    if n.after.1 == n.before.1 {
+                        t.fail(format!("{c} format {f} a {what} key reads as before"));
+                    } else if requantise && !n.requantised {
+                        t.fail(format!("{c} format {f} {what}: not re-quantised"));
+                    } else if n.requantised && !requantise {
+                        // a curve of one value takes no other in range
+                        t.add(format!(
+                            "{c} format {f} {what} keys read back (re-quantised)"
+                        ));
+                    } else {
+                        t.add(format!("{c} format {f} {what} keys read back"));
+                    }
+                }
+            }
+            Err(e) => t.fail(format!("{c} {what}: {}", reason(&e.to_string()))),
+        }
+    }
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_animation_keys_write_in_place_in_the_samples() {
+    let Some(t) = run(anim_check) else {
         eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
         return;
     };

@@ -140,9 +140,17 @@ pub fn encode_raw(format: u8, key: RawKey, b: &mut [u8]) {
 }
 
 /// The versions whose curves are read (survey §13.1), each with the key formats (8: a constant
-/// segment) the real check wrote back byte for byte (survey §13.13).
+/// segment) the real check wrote back byte for byte (survey §13.13); a pair no sample holds
+/// is refused.
 pub fn allowed(compat: u8, format: u8) -> bool {
-    matches!(compat, 0x22 | 0x21 | 0x08 | 0x07 | 0x04 | 0x20) && format <= 8
+    match compat {
+        0x22 | 0x21 => format <= 7,
+        0x08 => format <= 8,
+        0x07 => matches!(format, 0 | 1 | 3..=7),
+        0x04 => matches!(format, 0 | 1 | 3..=6),
+        0x20 => matches!(format, 2 | 3),
+        _ => false,
+    }
 }
 
 /// One key to change: the curve by its slot (8 or 9), the animation's place in the slot, the
@@ -1084,6 +1092,19 @@ mod tests {
     /// The main-relative word of `arm`'s channel `channel` and its curve header.
     fn header_of(p: &AnimPatch, channel: usize) -> u32 {
         p.sites[&(8, 0, 0, channel)].clone().unwrap()
+    }
+
+    #[test]
+    fn a_format_no_sample_of_its_version_holds_is_refused() {
+        // 0x20's samples hold formats 2 and 3 only
+        let b = arm(0x20, steps());
+        let why = edited(&b, &[key(4, 1, Some(2.0), None)]).unwrap_err();
+        assert!(
+            why.to_string()
+                .contains("BCH 0x20: key format 0: not written yet"),
+            "{why}"
+        );
+        assert!(allowed(0x20, 3) && allowed(0x08, 8) && !allowed(0x07, 8) && !allowed(0x04, 7));
     }
 
     #[test]
