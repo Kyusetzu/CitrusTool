@@ -669,7 +669,9 @@ impl AnimPatch {
     /// whole step of the frame scale.
     fn set_frame(&mut self, s: &Seg, i: usize, frame: f32) -> Result<(), H3dError> {
         if s.format == 8 || i == 0 || i + 1 == s.count {
-            return Err(refuse("the first and the last key keep their frames"));
+            return Err(refuse(
+                "the first and the last key of a segment keep their frames",
+            ));
         }
         let mut k = self.raw(s, i);
         let (prev, next) = (self.raw(s, i - 1).frame, self.raw(s, i + 1).frame);

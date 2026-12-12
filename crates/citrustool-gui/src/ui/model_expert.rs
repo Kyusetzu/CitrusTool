@@ -2004,6 +2004,19 @@ fn keys_in(curve: &citrustool_model::anim::Curve) -> usize {
     curve.segments.iter().map(|s| s.keys.len()).sum()
 }
 
+/// Whether key `row` of a curve keeps its frame: the first and the last key of its segment.
+fn frame_kept(curve: &citrustool_model::anim::Curve, row: usize) -> bool {
+    let mut first = 0;
+    for s in &curve.segments {
+        let n = s.keys.len();
+        if row < first + n {
+            return row == first || row + 1 == first + n;
+        }
+        first += n;
+    }
+    true
+}
+
 /// A word on a track's data: its keys, or that it is baked.
 fn track_detail(track: &Track) -> String {
     match &track.curve {
@@ -2671,15 +2684,14 @@ fn key_editor(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAct
         );
         return None;
     };
-    let count = match &track.curve {
-        TrackCurve::Keys(c) => keys_in(c),
-        _ => 0,
+    let ends = match &track.curve {
+        TrackCurve::Keys(c) => frame_kept(c, row),
+        _ => true,
     };
     let degrees = in_degrees(&track);
     let mut out = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Key {row}"));
-        let ends = row == 0 || row + 1 == count;
         let label = ui.label("Frame");
         ui.add_enabled(
             !ends,
@@ -2690,7 +2702,7 @@ fn key_editor(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAct
             ),
         )
         .labelled_by(label.id)
-        .on_disabled_hover_text("The first and the last key keep their frames");
+        .on_disabled_hover_text("The first and the last key of a segment keep their frames");
         let label = ui.label(if degrees { "Value (°)" } else { "Value" });
         ui.add(super::text_input(
             egui::TextEdit::singleline(&mut curves.key_value)
@@ -3527,6 +3539,22 @@ mod tests {
     use citrustool_model::testing::cgfx_model;
 
     type H = egui_kittest::Harness<'static, crate::state::GuiState>;
+
+    #[test]
+    fn each_segments_first_and_last_key_keep_their_frames() {
+        use citrustool_model::anim::{Curve, Key, Segment};
+        let segment = |n: usize| Segment {
+            keys: vec![Key::default(); n],
+            ..Segment::default()
+        };
+        // an older version's curve: 3 keys, a constant, 2 keys
+        let c = Curve {
+            segments: vec![segment(3), segment(1), segment(2)],
+            ..Curve::default()
+        };
+        let kept: Vec<bool> = (0..6).map(|row| super::frame_kept(&c, row)).collect();
+        assert_eq!(kept, [true, false, true, true, true, true]);
+    }
 
     fn expert(h: &mut H) {
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Expert")
