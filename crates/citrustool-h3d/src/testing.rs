@@ -708,9 +708,9 @@ pub fn scene(
         }
         // the parameters first, so that model materials can point at them
         for (i, m) in materials.iter().enumerate() {
-            let at = o.alloc(272);
+            let at = o.alloc(if compat == 0x04 { 264 } else { 272 });
             o.offset(tables[1] + 4 * i, at);
-            write_params(&mut o, at, m);
+            write_params(&mut o, compat, at, m);
             params.push(at);
         }
         let mut next = 0;
@@ -863,20 +863,28 @@ pub fn scene(
     out
 }
 
-/// The 272-byte material parameters (survey §6).
-fn write_params(o: &mut Out, at: usize, m: &MaterialSpec) {
+/// The 272-byte material parameters (survey §6); in 0x04 the 264-byte form (survey §13.6):
+/// 0x22's +12…+207 4 bytes earlier, +212 on 8 bytes earlier, no kind-3 copy of the list.
+fn write_params(o: &mut Out, compat: u8, at: usize, m: &MaterialSpec) {
+    let old = compat == 0x04;
+    // where 0x22's offset `x` lies in this compat value
+    let f = |x: usize| match (old, x) {
+        (false, _) | (true, 0..12) => at + x,
+        (true, 12..208) => at + x - 4,
+        (true, _) => at + x - 8,
+    };
     for (i, c) in m.colors.iter().enumerate() {
-        o.put(at + 88 + 4 * i, *c);
+        o.put(f(88) + 4 * i, *c);
     }
     for (i, c) in m.constants.iter().enumerate() {
-        o.put(at + 108 + 4 * i, *c);
+        o.put(f(108) + 4 * i, *c);
     }
-    o.put(at + 132, m.blend_color);
-    o.floats(at + 136, &[1.0]);
+    o.put(f(132), m.blend_color);
+    o.floats(f(136), &[1.0]);
     for (i, register) in [0x1D0u32, 0x1D1, 0x1D2].into_iter().enumerate() {
-        o.put(at + 172 + 8 * i, register | 0xF << 16);
+        o.put(f(172) + 8 * i, register | 0xF << 16);
     }
-    o.put(at + 192, m.selector);
+    o.put(f(192), m.selector);
     let mut cmds = vec![cmd(0x040, m.cull)];
     for (s, stage) in m.stages.iter().enumerate() {
         let first = [0xC0u16, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8][s];
@@ -898,18 +906,20 @@ fn write_params(o: &mut Out, at: usize, m: &MaterialSpec) {
     if m.blend_register {
         cmds.push(cmd(0x103, m.blend_color));
     }
-    o.list(at + 200, &cmds);
-    // +208: the same list, as a kind-3 offset
-    let start = o.main[at + 200..at + 204].to_vec();
-    o.main[at + 208..at + 212].copy_from_slice(&start);
-    o.relocs.push((0, 3, (at + 208) as u32));
+    o.list(f(200), &cmds);
+    if !old {
+        // +208: the same list, as a kind-3 offset
+        let start = o.main[at + 200..at + 204].to_vec();
+        o.main[at + 208..at + 212].copy_from_slice(&start);
+        o.relocs.push((0, 3, (at + 208) as u32));
+    }
     for (i, pair) in m.luts.iter().enumerate() {
         if let Some((set, sampler)) = pair {
-            o.name(at + 212 + 4 * i, set);
-            o.name(at + 236 + 4 * i, sampler);
+            o.name(f(212) + 4 * i, set);
+            o.name(f(236) + 4 * i, sampler);
         }
     }
-    o.name(at + 264, &m.name);
+    o.name(f(264), &m.name);
 }
 
 /// A model item and what hangs on it. The 0x04 model has one 8-byte pair less from +104, so

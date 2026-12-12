@@ -1,7 +1,7 @@
 //! BCH models in the neutral form, read through `citrustool-h3d` to the layouts of
 //! `docs/research/2026-11-30-bch-struct-survey.md` (survey B), in the compat values its gate
-//! table reads ([`h3d::support`]); 0x04's material parameters are not read yet and take the
-//! neutral default. The functions mirror their
+//! table reads ([`h3d::support`]); 0x04's material colours are not read yet and take the
+//! display's (white diffuse and ambient). The functions mirror their
 //! [`crate::cgfx`] namesakes, so the renderer, the exports, the project and the front ends take
 //! BCH as they take CGFX.
 //!
@@ -73,13 +73,19 @@ pub struct BchModels {
     pub failed: Vec<(String, String)>,
 }
 
-/// What a model that reads holds and is not read or not checked: its materials' parameters in
-/// 0x04, which take the neutral default; skinned positions in 0x08, which take 0x22's rule
-/// while the survey proves only their bounds.
+/// What a model that reads holds and is not read or not checked: its materials' colours in
+/// 0x04 (bounds-only), which take the display's; skinned positions in 0x08, which take 0x22's
+/// rule while the survey proves only their bounds.
 fn notes(compat: u8, m: &h3d::H3dModel) -> Vec<String> {
     let mut out = Vec::new();
     if m.materials.iter().any(|x| x.params.is_none()) {
         out.push("materials: not read yet".to_string());
+    } else if m
+        .materials
+        .iter()
+        .any(|x| x.params.as_ref().is_some_and(|p| p.colors.is_none()))
+    {
+        out.push("material colours: not read yet".to_string());
     }
     let skinned = m
         .meshes
@@ -1109,13 +1115,23 @@ fn parameters(name: &str, h: &H3dParams) -> Material {
         cgfx::blend_function(&mut blend, v);
     }
     let depth = reg(0x107).unwrap_or(0);
+    // colours not read (0x04) are the display's: white diffuse and ambient, no emission or
+    // specular; the model's note says they are not read
+    let neutral = Material::default();
+    let colors = h.colors.map(|c| c.map(rgba)).unwrap_or([
+        neutral.emission,
+        [1.0; 4],
+        [1.0; 4],
+        neutral.specular,
+        neutral.specular2,
+    ]);
     Material {
         name: name.to_string(),
-        emission: rgba(h.colors[0]),
-        ambient: rgba(h.colors[1]),
-        diffuse: rgba(h.colors[2]),
-        specular: rgba(h.colors[3]),
-        specular2: rgba(h.colors[4]),
+        emission: colors[0],
+        ambient: colors[1],
+        diffuse: colors[2],
+        specular: colors[3],
+        specular2: colors[4],
         stages,
         buffer_color: rgba(reg(0x0FD).unwrap_or(0)),
         alpha_test: cgfx::alpha_test(reg(0x104).unwrap_or(0)),
@@ -2091,38 +2107,26 @@ mod tests {
     }
 
     #[test]
-    fn a_0x04_bch_model_reads_with_neutral_materials() {
-        use crate::scene::{Combine, Source};
+    fn a_0x04_bch_model_reads_its_materials_without_their_colours() {
         use citrustool_h3d::testing::{model_scene, scene};
         let b = scene(0x04, 15, &[("tex", 8, 8, 0, 1)], &model_scene());
         let read = read(&b).unwrap();
         assert!(read.failed.is_empty(), "{:?}", read.failed);
         assert_eq!(read.models.len(), 1);
         let m = &read.models[0];
-        assert_eq!(m.notes, ["materials: not read yet"]);
+        assert_eq!(m.notes, ["material colours: not read yet"]);
         let mat = &m.materials[0];
         assert_eq!(mat.name, "skin");
-        // the texture and its sampler are the model material's own
         assert_eq!(mat.maps[0].as_ref().unwrap().texture, "tex");
-        // the rest is a display material: texture × vertex colour, drawn with depth
-        let s = &mat.stages[0];
-        assert_eq!(s.color_sources[..2], [Source::Texture(0), Source::Primary]);
+        // the stages, blend and depth come from the registers, as 0x22's do; the five colours
+        // are the display's: white diffuse and ambient
+        let modern = models(&scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &model_scene())).unwrap();
+        let twin = &modern[0].materials[0];
         assert_eq!(
-            (s.color_combine, s.alpha_combine),
-            (Combine::Modulate, Combine::Modulate)
-        );
-        assert!(
-            mat.stages
-                .iter()
-                .all(|s| s.color_scale == 1.0 && s.alpha_scale == 1.0)
-        );
-        assert!(
-            mat.stages[1..]
-                .iter()
-                .all(|s| s.color_sources[0] == Source::Previous)
+            (&mat.stages, &mat.blend, mat.depth_test, mat.depth_write),
+            (&twin.stages, &twin.blend, twin.depth_test, twin.depth_write)
         );
         assert_eq!((mat.diffuse, mat.ambient), ([1.0; 4], [1.0; 4]));
-        assert!(mat.depth_test && mat.depth_write && !mat.blend.enabled);
         // and it draws: the model's pixels are not black
         let dir = project(&BTreeMap::from([("0000/romfs/a.bch", b.clone())]));
         let p = ModelProject::open(dir.path()).unwrap();

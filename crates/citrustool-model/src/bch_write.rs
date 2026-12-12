@@ -91,6 +91,11 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
             "BCH {compat:#04x}: materials: not read yet"
         )));
     }
+    // 0x04's parameters lie elsewhere than 0x22's (survey §13.6), and its colours are not read:
+    // the writer knows 0x22's places only
+    if compat == 0x04 {
+        return Err(refuse("BCH 0x04: material edits: not written yet"));
+    }
     if !edits.maps.is_empty() {
         return Err(refuse("texture transforms: not read yet"));
     }
@@ -374,7 +379,7 @@ mod tests {
                     "{compat:#x} {slot:?}: only the word"
                 );
                 let p = model_of(&new).materials[0].params.clone().unwrap();
-                assert_eq!(p.colors[i], packed);
+                assert_eq!(p.colors.unwrap()[i], packed);
                 let read = crate::bch::models(&new).unwrap().remove(0);
                 let m = &read.materials[0];
                 let got = [m.emission, m.ambient, m.diffuse, m.specular, m.specular2][i];
@@ -493,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_on_0x04_say_materials_not_read_yet() {
+    fn edits_on_0x04_say_not_written_yet() {
         let b = file(0x04, &testing::model_scene());
         assert_eq!(edit(&b, "thing", &Edits::default()).unwrap(), b);
         let hide = Edits {
@@ -502,7 +507,10 @@ mod tests {
         };
         for e in [colour("skin", ColorSlot::Diffuse, [1.0; 4]), hide] {
             let why = edit(&b, "thing", &e).unwrap_err().to_string();
-            assert!(why.contains("materials: not read yet"), "{why}");
+            assert!(
+                why.contains("0x04: material edits: not written yet"),
+                "{why}"
+            );
         }
     }
 

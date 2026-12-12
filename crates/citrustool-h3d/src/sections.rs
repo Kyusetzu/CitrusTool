@@ -70,19 +70,19 @@ pub enum Support {
 /// | 0x07 | models (88-byte model material), materials, shaders, textures, LUTs, animations 8 and 9 |
 /// | 0x08 | models (88-byte model material), materials, shaders, textures, LUTs, lights, fog, animations 8 and 9 |
 /// | 0x20 | models (88-byte model material), materials, shaders, textures, animations 8 and 9 |
-/// | 0x04 | models (the derived 0x04 row), shaders, textures, LUTs, animations 8 and 9 |
+/// | 0x04 | models (the derived 0x04 row), materials (264 bytes, colours not read), shaders, textures, LUTs, animations 8 and 9 |
 ///
 /// The skeleton is part of the models. The animations of 0x07, 0x08, 0x20 and 0x04 hold their
 /// curves behind a 20-byte wrapper (survey §13.1). The cameras (6), the scene (14), slot 10's
 /// payloads and slots 11–13 stay raw everywhere, as do the lights of 0x07 (bounds-only) and the
-/// fog of 0x21 and 0x07 (no items to prove it); 0x04's material parameters (their list lies at
-/// +196) stay raw. What of slot 10 is listed is [`animation_listing`]'s.
+/// fog of 0x21 and 0x07 (no items to prove it) and the five colours of 0x04's material
+/// parameters (bounds-only, survey §13.6). What of slot 10 is listed is [`animation_listing`]'s.
 pub fn support(compat: u8, slot: Slot) -> Support {
     let read = match slot {
         Slot::Textures | Slot::Shaders | Slot::Models => {
             matches!(compat, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22)
         }
-        Slot::Materials => matches!(compat, 0x07 | 0x08 | 0x20 | 0x21 | 0x22),
+        Slot::Materials => matches!(compat, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22),
         Slot::Luts => matches!(compat, 0x04 | 0x07 | 0x08 | 0x21 | 0x22),
         // lights (0x21: survey §13.5) and fog
         Slot::Raw(5) => matches!(compat, 0x08 | 0x21 | 0x22),

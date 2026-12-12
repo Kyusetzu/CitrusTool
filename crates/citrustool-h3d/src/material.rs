@@ -11,8 +11,13 @@
 //! constant colours (+108), the blend colour (+132), the constant-colour selector (+192), the
 //! command list that sets the combiners and the fragment operations (+200), six LUT-set and six
 //! LUT-sampler names (+212, +236) and their name (+264). The stages are read from the list's
-//! registers: the selector says only which constant a material animation changes. They are not
-//! read where the gate table does not read slot 1 (0x04, whose list lies at +196).
+//! registers: the selector says only which constant a material animation changes.
+//!
+//! In 0x04 the parameters have 264 bytes (survey §13.6): 0x22's fields from +12 to +207 lie 4
+//! bytes earlier, those from +212 on 8 bytes earlier, and the kind-3 copy of the list is
+//! missing. Its constants (+104), blend colour (+128), selector (+188), list (+196), LUT names
+//! (+204, +228) and name (+256) are proven; its five colours (+84) only by their bounds, so they
+//! are not read.
 
 use crate::H3dError;
 use crate::items::{self, Ctx};
@@ -60,8 +65,9 @@ pub struct H3dParams {
     pub at: u32,
     /// Their command list (+200): its start in the command section and its word count.
     pub list: (u32, u32),
-    /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte).
-    pub colors: [u32; 5],
+    /// Emission, ambient, diffuse, specular 0, specular 1 (R in the low byte); None where they
+    /// are not read (0x04, bounds-only).
+    pub colors: Option<[u32; 5]>,
     pub constants: [u32; 6],
     pub blend_color: u32,
     /// Nibble k picks stage k's constant (11: a scene colour).
@@ -74,7 +80,8 @@ pub struct H3dParams {
     pub lut_samplers: [Option<String>; 6],
     /// Parameter fields the survey leaves `raw` or `bounds-only` (+0, +4, the texture-coordinate
     /// records +12–+84, the light-set and fog indices +84, +136–+168, +196, the shader name's
-    /// offset +260, +268), as (offset, word).
+    /// offset +260, +268; in 0x04 +0–+104 with the colours, +132–+164, +192, +252, +260), as
+    /// (offset, word).
     pub raw: Vec<(u32, u32)>,
 }
 
@@ -183,7 +190,7 @@ pub(crate) fn read(
         let p = ctx
             .offset(at)?
             .ok_or_else(|| bad("it points at no parameters"))?;
-        Some(parameters(ctx, p)?)
+        Some(parameters(ctx, compat, p)?)
     } else {
         None
     };
@@ -198,20 +205,74 @@ pub(crate) fn read(
     })
 }
 
+/// Where the parameters' fields lie in a compat value (survey §6, §13.6): their size, the five
+/// colours (None where not read), constants, blend colour, selector, command list, LUT-set and
+/// LUT-sampler names, name, and the `raw` ranges.
+struct Place {
+    size: u32,
+    colors: Option<u32>,
+    constants: u32,
+    blend: u32,
+    selector: u32,
+    list: u32,
+    lut_sets: u32,
+    lut_samplers: u32,
+    name: u32,
+    raw: &'static [(u32, u32)],
+}
+
+const PLACE: Place = Place {
+    size: 272,
+    colors: Some(88),
+    constants: 108,
+    blend: 132,
+    selector: 192,
+    list: 200,
+    lut_sets: 212,
+    lut_samplers: 236,
+    name: 264,
+    raw: &[
+        (0, 8),
+        (12, 88),
+        (136, 168),
+        (196, 200),
+        (260, 264),
+        (268, 272),
+    ],
+};
+
+/// 0x04: 0x22's row shifted by −4 from +12 to +207 and by −8 from +212, no kind-3 word.
+const PLACE_04: Place = Place {
+    size: 264,
+    colors: None,
+    constants: 104,
+    blend: 128,
+    selector: 188,
+    list: 196,
+    lut_sets: 204,
+    lut_samplers: 228,
+    name: 256,
+    raw: &[(0, 104), (132, 164), (192, 196), (252, 256), (260, 264)],
+};
+
 /// The material parameters at `p`.
-fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
-    ctx.item(p, 272, "material parameters")?;
+fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> {
+    let f = if compat == 0x04 { &PLACE_04 } else { &PLACE };
+    ctx.item(p, f.size, "material parameters")?;
     ctx.take(p, "material parameters")?;
     let words = |ctx: &Ctx, from: u32, n: usize| -> Result<Vec<u32>, H3dError> {
         (0..n as u32).map(|i| ctx.word(from + 4 * i)).collect()
     };
-    let colors: [u32; 5] = words(ctx, p + 88, 5)?.try_into().expect("five");
-    let constants: [u32; 6] = words(ctx, p + 108, 6)?.try_into().expect("six");
+    let colors: Option<[u32; 5]> = match f.colors {
+        Some(at) => Some(words(ctx, p + at, 5)?.try_into().expect("five")),
+        None => None,
+    };
+    let constants: [u32; 6] = words(ctx, p + f.constants, 6)?.try_into().expect("six");
     let list = ctx
-        .list(p + 200)?
+        .list(p + f.list)?
         .ok_or_else(|| bad("its parameters have no command list"))?;
     let registers: Vec<(u16, u32)> = list.iter().map(|w| (w.register, w.value)).collect();
-    let list_at = (ctx.word(p + 200)?, ctx.word(p + 204)?);
+    let list_at = (ctx.word(p + f.list)?, ctx.word(p + f.list + 4)?);
     let mut stages = [H3dStage::default(); 6];
     for (s, stage) in stages.iter_mut().enumerate() {
         let get = |k: u16| {
@@ -229,11 +290,11 @@ fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
     let mut lut_sets: [Option<String>; 6] = Default::default();
     let mut lut_samplers: [Option<String>; 6] = Default::default();
     for i in 0..6u32 {
-        lut_sets[i as usize] = ctx.name(p + 212 + 4 * i)?;
-        lut_samplers[i as usize] = ctx.name(p + 236 + 4 * i)?;
+        lut_sets[i as usize] = ctx.name(p + f.lut_sets + 4 * i)?;
+        lut_samplers[i as usize] = ctx.name(p + f.lut_samplers + 4 * i)?;
     }
     let name = ctx
-        .name(p + 264)?
+        .name(p + f.name)?
         .ok_or_else(|| bad("its parameters have no name"))?;
     Ok(H3dParams {
         name,
@@ -241,23 +302,12 @@ fn parameters(ctx: &mut Ctx, p: u32) -> Result<H3dParams, H3dError> {
         list: list_at,
         colors,
         constants,
-        blend_color: ctx.word(p + 132)?,
-        selector: ctx.word(p + 192)?,
+        blend_color: ctx.word(p + f.blend)?,
+        selector: ctx.word(p + f.selector)?,
         stages,
         registers,
         lut_sets,
         lut_samplers,
-        raw: items::raw(
-            ctx,
-            p,
-            &[
-                (0, 8),
-                (12, 88),
-                (136, 168),
-                (196, 200),
-                (260, 264),
-                (268, 272),
-            ],
-        )?,
+        raw: items::raw(ctx, p, f.raw)?,
     })
 }

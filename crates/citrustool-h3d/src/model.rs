@@ -860,7 +860,7 @@ mod tests {
             let at = main + p.at as usize;
             assert_eq!(
                 crate::header::u32_at(&b, at + 96),
-                Some(p.colors[2]),
+                p.colors.map(|c| c[2]),
                 "the diffuse word"
             );
             let (list, words) = p.list;

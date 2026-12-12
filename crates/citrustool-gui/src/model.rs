@@ -168,8 +168,9 @@ pub const NO_MAPS: &str = "texture transforms: not read yet";
 /// alone.
 pub const NO_VISIBILITY: &str = "visibility: not read yet";
 
-/// Why a BCH whose material parameters are not read (0x04) takes no change.
-pub const NO_MATERIALS: &str = "materials: not read yet";
+/// Why a BCH whose material edits are not written (0x04: its parameters lie elsewhere than
+/// 0x22's and its colours are not read) takes no change.
+pub const NO_MATERIALS: &str = "BCH 0x04: material edits: not written yet";
 
 /// The tabs of the expert view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -283,7 +284,7 @@ pub struct Loaded {
     /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
     /// ([`NO_MAPS`]) do not.
     pub bch: bool,
-    /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
+    /// A BCH whose material edits are not written (0x04): nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -536,7 +537,7 @@ pub struct OpenModel {
     /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
     /// ([`NO_MAPS`]) do not.
     pub bch: bool,
-    /// A BCH whose material parameters are not read: nothing changes ([`NO_MATERIALS`]).
+    /// A BCH whose material edits are not written (0x04): nothing changes ([`NO_MATERIALS`]).
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -878,9 +879,10 @@ fn load(
     // are not read yet
     let bch = SceneKind::of(&bytes) == Some(SceneKind::Bch);
     let materials_unread = bch
-        && list
-            .iter()
-            .any(|m| m.notes.iter().any(|n| n == NO_MATERIALS));
+        && (bytes.get(4) == Some(&0x04)
+            || list
+                .iter()
+                .any(|m| m.notes.iter().any(|n| n == "materials: not read yet")));
     let visibility_unread = bch && bytes.get(4) != Some(&0x22);
     let without_bit = if bch {
         citrustool_model::bch::meshes_without_bit(&bytes).unwrap_or_default()

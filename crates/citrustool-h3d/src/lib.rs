@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(mat.textures[0].as_deref(), Some("tex"));
         let params = mat.params.as_ref().unwrap();
         assert_eq!(params.name, "skin");
-        assert_eq!(params.colors[2], 0xFF80_4020);
+        assert_eq!(params.colors.unwrap()[2], 0xFF80_4020);
         let stage = &params.stages[0];
         assert_eq!((stage.sources, stage.combine), (0x0003_0003, 0x0001_0001));
         assert_eq!(stage.constant, 0xFF00_FF00);
@@ -1592,7 +1592,7 @@ mod tests {
         (0x07, &[0, 1, 2, 3, 4, 8, 9]),
         (0x08, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
         (0x20, &[0, 1, 2, 3, 8, 9]),
-        (0x04, &[0, 2, 3, 4, 8, 9]),
+        (0x04, &[0, 1, 2, 3, 4, 8, 9]),
     ];
 
     fn slot_of(k: u8) -> Slot {
@@ -1721,13 +1721,20 @@ mod tests {
                 assert_eq!(mb.borders, [0xFF00_0001, 0xFF00_0011, 0xFF00_0021]);
                 if params {
                     // the same values; where they lie differs by layout
+                    // 0x04 does not read the five colours, and its raw words lie elsewhere
+                    let old = compat == 0x04;
                     let placeless = |p: &Option<H3dParams>| {
                         p.clone().map(|p| H3dParams {
                             at: 0,
                             list: (0, 0),
+                            colors: if old { None } else { p.colors },
+                            raw: if old { Vec::new() } else { p.raw },
                             ..p
                         })
                     };
+                    if old {
+                        assert_eq!(mb.params.as_ref().unwrap().colors, None);
+                    }
                     assert_eq!(placeless(&ma.params), placeless(&mb.params), "{compat:#x}");
                 } else {
                     assert!(ma.params.is_some() && mb.params.is_none(), "{compat:#x}");
@@ -1788,12 +1795,20 @@ mod tests {
     }
 
     #[test]
-    fn a_0x04_bch_reads_its_models_without_material_parameters() {
+    fn a_0x04_bch_reads_its_models_and_264_byte_material_parameters() {
+        // stages, constants, blend colour, selector, LUT names and name as 0x22's
         reads_as_0x22(0x04, &testing::model_scene());
         let b = testing::scene(0x04, 15, &[], &testing::model_scene());
         let bch = Bch::parse(&b).unwrap();
         assert_eq!(luts(&bch).unwrap().len(), 1);
-        assert_eq!(support(0x04, Slot::Materials), Support::NotReadYet);
+        assert_eq!(support(0x04, Slot::Materials), Support::Read);
+        // the five colours (+84, bounds-only) stay raw words, as stored
+        let m = models(&bch).unwrap().remove(0).unwrap();
+        let p = m.materials[0].params.as_ref().unwrap();
+        let stored: Vec<u32> = (0..5)
+            .map(|i| p.raw.iter().find(|r| r.0 == 84 + 4 * i).unwrap().1)
+            .collect();
+        assert_eq!(stored, testing::model_scene().models[0].materials[0].colors);
         // the 14-entry content header of one family reads the same
         let b14 = testing::scene(0x04, 14, &[], &testing::model_scene());
         let m = models(&Bch::parse(&b14).unwrap()).unwrap();

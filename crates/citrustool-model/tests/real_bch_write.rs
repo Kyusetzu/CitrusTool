@@ -107,8 +107,10 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
     let Some(compat) = b.get(4).copied() else {
         return;
     };
+    // 0x04's parameters read since plan A, but its edits are refused: left out as before
     if h3d::support(compat, Slot::Materials) != Support::Read
         || h3d::support(compat, Slot::Models) != Support::Read
+        || compat == 0x04
     {
         return;
     }
@@ -181,12 +183,12 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
         m.materials.into_iter().next()?.params
     };
     // diffuse
-    let (new, rgba) = other(p.colors[2]);
+    let (new, rgba) = other(p.colors.unwrap()[2]);
     match edit_noted(b, &m.name, &colour(ColorSlot::Diffuse, rgba)) {
         Ok(e) if !e.notes.is_empty() => t.fail(format!("{c} diffuse: notes")),
         Ok(e) if !only(b, &e.bytes, &[base + 96]) => t.fail(format!("{c} diffuse: other bytes")),
         Ok(e) => match reread(&e.bytes) {
-            Some(after) if after.colors[2] == new => {
+            Some(after) if after.colors.is_some_and(|c| c[2] == new) => {
                 t.add(format!("{c} diffuse edited and read back"));
             }
             _ => t.fail(format!("{c} diffuse: not read back")),
