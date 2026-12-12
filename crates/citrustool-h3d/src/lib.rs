@@ -429,8 +429,9 @@ mod tests {
         for slot in [Slot::Raw(5), Slot::Raw(7), Slot::Shaders] {
             assert_eq!(support(0x22, slot), Support::Read);
         }
-        // 0x21's lights and fog are not checked by the survey; its shaders pass
-        assert_eq!(support(0x21, Slot::Raw(5)), Support::NotReadYet);
+        // 0x21's lights pass the survey (§13.5); it has no fog items to prove a layout
+        assert_eq!(support(0x21, Slot::Raw(5)), Support::Read);
+        assert_eq!(support(0x21, Slot::Raw(7)), Support::NotReadYet);
         assert_eq!(support(0x21, Slot::Shaders), Support::Read);
         // cameras and the scene stay unread
         assert_eq!(support(0x22, Slot::Raw(6)), Support::NotReadYet);
@@ -480,12 +481,16 @@ mod tests {
         assert!(lights(&bch).unwrap().is_empty());
         assert!(fogs(&bch).unwrap().is_empty());
         assert!(shaders(&bch).unwrap().is_empty());
-        // other compat values are refused, not guessed
+        // 0x21 reads its lights as 0x22 does; its fog is refused, not guessed
         let b21 = testing::scene(0x21, 15, &[], &testing::lit_scene());
-        let bch = Bch::parse(&b21).unwrap();
-        assert!(matches!(lights(&bch), Err(H3dError::NotReadYet { .. })));
-        assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
-        assert_eq!(shaders(&bch).unwrap().len(), 1);
+        let bch21 = Bch::parse(&b21).unwrap();
+        let b22 = testing::scene(0x22, 15, &[], &testing::lit_scene());
+        assert_eq!(
+            lights(&bch21).unwrap(),
+            lights(&Bch::parse(&b22).unwrap()).unwrap()
+        );
+        assert!(matches!(fogs(&bch21), Err(H3dError::NotReadYet { .. })));
+        assert_eq!(shaders(&bch21).unwrap().len(), 1);
     }
 
     #[test]
@@ -1583,7 +1588,7 @@ mod tests {
     /// their skeleton; "–" and `raw` are not read.
     const GATE: [(u8, &[u8]); 6] = [
         (0x22, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
-        (0x21, &[0, 1, 2, 3, 4, 8, 9]),
+        (0x21, &[0, 1, 2, 3, 4, 5, 8, 9]),
         (0x07, &[0, 1, 2, 3, 4, 8, 9]),
         (0x08, &[0, 1, 2, 3, 4, 5, 7, 8, 9]),
         (0x20, &[0, 1, 2, 3, 8, 9]),
@@ -1630,11 +1635,11 @@ mod tests {
             }
         );
         assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
-        // 0x20 has no lookup tables to read, 0x21 no lights
+        // 0x21 reads no fog (it has no items in the samples)
         let b = testing::scene(0x21, 15, &[("tex", 8, 8, 0, 1)], &testing::lit_scene());
         let bch = Bch::parse(&b).unwrap();
         assert_eq!(textures(&bch).unwrap().len(), 1);
-        assert!(matches!(lights(&bch), Err(H3dError::NotReadYet { .. })));
+        assert!(matches!(fogs(&bch), Err(H3dError::NotReadYet { .. })));
     }
 
     #[test]

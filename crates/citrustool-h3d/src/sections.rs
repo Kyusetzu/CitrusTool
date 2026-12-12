@@ -84,8 +84,9 @@ pub fn support(compat: u8, slot: Slot) -> Support {
         }
         Slot::Materials => matches!(compat, 0x07 | 0x08 | 0x20 | 0x21 | 0x22),
         Slot::Luts => matches!(compat, 0x04 | 0x07 | 0x08 | 0x21 | 0x22),
-        // lights and fog
-        Slot::Raw(5 | 7) => matches!(compat, 0x08 | 0x22),
+        // lights (0x21: survey §13.5) and fog
+        Slot::Raw(5) => matches!(compat, 0x08 | 0x21 | 0x22),
+        Slot::Raw(7) => matches!(compat, 0x08 | 0x22),
         // skeletal and material animations: items, elements and curves
         Slot::Raw(8 | 9) => matches!(compat, 0x04 | 0x07 | 0x08 | 0x20 | 0x21 | 0x22),
         Slot::Raw(_) => false,

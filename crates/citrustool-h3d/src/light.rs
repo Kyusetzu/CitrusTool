@@ -1,4 +1,4 @@
-//! Lights (slot 5, survey §8.1 and §11), compat 0x22 and 0x08. An item opens with its name (+0),
+//! Lights (slot 5, survey §8.1, §11 and §13.5), compat 0x22, 0x21 and 0x08. An item opens with its name (+0),
 //! then the type byte (+40), a flag byte (+41) and a second flag byte (+42). The colours follow as
 //! RGBA words: one at +44 in the 52-byte type 2, four at +48, +52, +56 and +60 in types 9 to 11,
 //! the four words HHD copies into the fragment-light colour registers 0x140–0x143. The distance
