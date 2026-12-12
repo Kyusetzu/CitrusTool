@@ -10,6 +10,7 @@
 //!   the sheet; `StreamAwbHash` (`Name`, `Hash`): the MD5 of that whole bank.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use citrustool_archive::utf::{self, Table};
@@ -141,9 +142,17 @@ struct Refs<'a> {
 
 impl Refs<'_> {
     /// The waveform rows reference `(kind, index)` plays: 1 a waveform, 2 a synth (its
-    /// `ReferenceItems`), 3 a sequence (its tracks' note-on commands).
-    fn waves(&self, kind: u64, index: usize, depth: u32, out: &mut Vec<usize>) {
-        if depth > DEPTH {
+    /// `ReferenceItems`), 3 a sequence (its tracks' note-on commands). A synth or sequence is
+    /// followed once per cue (`seen`), so one that plays itself ends.
+    fn waves(
+        &self,
+        kind: u64,
+        index: usize,
+        depth: u32,
+        seen: &mut HashSet<(u64, usize)>,
+        out: &mut Vec<usize>,
+    ) {
+        if depth > DEPTH || (kind != 1 && !seen.insert((kind, index))) {
             return;
         }
         match kind {
@@ -159,7 +168,7 @@ impl Refs<'_> {
                         u16::from_be_bytes([p[0], p[1]]),
                         u16::from_be_bytes([p[2], p[3]]),
                     );
-                    self.waves(u64::from(k), usize::from(i), depth + 1, out);
+                    self.waves(u64::from(k), usize::from(i), depth + 1, seen, out);
                 }
             }
             3 => {
@@ -183,7 +192,7 @@ impl Refs<'_> {
                         continue;
                     };
                     for (k, i) in note_ons(&eb[cmd]) {
-                        self.waves(u64::from(k), usize::from(i), depth + 1, out);
+                        self.waves(u64::from(k), usize::from(i), depth + 1, seen, out);
                     }
                 }
             }
@@ -243,8 +252,9 @@ fn names(t: &Table, b: &[u8], waves: usize) -> BTreeMap<usize, String> {
             continue;
         };
         let mut rows = Vec::new();
-        refs.waves(kind, index, 0, &mut rows);
-        rows.dedup();
+        refs.waves(kind, index, 0, &mut HashSet::new(), &mut rows);
+        let mut once = HashSet::new();
+        rows.retain(|&w| once.insert(w));
         for (k, w) in rows.into_iter().filter(|&w| w < waves).enumerate() {
             let named = if k == 0 {
                 name.clone()
@@ -295,6 +305,12 @@ pub fn with_stream(b: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, AudioErr
     let acb = read(b)?;
     if !acb.pairs(b, old) {
         return Err(bad("the wave bank is not this sheet's"));
+    }
+    // which bank a waveform row streams from is its port; one bank per sheet is all we write
+    if acb.stream_hashes.len() > 1 {
+        return Err(AudioError::Unsupported(
+            "a cue sheet that streams from more than one wave bank".into(),
+        ));
     }
     let mut out = b.to_vec();
     if let Some(r) = acb.stream_header {
@@ -401,6 +417,38 @@ mod tests {
         assert_eq!(acb.name_of(0, false), Some("deep"));
         assert_eq!(acb.name_of(1, false), Some("song"));
         assert_eq!(acb.name_of(2, false), Some("song #2"));
+    }
+
+    #[test]
+    fn acb_with_two_streamed_banks_is_not_written() {
+        let one = awb_bytes(&[b"wave one"], 32, 4);
+        let two = awb_bytes(&[b"wave two"], 32, 4);
+        let s = AcbSpec {
+            waves: vec![(2, true, 0)],
+            stream: Some(one.clone()),
+            second_stream: Some(two),
+            ..AcbSpec::default()
+        };
+        let b = acb_bytes(&s);
+        assert!(read(&b).unwrap().pairs(&b, &one));
+        let err = with_stream(&b, &one, &awb_bytes(&[b"new"], 32, 4)).unwrap_err();
+        assert!(err.to_string().contains("more than one wave bank"), "{err}");
+    }
+
+    #[test]
+    fn acb_names_stop_at_a_synth_that_plays_itself() {
+        // a synth listing itself many times, then its waves out of order and twice
+        let mut items = vec![(2, 0); 40];
+        items.extend([(1, 1), (1, 0), (1, 1)]);
+        let s = AcbSpec {
+            waves: vec![(2, false, 0), (2, false, 1)],
+            cues: vec![("loop", 2, 0)],
+            synths: vec![items],
+            ..AcbSpec::default()
+        };
+        let acb = read(&acb_bytes(&s)).unwrap();
+        assert_eq!(acb.name_of(1, false), Some("loop"));
+        assert_eq!(acb.name_of(0, false), Some("loop #2"));
     }
 
     #[test]

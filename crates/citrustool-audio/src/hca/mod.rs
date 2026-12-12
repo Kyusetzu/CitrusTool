@@ -52,17 +52,23 @@ pub struct HcaInfo {
 impl HcaInfo {
     /// The samples per channel, without the encoder's delay and padding.
     pub fn samples(&self) -> u32 {
-        (self.frames * FRAME_SAMPLES as u32)
-            .saturating_sub(u32::from(self.delay) + u32::from(self.padding))
+        let all = u64::from(self.frames) * FRAME_SAMPLES as u64;
+        let n = all.saturating_sub(u64::from(self.delay) + u64::from(self.padding));
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     /// The loop in samples (start, end), counted as [`HcaInfo::samples`] counts them.
     pub fn looping(&self) -> Option<(u32, u32)> {
         let (start, end, start_delay, end_padding) = self.loop_chunk?;
-        let d = u32::from(self.delay);
-        let s = (start * FRAME_SAMPLES as u32 + u32::from(start_delay)).saturating_sub(d);
-        let e = ((end + 1) * FRAME_SAMPLES as u32).saturating_sub(u32::from(end_padding) + d);
-        Some((s, e.min(self.samples())))
+        // a loop outside the frames or backwards is no loop
+        if start > end || end >= self.frames {
+            return None;
+        }
+        let (f, d) = (FRAME_SAMPLES as u64, u64::from(self.delay));
+        let s = (u64::from(start) * f + u64::from(start_delay)).saturating_sub(d);
+        let e = ((u64::from(end) + 1) * f).saturating_sub(u64::from(end_padding) + d);
+        let e = e.min(u64::from(self.samples()));
+        (s < e).then_some((s as u32, e as u32))
     }
 
     pub(crate) fn total_bands(&self) -> usize {
@@ -272,6 +278,13 @@ pub fn info(b: &[u8]) -> Result<HcaInfo, AudioError> {
         || i.ath_type > 1
     {
         return Err(bad("the header's values do not fit together"));
+    }
+    let all = u64::from(frames) * FRAME_SAMPLES as u64;
+    if all < u64::from(i.delay) + u64::from(i.padding) {
+        return Err(bad("the delay and padding run past the frames"));
+    }
+    if all * channels as u64 > MAX_SAMPLES as u64 {
+        return Err(bad("the wave is too long to decode"));
     }
     if b.len() < head_len + frames as usize * usize::from(frame_size) {
         return Err(bad("the frames run past the file"));
@@ -517,6 +530,9 @@ fn intensity(c1: &mut Channel, c2: &mut Channel, sub: usize, i: &HcaInfo) {
         c1.spectrum[k] *= l;
     }
 }
+
+/// The most samples, over all channels, a wave may hold (512 MiB of decoded floats).
+pub const MAX_SAMPLES: usize = 1 << 27;
 
 /// A float sample as a 16-bit one.
 pub fn to_i16(x: f32) -> i16 {

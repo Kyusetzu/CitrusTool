@@ -287,7 +287,7 @@ pub fn encode(
     }
     let frames = (DELAY + n).div_ceil(FRAME_SAMPLES).max(1);
     let padding = frames * FRAME_SAMPLES - DELAY - n;
-    if padding > usize::from(u16::MAX) {
+    if u32::try_from(frames).is_err() || frames * FRAME_SAMPLES * pcm.len() > super::MAX_SAMPLES {
         return Err(AudioError::Audio("the wave is too long".into()));
     }
     let total = frames * FRAME_SAMPLES;

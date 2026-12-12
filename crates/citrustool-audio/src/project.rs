@@ -637,19 +637,42 @@ impl AudioProject {
             .collect::<Vec<_>>()
             .join(MEMBER_JOIN);
         let mut opened = members::open_container(&self.root, &parent)?;
+        // a packed member's head is the plain prefix kept at its end
+        let head = |opened: &mut members::Opened, m: &citrustool_archive::Member| {
+            let head = opened.stored_part(m, 0, 8)?;
+            if !head.starts_with(b"CRILAYLA") {
+                return Ok::<_, AudioError>(head);
+            }
+            let len = m.range.end - m.range.start;
+            let tail = opened.stored_part(m, len.saturating_sub(0x100), 0x100)?;
+            Ok(citrustool_archive::crilayla::prefix_of(&tail)
+                .map(|p| p[..p.len().min(8)].to_vec())
+                .unwrap_or_default())
+        };
         let mut sheets = Vec::new();
-        let mut twin = false;
+        let mut banks = Vec::new();
         for m in opened.members.clone() {
             if &m.segment == own {
                 continue;
             }
-            let head = opened.stored_part(&m, 0, 8)?;
-            if awb::is_awb(&head) && m.range.end - m.range.start == bank.len() as u64 {
-                twin |= opened.plain(&m)?.1 == bank;
-            } else if acb::is_acb(&head) || head.starts_with(b"CRILAYLA") {
+            let h = head(&mut opened, &m)?;
+            if awb::is_awb(&h) {
+                banks.push(m);
+            } else if acb::is_acb(&h) {
                 let plain = opened.plain(&m)?.1;
                 if acb::read(&plain).is_ok_and(|a| a.pairs(&plain, bank)) {
                     sheets.push((format!("{parent}{MEMBER_JOIN}{}", m.segment), plain));
+                }
+            }
+        }
+        // the one sheet must pair with no other bank (a twin, or one with the same table)
+        let mut twin = false;
+        if let [(_, sheet)] = sheets.as_slice() {
+            let a = acb::read(sheet)?;
+            for m in &banks {
+                twin |= a.pairs(sheet, &opened.plain(m)?.1);
+                if twin {
+                    break;
                 }
             }
         }
@@ -1058,7 +1081,20 @@ impl AudioProject {
         }
         let restored = if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
-            members::restore(&self.root, path)?
+            // a bank's sheet was written with it, so it goes back with it
+            let sheet = match self.holder(path) {
+                Ok(Holder::CriBank) => match self.bank_sheet(path, &self.read(path)?.1)? {
+                    BankSheet::One(at, _) => Some(at),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let bank = members::restore(&self.root, path)?;
+            let sheet = match sheet {
+                Some(at) => members::restore(&self.root, &at)?,
+                None => false,
+            };
+            bank || sheet
         } else {
             // this tool's own original is the later one (made from the file as it was then),
             // the archive's original from member changes the earlier one: both go, earlier last
@@ -2161,6 +2197,34 @@ mod track_tests {
         let items = p.items(&other).unwrap();
         p.replace(&items[1], &sine(5000), &Edit::default()).unwrap();
         assert_eq!(p.items(&other).unwrap()[1].samples, 5000);
+    }
+
+    #[test]
+    fn a_packed_twin_bank_keeps_both_read_only() {
+        let dir = crate::testing::cri_project_with(true);
+        let before = std::fs::read(dir.path().join(CPK)).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let at = member(&p, Holder::CriBank, 0);
+        let item = p.items(&at).unwrap().remove(0);
+        let err = p.replace(&item, &sine(4000), &Edit::default()).unwrap_err();
+        assert!(err.to_string().contains("more than one bank"), "{err}");
+        assert!(std::fs::read(dir.path().join(CPK)).unwrap() == before);
+    }
+
+    #[test]
+    fn restoring_a_bank_restores_its_sheet() {
+        let dir = cri_project();
+        let before = std::fs::read(dir.path().join(CPK)).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let at = member(&p, Holder::CriBank, 0);
+        let item = p.items(&at).unwrap().remove(0);
+        p.replace(&item, &sine(4000), &Edit::default()).unwrap();
+        assert!(p.restore(&at).unwrap());
+        // the sheet follows its bank back, so the whole CPK is as it was
+        assert!(std::fs::read(dir.path().join(CPK)).unwrap() == before);
+        // and the bank still pairs: it can be written again
+        let item = p.items(&at).unwrap().remove(0);
+        p.replace(&item, &sine(3000), &Edit::default()).unwrap();
     }
 
     #[test]

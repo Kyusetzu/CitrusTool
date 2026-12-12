@@ -187,3 +187,43 @@ fn hca_encode_refuses_what_does_not_fit() {
     assert!(encode(&l, &[vec![0; 10], vec![0; 9]], None).is_err());
     assert!(encode(&l, &[vec![0; 10], vec![0; 10]], Some((5, 11))).is_err());
 }
+
+/// `h` with its fmt delay and padding set and the header CRC renewed.
+fn with_delay(mut h: Vec<u8>, delay: u16, padding: u16) -> Vec<u8> {
+    h[20..22].copy_from_slice(&delay.to_be_bytes());
+    h[22..24].copy_from_slice(&padding.to_be_bytes());
+    let n = h.len();
+    let crc = crc16(&h[..n - 2]);
+    h[n - 2..].copy_from_slice(&crc.to_be_bytes());
+    h
+}
+
+#[test]
+fn hca_headers_that_cannot_be_decoded_are_refused() {
+    let comp = [0, 0, 1, 1, 128, 128, 0, 0];
+    // a delay past the frames
+    let mut b = with_delay(header(1, 48_000, 1, 8, comp), 2000, 0);
+    b.extend(silent_frame(8));
+    assert!(info(&b).is_err());
+    assert!(decode(&b).is_err());
+    // more samples than the decoder will hold, before any frame is read
+    let frames = (MAX_SAMPLES / FRAME_SAMPLES / 16 + 1) as u32;
+    let b = header(16, 48_000, frames, 8, comp);
+    let err = info(&b).unwrap_err().to_string();
+    assert!(err.contains("too long"), "{err}");
+}
+
+#[test]
+fn hca_sample_counts_do_not_overflow_and_bad_loops_are_dropped() {
+    let comp = [0, 0, 1, 1, 128, 128, 0, 0];
+    let mut i = info(&header(1, 48_000, 0, 8, comp)).unwrap();
+    i.frames = u32::MAX;
+    assert_eq!(i.samples(), u32::MAX);
+    i.frames = 10;
+    i.loop_chunk = Some((5, 2, 0, 0));
+    assert_eq!(i.looping(), None, "start after end");
+    i.loop_chunk = Some((u32::MAX, u32::MAX, 0, 0));
+    assert_eq!(i.looping(), None, "past the samples");
+    i.loop_chunk = Some((1, 3, 0, 0));
+    assert_eq!(i.looping(), Some((1024, 4096)));
+}

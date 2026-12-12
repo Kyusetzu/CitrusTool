@@ -674,6 +674,8 @@ pub struct AcbSpec {
     pub raw_stream_header: bool,
     /// Give every waveform row an extension row with a loop (0, 0); else none (0xFFFF).
     pub ext_loops: bool,
+    /// A second streamed bank: its MD5 is a second `StreamAwbHash` row.
+    pub second_stream: Option<Vec<u8>>,
     /// Sequence rows: their track indices.
     pub sequences: Vec<Vec<u16>>,
     /// Track rows: the (type, index) of their note-on commands.
@@ -807,18 +809,29 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
                     )],
                     1,
                 ),
-                build(
-                    "StreamAwb",
-                    &[
-                        per("Name", Type::Str, vec![Cell::Str("stream".into())]),
-                        per(
-                            "Hash",
-                            Type::Data,
-                            vec![Cell::Data(md5::Md5::digest(s).to_vec())],
-                        ),
-                    ],
-                    1,
-                ),
+                {
+                    let banks: Vec<&Vec<u8>> =
+                        std::iter::once(s).chain(&spec.second_stream).collect();
+                    build(
+                        "StreamAwb",
+                        &[
+                            per(
+                                "Name",
+                                Type::Str,
+                                banks.iter().map(|_| Cell::Str("stream".into())).collect(),
+                            ),
+                            per(
+                                "Hash",
+                                Type::Data,
+                                banks
+                                    .iter()
+                                    .map(|b| Cell::Data(md5::Md5::digest(b).to_vec()))
+                                    .collect(),
+                            ),
+                        ],
+                        banks.len(),
+                    )
+                },
             )
         }
         None => (Vec::new(), Vec::new()),
@@ -967,6 +980,11 @@ pub fn cri_tone(n: usize, f: f64) -> Vec<i16> {
 /// A CPK of: 0 a sheet keeping an HCA and an ADX wave in a bank, 1 a sheet streaming bank 2
 /// (one HCA wave), 2 that bank, 3 a sheet keeping two HCA waves in a CPK of waves.
 pub fn cri_project() -> tempfile::TempDir {
+    cri_project_with(false)
+}
+
+/// [`cri_project`], with `packed_twin` a CRILAYLA-packed copy of its wave bank after the rest.
+pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
     use crate::testing::{AcbSpec, acb_bytes, adx_wave, awb_bytes, hca_wave};
     use citrustool_archive::testing::cpk_bytes;
     let hca = hca_wave(&[cri_tone(6000, 440.0)], Some((0, 6000)));
@@ -992,15 +1010,18 @@ pub fn cri_project() -> tempfile::TempDir {
         memory: Some(waves),
         ..AcbSpec::default()
     });
-    let cpk = cpk_bytes(
-        0x20,
-        &[
-            (&memory, memory.len() as u64),
-            (&streamed, streamed.len() as u64),
-            (&bank, bank.len() as u64),
-            (&in_cpk, in_cpk.len() as u64),
-        ],
-    );
+    let packed = citrustool_archive::crilayla::compress(&bank);
+    let mut members: Vec<(&[u8], u64)> = vec![
+        (&memory, memory.len() as u64),
+        (&streamed, streamed.len() as u64),
+        (&bank, bank.len() as u64),
+        (&in_cpk, in_cpk.len() as u64),
+    ];
+    if packed_twin {
+        assert!(packed.starts_with(b"CRILAYLA"), "the bank packs");
+        members.push((&packed, bank.len() as u64));
+    }
+    let cpk = cpk_bytes(0x20, &members);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("citrus.toml"),

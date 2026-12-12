@@ -113,7 +113,9 @@ pub fn info(b: &[u8]) -> Result<AdxInfo, AudioError> {
         if at + 0x14 > data - 6 || be32(b, at)? != 1 {
             return None;
         }
-        Some((be32(b, at + 4)?, be32(b, at + 12)?))
+        let (s, e) = (be32(b, at + 4)?, be32(b, at + 12)?);
+        // a loop backwards or past the samples is no loop
+        (s < e && e <= samples).then_some((s, e))
     });
     Ok(AdxInfo {
         channels,
@@ -133,6 +135,17 @@ pub fn decode(b: &[u8]) -> Result<(AdxInfo, Vec<Vec<i16>>), AudioError> {
     let (c0, c1) = i.coeffs();
     let n = i.samples as usize;
     let per = i.per_block();
+    // the blocks the file holds, and one more filled with silence at most
+    let blocks = b.len().saturating_sub(i.data) / (i.block * i.channels).max(1);
+    if n > (blocks + 1) * per {
+        return Err(AudioError::format(
+            WHAT,
+            format!(
+                "the header counts {n} samples, the file holds {}",
+                blocks * per
+            ),
+        ));
+    }
     let mut out = vec![vec![0i16; n]; i.channels];
     let mut prev = vec![(0i32, 0i32); i.channels];
     let mut at = i.data;
@@ -194,6 +207,16 @@ pub fn encode(
     let has_loop_field = loop_at + 0x14 <= i.data - 6;
     if looping.is_some() && !has_loop_field {
         return Err(AudioError::Audio("this wave has no loop field".into()));
+    }
+    if let Some((s, e)) = looping
+        && (s >= e || e as usize > n)
+    {
+        return Err(AudioError::Audio(format!(
+            "the loop {s}..{e} does not fit {n} samples"
+        )));
+    }
+    if u32::try_from(n).is_err() {
+        return Err(AudioError::Audio("the wave is too long".into()));
     }
     let per = i.per_block();
     let blocks = n.div_ceil(per);
@@ -405,6 +428,26 @@ mod tests {
         assert!(encode(&like, &pcm, None).is_ok());
         let e = encode(&like, &pcm, Some((0, 50))).unwrap_err();
         assert_eq!(e.to_string(), "this wave has no loop field");
+    }
+
+    #[test]
+    fn adx_encode_refuses_a_loop_that_does_not_fit() {
+        let like = header(16, Some((0, 16)));
+        let pcm = vec![vec![0i16; 64]];
+        assert!(encode(&like, &pcm, Some((40, 10))).is_err());
+        assert!(encode(&like, &pcm, Some((10, 65))).is_err());
+        assert!(encode(&like, &pcm, Some((10, 64))).is_ok());
+    }
+
+    #[test]
+    fn adx_counts_past_the_file_and_bad_loops_are_refused() {
+        // a header claiming four billion samples over no blocks allocates nothing
+        let b = header(u32::MAX, None);
+        assert!(decode(&b).is_err());
+        let b = header(64, Some((40, 10)));
+        assert_eq!(info(&b).unwrap().looping, None, "start after end");
+        let b = header(64, Some((10, 900)));
+        assert_eq!(info(&b).unwrap().looping, None, "end past the samples");
     }
 
     #[test]

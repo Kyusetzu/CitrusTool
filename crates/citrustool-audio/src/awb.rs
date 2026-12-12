@@ -118,8 +118,7 @@ pub fn replace(b: &[u8], new: &BTreeMap<usize, Vec<u8>>) -> Result<Vec<u8>, Audi
     }
     // the original's trailing bytes past its last entry (padding) keep their length
     let last = awb.entries.last().map_or(b.len(), |r| r.end);
-    let tail = b.len() - last;
-    out.resize(out.len() + tail, 0);
+    out.extend_from_slice(&b[last..]);
     let osize = usize::from(awb.osize);
     let max = if osize == 2 { 0xFFFF } else { 0xFFFF_FFFF };
     for (k, end) in ends.iter().enumerate() {
@@ -166,6 +165,11 @@ mod tests {
         assert_eq!(&out[awb.entries[2].clone()], b"3");
         assert!(awb.entries.iter().all(|r| r.start % 0x20 == 0));
         assert_eq!(awb.entries[2].end, out.len());
+        // bytes past the last entry are copied, not zeroed
+        let mut tailed = b.clone();
+        tailed.extend(b"tail");
+        let out = replace(&tailed, &BTreeMap::from([(0, b"1".to_vec())])).unwrap();
+        assert!(out.ends_with(b"tail"));
     }
 
     #[test]
