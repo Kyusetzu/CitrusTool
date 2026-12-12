@@ -380,9 +380,10 @@ pub struct BchAnimations {
 ///   translation of texture coordinates 0–2 (19–27) are listed as not played yet.
 ///
 /// Curves keep their keys as stored, those past the end frame included; they play within
-/// their frame range, held at its ends. Pre- and post-repeat mode 2 mirrors; modes 0 and 1
-/// are `raw` and do not repeat. The item's flags (+4) are `raw`, so no animation loops by
-/// itself. They play in every version: 0x07, 0x08, 0x20 and 0x04 store their curves as
+/// their frame range. Before and after it, the pre- and post-repeat modes hold (0), repeat (1)
+/// or mirror (2) the range (survey §13.2); between the last key and the end frame the last key
+/// holds, where the game's seek would run past it. The item's flags (+4) are `raw`, so an
+/// animation itself does not loop: its curves do. They play in every version: 0x07, 0x08, 0x20 and 0x04 store their curves as
 /// segments (survey §13.1), each a stretch of its own, and their slots 8 and 9 hold the
 /// element types of 0x22's (§13.1, table C3), so they take 0x22's slot and target meanings.
 /// There the items of slot 10 are listed ("slot 10: not played yet").
@@ -451,12 +452,13 @@ fn spend(budget: &mut usize, n: usize) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// A pre- or post-repeat mode (survey §13.2, the game's key functions in every version): 0
+/// holds the end value, 1 repeats, 2 mirrors odd rounds; anything else holds.
 fn repeat(mode: u8) -> Repeat {
-    // 2 is proven (mirror); 0 and 1 are raw
-    if mode == 2 {
-        Repeat::Mirror
-    } else {
-        Repeat::None
+    match mode {
+        1 => Repeat::Repeat,
+        2 => Repeat::Mirror,
+        _ => Repeat::None,
     }
 }
 
@@ -1929,11 +1931,25 @@ mod tests {
             assert_eq!((c.before, c.after), (Repeat::None, Repeat::None));
             assert_eq!(c.at(25.0), c.at(10.0));
         }
-        // mode 2 mirrors; modes 0 and 1 are raw and do not repeat
+        // mode 2 mirrors
         let c = bch_curve(1, [2, 2]);
         assert_eq!((c.before, c.after), (Repeat::Mirror, Repeat::Mirror));
         assert!((c.at(13.0) - 7.0).abs() < 1e-5);
+        assert!((c.at(-3.0) - 3.0).abs() < 1e-5);
+        // mode 1 repeats the range on either side
         let c = bch_curve(1, [1, 1]);
+        assert_eq!((c.before, c.after), (Repeat::Repeat, Repeat::Repeat));
+        for x in [0.5, 3.0, 7.25] {
+            assert!((c.at(10.0 + x) - c.at(x)).abs() < 1e-5, "{x}");
+            assert!((c.at(30.0 + x) - c.at(x)).abs() < 1e-5, "{x}");
+            assert!((c.at(x - 10.0) - c.at(x)).abs() < 1e-5, "{x}");
+        }
+        // 1 before and 0 after: loops before its start, holds after its end
+        let c = bch_curve(1, [1, 0]);
+        assert!((c.at(-7.0) - c.at(3.0)).abs() < 1e-5);
+        assert_eq!(c.at(17.0), c.at(10.0));
+        // a mode past 2 holds
+        let c = bch_curve(1, [3, 7]);
         assert_eq!((c.before, c.after), (Repeat::None, Repeat::None));
     }
 
