@@ -2683,18 +2683,20 @@ fn key_editor(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAct
         let label = ui.label("Frame");
         ui.add_enabled(
             !ends,
-            egui::TextEdit::singleline(&mut curves.key_frame)
-                .desired_width(70.0)
-                .id_salt("model-key-frame"),
+            super::text_input(
+                egui::TextEdit::singleline(&mut curves.key_frame)
+                    .desired_width(70.0)
+                    .id_salt("model-key-frame"),
+            ),
         )
         .labelled_by(label.id)
         .on_disabled_hover_text("The first and the last key keep their frames");
         let label = ui.label(if degrees { "Value (°)" } else { "Value" });
-        ui.add(
+        ui.add(super::text_input(
             egui::TextEdit::singleline(&mut curves.key_value)
                 .desired_width(110.0)
                 .id_salt("model-key-value"),
-        )
+        ))
         .labelled_by(label.id);
         if ui
             .add(widgets::filled(&t, "Write key").icon(Icon::Save))
