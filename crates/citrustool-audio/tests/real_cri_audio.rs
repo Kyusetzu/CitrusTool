@@ -412,3 +412,241 @@ fn cri_waves_reencode() {
         println!("{k}: {v}");
     }
 }
+
+#[test]
+#[ignore]
+fn cri_waveform_columns() {
+    use citrustool_archive::utf;
+    let mut t = Tally::default();
+    let ran = each_level(|level| {
+        for m in level.iter().filter(|m| acb::is_acb(m)) {
+            let Ok(top) = utf::read(m) else { continue };
+            let Some(r) = top.data(m, 0, "WaveformTable").filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let Ok(w) = utf::read(&m[r]) else { continue };
+            t.add("sheets", 1);
+            for c in &w.columns {
+                t.add(format!("{} {:?} {:?}", c.name, c.storage, c.ty), 1);
+            }
+            if w.rows > 1 {
+                t.add("sheets with 2+ rows", 1);
+            }
+            for name in ["WaveformExtensionDataTable", "ExtensionData"] {
+                if let Some(r) = top.data(m, 0, name).filter(|r| !r.is_empty()) {
+                    if let Ok(x) = utf::read(&m[r]) {
+                        t.add(format!("top {name} rows {}", x.rows.min(2)), 1);
+                        for c in &x.columns {
+                            t.add(
+                                format!("top {name}: {} {:?} {:?}", c.name, c.storage, c.ty),
+                                1,
+                            );
+                        }
+                    }
+                }
+            }
+            // the extension loop against the wave's own, for memory waves
+            if let (Ok(sheet), Some(er)) = (
+                acb::read(m),
+                top.data(m, 0, "WaveformExtensionDataTable")
+                    .filter(|r| !r.is_empty()),
+            ) {
+                let wr = top.data(m, 0, "WaveformTable").unwrap();
+                let (wt, et) = (
+                    utf::read(&m[wr.clone()]).unwrap(),
+                    utf::read(&m[er.clone()]).unwrap(),
+                );
+                if let Some(acb::Memory::Awb(mr)) = &sheet.memory {
+                    let bank = &m[mr.clone()];
+                    if let Ok(a) = awb::read(bank) {
+                        for (row, wave) in
+                            sheet.waves.iter().enumerate().filter(|(_, w)| !w.streaming)
+                        {
+                            let Some(x) = wt.uint(&m[wr.clone()], row, "ExtensionData") else {
+                                continue;
+                            };
+                            if x as u32 >= et.rows {
+                                continue;
+                            }
+                            let Some(k) = a.ids.iter().position(|&id| id == wave.id) else {
+                                continue;
+                            };
+                            let Ok(f) = citrustool_audio::cri::facts(&bank[a.entries[k].clone()])
+                            else {
+                                continue;
+                            };
+                            let (ls, le) = (
+                                et.uint(&m[er.clone()], x as usize, "LoopStart"),
+                                et.uint(&m[er.clone()], x as usize, "LoopEnd"),
+                            );
+                            let (Some(ls), Some(le)) = (ls, le) else {
+                                continue;
+                            };
+                            // the sheet's loop is the wave's shifted by one offset per wave
+                            let rel = match f.looping {
+                                None => "wave has no loop".to_string(),
+                                Some((s, e)) => format!(
+                                    "same length {}",
+                                    i64::from(e) - le as i64 == i64::from(s) - ls as i64
+                                ),
+                            };
+                            t.add(format!("ext loop vs {} wave: {rel}", f.codec.name()), 1);
+                        }
+                    }
+                }
+            }
+            for c in top.columns.iter().filter(|c| c.name.contains("Extension")) {
+                t.add(format!("top column {}", c.name), 1);
+            }
+        }
+    });
+    if ran {
+        for (k, v) in &t.0 {
+            println!("{k}: {v}");
+        }
+    }
+}
+
+/// The projects (folders with `citrus.toml`) holding CPKs, with those CPKs' project paths.
+fn cpk_projects() -> Vec<(PathBuf, Vec<String>)> {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    walk(&PathBuf::from(dir).join("projects"), &mut files);
+    let mut out: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for path in files {
+        let mut magic = [0u8; 4];
+        if !File::open(&path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|_| &magic == cpk::MAGIC)
+        {
+            continue;
+        }
+        let Some(root) = path.ancestors().find(|a| a.join("citrus.toml").is_file()) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        out.entry(root.to_path_buf()).or_default().push(rel);
+    }
+    out.into_iter().collect()
+}
+
+#[test]
+#[ignore]
+fn cri_edit_and_restore() {
+    use citrustool_audio::cri;
+    use citrustool_audio::edit::Edit;
+    use citrustool_audio::project::{AudioProject, Holder};
+    use citrustool_audio::wav::Audio;
+    let mut t = Tally::default();
+    let mut snrs = Vec::new();
+    for (root, cpks) in cpk_projects() {
+        let p = AudioProject::open(&root).unwrap();
+        let files = p.files();
+        for top in cpks {
+            let before = fs::read(root.join(&top)).unwrap();
+            let mut done = std::collections::HashSet::new();
+            for f in files
+                .iter()
+                .filter(|f| f.path.starts_with(&format!("{top}::")))
+            {
+                if !matches!(f.holder, Holder::CriBank | Holder::CriCue) {
+                    continue;
+                }
+                let Ok((_, bytes, items)) = p.read_items(&f.path) else {
+                    t.add(format!("{:?} unreadable", f.holder), 1);
+                    continue;
+                };
+                for item in items {
+                    let (_, i) = item.wave.unwrap();
+                    let memory = match f.holder {
+                        Holder::CriCue => match citrustool_audio::acb::read(&bytes).unwrap().memory
+                        {
+                            Some(
+                                citrustool_audio::acb::Memory::Awb(r)
+                                | citrustool_audio::acb::Memory::Cpk(r),
+                            ) => bytes[r].to_vec(),
+                            None => continue,
+                        },
+                        _ => bytes.clone(),
+                    };
+                    let codec = cri::facts(&cri::wave_at(&memory, i).unwrap())
+                        .unwrap()
+                        .codec;
+                    if !done.insert((f.holder, codec)) {
+                        continue;
+                    }
+                    let n = item.rate as usize;
+                    let sine: Vec<f32> = (0..n)
+                        .map(|k| {
+                            (k as f32 * 500.0 * std::f32::consts::TAU / item.rate as f32).sin()
+                                * 0.3
+                        })
+                        .collect();
+                    let audio = Audio {
+                        rate: item.rate,
+                        channels: vec![sine; item.channels],
+                        looping: None,
+                    };
+                    match p.replace(&item, &audio, &Edit::default()) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            t.add(format!("{:?} {} refused: {e}", f.holder, codec.name()), 1);
+                            continue;
+                        }
+                    }
+                    let now = p
+                        .items(&f.path)
+                        .unwrap()
+                        .into_iter()
+                        .find(|x| x.wave == item.wave)
+                        .unwrap();
+                    let pcm = p.pcm(&now).unwrap();
+                    let want: Vec<i16> = (0..n)
+                        .map(|k| {
+                            ((k as f32 * 500.0 * std::f32::consts::TAU / item.rate as f32).sin()
+                                * 0.3
+                                * 32768.0) as i16
+                        })
+                        .collect();
+                    let s = snr(&want, &pcm[0]);
+                    snrs.push(s);
+                    t.add(
+                        format!(
+                            "{:?} {} replaced, length {}",
+                            f.holder,
+                            codec.name(),
+                            if now.samples as usize == n {
+                                "right"
+                            } else {
+                                "wrong"
+                            }
+                        ),
+                        1,
+                    );
+                    if s < 20.0 {
+                        t.add(format!("{:?} {} below 20 dB", f.holder, codec.name()), 1);
+                    }
+                }
+            }
+            if !done.is_empty() {
+                assert!(p.restore(&top).unwrap(), "{top} changed");
+                assert_eq!(fs::read(root.join(&top)).unwrap(), before, "{top} restored");
+                t.add("CPKs restored byte for byte", 1);
+            }
+        }
+    }
+    spread("replaced", snrs);
+    for (k, v) in &t.0 {
+        println!("{k}: {v}");
+    }
+    assert!(
+        t.0.keys()
+            .all(|k| !k.contains("below") && !k.contains("wrong") && !k.contains("unreadable"))
+    );
+}

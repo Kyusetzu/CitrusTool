@@ -196,8 +196,12 @@ pub fn export(
             return Err(AudioError::Cancelled);
         }
         let kind_wanted = match file.holder {
-            Holder::Stream => filter.streams,
-            Holder::Archive | Holder::Banner | Holder::Wave | Holder::WaveArchive => filter.effects,
+            Holder::Stream | Holder::CriBank => filter.streams,
+            Holder::Archive
+            | Holder::Banner
+            | Holder::Wave
+            | Holder::WaveArchive
+            | Holder::CriCue => filter.effects,
         };
         if !kind_wanted
             || filter

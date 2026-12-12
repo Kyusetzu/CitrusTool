@@ -672,6 +672,8 @@ pub struct AcbSpec {
     pub stream: Option<Vec<u8>>,
     /// Keep the streamed bank's first bytes raw instead of in a `Header` table, and no MD5.
     pub raw_stream_header: bool,
+    /// Give every waveform row an extension row with a loop (0, 0); else none (0xFFFF).
+    pub ext_loops: bool,
     /// Sequence rows: their track indices.
     pub sequences: Vec<Vec<u16>>,
     /// Track rows: the (type, index) of their note-on commands.
@@ -712,6 +714,27 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
                     .map(|x| int(if x.1 { u64::from(x.2) } else { 0xFFFF }))
                     .collect(),
             ),
+            per(
+                "NumSamples",
+                Type::U32,
+                w.iter().map(|_| int(1000)).collect(),
+            ),
+            per("LoopFlag", Type::U8, w.iter().map(|_| int(0)).collect()),
+            per(
+                "ExtensionData",
+                Type::U16,
+                (0..w.len())
+                    .map(|k| int(if spec.ext_loops { k as u64 } else { 0xFFFF }))
+                    .collect(),
+            ),
+        ],
+        w.len(),
+    );
+    let ext = build(
+        "WaveformExtensionData",
+        &[
+            per("LoopStart", Type::U32, w.iter().map(|_| int(0)).collect()),
+            per("LoopEnd", Type::U32, w.iter().map(|_| int(0)).collect()),
         ],
         w.len(),
     );
@@ -850,6 +873,10 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
         ("CueTable", cues),
         ("CueNameTable", names),
         ("SynthTable", synths),
+        (
+            "WaveformExtensionDataTable",
+            if spec.ext_loops { ext } else { Vec::new() },
+        ),
         ("SequenceTable", sequences),
         ("TrackTable", tracks),
         ("TrackEventTable", events),
@@ -892,4 +919,39 @@ pub fn signals(n: usize) -> Vec<(&'static str, Vec<i16>)> {
         ("noise", noise),
         ("silence", vec![0; n]),
     ]
+}
+
+/// An HCA wave of `pcm` (32 kHz, no stereo or high-frequency bands), by our encoder.
+pub fn hca_wave(pcm: &[Vec<i16>], looping: Option<(u32, u32)>) -> Vec<u8> {
+    let like = crate::hca::HcaInfo {
+        version: 0x0200,
+        channels: pcm.len(),
+        rate: 32_000,
+        frames: 0,
+        delay: 0,
+        padding: 0,
+        frame_size: 0x200,
+        comp: [1, 15, 1, 0, 128, 128, 0, 0],
+        loop_chunk: None,
+        ath_type: 0,
+        ciph: None,
+        rva: None,
+        head_len: 0x60,
+    };
+    crate::hca::encode(&like, pcm, looping).unwrap()
+}
+
+/// An ADX wave of `pcm` (32 kHz, header version 4 with its loop field), by our encoder.
+pub fn adx_wave(pcm: &[Vec<i16>], looping: Option<(u32, u32)>) -> Vec<u8> {
+    let mut h = vec![0x80, 0, 0, 0, 3, 18, 4, pcm.len() as u8];
+    h.extend(32_000u32.to_be_bytes());
+    h.extend(0u32.to_be_bytes());
+    h.extend(500u16.to_be_bytes());
+    h.extend([4, 0]);
+    h.resize(0x24 + 0x14, 0);
+    let at = h.len() + 2;
+    h.extend([0, 0]);
+    h.extend(b"(c)CRI");
+    h[2..4].copy_from_slice(&((at + 2) as u16).to_be_bytes());
+    crate::adx::encode(&h, pcm, looping).unwrap()
 }

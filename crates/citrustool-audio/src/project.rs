@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::edit::{self, Edit, Layout, Prepared};
 use crate::wav::{self, Audio};
-use crate::{AudioError, csar, cstm, cwar, cwav};
+use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav};
 use citrustool_archive::members;
 use citrustool_texture::cbmd;
 
@@ -35,6 +35,10 @@ pub enum Holder {
     Wave,
     /// A wave archive in a file of its own (BCWAR).
     WaveArchive,
+    /// A CRI wave bank (AWB) in a container: the waves a cue sheet beside it streams.
+    CriBank,
+    /// A CRI cue sheet (ACB) in a container that keeps waves of its own.
+    CriCue,
 }
 
 impl Holder {
@@ -335,8 +339,17 @@ fn head(path: &Path) -> Vec<u8> {
         .map_or_else(|_| Vec::new(), |n| buf[..n].to_vec())
 }
 
-/// What a member (its plain bytes) is: a member has no name to go by, so its magic tells.
+/// What a member (its plain bytes) is: a member has no name to go by, so its magic tells. A cue
+/// sheet counts when it keeps waves of its own.
 fn member_holder(bytes: &[u8]) -> Option<Holder> {
+    if awb::is_awb(bytes) {
+        return Some(Holder::CriBank);
+    }
+    if acb::is_acb(bytes) {
+        return acb::read(bytes)
+            .is_ok_and(|a| a.memory.is_some())
+            .then_some(Holder::CriCue);
+    }
     let name = match bytes.get(..4) {
         Some(b"CWAV") => "member.bcwav",
         Some(b"CWAR") => "member.bcwar",
@@ -421,6 +434,14 @@ impl AudioProject {
     fn files_inside(&self, path: &str, out: &mut Vec<AudioFile>) {
         let mut found = Vec::new();
         let walked = members::walk(&self.root, path, &mut |m| {
+            // a cue sheet tells whether it keeps waves only whole
+            if acb::is_acb(m.head) && !m.whole {
+                return if m.short {
+                    members::Step::More
+                } else {
+                    members::Step::Whole
+                };
+            }
             if let Some(holder) = member_holder(m.head) {
                 found.push((m.address.to_string(), holder));
             }
@@ -559,14 +580,84 @@ impl AudioProject {
     /// The items of the file at `path`.
     pub fn items(&self, path: &str) -> Result<Vec<AudioItem>, AudioError> {
         let (holder, bytes) = self.read(path)?;
-        items_of(path, holder, &bytes)
+        self.named_items(path, holder, &bytes)
     }
 
     /// The file at `path` read once: what holds it, its bytes and its items.
     pub fn read_items(&self, path: &str) -> Result<(Holder, Vec<u8>, Vec<AudioItem>), AudioError> {
         let (holder, bytes) = self.read(path)?;
-        let items = items_of(path, holder, &bytes)?;
+        let items = self.named_items(path, holder, &bytes)?;
         Ok((holder, bytes, items))
+    }
+
+    /// [`items_of`], a wave bank's waves named by the cues of the sheet beside it.
+    fn named_items(
+        &self,
+        path: &str,
+        holder: Holder,
+        bytes: &[u8],
+    ) -> Result<Vec<AudioItem>, AudioError> {
+        let mut items = items_of(path, holder, bytes)?;
+        if holder == Holder::CriBank {
+            if let Ok(BankSheet::One(_, sheet)) = self.bank_sheet(path, bytes) {
+                let ids = awb::read(bytes)?.ids;
+                let sheet = acb::read(&sheet)?;
+                let named = items
+                    .iter()
+                    .map(|i| {
+                        let k = i.wave.map_or(0, |w| w.1);
+                        (
+                            k,
+                            ids.get(k)
+                                .and_then(|&id| sheet.name_of(id, true))
+                                .map(str::to_string),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                name_waves(&mut items, &named);
+            }
+        }
+        Ok(items)
+    }
+
+    /// The cue sheet that streams the wave bank `bank` (the member at `path`): the one sheet of
+    /// its container that pairs with it.
+    fn bank_sheet(&self, path: &str, bank: &[u8]) -> Result<BankSheet, AudioError> {
+        let Some(p) = citrustool_archive::address::split(path) else {
+            return Ok(BankSheet::None);
+        };
+        let Some((own, up)) = p.segments.split_last() else {
+            return Ok(BankSheet::None);
+        };
+        let parent = std::iter::once(p.file.as_str())
+            .chain(up.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(MEMBER_JOIN);
+        let mut opened = members::open_container(&self.root, &parent)?;
+        let mut sheets = Vec::new();
+        let mut twin = false;
+        for m in opened.members.clone() {
+            if &m.segment == own {
+                continue;
+            }
+            let head = opened.stored_part(&m, 0, 8)?;
+            if awb::is_awb(&head) && m.range.end - m.range.start == bank.len() as u64 {
+                twin |= opened.plain(&m)?.1 == bank;
+            } else if acb::is_acb(&head) || head.starts_with(b"CRILAYLA") {
+                let plain = opened.plain(&m)?.1;
+                if acb::read(&plain).is_ok_and(|a| a.pairs(&plain, bank)) {
+                    sheets.push((format!("{parent}{MEMBER_JOIN}{}", m.segment), plain));
+                }
+            }
+        }
+        Ok(match (sheets.len(), twin) {
+            (0, _) => BankSheet::None,
+            (1, false) => {
+                let (at, b) = sheets.pop().expect("one");
+                BankSheet::One(at, b)
+            }
+            _ => BankSheet::Ambiguous,
+        })
     }
 
     /// The item's samples as the file holds them now.
@@ -584,7 +675,7 @@ impl AudioProject {
     /// The item as unpacked (its loop and length before any change).
     pub fn unpacked(&self, item: &AudioItem) -> Result<AudioItem, AudioError> {
         let holder = self.holder(&item.file)?;
-        items_of(&item.file, holder, &self.read_original(&item.file)?)?
+        self.named_items(&item.file, holder, &self.read_original(&item.file)?)?
             .into_iter()
             .find(|o| o.wave == item.wave)
             .ok_or_else(|| AudioError::NotAudio(item.key()))
@@ -863,6 +954,55 @@ impl AudioProject {
                     }
                     csar::replace(&bytes, &archive, &changes)?
                 }
+                Holder::CriBank | Holder::CriCue => {
+                    let memory = match holder {
+                        Holder::CriCue => cue_memory(&bytes)?,
+                        _ => &bytes[..],
+                    };
+                    let old = cri::waves(memory)?;
+                    let mut new = BTreeMap::new();
+                    for (item, p) in list.iter().map(|e| (&e.0, &e.1)) {
+                        let (_, i) = item.wave.ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let (_, like) =
+                            old.get(i).ok_or_else(|| AudioError::NotAudio(item.key()))?;
+                        let looping = p.looping.map(|(s, e)| (s as u32, e as u32));
+                        let mut pcm = p.pcm.clone();
+                        if let Some((_, end)) = p.looping {
+                            pcm.iter_mut().for_each(|c| c.truncate(end));
+                        }
+                        let wave = cri::encode(like, item.rate, &pcm, looping)?;
+                        let facts = cri::facts(&wave)?;
+                        new.insert(i, (wave, facts));
+                    }
+                    if holder == Holder::CriCue {
+                        cri::replace_in_sheet(&bytes, &new)?
+                    } else {
+                        // the sheet that streams the bank follows it, in the same write
+                        let BankSheet::One(at, mut sheet) = self.bank_sheet(path, &bytes)? else {
+                            return Err(AudioError::Audio(
+                                "the cue sheet of this wave bank is not found, or more than one \
+                                 bank matches it; its streamed waves cannot be written"
+                                    .into(),
+                            ));
+                        };
+                        for (&i, (_, f)) in &new {
+                            sheet =
+                                acb::with_wave_facts(&sheet, old[i].0, true, f.samples, f.looping)?;
+                        }
+                        let waves = new.into_iter().map(|(i, (w, _))| (i, w)).collect();
+                        let bank = cri::replace(&bytes, &waves)?;
+                        let sheet = acb::with_stream(&sheet, &bytes, &bank)?;
+                        self.garc_paths(path)?;
+                        let writes = BTreeMap::from([(path.to_string(), bank), (at, sheet)]);
+                        members::write_all(
+                            &self.root,
+                            &writes,
+                            members::Keep::Original,
+                            &citrustool_archive::wrap::no_progress,
+                        )?;
+                        continue;
+                    }
+                }
             };
             if members::is_member(&self.root, path) {
                 self.garc_paths(path)?;
@@ -985,6 +1125,8 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
         file.rsplit_once('.').map_or(file, |(s, _)| s).to_string()
     };
     match holder {
+        Holder::CriBank => cri_items(path, bytes, None),
+        Holder::CriCue => cri_items(path, cue_memory(bytes)?, Some(&acb::read(bytes)?)),
         Holder::Banner => {
             let banner = cbmd::read(bytes).map_err(not_banner)?;
             let w = cwav::read(&banner.sound)?;
@@ -1091,7 +1233,74 @@ fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>
                 .ok_or_else(|| AudioError::NotAudio(item.key()))?;
             Ok(cwav::decode(&warc[at..at + size])?.1)
         }
+        (Holder::CriBank, Some((_, i))) => cri::decode(&cri::wave_at(bytes, i)?),
+        (Holder::CriCue, Some((_, i))) => cri::decode(&cri::wave_at(cue_memory(bytes)?, i)?),
         _ => Err(AudioError::NotAudio(item.key())),
+    }
+}
+
+/// Which cue sheet streams a wave bank.
+enum BankSheet {
+    /// None found beside it.
+    None,
+    /// This one (its address and bytes).
+    One(String, Vec<u8>),
+    /// More than one, or another bank the sheet pairs with as well.
+    Ambiguous,
+}
+
+/// The waves a cue sheet keeps: its memory bank or CPK of waves.
+fn cue_memory(b: &[u8]) -> Result<&[u8], AudioError> {
+    match acb::read(b)?.memory {
+        Some(acb::Memory::Awb(r) | acb::Memory::Cpk(r)) => Ok(&b[r]),
+        None => Err(AudioError::Audio(
+            "this cue sheet keeps no waves of its own".into(),
+        )),
+    }
+}
+
+/// The waves of a bank (or a sheet's memory) `memory` as items: `wave: (0, index)`, named by
+/// `sheet`'s cues where it names them, else "wave N".
+fn cri_items(
+    path: &str,
+    memory: &[u8],
+    sheet: Option<&acb::Acb>,
+) -> Result<Vec<AudioItem>, AudioError> {
+    let mut items = Vec::new();
+    let mut named = Vec::new();
+    for (i, (id, w)) in cri::waves(memory)?.into_iter().enumerate() {
+        let Ok(f) = cri::facts(&w) else { continue };
+        named.push((
+            i,
+            sheet.and_then(|s| s.name_of(id, false)).map(str::to_string),
+        ));
+        items.push(AudioItem {
+            file: path.to_string(),
+            wave: Some((0, i)),
+            name: String::new(),
+            rate: f.rate,
+            channels: f.channels,
+            samples: f.samples,
+            looping: f.looping,
+            tracks: Vec::new(),
+            track_volumes: Vec::new(),
+            used_by: Vec::new(),
+        });
+    }
+    name_waves(&mut items, &named);
+    Ok(items)
+}
+
+/// Names CRI waves: (index, cue name) per item, "wave N" where there is none, a name met before
+/// followed by its wave.
+fn name_waves(items: &mut [AudioItem], named: &[(usize, Option<String>)]) {
+    let mut seen = std::collections::HashSet::new();
+    for (item, (i, name)) in items.iter_mut().zip(named) {
+        item.name = match name {
+            Some(n) if seen.insert(n.clone()) => n.clone(),
+            Some(n) => format!("{n} (wave {i})"),
+            None => format!("wave {i}"),
+        };
     }
 }
 
@@ -1850,5 +2059,164 @@ mod track_tests {
         assert!(p.restore(GARC).unwrap());
         assert!(p.source(&item).is_none());
         assert!(neighbour.is_file(), "another file's audio");
+    }
+
+    const CPK: &str = "0000/romfs/s.cpk";
+
+    fn cri_tone(n: usize, f: f64) -> Vec<i16> {
+        tone(n, 32_000, f, 9000.0)
+    }
+
+    /// A CPK of: 0 a sheet keeping an HCA and an ADX wave in a bank, 1 a sheet streaming bank 2
+    /// (one HCA wave), 2 that bank, 3 a sheet keeping two HCA waves in a CPK of waves.
+    fn cri_project() -> tempfile::TempDir {
+        use crate::testing::{AcbSpec, acb_bytes, adx_wave, awb_bytes, hca_wave};
+        use citrustool_archive::testing::cpk_bytes;
+        let hca = hca_wave(&[cri_tone(6000, 440.0)], Some((0, 6000)));
+        let adx = adx_wave(&[cri_tone(3000, 300.0)], None);
+        let memory = acb_bytes(&AcbSpec {
+            waves: vec![(2, false, 0), (0, false, 1)],
+            cues: vec![("jump", 1, 0), ("voice", 1, 1)],
+            memory: Some(awb_bytes(&[&hca, &adx], 32, 4)),
+            ..AcbSpec::default()
+        });
+        let bank = awb_bytes(&[&hca_wave(&[cri_tone(9000, 220.0)], None)], 32, 4);
+        let streamed = acb_bytes(&AcbSpec {
+            waves: vec![(2, true, 0)],
+            cues: vec![("song", 1, 0)],
+            stream: Some(bank.clone()),
+            ext_loops: true,
+            ..AcbSpec::default()
+        });
+        let waves = cpk_bytes(0x20, &[(&hca, hca.len() as u64), (&hca, hca.len() as u64)]);
+        let in_cpk = acb_bytes(&AcbSpec {
+            waves: vec![(2, false, 0), (2, false, 1)],
+            cues: vec![("a", 1, 0), ("b", 1, 1)],
+            memory: Some(waves),
+            ..AcbSpec::default()
+        });
+        let cpk = cpk_bytes(
+            0x20,
+            &[
+                (&memory, memory.len() as u64),
+                (&streamed, streamed.len() as u64),
+                (&bank, bank.len() as u64),
+                (&in_cpk, in_cpk.len() as u64),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("citrus.toml"),
+            "[[content]]\nfolder = \"0000\"\n",
+        )
+        .unwrap();
+        let full = dir.path().join(CPK);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, cpk).unwrap();
+        dir
+    }
+
+    fn sine(n: usize) -> Audio {
+        Audio {
+            rate: 32000,
+            channels: vec![
+                cri_tone(n, 500.0)
+                    .iter()
+                    .map(|&v| f32::from(v) / 32768.0)
+                    .collect(),
+            ],
+            looping: None,
+        }
+    }
+
+    fn member(p: &AudioProject, holder: Holder, k: usize) -> String {
+        p.files()
+            .into_iter()
+            .filter(|f| f.holder == holder)
+            .nth(k)
+            .unwrap()
+            .path
+    }
+
+    #[test]
+    fn cri_members_are_audio() {
+        let dir = cri_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let mut found: Vec<Holder> = p
+            .files()
+            .into_iter()
+            .filter(|f| f.path.starts_with(CPK))
+            .map(|f| f.holder)
+            .collect();
+        found.sort_by_key(|h| format!("{h:?}"));
+        assert_eq!(found, [Holder::CriBank, Holder::CriCue, Holder::CriCue]);
+    }
+
+    #[test]
+    fn cri_waves_list_with_cue_names() {
+        let dir = cri_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let cue = p.items(&member(&p, Holder::CriCue, 0)).unwrap();
+        let names: Vec<_> = cue.iter().map(|i| (i.name.as_str(), i.samples)).collect();
+        assert_eq!(names, [("jump", 6000), ("voice", 3000)]);
+        assert_eq!(cue[0].looping, Some((0, 6000)));
+        let bank = p.items(&member(&p, Holder::CriBank, 0)).unwrap();
+        assert_eq!((bank[0].name.as_str(), bank[0].samples), ("song", 9000));
+        let in_cpk = p.items(&member(&p, Holder::CriCue, 1)).unwrap();
+        assert_eq!(
+            in_cpk.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(p.pcm(&bank[0]).unwrap()[0].len(), 9000);
+    }
+
+    #[test]
+    fn replacing_a_streamed_wave_updates_its_cue_sheet() {
+        let dir = cri_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let at = member(&p, Holder::CriBank, 0);
+        let item = p.items(&at).unwrap().remove(0);
+        p.replace(&item, &sine(12_000), &Edit::default()).unwrap();
+        let now = p.items(&at).unwrap();
+        assert_eq!((now[0].name.as_str(), now[0].samples), ("song", 12_000));
+        let bank = members::read(&p.root, &at).unwrap();
+        let sheet_at = at.replace("::2", "::1");
+        let sheet = members::read(&p.root, &sheet_at).unwrap();
+        let acb = acb::read(&sheet).unwrap();
+        assert!(acb.pairs(&sheet, &bank));
+        let t = citrustool_archive::utf::read(&sheet).unwrap();
+        let w = t.data(&sheet, 0, "WaveformTable").unwrap();
+        let wt = citrustool_archive::utf::read(&sheet[w.clone()]).unwrap();
+        assert_eq!(wt.uint(&sheet[w], 0, "NumSamples"), Some(12_000));
+    }
+
+    #[test]
+    fn replacing_a_memory_wave_in_a_cpk_of_waves() {
+        let dir = cri_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let at = member(&p, Holder::CriCue, 1);
+        let items = p.items(&at).unwrap();
+        p.replace(&items[1], &sine(7000), &Edit::default()).unwrap();
+        let now = p.items(&at).unwrap();
+        assert_eq!((now[0].samples, now[1].samples), (6000, 7000));
+        assert!(p.files().iter().any(|f| f.path == at && f.changed));
+        // the ADX of the other sheet too
+        let other = member(&p, Holder::CriCue, 0);
+        let items = p.items(&other).unwrap();
+        p.replace(&items[1], &sine(5000), &Edit::default()).unwrap();
+        assert_eq!(p.items(&other).unwrap()[1].samples, 5000);
+    }
+
+    #[test]
+    fn restore_gives_the_cpk_back() {
+        let dir = cri_project();
+        let before = std::fs::read(dir.path().join(CPK)).unwrap();
+        let p = AudioProject::open(dir.path()).unwrap();
+        let at = member(&p, Holder::CriBank, 0);
+        let item = p.items(&at).unwrap().remove(0);
+        p.replace(&item, &sine(4000), &Edit::default()).unwrap();
+        assert_ne!(std::fs::read(dir.path().join(CPK)).unwrap(), before);
+        assert!(p.restore(CPK).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(CPK)).unwrap(), before);
     }
 }

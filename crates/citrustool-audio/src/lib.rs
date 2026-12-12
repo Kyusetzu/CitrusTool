@@ -7,6 +7,7 @@ pub mod acb;
 pub mod adx;
 pub mod awb;
 mod bin;
+pub mod cri;
 pub mod csar;
 pub mod cstm;
 pub mod cwar;

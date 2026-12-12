@@ -312,6 +312,64 @@ pub fn with_stream(b: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, AudioErr
     Ok(out)
 }
 
+/// Writes `v` into `name` of `row`, or leaves it when it holds `v` already (a constant shared by
+/// all rows may hold it); refused when it cannot be written and differs.
+fn set(t: &Table, b: &mut [u8], row: usize, name: &str, v: u64) -> Result<(), AudioError> {
+    match t.uint(b, row, name) {
+        None => Ok(()),
+        Some(now) if now == v => Ok(()),
+        Some(_) => t.set_uint(b, row, name, v).map_err(|e| bad(e.to_string())),
+    }
+}
+
+/// The sheet `b` with the facts of the waveform rows playing wave `id` of its memory (`streaming`
+/// false) or streamed bank: their `NumSamples`, `LoopFlag`, and the loop of the
+/// `WaveformExtensionDataTable` row their `ExtensionData` points at (end exclusive). In place.
+pub fn with_wave_facts(
+    b: &[u8],
+    id: u32,
+    streaming: bool,
+    samples: u32,
+    looping: Option<(u32, u32)>,
+) -> Result<Vec<u8>, AudioError> {
+    let acb = read(b)?;
+    let t = utf::read(b).map_err(|e| bad(e.to_string()))?;
+    let mut out = b.to_vec();
+    let Some((wr, w)) = nested(&t, b, "WaveformTable") else {
+        return Ok(out);
+    };
+    let ext = nested(&t, b, "WaveformExtensionDataTable");
+    for (row, _) in acb
+        .waves
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.id == id && x.streaming == streaming)
+    {
+        let wb = &mut out[wr.clone()];
+        set(&w, wb, row, "NumSamples", u64::from(samples))?;
+        if let Some(flag) = w.uint(wb, row, "LoopFlag") {
+            if (flag != 0) != looping.is_some() {
+                set(&w, wb, row, "LoopFlag", u64::from(looping.is_some()))?;
+            }
+        }
+        let (Some(at), Some((er, e)), Some((s, end))) = (
+            w.integer("ExtensionData")
+                .and_then(|_| w.uint(wb, row, "ExtensionData")),
+            ext.as_ref(),
+            looping,
+        ) else {
+            continue;
+        };
+        if at as u32 >= e.rows {
+            continue;
+        }
+        let eb = &mut out[er.clone()];
+        set(e, eb, at as usize, "LoopStart", u64::from(s))?;
+        set(e, eb, at as usize, "LoopEnd", u64::from(end))?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +401,35 @@ mod tests {
         assert_eq!(acb.name_of(0, false), Some("deep"));
         assert_eq!(acb.name_of(1, false), Some("song"));
         assert_eq!(acb.name_of(2, false), Some("song #2"));
+    }
+
+    #[test]
+    fn acb_wave_facts_follow_a_new_wave() {
+        let s = AcbSpec {
+            waves: vec![(2, false, 0), (2, true, 0), (2, false, 1)],
+            ext_loops: true,
+            ..AcbSpec::default()
+        };
+        let b = acb_bytes(&s);
+        let out = with_wave_facts(&b, 0, true, 4321, Some((10, 4000))).unwrap();
+        assert_eq!(out.len(), b.len());
+        let t = utf::read(&out).unwrap();
+        let (wr, w) = nested(&t, &out, "WaveformTable").unwrap();
+        let (er, e) = nested(&t, &out, "WaveformExtensionDataTable").unwrap();
+        let wb = &out[wr];
+        let eb = &out[er];
+        assert_eq!(w.uint(wb, 1, "NumSamples"), Some(4321));
+        assert_eq!(w.uint(wb, 1, "LoopFlag"), Some(1));
+        assert_eq!(
+            (e.uint(eb, 1, "LoopStart"), e.uint(eb, 1, "LoopEnd")),
+            (Some(10), Some(4000))
+        );
+        // the other rows stay
+        assert_eq!(
+            (w.uint(wb, 0, "NumSamples"), w.uint(wb, 2, "NumSamples")),
+            (Some(1000), Some(1000))
+        );
+        assert_eq!(e.uint(eb, 0, "LoopEnd"), Some(0));
     }
 
     #[test]
