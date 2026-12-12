@@ -516,6 +516,12 @@ fn scrub_names(why: &str, m: &citrustool_model::scene::Model) -> String {
     why
 }
 
+/// Whether a main word of `flag` is followed by an index count in `compat`: 0x22's flags 7 and
+/// 8, 0x08's 8 and 9 (survey §12.3, §13.7).
+fn count_pair(compat: u8, flag: u8) -> bool {
+    matches!((compat, flag), (0x22, 7 | 8) | (0x08, 8 | 9))
+}
+
 /// One BCH: its first model with a mesh exported to GLB, and that model's first mesh brought
 /// back from it. In place, it must read back with the same index count, and only its buffers,
 /// count words and box may change.
@@ -634,7 +640,7 @@ fn mesh_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
         }
     }
     for r in bch.relocs() {
-        if r.source() == 0 && matches!(r.flag, 7 | 8) {
+        if r.source() == 0 && count_pair(compat, r.flag) {
             let at = main + r.position() as usize + 4;
             allowed.push(at..at + 4);
         }
@@ -799,6 +805,233 @@ fn corners(
             None => t.add(format!("{c} read back with {what}")),
         }
     }
+}
+
+/// `model` exported to GLB and read back as an import reads it; None (counted) when it does not
+/// export.
+fn exported_glb(
+    c: &str,
+    model: &citrustool_model::scene::Model,
+    t: &mut Tally,
+) -> Option<citrustool_model::gltf_in::GltfFile> {
+    let options = Options {
+        format: Format::Glb,
+        textures: false,
+        hidden_meshes: true,
+        ..Options::default()
+    };
+    let glb = match citrustool_model::export::files(model, &Textures::default(), &options, &[]) {
+        Ok((out, _)) => out.into_iter().next()?.bytes,
+        Err(e) => {
+            t.add(format!(
+                "{c} model not exported: {}",
+                scrub_names(&e.to_string(), model)
+            ));
+            return None;
+        }
+    };
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    match citrustool_model::gltf_in::parse(&glb[20..20 + json_len], &glb[20 + json_len + 8..]) {
+        Ok(g) => Some(g),
+        Err(_) => {
+            t.fail(format!("{c} model's glTF does not parse"));
+            None
+        }
+    }
+}
+
+/// Criterion 3 of the BCH extension (spec §5), in 0x08, 0x04 and 0x20: every model of every
+/// distinct BCH exported to GLB and imported back unchanged gives the file byte for byte; then
+/// the first mesh that went back loses its last triangle, goes back in place, reads back with
+/// three indices fewer and the same corners, and changes no byte outside its buffers, count
+/// words, pair words, box and centre.
+fn old_mesh_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
+    let Some(compat) = b.get(4).copied() else {
+        return;
+    };
+    if !matches!(compat, 0x08 | 0x04 | 0x20) || !seen.lock().unwrap().insert(hash_of(b)) {
+        return;
+    }
+    let c = format!("{compat:#04x}");
+    let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    let b = &b[..extent];
+    let Ok(bch) = h3d::Bch::parse(b) else {
+        return t.add(format!("{c} does not parse"));
+    };
+    let Ok(models) = h3d::models(&bch) else {
+        return t.add(format!("{c} model slot not read"));
+    };
+    let Ok(read) = citrustool_model::bch::read(b) else {
+        return t.fail(format!("{c} scene not read"));
+    };
+    let with_meshes: Vec<&h3d::H3dModel> = models
+        .iter()
+        .flatten()
+        .filter(|m| !m.meshes.is_empty())
+        .collect();
+    if with_meshes.is_empty() {
+        return t.add(format!("{c} files without a mesh"));
+    }
+    t.add(format!("{c} files"));
+    // the first mesh done: its model, its place and its glTF mesh
+    let mut first: Option<(usize, usize, citrustool_model::gltf_in::GltfFile)> = None;
+    for (k, hm) in with_meshes.iter().enumerate() {
+        let Some(model) = read.models.iter().find(|s| s.name == hm.name) else {
+            t.fail(format!("{c} model not in the scene"));
+            continue;
+        };
+        for _ in &hm.meshes {
+            t.add(format!("{c} meshes"));
+        }
+        let Some(gltf) = exported_glb(&c, model, t) else {
+            continue;
+        };
+        let missing = hm.meshes.len()
+            - gltf
+                .meshes
+                .iter()
+                .filter_map(|m| m.source)
+                .collect::<HashSet<_>>()
+                .len();
+        for _ in 0..missing {
+            t.add(format!("{c} meshes not in the export (no triangles)"));
+        }
+        let done = match import(b, &hm.name, &gltf, &ImportOptions::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                t.fail(format!(
+                    "{c} import: {}",
+                    scrub_names(&e.to_string(), model)
+                ));
+                continue;
+            }
+        };
+        for _ in &done.report.done {
+            t.add(format!("{c} meshes back unchanged"));
+        }
+        for (_, why) in &done.report.refused {
+            t.add(format!("{c} refused: {}", scrub_names(why, model)));
+        }
+        if done.bytes != b {
+            t.fail(format!("{c} unchanged import changed bytes"));
+            continue;
+        }
+        if first.is_none()
+            && let Some(m) = done.report.done.first()
+            && let Some(place) = gltf
+                .meshes
+                .iter()
+                .find(|g| g.name == m.name)
+                .and_then(|g| g.source)
+        {
+            let mut one = gltf.clone();
+            one.meshes.retain(|g| g.source == Some(place));
+            first = Some((k, place, one));
+        }
+    }
+    let Some((k, place, mut gltf)) = first else {
+        return t.add(format!("{c} files with no mesh back"));
+    };
+    t.add(format!("{c} files byte for byte"));
+    let hm = with_meshes[k];
+    let model = read.models.iter().find(|s| s.name == hm.name).unwrap();
+    let m = &mut gltf.meshes[0];
+    if m.indices.len() < 6 {
+        return t.add(format!("{c} first mesh back has one triangle: not changed"));
+    }
+    m.indices.truncate(m.indices.len() - 3);
+    let done = match import(b, &hm.name, &gltf, &ImportOptions::default()) {
+        Ok(d) => d,
+        Err(e) => {
+            return t.fail(format!(
+                "{c} changed import: {}",
+                scrub_names(&e.to_string(), model)
+            ));
+        }
+    };
+    if done.report.done.len() != 1 || done.report.done[0].level != Level::InPlace {
+        return t.fail(format!(
+            "{c} changed mesh not in place: {:?}",
+            done.report
+                .refused
+                .iter()
+                .map(|(_, w)| scrub_names(w, model))
+                .collect::<Vec<_>>()
+        ));
+    }
+    let Ok(after) = h3d::Bch::parse(&done.bytes) else {
+        return t.fail(format!("{c} does not parse after"));
+    };
+    let Some(new_hm) = h3d::models(&after)
+        .ok()
+        .and_then(|v| v.into_iter().flatten().find(|m| m.name == hm.name))
+    else {
+        return t.fail(format!("{c} model gone after"));
+    };
+    let main = bch.span(Section::Main).offset as usize;
+    let commands = bch.span(Section::Commands).offset as usize;
+    let data = bch.span(Section::Data).offset as usize;
+    let (x, y) = (&hm.meshes[place], &new_hm.meshes[place]);
+    let mut allowed: Vec<std::ops::Range<usize>> = Vec::new();
+    if let Some(s) = y.layout.start {
+        let s = s as usize;
+        allowed.push(s..s + (y.vertices * y.layout.stride) as usize);
+    }
+    for (p, sub) in x.places.submeshes.iter().zip(&x.submeshes) {
+        for (d, draw) in p.draws.iter().zip(&sub.draws) {
+            let s = data + d.offset as usize;
+            allowed.push(s..s + draw.indices.len() * usize::from(d.width));
+        }
+        if let Some((list, words)) = p.list
+            && let Ok(found) =
+                h3d::command_words(b, commands + list as usize, words as usize, 0x228)
+        {
+            allowed.extend(found.iter().map(|w| w.at..w.at + 4));
+        }
+    }
+    for r in bch.relocs() {
+        if r.source() == 0 && count_pair(compat, r.flag) {
+            let at = main + r.position() as usize + 4;
+            allowed.push(at..at + 4);
+        }
+    }
+    if let Some(v) = x.places.box_at {
+        allowed.push(main + v as usize..main + v as usize + 60);
+    }
+    let at = main + x.places.at as usize;
+    allowed.push(at + 32..at + 44);
+    if done.bytes.len() != b.len()
+        || (0..b.len()).any(|k| b[k] != done.bytes[k] && !allowed.iter().any(|r| r.contains(&k)))
+    {
+        return t.fail(format!("{c} bytes changed outside the mesh"));
+    }
+    let Some(back) = citrustool_model::bch::read(&done.bytes)
+        .ok()
+        .and_then(|r| r.models.into_iter().find(|m| m.name == hm.name))
+    else {
+        return t.fail(format!("{c} scene not read after"));
+    };
+    let (old, new) = (&model.meshes[place], &back.meshes[place]);
+    if new.indices.len() + 3 != old.indices.len() {
+        return t.fail(format!("{c} changed mesh's index count is not 3 fewer"));
+    }
+    t.add(format!("{c} changed mesh read back as imported"));
+    corners(&c, old, new, t);
+    for (j, (p, q)) in model.meshes.iter().zip(&back.meshes).enumerate() {
+        if j != place && format!("{p:?}") != format!("{q:?}") {
+            return t.fail(format!("{c} another mesh changed"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_meshes_of_0x08_0x04_0x20_round_trip_in_the_samples() {
+    let Some(t) = run(old_mesh_check) else {
+        eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
+        return;
+    };
+    report(&t);
 }
 
 /// The growth check (0x22, survey §12.6/§12.7): in every distinct 0x22 BCH whose models read, the
