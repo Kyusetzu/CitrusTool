@@ -60,7 +60,8 @@ pub struct Scene {
     /// own making at the end of the command section.
     pub raw_commands: Vec<u32>,
     /// Meshes (numbered over all models, in order) whose index buffer a main word of flag 7
-    /// (16-bit) or 8 (8-bit) names, followed by a word holding its index count (0x22, §12.3).
+    /// (16-bit) or 8 (8-bit) names, followed by a word holding its index count (0x22, §12.3); in
+    /// 0x08 flags 8 and 9 (survey §13.7).
     pub index_pairs: Vec<usize>,
 }
 
@@ -808,12 +809,18 @@ pub fn scene(
         o.relocs.push((0, 4, at as u32));
     }
     for &mesh in &scene.index_pairs {
-        assert!(compat == 0x22, "flags 7 and 8 are 0x22's");
+        // 0x22: flag 7 (16-bit) and 8 (8-bit); 0x08: flag 8 (16-bit) and 9 (8-bit), survey §13.7
+        let (wide_flag, narrow_flag) = match compat {
+            0x22 => (7, 8),
+            0x08 => (8, 9),
+            _ => panic!("index pairs are 0x22's and 0x08's"),
+        };
         let (offset, count, wide) = o.index_buffers[mesh];
         let at = o.alloc(8);
         o.put(at, offset);
         o.put(at + 4, count);
-        o.relocs.push((0, if wide { 7 } else { 8 }, at as u32));
+        o.relocs
+            .push((0, if wide { wide_flag } else { narrow_flag }, at as u32));
     }
     o.commands.extend(&scene.raw_commands);
 

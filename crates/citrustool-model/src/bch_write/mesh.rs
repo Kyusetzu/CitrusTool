@@ -25,10 +25,12 @@
 //!   vertex buffer in the extended data does not move (its relocation kind would change), nor
 //!   does the BCH grow past 64 MiB. Other compat values do not grow.
 //! - **Box:** the type-4 box keeps its axes and takes the new positions' extent along them; the
-//!   mesh's centre (+32) follows. A rigid (kind 2) mesh's box stays as it was.
-//! - **Versions:** 0x22, 0x21 and 0x07. 0x08 is refused (skinned positions not checked), 0x04
-//!   (its vertex uniforms are not checked) and 0x20 (its main flags 2 and 3 may point into the
-//!   data, table 3).
+//!   mesh's centre (+32) follows. A rigid (kind 2) mesh's box stays as it was. 0x08 stores the
+//!   axes transposed (survey §13.7): they go back transposed.
+//! - **Versions:** 0x22, 0x21, 0x07, 0x08, 0x04 and 0x20 (survey §13.7: extents, draw words and
+//!   scales proven). In 0x08 the count pairs are flags 8 (16-bit) and 9 (8-bit); in 0x20 main
+//!   flags 2 and 3 are command offsets, as in 0x22. Skinned parts (kinds 1 and 2) of 0x08, 0x04
+//!   and 0x20 are refused: their positions' space is not proven.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -78,14 +80,34 @@ fn broken_text() -> &'static str {
 /// Why the whole file takes no mesh, by its compat value.
 fn file_refusal(compat: u8) -> Option<String> {
     match compat {
-        0x22 | 0x21 | 0x07 => None,
-        0x08 => Some("BCH 0x08: skinned positions: not checked".into()),
-        0x04 => Some("BCH 0x04: vertex scales: not checked".into()),
-        0x20 => Some(
-            "BCH 0x20: main words that may point into the data: not checked (flags 2 and 3)".into(),
-        ),
+        0x22 | 0x21 | 0x07 | 0x08 | 0x04 | 0x20 => None,
         _ => Some(format!("BCH {compat:#04x}: meshes not read yet")),
     }
+}
+
+/// Why a mesh with skinned parts takes nothing in its compat value: 0x08's kind 2 positions are
+/// `raw` and kind 1 `bounds-only` (survey §13.7); 0x04's and 0x20's skinned space is not
+/// surveyed.
+fn skin_refusal(compat: u8, h: &H3dMesh) -> Option<String> {
+    let skinned = h.submeshes.iter().any(|s| matches!(s.skinning, 1 | 2));
+    (matches!(compat, 0x08 | 0x04 | 0x20) && skinned).then(|| {
+        format!(
+            "BCH {compat:#04x}: skinned parts (kind 1 or 2): their positions' space is not proven"
+        )
+    })
+}
+
+/// Whether a main word of `flag` names a command list in `compat`: as the reader's table says,
+/// and 0x20's flags 2 and 3, which are GPU offsets as in 0x22 (survey §13.7).
+fn names_commands(compat: u8, flag: u8) -> bool {
+    matches!((compat, flag), (0x20, 2 | 3))
+        || h3d::target(compat, flag).map(|(_, t)| t) == Some(Section::Commands)
+}
+
+/// Whether a main word of `flag` holds an index buffer's address with its count in the next
+/// word: 0x22's flags 7 and 8 (§12.3), 0x08's 8 and 9 (§13.7).
+fn count_pair(compat: u8, flag: u8) -> bool {
+    matches!((compat, flag), (0x22, 7 | 8) | (0x08, 8 | 9))
 }
 
 /// What does not fit, or what another item shares, in the file's compat value: 0x22 grows
@@ -176,7 +198,12 @@ impl Room {
                     let Some(value) = word(body, at) else {
                         continue;
                     };
-                    match h3d::target(compat, r.flag).map(|(_, t)| t) {
+                    let target = if names_commands(compat, r.flag) {
+                        Some(Section::Commands)
+                    } else {
+                        h3d::target(compat, r.flag).map(|(_, t)| t)
+                    };
+                    match target {
                         Some(Section::Main | Section::Strings) => {}
                         Some(Section::Commands) => {
                             if r.flag == 2 {
@@ -1120,7 +1147,7 @@ fn write_mesh(
         let gap = room.gap(0, d.offset);
         let mut pair = None;
         for (flag, word_at, value) in room.reached(0, d.offset, gap) {
-            if matches!((compat, flag), (0x22, 7 | 8)) && value == d.offset && pair.is_none() {
+            if count_pair(compat, flag) && value == d.offset && pair.is_none() {
                 pair = Some(word_at);
             } else {
                 return Err(
@@ -1267,6 +1294,12 @@ fn write_mesh(
                 }
             } else if !e.positions.is_empty() {
                 let (centre, axes, size) = new_box(old.axes, &e.positions);
+                // the reader's axes are 0x22's order; 0x08 stores them transposed (§13.7)
+                let axes = if compat == 0x08 {
+                    std::array::from_fn::<f32, 9, _>(|k| axes[(k % 3) * 3 + k / 3])
+                } else {
+                    axes
+                };
                 let b = main + values as usize;
                 let mut all = centre.to_vec();
                 all.extend(axes);
@@ -1436,7 +1469,7 @@ fn import_within(
             );
             continue;
         }
-        if let Some(why) = layout_refusal(hm) {
+        if let Some(why) = skin_refusal(compat, hm).or_else(|| layout_refusal(hm)) {
             refused(&mut report, why);
             continue;
         }

@@ -372,32 +372,167 @@ fn a_mesh_that_does_not_fit_is_refused_on_versions_that_cannot_grow() {
 }
 
 #[test]
-fn mesh_import_into_0x08_says_skinned_positions_not_checked() {
-    for s in [plain_scene(), skinned_scene()] {
-        let b = file(0x08, &s);
+fn old_versions_take_unedited_meshes_back_byte_for_byte() {
+    for compat in [0x08u8, 0x04, 0x20] {
+        let b = file(compat, &plain_scene());
         let done = run(&b, &exported(&b));
-        assert_eq!(done.bytes, b);
-        assert!(done.report.done.is_empty());
-        assert!(!done.report.refused.is_empty());
-        for (_, why) in &done.report.refused {
-            assert!(why.contains("skinned positions: not checked"), "{why}");
-        }
+        assert_eq!(done.report.done.len(), 2, "{compat:#x}: {:?}", done.report);
+        assert!(done.bytes == b, "{compat:#x}");
+        // the kind-0 mesh of the skinned scene, which follows the arm as a whole
+        let b = file(compat, &skinned_scene());
+        let done = run(&b, &only(exported(&b), &[0]));
+        assert_eq!(done.report.done.len(), 1, "{compat:#x}: {:?}", done.report);
+        assert!(done.bytes == b, "{compat:#x}");
     }
 }
 
 #[test]
-fn mesh_import_into_0x04_and_0x20_says_what_is_not_checked() {
-    for (compat, reason) in [
-        (0x04u8, "vertex scales: not checked"),
-        (0x20, "main words that may point into the data: not checked"),
-    ] {
+fn old_versions_take_a_smaller_mesh_in_place() {
+    for compat in [0x08u8, 0x04, 0x20] {
         let b = file(compat, &plain_scene());
+        let mut gltf = only(exported(&b), &[0]);
+        gltf.meshes[0].positions[1] = [3.5, 2.0, 3.0];
+        gltf.meshes[0].indices.truncate(3);
+        let done = run(&b, &gltf);
+        assert_eq!(done.report.done.len(), 1, "{compat:#x}: {:?}", done.report);
+        assert_eq!(done.bytes.len(), b.len(), "{compat:#x}");
+        assert!(
+            changed_outside(&b, &done.bytes, &allowed(&b, 0, &[])).is_empty(),
+            "{compat:#x}"
+        );
+        let read = scene_meshes(&done.bytes);
+        assert_eq!(read[0].indices.len(), 3, "{compat:#x}");
+        assert!(near(read[0].positions[1], [3.5, 2.0, 3.0]), "{compat:#x}");
+        assert_eq!(
+            format!("{:?}", read[1]),
+            format!("{:?}", scene_meshes(&b)[1]),
+            "{compat:#x}"
+        );
+    }
+}
+
+#[test]
+fn skinned_parts_of_old_versions_are_refused_per_mesh() {
+    for compat in [0x08u8, 0x04, 0x20] {
+        let b = file(compat, &skinned_scene());
         let done = run(&b, &exported(&b));
-        assert_eq!(done.bytes, b);
-        assert_eq!(done.report.refused.len(), 2);
+        assert_eq!(done.bytes, b, "{compat:#x}");
+        // k0 goes back; k1 (smooth) and k2 (rigid) are refused, naming why
+        assert_eq!(done.report.done.len(), 1, "{compat:#x}: {:?}", done.report);
+        assert_eq!(done.report.done[0].name, "k0");
+        assert_eq!(done.report.refused.len(), 2, "{compat:#x}");
+        let want = format!(
+            "BCH 0x{compat:02x}: skinned parts (kind 1 or 2): their positions' space is not proven"
+        );
         for (_, why) in &done.report.refused {
-            assert!(why.contains(reason), "{why}");
+            assert!(why.contains(&want), "{why}");
         }
+        // a changed k0 is written while k1 is refused
+        let mut gltf = only(exported(&b), &[0, 1]);
+        gltf.meshes[0].positions[1][0] += 0.5;
+        let done = run(&b, &gltf);
+        assert_eq!(done.report.done.len(), 1, "{compat:#x}");
+        assert_ne!(done.bytes, b, "{compat:#x}");
+    }
+}
+
+#[test]
+fn a_mesh_that_does_not_fit_is_refused_in_old_versions() {
+    for compat in [0x08u8, 0x04, 0x20] {
+        let b = file(compat, &plain_scene());
+        let mut gltf = only(exported(&b), &[0]);
+        let m = &mut gltf.meshes[0];
+        m.positions.push([5.0, 5.0, 3.0]);
+        m.normals.push([0.0, 0.0, 1.0]);
+        for uv in &mut m.uvs {
+            uv.push([0.5, 0.5]);
+        }
+        m.indices.extend([3, 1, 4]);
+        let done = run(&b, &gltf);
+        assert_eq!(done.bytes, b, "{compat:#x}");
+        let why = &done.report.refused[0].1;
+        assert!(
+            why.contains(&format!("compat 0x{compat:02x} cannot grow yet")),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_0x08_flag_8_or_9_index_buffer_changes_its_count_in_both_words() {
+    let mut s = plain_scene();
+    s.index_pairs = vec![0, 1];
+    let b = file(0x08, &s);
+    let bch = Bch::parse(&b).unwrap();
+    let main = bch.span(Section::Main).offset as usize;
+    // flag 8: mesh 0's 16-bit buffer; flag 9: mesh 1's 8-bit one (survey §13.7)
+    let pair = |flag: u8| {
+        bch.relocs()
+            .iter()
+            .find(|r| r.source() == 0 && r.flag == flag)
+            .map(|r| main + r.position() as usize)
+            .unwrap()
+    };
+    let (eight, nine) = (pair(8), pair(9));
+    assert_eq!((word(&b, eight + 4), word(&b, nine + 4)), (6, 3));
+    let mut gltf = only(exported(&b), &[0]);
+    gltf.meshes[0].indices.truncate(3);
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    assert_eq!(
+        word(&done.bytes, eight + 4),
+        3,
+        "the main copy of the count"
+    );
+    assert!(changed_outside(&b, &done.bytes, &allowed(&b, 0, &[eight + 4])).is_empty());
+    // mesh 1's 8-bit buffer is written past its flag-9 word too
+    let mut gltf = only(exported(&b), &[1]);
+    gltf.meshes[0].positions[0][0] += 0.25;
+    let done = run(&b, &gltf);
+    assert!(done.report.refused.is_empty(), "{:?}", done.report);
+    assert_eq!(word(&done.bytes, nine + 4), 3);
+}
+
+/// The nine axis floats of mesh `i`'s box in `b`, as the file stores them, and their position.
+fn stored_axes(b: &[u8], i: usize) -> (usize, Vec<f32>) {
+    let bch = Bch::parse(b).unwrap();
+    let main = bch.span(Section::Main).offset as usize;
+    let at = main + meshes(b)[i].places.box_at.unwrap() as usize + 12;
+    let axes = (0..9)
+        .map(|k| f32::from_le_bytes(b[at + 4 * k..at + 4 * k + 4].try_into().unwrap()))
+        .collect();
+    (at, axes)
+}
+
+fn all_near(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+}
+
+#[test]
+fn a_0x08_box_goes_back_transposed() {
+    // a rotation about z by 30 degrees: not symmetric, so a missing transpose shows
+    let (c, s) = (0.866_025_4f32, 0.5f32);
+    let rotation = [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0];
+    let transposed = [c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0];
+    let mut b = file(0x08, &plain_scene());
+    let (at, _) = stored_axes(&b, 0);
+    for (k, v) in transposed.iter().enumerate() {
+        b[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    assert!(
+        all_near(&meshes(&b)[0].bounds.unwrap().axes, &rotation),
+        "the reader takes 0x08's axes transposed"
+    );
+    let mut gltf = only(exported(&b), &[0]);
+    gltf.meshes[0].positions[1][0] += 0.5;
+    let done = run(&b, &gltf);
+    assert_eq!(done.report.done.len(), 1, "{:?}", done.report);
+    let bounds = meshes(&done.bytes)[0].bounds.unwrap();
+    assert!(all_near(&bounds.axes, &rotation), "{:?}", bounds.axes);
+    assert!(all_near(&stored_axes(&done.bytes, 0).1, &transposed));
+    // the new positions lie in the box the reader takes
+    for p in &scene_meshes(&done.bytes)[0].positions {
+        assert!(bounds.excess(*p) < 1e-4, "{p:?}");
     }
 }
 
