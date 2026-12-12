@@ -166,26 +166,20 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
         return;
     }
     t.add(format!("{c} files"));
-    // the refusals cube textures and small mip levels give, each checked; the first other
-    // texture is written
+    // a cube takes no single image (its faces go in one by one, checked below); the first
+    // other texture is written
     let mut first = None;
     for x in &before.textures {
-        let cube = bch::cube(b, x).unwrap_or(false);
-        let small = bch::whole_levels(x) < x.levels;
-        if !cube && !small {
+        if !bch::cube(b, x).unwrap_or(false) {
             first = Some(x);
             break;
         }
-        let want = if cube {
-            "cube textures: not written yet"
-        } else {
-            "small mip levels: not written yet"
-        };
+        let want = "is a cube texture: its six faces go in as PNGs";
         match bch::replace(b, x, &vec![0u8; x.size]) {
             Err(e) if e.to_string().contains(want) => {
-                t.add(format!("{c} refused: {want}"));
+                t.add(format!("{c} refused: a single image for a cube"));
             }
-            _ => t.fail(format!("{c} not refused: {want}")),
+            _ => t.fail(format!("{c} not refused: a single image for a cube")),
         }
     }
     let Some(first) = first else {
@@ -232,8 +226,160 @@ fn check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
     }
 }
 
+/// Level 0 of `x` whose pixels start at `at`.
+fn level0(b: &[u8], x: &citrustool_texture::cgfx::CgfxTexture, at: usize) -> Option<pica::Rgba> {
+    let size = x.width * x.height * x.format.bits() / 8;
+    pica::decode(x.format, b.get(at..at + size)?, x.width, x.height).ok()
+}
+
+/// `image` with every colour inverted: a change every format keeps.
+fn inverted(image: &pica::Rgba) -> pica::Rgba {
+    let mut out = image.clone();
+    for p in &mut out.pixels {
+        for c in &mut p[..3] {
+            *c = 255 - *c;
+        }
+    }
+    out
+}
+
+/// Criterion 4 of the BCH extension (spec §5): in one BCH, every cube's six faces and every
+/// mipped texture, decoded (as an export decodes them) and written back through `bch::write`,
+/// give the file byte for byte. Then one face of the first cube and the first mipped texture
+/// are changed: each reads back as written and nothing else changes.
+fn cube_mip_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
+    let Some(compat) = b.get(4).copied() else {
+        return;
+    };
+    if h3d::support(compat, Slot::Textures) != Support::Read
+        || !seen.lock().unwrap().insert(hash_of(b))
+    {
+        return;
+    }
+    let c = format!("{compat:#04x}");
+    let extent = h3d::stated_extent(b).map_or(b.len(), |e| (e as usize).min(b.len()));
+    let b = &b[..extent];
+    let Ok(list) = bch::read(b) else {
+        return;
+    };
+    // (texture, face, its level 0 at, its image)
+    let mut parts = Vec::new();
+    for x in &list.textures {
+        let faces = match bch::faces(b, x) {
+            Ok(f) => f,
+            Err(e) => {
+                t.fail(format!(
+                    "{c} cube faces not read: {}",
+                    scrub(&e.to_string(), &list)
+                ));
+                continue;
+            }
+        };
+        match faces {
+            Some(faces) => {
+                t.add(format!("{c} cubes"));
+                if x.levels > 1 {
+                    t.add(format!("{c} cubes with mips"));
+                }
+                for (k, at) in faces.into_iter().enumerate() {
+                    parts.push((x, Some(k), at));
+                }
+            }
+            None if x.levels > 1 => {
+                t.add(format!("{c} mipped textures"));
+                parts.push((x, None, x.offset));
+            }
+            None => {}
+        }
+        if bch::whole_levels(x) < x.levels {
+            t.add(format!("{c} textures with levels under 8×8"));
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    t.add(format!("{c} files with cubes or mips"));
+    let mut changes = Vec::new();
+    for &(x, face, at) in &parts {
+        let Some(image) = level0(b, x, at) else {
+            return t.fail(format!("{c} level 0 not decoded"));
+        };
+        let data = match face {
+            Some(k) => bch::face_pixels(b, x, k, &image),
+            None => bch::pixels(b, x, &image),
+        };
+        match data {
+            Ok(d) => changes.push((x, face, d)),
+            Err(e) => return t.fail(format!("{c} not encoded: {}", scrub(&e.to_string(), &list))),
+        }
+    }
+    match bch::write(b, &changes) {
+        Ok(out) if out == b => {
+            for _ in &changes {
+                t.add(format!("{c} faces and mipped textures back byte for byte"));
+            }
+            t.add(format!("{c} files back byte for byte"));
+        }
+        Ok(_) => return t.fail(format!("{c} unchanged images changed bytes")),
+        Err(e) => return t.fail(format!("{c} not written: {}", scrub(&e.to_string(), &list))),
+    }
+    // one change each: the first cube's face 0, the first mipped texture
+    let cube = parts.iter().find(|p| p.1.is_some());
+    let mipped = parts.iter().find(|p| p.1.is_none());
+    for (what, part) in [("cube face", cube), ("mipped texture", mipped)] {
+        let Some(&(x, face, at)) = part else { continue };
+        let image = inverted(&level0(b, x, at).unwrap());
+        let data = match face {
+            Some(k) => bch::face_pixels(b, x, k, &image),
+            None => bch::pixels(b, x, &image),
+        };
+        let out = match data.and_then(|d| bch::write(b, &[(x, face, d.clone())]).map(|o| (o, d))) {
+            Ok(o) => o,
+            Err(e) => {
+                t.fail(format!(
+                    "{c} {what} not written: {}",
+                    scrub(&e.to_string(), &list)
+                ));
+                continue;
+            }
+        };
+        let (out, data) = out;
+        let end = at + x.size;
+        if out.len() != b.len() || out[..at] != b[..at] || out[end..] != b[end..] {
+            t.fail(format!("{c} {what}: bytes outside it changed"));
+            continue;
+        }
+        let written = level0(&data, x, 0);
+        if written.is_none() || level0(&out, x, at) != written {
+            t.fail(format!("{c} {what} not read back as written"));
+            continue;
+        }
+        match bch::read(&out) {
+            Ok(after) if after.textures == list.textures && after.failed == list.failed => {
+                t.add(format!("{c} {what} changed and read back"));
+            }
+            _ => t.fail(format!("{c} {what}: texture list differs")),
+        }
+    }
+}
+
+/// A reason without any texture's name.
+fn scrub(why: &str, list: &bch::BchTextures) -> String {
+    let mut why = why.to_string();
+    let names = list.textures.iter().map(|x| &x.name);
+    for name in names.chain(list.failed.iter().map(|(n, _)| n)) {
+        if !name.is_empty() {
+            why = why.replace(name.as_str(), "<name>");
+        }
+    }
+    why
+}
+
+type Check = fn(&[u8], &Mutex<HashSet<(u64, usize)>>, &mut Tally);
+
 /// Every BCH of one project file: the file itself (plain or behind a codec) and every member.
 fn visit(
+    check: Check,
     root: &Path,
     rel: &str,
     path: &Path,
@@ -277,6 +423,18 @@ fn visit(
 #[test]
 #[ignore = "real check over the sample projects"]
 fn bch_textures_write_back_in_place_in_the_samples() {
+    run(check, " files");
+}
+
+#[test]
+#[ignore = "real check over the sample projects"]
+fn bch_cubes_and_mips_round_trip_in_the_samples() {
+    run(cube_mip_check, " files with cubes or mips");
+}
+
+/// Runs `check` over every distinct BCH of the sample projects and prints the counts; fails
+/// on any failure or when no count ends in `found`.
+fn run(check: Check, found: &str) {
     let Some(dir) = std::env::var_os("CITRUSTOOL_CIA_DIR") else {
         eprintln!("CITRUSTOOL_CIA_DIR not set; skipped");
         return;
@@ -323,7 +481,7 @@ fn bch_textures_write_back_in_place_in_the_samples() {
                         let Some((i, rel, path, len)) = jobs.get(k) else {
                             break;
                         };
-                        visit(&roots[*i], rel, path, *len, &seen, &mut t);
+                        visit(check, &roots[*i], rel, path, *len, &seen, &mut t);
                     }
                     t
                 })
@@ -343,7 +501,7 @@ fn bch_textures_write_back_in_place_in_the_samples() {
     let files: u64 = t
         .counts
         .iter()
-        .filter(|(k, _)| k.ends_with(" files"))
+        .filter(|(k, _)| k.ends_with(found))
         .map(|(_, v)| v)
         .sum();
     assert!(files > 0, "no BCH with textures found");
