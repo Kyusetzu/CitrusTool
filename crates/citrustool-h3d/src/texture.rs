@@ -238,13 +238,19 @@ pub fn cube_faces(bch: &Bch, item: u32, size: u32) -> Result<Option<[u32; 6]>, H
         }
         let place = (w.at - commands) as u32;
         // face 0 (0x085) by a texture address's flag; faces 1–5 by any GPU relocation into the
-        // same section (0x07 relocates them by another flag than 0x085's): its value is an
-        // offset in that section either way
+        // same section that is no vertex or index buffer's (0x07 relocates them by another flag
+        // than 0x085's): its value is an offset in that section either way
         let flag = gpu
             .binary_search_by_key(&place, |&(p, _)| p)
             .ok()
             .map(|i| gpu[i].1)
-            .filter(|&f| k > 0 || reloc::texture_address(compat, f))
+            .filter(|&f| {
+                if k == 0 {
+                    reloc::texture_address(compat, f)
+                } else {
+                    reloc::mesh_address(compat, f).is_none()
+                }
+            })
             .ok_or_else(|| bad("a face address is not relocated as a texture's"))?;
         let to = reloc::target(compat, flag).map(|(_, t)| t);
         if !matches!(to, Some(Section::Data | Section::Extended)) {

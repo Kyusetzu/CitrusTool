@@ -1872,29 +1872,43 @@ impl TextureProject {
     /// The level 0 of each face of the cube texture `index` of the BCH at `path`, in register
     /// order; None when it is no cube (or the file no BCH).
     pub fn cube_faces(&self, path: &str, index: usize) -> Result<Option<Vec<Rgba>>, TextureError> {
+        let mut all = self.all_cube_faces(path)?;
+        if !all.is_empty() && index >= all.len() {
+            return Err(TextureError::NotTexture(format!("{path}: {index}")));
+        }
+        Ok(all.get_mut(index).and_then(Option::take))
+    }
+
+    /// The faces of every cube texture of `path` from one read, by texture index (None for a
+    /// plain texture); empty for a file that is no BCH.
+    pub fn all_cube_faces(&self, path: &str) -> Result<Vec<Option<Vec<Rgba>>>, TextureError> {
         let (holder, bytes) = self.read(path)?;
         if !holder.is_bch() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let bytes = Self::archive(holder, bytes)?;
-        let t = named(holder, &bytes)?
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| TextureError::NotTexture(format!("{path}: {index}")))?;
-        let Some(faces) = bch::faces(&bytes, &t)? else {
-            return Ok(None);
-        };
-        let size = t.width * t.height * t.format.bits() / 8;
-        faces
+        named(holder, &bytes)?
             .iter()
-            .map(|&at| {
-                let data = bytes.get(at..at + size).ok_or_else(|| {
-                    TextureError::format("BCH", format!("a face of {} runs past the file", t.name))
-                })?;
-                pica::decode(t.format, data, t.width, t.height)
+            .map(|t| {
+                let Some(faces) = bch::faces(&bytes, t)? else {
+                    return Ok(None);
+                };
+                let size = t.width * t.height * t.format.bits() / 8;
+                faces
+                    .iter()
+                    .map(|&at| {
+                        let data = bytes.get(at..at + size).ok_or_else(|| {
+                            TextureError::format(
+                                "BCH",
+                                format!("a face of {} runs past the file", t.name),
+                            )
+                        })?;
+                        pica::decode(t.format, data, t.width, t.height)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
+            .collect()
     }
 
     fn replace_with(

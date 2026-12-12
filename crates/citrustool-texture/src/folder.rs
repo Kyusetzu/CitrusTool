@@ -270,16 +270,18 @@ pub fn export(
                 continue;
             }
         };
-        let mut cubes = Vec::new();
-        for (entry, _) in &images {
-            match project.cube_faces(&file.path, entry.index) {
-                Ok(faces) => cubes.push(faces),
-                Err(err) => {
-                    report.skipped.push((file.path.clone(), err.to_string()));
-                    cubes.push(None);
-                }
+        // the faces of every cube from one read of the file
+        let mut all = match project.all_cube_faces(&file.path) {
+            Ok(all) => all,
+            Err(err) => {
+                report.skipped.push((file.path.clone(), err.to_string()));
+                Vec::new()
             }
-        }
+        };
+        let cubes: Vec<Option<Vec<Rgba>>> = images
+            .iter()
+            .map(|(entry, _)| all.get_mut(entry.index).and_then(Option::take))
+            .collect();
         report.files += 1;
         for ((entry, image), faces) in images.into_iter().zip(cubes) {
             // a cube texture is six PNGs, one per face; a plain one is one
