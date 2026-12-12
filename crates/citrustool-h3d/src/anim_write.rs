@@ -1058,6 +1058,31 @@ mod tests {
     }
 
     #[test]
+    fn quantised_frames_move_on_their_own_steps() {
+        // format 4 stores frames in 1/32 of the frame scale; formats 2 and 5 in whole ones, 8 bits
+        for (format, raw, scale, to, off) in [
+            (4u8, [0u32, 64, 320], 1.0f32, 2.5f32, 2.51f32),
+            (5, [0, 5, 10], 2.0, 12.0, 11.0),
+            (2, [0, 5, 10], 2.0, 14.0, 13.0),
+        ] {
+            let z = CurveSpec {
+                format,
+                frame_scale: scale,
+                keys: raw.iter().map(|&f| [f, 1, 0, 0]).collect(),
+                ..steps()
+            };
+            let b = arm(0x22, z);
+            let out = edited(&b, &[key(5, 1, None, Some(to))]).unwrap();
+            assert_eq!(read_keys(&out.bytes, 5)[1].0, to, "format {format}");
+            let why = edited(&b, &[key(5, 1, None, Some(off))]).unwrap_err();
+            assert!(
+                why.to_string().contains("whole step"),
+                "format {format}: {why}"
+            );
+        }
+    }
+
+    #[test]
     fn what_is_no_curve_is_refused() {
         let b = arm(0x22, steps());
         let why = |e: KeyEdit| edited(&b, &[e]).unwrap_err().to_string();

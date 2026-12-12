@@ -134,6 +134,9 @@ pub struct H3dSegment {
     /// The value scale and offset of the quantised formats, as stored.
     pub value_scale: f32,
     pub value_offset: f32,
+    /// The frame scale of the quantised formats, as stored (format 4 stores frames in 1/32 of
+    /// it).
+    pub frame_scale: f32,
     pub keys: Vec<H3dKey>,
 }
 
@@ -619,6 +622,7 @@ impl Reader<'_> {
                 format,
                 value_scale: q[0],
                 value_offset: q[1],
+                frame_scale: q[2],
                 keys,
             }],
         })
@@ -709,6 +713,7 @@ impl Reader<'_> {
             format,
             value_scale: q[0],
             value_offset: q[1],
+            frame_scale: q[2],
             keys,
         })
     }
