@@ -1213,9 +1213,9 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
             0x08, 4_999, 4_999, 65_777, 65_777, 75_489, 7_255, 61_516, 320,
         ),
         (0x20, 60, 12, 306, 306, 309, 126, 183, 12),
-        // 0x04: 6,573 + 7 models; materials 39,846 + 16 slot-1 items, none with parameters
-        // read; shaders 12 + 36 (the 14-slot files)
-        (0x04, 6_580, 190, 39_862, 0, 39_868, 15_706, 24_168, 48),
+        // 0x04: 6,573 + 7 models; materials 39,846 + 16 slot-1 items, every one with its
+        // parameters read (survey §13.6, plan A); shaders 12 + 36 (the 14-slot files)
+        (0x04, 6_580, 190, 39_862, 39_862, 39_868, 15_706, 24_168, 48),
     ] {
         let k = |key: &str| t.get(&format!("{key} {c:#04x}"));
         let got = (
@@ -1262,14 +1262,20 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         ("fog files 0x08", 1_307),
         ("fog start <= end 0x08", 2_916),
         ("fog density > 0 0x08", 2_916),
-        ("neutral models unread materials: not read yet 0x04", 6_580),
+        (
+            "neutral models unread material colours: not read yet 0x04",
+            6_580,
+        ),
+        ("neutral models unread materials: not read yet 0x04", 0),
+        ("lights 0x21", 230),
         ("anim read slot 8 0x21", 7_984),
         ("anim read slot 9 0x21", 369_466),
         ("neutral listed visibility: not played yet 0x21", 174_020),
     ] {
         assert_eq!(t.get(key), n, "{key}");
     }
-    // the animation items per compat value (table 2): every one listed, none played
+    // the animation items per compat value (table 2): slots 8 and 9 read and play since plan A
+    // (survey §13.1), slot 10 is listed
     for (c, slot, items) in [
         (0x07, 8, 5_650),
         (0x07, 9, 353_845),
@@ -1282,23 +1288,50 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         (0x04, 9, 1_944 + 56),
     ] {
         assert_eq!(t.get(&format!("anim items {c:#04x} slot {slot}")), items);
+        let (read, listed) = if slot == 10 { (0, items) } else { (items, 0) };
+        assert_eq!(
+            t.get(&format!("anim read slot {slot} {c:#04x}")),
+            read,
+            "{c:#x} slot {slot}"
+        );
         assert_eq!(
             t.get(&format!("anim listed slot {slot} {c:#04x}")),
-            items,
+            listed,
             "{c:#x} slot {slot}"
         );
         assert_eq!(
             t.get(&format!(
                 "neutral listed slot {slot}: not played yet {c:#04x}"
             )),
-            items
+            listed
         );
     }
+    // every curve of every version reads and plays: segments touch and span their curve,
+    // every frame of the range is a number, repeat mode 1 loops (survey §13.1, §13.2)
+    for c in ["", " 0x21", " 0x07", " 0x08", " 0x20", " 0x04"] {
+        for key in [
+            "anim keys sorted false",
+            "anim keys finite false",
+            "anim segments touch false",
+            "anim curve spans its segments false",
+            "neutral curve plays false",
+            "neutral curve in range finite false",
+            "neutral curve loops false",
+            "neutral curve holds past its end false",
+            "anim posed model finite false",
+        ] {
+            assert_eq!(t.get(&format!("{key}{c}")), 0, "{key}{c}");
+        }
+    }
+    // 0x08 boxes, read transposed (survey §13.7): the stored positions lie in or near them
+    let out08 = t.get("box kind 1 as stored out 0x08") + t.get("box kind 2 as stored out 0x08");
+    let in08 = t.get("box kind 1 as stored in 0x08") + t.get("box kind 2 as stored in 0x08");
+    assert!(out08 * 100 < in08, "0x08 boxes: {in08} in, {out08} out");
     // what stays not read yet, by slot (table 2)
     for (key, n) in [
-        ("not read yet slot 1 items 0x04", 39_862),
+        ("not read yet slot 1 items 0x04", 0),
         ("not read yet slot 5 items 0x07", 280),
-        ("not read yet slot 5 items 0x21", 230),
+        ("not read yet slot 5 items 0x21", 0),
         ("not read yet slot 6 items 0x08", 2_105),
         ("not read yet slot 6 items 0x07", 8),
         ("not read yet slot 11 items 0x08", 28),
@@ -1378,9 +1411,13 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
             Err(e) => t.fail(format!("anim slot {slot} entries: {e}")),
         }
     }
-    let mut curves: HashSet<*const h3d::H3dCurve> = HashSet::new();
+    // the curves seen, kept alive: a dropped one's address may come back for another
+    let mut curves: HashMap<*const h3d::H3dCurve, std::sync::Arc<h3d::H3dCurve>> = HashMap::new();
     let mut check_curve = |c: &std::sync::Arc<h3d::H3dCurve>, t: &mut Tally| {
-        if !curves.insert(std::sync::Arc::as_ptr(c)) {
+        if curves
+            .insert(std::sync::Arc::as_ptr(c), c.clone())
+            .is_some()
+        {
             t.add("anim curve shared");
             return;
         }
@@ -1389,6 +1426,18 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
             t.add(format!("anim curve interpolation {}", s.interpolation));
         }
         t.add(format!("anim curve segments {}", c.segments.len()));
+        t.add_n("anim segments", c.segments.len());
+        // survey C1/C2: the wrapper spans its segments, which touch
+        let spans = c.segments.first().is_some_and(|s| s.start == c.start)
+            && c.segments.last().is_some_and(|s| s.end == c.end);
+        t.add(format!("anim curve spans its segments {spans}"));
+        let touch = c.segments.windows(2).all(|w| w[0].end == w[1].start);
+        t.add(format!("anim segments touch {touch}"));
+        for s in &c.segments {
+            if s.format == 8 {
+                t.add("anim segment constant");
+            }
+        }
         t.add(format!("anim curve repeat {}/{}", c.before, c.after));
         let keys: Vec<&h3d::H3dKey> = c.keys().collect();
         let sorted = keys.windows(2).all(|w| w[0].frame <= w[1].frame);
@@ -1547,6 +1596,26 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
                     .all(|k| c.at(k.frame).is_finite());
                 let held = c.end <= c.start || (c.at(c.end + 100.0) - c.at(c.end)).abs() <= 1e-4;
                 t.add(format!("neutral curve plays {plays}"));
+                // every frame of the range evaluates to a number
+                let span = c.end - c.start;
+                let steps = if span > 0.0 && span.is_finite() {
+                    16
+                } else {
+                    0
+                };
+                let finite = (0..=steps).all(|i| {
+                    c.at(c.start + span * i as f32 / steps.max(1) as f32)
+                        .is_finite()
+                });
+                t.add(format!("neutral curve in range finite {finite}"));
+                // repeat mode 1 after the end plays the range again (survey §13.2)
+                if c.after == citrustool_model::anim::Repeat::Repeat && span > 0.0 {
+                    let loops = [0.25f32, 0.5, 0.75].iter().all(|f| {
+                        let (a, b) = (c.at(c.start + span * f), c.at(c.end + span * f));
+                        (a - b).abs() <= 1e-3 * (1.0 + a.abs())
+                    });
+                    t.add(format!("neutral curve loops {loops}"));
+                }
                 if c.after == citrustool_model::anim::Repeat::None {
                     t.add(format!("neutral curve holds past its end {held}"));
                 }

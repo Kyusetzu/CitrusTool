@@ -67,7 +67,8 @@ pub struct H3dAnimation {
 /// One element of an animation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dElement {
-    /// A bone's name in slot 8, a material's in slot 9.
+    /// A bone's name in slot 8, a material's in slot 9; empty where the element has none (some
+    /// 0x07 material elements), which names nothing to play.
     pub name: String,
     pub target: u16,
     /// The value type (+6).
@@ -429,10 +430,8 @@ impl Reader<'_> {
     fn element(&mut self, at: u32) -> Result<H3dElement, H3dError> {
         let what = "animation element";
         self.ctx.item(at, 12, what)?;
-        let name = self
-            .ctx
-            .name(at)?
-            .ok_or_else(|| bad(what, format!("the element at {at:#x} has no name")))?;
+        // some 0x07 material elements hold no name (+0 is 0): they read, but name nothing
+        let name = self.ctx.name(at)?.unwrap_or_default();
         let word = self.ctx.word(at + 4)?;
         let (target, kind) = (word as u16, (word >> 16) as u16);
         let flags = self.ctx.word(at + 8)?;

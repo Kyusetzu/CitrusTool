@@ -1914,6 +1914,16 @@ mod tests {
         assert_eq!(animation_listing(0x21, Slot::Raw(10)), None);
     }
 
+    #[test]
+    fn an_element_without_a_name_reads_with_an_empty_one() {
+        let mut scene = testing::animated_scene();
+        scene.animations[1].elements[0].name = String::new();
+        let b = testing::scene(0x07, 15, &[], &scene);
+        let glow = read_slot(&Bch::parse(&b).unwrap(), 9);
+        assert_eq!(glow[0].elements[0].name, "");
+        assert_eq!(glow[0].elements[1].name, "skin");
+    }
+
     /// An older version's file whose skeletal animation holds `curve` as rotation z.
     fn old_curve(compat: u8, curve: testing::CurveSpec) -> Result<H3dCurve, H3dError> {
         let b = one_curve(compat, curve);

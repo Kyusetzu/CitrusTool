@@ -625,6 +625,10 @@ fn animation(
         }
     };
     for e in &a.elements {
+        if e.name.is_empty() {
+            skip(format!("an element without a name (target {})", e.target));
+            continue;
+        }
         let value = match (kind, &e.value) {
             (Kind::Skeletal, h3d::H3dValue::Transform(c)) => {
                 let mut axes = |from: usize| -> Result<Axes, ModelError> {
@@ -2104,6 +2108,19 @@ mod tests {
         let played = animations(&b).unwrap();
         b[4] = 0x21;
         assert_eq!(animations(&b).unwrap(), played);
+    }
+
+    #[test]
+    fn an_element_without_a_name_is_listed_not_played() {
+        use citrustool_h3d::testing::{animated_scene, scene};
+        let mut s = animated_scene();
+        s.animations[1].elements[0].name = String::new();
+        let read = read_animations(&scene(0x07, 15, &[], &s)).unwrap();
+        assert!(read.failed.is_empty(), "{:?}", read.failed);
+        assert!(read.listed.contains(&(
+            "glow".to_string(),
+            "an element without a name (target 1): not played yet".to_string()
+        )));
     }
 
     #[test]
