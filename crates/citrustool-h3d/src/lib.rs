@@ -14,6 +14,7 @@
 //! allocated for them.
 
 pub mod anim;
+pub mod anim_write;
 pub mod command;
 pub mod error;
 pub mod fog;
