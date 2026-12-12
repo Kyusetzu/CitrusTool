@@ -37,6 +37,7 @@ pub use anim::{
     Channel, H3dAnimation, H3dAnimationItem, H3dBaked, H3dCurve, H3dElement, H3dElementHead,
     H3dKey, H3dSegment, H3dValue, Part, Track, animation_items, animations,
 };
+pub use anim_write::{AnimEdited, AnimPatch, KeyEdit, KeyNote};
 pub use command::{CommandWord, command_words};
 pub use error::H3dError;
 
