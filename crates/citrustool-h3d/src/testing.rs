@@ -675,9 +675,11 @@ pub fn scene(
                 ..cmd(regs[2], address)
             });
             if cube && unit == 0 {
+                // 0x07 relocates faces 1–5 by another GPU flag into the data than 0x085's
+                let face_kind = if compat == 0x07 { 5 } else { address_kind };
                 for k in 1..6u32 {
                     cmds.push(Cmd {
-                        relocate: Some(address_kind),
+                        relocate: Some(face_kind),
                         ..cmd(0x085 + k as u16, address + k * size as u32)
                     });
                 }

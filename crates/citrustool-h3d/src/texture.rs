@@ -199,8 +199,9 @@ pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
 /// unit 0's list names in registers 0x085–0x08A, in register order (+X, −X, +Y, −Y, +Z, −Z by
 /// the GPU's register map). `item` is the texture item's offset in main and `size` the bytes of
 /// one face (all its levels). None when the list writes none of 0x086–0x08A. An error unless
-/// each of the six registers is written once with all its bytes, relocated as a texture
-/// address into one section, with every face inside it and no two faces overlapping.
+/// each of the six registers is written once with all its bytes, 0x085 relocated as a texture
+/// address and faces 1–5 into the same section, with every face inside it and no two faces
+/// overlapping.
 pub fn cube_faces(bch: &Bch, item: u32, size: u32) -> Result<Option<[u32; 6]>, H3dError> {
     let bad = |why: &str| H3dError::format("cube texture", why.to_string());
     let compat = bch.header().compat;
@@ -236,13 +237,19 @@ pub fn cube_faces(bch: &Bch, item: u32, size: u32) -> Result<Option<[u32; 6]>, H
             return Err(bad("a face address is written in part"));
         }
         let place = (w.at - commands) as u32;
+        // face 0 (0x085) by a texture address's flag; faces 1–5 by any GPU relocation into the
+        // same section (0x07 relocates them by another flag than 0x085's): its value is an
+        // offset in that section either way
         let flag = gpu
             .binary_search_by_key(&place, |&(p, _)| p)
             .ok()
             .map(|i| gpu[i].1)
-            .filter(|&f| reloc::texture_address(compat, f))
+            .filter(|&f| k > 0 || reloc::texture_address(compat, f))
             .ok_or_else(|| bad("a face address is not relocated as a texture's"))?;
         let to = reloc::target(compat, flag).map(|(_, t)| t);
+        if !matches!(to, Some(Section::Data | Section::Extended)) {
+            return Err(bad("a face address is not relocated into the data"));
+        }
         if section.is_some_and(|s| Some(s) != to) {
             return Err(bad("its faces lie in different sections"));
         }
