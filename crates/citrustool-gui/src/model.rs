@@ -253,6 +253,19 @@ pub struct Curves {
     pub keys: Option<usize>,
     /// The frames in view: from and to.
     pub span: Option<(f32, f32)>,
+    /// The key row chosen to change, and its frame and value as typed (a rotation in degrees).
+    pub row: Option<usize>,
+    pub key_frame: String,
+    pub key_value: String,
+}
+
+/// What the Animation curves tab shows, kept while the file is read again after a key is
+/// written: the tracks drawn, the track listed and the key row chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveView {
+    pub shown: Vec<usize>,
+    pub keys: Option<usize>,
+    pub row: Option<usize>,
 }
 
 /// A track's keys as the Animation curves tab lists them.
@@ -528,6 +541,8 @@ pub struct OpenModel {
     pub material_cache: Option<MaterialCache>,
     /// The Animation curves tab's tracks and curves of the animation playing.
     pub curves: Option<Curves>,
+    /// What the Animation curves tab showed before a key was written, until it is built again.
+    pub curve_view: Option<CurveView>,
     /// How many times a track's curve was sampled since the file opened.
     pub sampled: u64,
     /// How many times the file was read again since it opened: what was worked out from the
@@ -1246,6 +1261,7 @@ impl ModelPane {
             map_picture: None,
             material_cache: None,
             curves: None,
+            curve_view: None,
             sampled: 0,
             reads: 0,
             shaders: loaded.shaders,
@@ -1519,6 +1535,113 @@ impl ModelPane {
             Err(e) => Status::Error(format!("Cannot put it back: {e}")),
         });
         open.edits = Edits::default();
+        self.again(threads);
+    }
+
+    /// The file of the animation playing, and the track listed in the Animation curves tab
+    /// with the place of its key row chosen.
+    fn chosen_key(&self) -> Option<(String, usize, usize)> {
+        let open = self.open.as_ref()?;
+        let file = open
+            .player
+            .chosen
+            .and_then(|c| open.player.choices.get(c))?
+            .file
+            .clone();
+        let curves = open.curves.as_ref()?;
+        Some((file, curves.keys?, curves.row?))
+    }
+
+    /// Writes the key row chosen in the Animation curves tab into the animation's own file:
+    /// `value` in the file's units and `frame`, either left out to keep it. Then reads the file
+    /// again, the tab as it was.
+    pub fn write_key(&mut self, value: Option<f32>, frame: Option<f32>, threads: bool) {
+        let Some((file, track, row)) = self.chosen_key() else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(curves) = open.curves.as_ref() else {
+            return;
+        };
+        let origin = match curves.tracks.get(track).map(|(_, t)| &t.curve) {
+            Some(citrustool_model::inspect::TrackCurve::Keys(c)) => c.origin,
+            _ => None,
+        };
+        let Some(origin) = origin else {
+            open.status = Some(Status::Error(
+                "This track's keys are not written.".to_string(),
+            ));
+            return;
+        };
+        let view = CurveView {
+            shown: curves.shown.clone(),
+            keys: curves.keys,
+            row: curves.row,
+        };
+        let models = &self.models;
+        let done = models.read(&file).and_then(|bytes| {
+            let done = bch_write::anim::set_keys(
+                &bytes,
+                &[bch_write::anim::KeyChange {
+                    origin,
+                    key: row,
+                    value,
+                    frame,
+                }],
+            )?;
+            models.save(&file, &done.bytes)?;
+            Ok(done.notes)
+        });
+        match done {
+            Ok(notes) => {
+                open.status = Some(Status::Info(format!(
+                    "Saved to {file}: {}; Restore original puts it back",
+                    notes.join("; ")
+                )));
+            }
+            Err(e) => {
+                open.status = Some(Status::Error(format!("Cannot write the key: {e}")));
+                return;
+            }
+        }
+        open.curve_view = Some(view);
+        self.wrote = true;
+        self.again(threads);
+    }
+
+    /// Puts the file of the animation playing back as it was before the first change, then
+    /// reads the file again.
+    pub fn restore_animation_file(&mut self, threads: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(file) = open
+            .player
+            .chosen
+            .and_then(|c| open.player.choices.get(c))
+            .map(|c| c.file.clone())
+        else {
+            return;
+        };
+        if let Some(c) = open.curves.as_ref() {
+            open.curve_view = Some(CurveView {
+                shown: c.shown.clone(),
+                keys: c.keys,
+                row: c.row,
+            });
+        }
+        self.wrote = true;
+        let models = &self.models;
+        let said =
+            citrustool::front::restore_said_by(&self.project, &file, "CitrusTool-Model", || {
+                models.restore(&file)
+            });
+        open.status = Some(match said {
+            Ok(line) => Status::Info(line.trim().to_string()),
+            Err(e) => Status::Error(format!("Cannot put it back: {e}")),
+        });
         self.again(threads);
     }
 

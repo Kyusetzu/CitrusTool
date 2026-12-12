@@ -1792,6 +1792,7 @@ fn curves(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, threads: bool) {
     let right = SIDE.min(total * 0.28);
     let middle = total - left - right - 2.0 * crate::look::SIZE.gap;
     let mut choose = None;
+    let mut action = None;
     if let Some(open) = pane.open.as_mut() {
         fresh_curves(open);
     }
@@ -1823,7 +1824,7 @@ fn curves(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, threads: bool) {
             // the whole column scrolls in a short window; the keys scroll on their own
             1 => scroll(ui, "model-curve-middle", |ui| {
                 if let Some(open) = pane.open.as_mut() {
-                    curve_middle(ui, roles, open);
+                    action = curve_middle(ui, roles, open);
                 }
             }),
             _ => {
@@ -1836,7 +1837,6 @@ fn curves(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, threads: bool) {
                     // close lines, so the view keeps its room
                     ui.spacing_mut().interact_size.y = 20.0;
                     animation_facts(ui, roles, open);
-                    super::not_yet(ui, "Edit keys: Not yet");
                     ui.add_space(4.0);
                     let frame = open.player.frame.floor() as usize;
                     let chosen = open.player.chosen.is_some();
@@ -1855,6 +1855,11 @@ fn curves(ui: &mut Ui, roles: &Roles, pane: &mut ModelPane, threads: bool) {
     );
     if let Some(choice) = choose {
         pane.choose_animation(choice);
+    }
+    match action {
+        Some(KeyAction::Write(value, frame)) => pane.write_key(value, frame, threads),
+        Some(KeyAction::Restore) => pane.restore_animation_file(threads),
+        None => {}
     }
 }
 
@@ -1897,17 +1902,65 @@ fn fresh_curves(open: &mut OpenModel) {
             .collect();
         *word = parts.join(" ");
     }
-    let shown: Vec<usize> = (!tracks.is_empty()).then_some(0).into_iter().collect();
+    let mut shown: Vec<usize> = (!tracks.is_empty()).then_some(0).into_iter().collect();
+    let mut keys = shown.first().copied();
+    let mut row = None;
+    // the tab as it was before a key was written, where the tracks are as they were
+    if let Some(view) = open.curve_view.take()
+        && view
+            .shown
+            .iter()
+            .chain(&view.keys)
+            .all(|&n| n < tracks.len())
+    {
+        shown = view.shown;
+        keys = view.keys;
+        row = view.row;
+    }
+    let (key_frame, key_value) = match (keys, row) {
+        (Some(n), Some(r)) => key_texts(&tracks[n].1, r).unwrap_or_default(),
+        _ => Default::default(),
+    };
     open.curves = Some(crate::model::Curves {
         animations,
         tracks: std::sync::Arc::new(tracks),
         groups: std::sync::Arc::new(groups),
         samples: std::collections::HashMap::new(),
         tables: std::collections::HashMap::new(),
-        keys: shown.first().copied(),
+        keys,
         shown,
         span: None,
+        // a row the track no longer has is let go
+        row: row.filter(|_| !key_frame.is_empty()),
+        key_frame,
+        key_value,
     });
+}
+
+/// Key `row` of a track's keys as the editor shows it: the frame, and the value (degrees for a
+/// rotation), each in full.
+fn key_texts(track: &Track, row: usize) -> Option<(String, String)> {
+    let TrackCurve::Keys(c) = &track.curve else {
+        return None;
+    };
+    let k = c.segments.iter().flat_map(|s| &s.keys).nth(row)?;
+    let value = if in_degrees(track) {
+        k.value.to_degrees()
+    } else {
+        k.value
+    };
+    Some((k.frame.to_string(), value.to_string()))
+}
+
+/// Why a track's keys cannot be written here; None when they can.
+fn not_written(track: &Track, bch: bool) -> Option<&'static str> {
+    match &track.curve {
+        TrackCurve::Keys(c) if c.origin.is_some() => None,
+        _ if !bch => Some("Edit keys: Not yet"),
+        TrackCurve::Keys(_) => Some("Edit keys: a constant has no keys"),
+        TrackCurve::Baked(_) => Some("Edit keys: baked tracks are not written"),
+        _ => Some("Edit keys: Not yet"),
+    }
 }
 
 /// A rotation drawn from keys, in radians in the file: shown in degrees.
@@ -2028,8 +2081,9 @@ fn track_tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
     }
 }
 
-/// The player, the chosen tracks' curves with the playhead, and one track's keys.
-fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
+/// The player, the chosen tracks' curves with the playhead, and one track's keys with the key
+/// editor; what the editor asks for.
+fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAction> {
     let t = crate::look::of(ui);
     if open.player.chosen.is_none() {
         heading(ui, "Animation curves");
@@ -2038,7 +2092,7 @@ fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
                 .color(roles.on_surface_variant),
         );
         status_line(ui, roles, &open.status);
-        return;
+        return None;
     }
     super::model::play_controls(ui, &mut open.player, true);
     let frame_line = format!(
@@ -2046,9 +2100,7 @@ fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
         open.player.frame.floor() as usize,
         open.player.frames.round() as usize
     );
-    let Some(curves) = open.curves.as_mut() else {
-        return;
-    };
+    let curves = open.curves.as_mut()?;
     let shown = curves.shown.clone();
     let tracks = curves.tracks.clone();
     // the chips choose the keys listed and wrap in what the frame and Fit on the right leave
@@ -2099,7 +2151,23 @@ fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
                 .entry(n)
                 .or_insert_with(|| std::sync::Arc::new(key_table(&tracks[n].1)))
                 .clone();
-            keys_list(ui, roles, &tracks[n].1, &table, open.player.frame);
+            let choosable = not_written(&tracks[n].1, true).is_none();
+            let chosen = curves.row;
+            if let Some(r) = keys_list(
+                ui,
+                roles,
+                &tracks[n].1,
+                &table,
+                open.player.frame,
+                chosen,
+                choosable,
+            ) && let Some(curves) = open.curves.as_mut()
+            {
+                curves.row = Some(r);
+                (curves.key_frame, curves.key_value) =
+                    key_texts(&tracks[n].1, r).unwrap_or_default();
+            }
+            return key_editor(ui, roles, open);
         }
         None => {
             ui.label(
@@ -2108,6 +2176,7 @@ fn curve_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) {
             );
         }
     }
+    None
 }
 
 /// The lines' strokes in turn: tone and, past the first, a dash, so they differ by more than
@@ -2428,33 +2497,56 @@ fn cells<const N: usize>(
     header: bool,
     strong: bool,
     roles: &Roles,
-) {
-    ui.horizontal(|ui| {
-        for (c, (w, cell)) in widths.iter().zip(row).enumerate() {
-            let mut text = RichText::new(cell.as_ref());
-            if header {
-                text = text.color(roles.on_surface_variant);
-            } else if !(N == 5 && c == 2) {
-                text = text.monospace();
-            }
-            if strong {
-                text = text.strong();
-            }
-            ui.allocate_ui_with_layout(
-                egui::vec2(*w, ROW),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(*w);
-                    // a cell cut short gives its whole text on hover
-                    ui.add(
-                        egui::Label::new(text)
+) -> egui::Response {
+    cells_clicked(ui, widths, row, header, strong, false, roles).0
+}
+
+/// [`cells`] whose cells take a click with `click`: the row's response, and whether one was
+/// clicked.
+fn cells_clicked<const N: usize>(
+    ui: &mut Ui,
+    widths: [f32; N],
+    row: &[impl AsRef<str>],
+    header: bool,
+    strong: bool,
+    click: bool,
+    roles: &Roles,
+) -> (egui::Response, bool) {
+    let mut clicked = false;
+    let response = ui
+        .horizontal(|ui| {
+            for (c, (w, cell)) in widths.iter().zip(row).enumerate() {
+                let mut text = RichText::new(cell.as_ref());
+                if header {
+                    text = text.color(roles.on_surface_variant);
+                } else if !(N == 5 && c == 2) {
+                    text = text.monospace();
+                }
+                if strong {
+                    text = text.strong();
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(*w, ROW),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(*w);
+                        // a cell cut short gives its whole text on hover
+                        let mut label = egui::Label::new(text)
                             .truncate()
-                            .show_tooltip_when_elided(true),
-                    );
-                },
-            );
-        }
-    });
+                            .show_tooltip_when_elided(true);
+                        if click {
+                            label = label.sense(egui::Sense::click());
+                        }
+                        let cell = ui.add(label);
+                        if click && cell.on_hover_text("Click to change this key").clicked() {
+                            clicked = true;
+                        }
+                    },
+                );
+            }
+        })
+        .response;
+    (response, clicked)
 }
 
 /// One track's keys listed, the rows built only where in view; the key the playhead last passed
@@ -2465,7 +2557,10 @@ fn keys_list(
     track: &Track,
     table: &crate::model::KeyTable,
     frame: f32,
-) {
+    chosen: Option<usize>,
+    choosable: bool,
+) -> Option<usize> {
+    let mut clicked = None;
     use crate::model::KeyTable;
     heading(ui, &format!("Keys, {}", track_name(track)));
     match table {
@@ -2516,11 +2611,125 @@ fn keys_list(
                 .auto_shrink([false, true])
                 .show_rows(ui, ROW, rows.len(), |ui, range| {
                     for r in range {
-                        cells(ui, widths, &rows[r], false, at == Some(r), roles);
+                        let strong = at == Some(r);
+                        let (row, hit) =
+                            cells_clicked(ui, widths, &rows[r], false, strong, choosable, roles);
+                        if chosen == Some(r) {
+                            let stroke = egui::Stroke::new(1.0, roles.primary);
+                            ui.painter().rect_stroke(
+                                row.rect,
+                                2.0,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if hit {
+                            clicked = Some(r);
+                        }
                     }
                 });
         }
     }
+    clicked
+}
+
+/// What the key editor asks for: a key written (value in the file's units, frame), or the
+/// animation's file put back.
+enum KeyAction {
+    Write(Option<f32>, Option<f32>),
+    Restore,
+}
+
+/// The chosen key's frame and value to change, for a track whose keys are written (BCH
+/// curves); otherwise why not.
+fn key_editor(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAction> {
+    let t = crate::look::of(ui);
+    let file = open
+        .player
+        .chosen
+        .and_then(|c| open.player.choices.get(c))
+        .map(|c| c.file.clone())?;
+    let curves = open.curves.as_mut()?;
+    let n = curves.keys?;
+    let track = curves.tracks.get(n)?.1.clone();
+    ui.add_space(8.0);
+    heading(ui, "Edit key");
+    // a key's file is the animation's, which need not be the model's: a BCH's curves say
+    // where they are stored
+    let stored = curves
+        .tracks
+        .iter()
+        .any(|(_, t)| matches!(&t.curve, TrackCurve::Keys(c) if c.origin.is_some()));
+    if let Some(why) = not_written(&track, stored) {
+        super::not_yet(ui, why);
+        return None;
+    }
+    let Some(row) = curves.row else {
+        ui.label(
+            RichText::new("Click a key above to change its frame or value.")
+                .color(roles.on_surface_variant),
+        );
+        return None;
+    };
+    let count = match &track.curve {
+        TrackCurve::Keys(c) => keys_in(c),
+        _ => 0,
+    };
+    let degrees = in_degrees(&track);
+    let mut out = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Key {row}"));
+        let ends = row == 0 || row + 1 == count;
+        let label = ui.label("Frame");
+        ui.add_enabled(
+            !ends,
+            egui::TextEdit::singleline(&mut curves.key_frame)
+                .desired_width(70.0)
+                .id_salt("model-key-frame"),
+        )
+        .labelled_by(label.id)
+        .on_disabled_hover_text("The first and the last key keep their frames");
+        let label = ui.label(if degrees { "Value (°)" } else { "Value" });
+        ui.add(
+            egui::TextEdit::singleline(&mut curves.key_value)
+                .desired_width(110.0)
+                .id_salt("model-key-value"),
+        )
+        .labelled_by(label.id);
+        if ui
+            .add(widgets::filled(&t, "Write key").icon(Icon::Save))
+            .on_hover_text(format!("Write this key into {file} now"))
+            .clicked()
+        {
+            let number = |s: &str| s.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+            match (number(&curves.key_value), number(&curves.key_frame)) {
+                (Some(v), frame) => {
+                    let v = if degrees { v.to_radians() } else { v };
+                    out = Some(KeyAction::Write(Some(v), if ends { None } else { frame }));
+                }
+                (None, _) => {
+                    open.status = Some(crate::state::Status::Error(
+                        "The value is not a number.".to_string(),
+                    ));
+                }
+            }
+        }
+        if ui
+            .add(widgets::text(&t, "Restore original").icon(Icon::History))
+            .on_hover_text(format!("Put {file} back as it was before the first change"))
+            .clicked()
+        {
+            out = Some(KeyAction::Restore);
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Same keys, format and length; a value past the curve's range re-quantises the curve.",
+        )
+        .small()
+        .color(roles.on_surface_variant),
+    );
+    out
 }
 
 fn interpolation_word(i: Interpolation) -> &'static str {
@@ -4846,6 +5055,102 @@ mod tests {
         assert_eq!(player.frame, 5.0);
         assert!(!player.running);
         h.get_by_label("Frame 5 / 10");
+    }
+
+    /// The animated BCH open in the Animation curves tab, `wave` playing, the track `arm
+    /// rotate Z` listed; the fixture, the file's path and the harness.
+    fn bch_curves() -> (super::super::tests::Fixture, std::path::PathBuf, H) {
+        let f = fixture();
+        let file = "0000/romfs/Model/thing.bch";
+        let path = f.dir.path().join("project").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, citrustool_h3d::testing::bch_animated()).unwrap();
+        let state = state_at(&f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, egui::vec2(1440.0, 1000.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("thing.bch").click();
+        h.run();
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        let wave = open(&h)
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave")
+            .unwrap();
+        h.state_mut().model_panes[0].choose_animation(Some(wave));
+        h.run();
+        show_track(&mut h, "arm", "rotate Z");
+        (f, path, h)
+    }
+
+    /// The value of key `k` of `arm rotate Z` in the file's bytes.
+    fn turn_at(bytes: &[u8], k: usize) -> f32 {
+        let played = citrustool_model::bch::animations(bytes).unwrap();
+        let track = citrustool_model::inspect::tracks(&played[0])
+            .into_iter()
+            .find(|t| t.channel == "rotate Z")
+            .unwrap();
+        let citrustool_model::inspect::TrackCurve::Keys(c) = track.curve else {
+            panic!("keys")
+        };
+        c.segments[0].keys[k].value
+    }
+
+    #[test]
+    fn a_bch_key_is_written_from_the_curves_tab_and_put_back() {
+        let (_f, path, mut h) = bch_curves();
+        h.get_by_label("Click a key above to change its frame or value.");
+        // the second key, a quarter turn
+        h.get_by_label("90.0°").click();
+        h.run();
+        let c = curves_of(&h);
+        assert_eq!(c.row, Some(1));
+        assert_eq!((c.key_frame.as_str(), c.key_value.as_str()), ("20", "90"));
+        let node = h.get_by_label("Write key");
+        assert!(!node.accesskit_node().is_disabled());
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .curves
+            .as_mut()
+            .unwrap()
+            .key_value = "45".into();
+        h.run();
+        h.get_by_label("Write key").click();
+        h.run();
+        let now = std::fs::read(&path).unwrap();
+        assert_eq!(turn_at(&now, 1), 45f32.to_radians());
+        let o = open(&h);
+        assert!(
+            matches!(&o.status, Some(crate::state::Status::Info(s)) if s.contains("Saved to")),
+            "{:?}",
+            o.status
+        );
+        // the tab as it was: the track and the key, its value as now stored
+        let c = curves_of(&h);
+        assert_eq!(c.row, Some(1));
+        assert_eq!(c.key_value, "45");
+        h.get_by_label("45.0°");
+        h.get_all_by_label("Restore original")
+            .last()
+            .unwrap()
+            .click();
+        h.run();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            citrustool_h3d::testing::bch_animated()
+        );
+    }
+
+    #[test]
+    fn a_bch_constant_track_says_why_its_keys_are_not_written() {
+        let (_f, _path, mut h) = bch_curves();
+        show_track(&mut h, "arm", "translate Y");
+        h.get_by_label("Edit keys: a constant has no keys");
     }
 
     #[test]
