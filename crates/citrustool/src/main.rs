@@ -921,6 +921,9 @@ enum ModelCommand {
         /// A model file (project-relative path)
         file: String,
     },
+    /// A BCH's animation curves: list them, or change a key in place
+    #[command(subcommand)]
+    Anim(AnimCommand),
     /// The animations that can play on a model
     Anims {
         project: PathBuf,
@@ -930,6 +933,58 @@ enum ModelCommand {
         #[arg(long)]
         model: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AnimCommand {
+    /// The curves of a BCH's skeletal and material animations whose keys can be written
+    Curves {
+        project: PathBuf,
+        /// A BCH model file (project-relative path)
+        file: String,
+        /// Only this animation
+        #[arg(long)]
+        animation: Option<String>,
+    },
+    /// Changes one key of a curve in place (same key count, format and range); a value outside
+    /// the curve's quantised range re-quantises the curve
+    Set {
+        project: PathBuf,
+        /// A BCH model file (project-relative path)
+        file: String,
+        /// The animation, by name
+        #[arg(long)]
+        animation: String,
+        /// skeletal or material, where both have an animation of that name
+        #[arg(long, value_parser = parse_anim_kind)]
+        kind: Option<citrustool_model::anim::Kind>,
+        /// The bone or material it moves
+        #[arg(long)]
+        target: String,
+        /// The channel, as `model anim curves` names it (such as "rotate Z" or "diffuse R")
+        #[arg(long)]
+        curve: String,
+        /// The key's place in the curve, from 0
+        #[arg(long)]
+        key: usize,
+        /// The new value, in the file's units (radians for rotations)
+        #[arg(long, allow_negative_numbers = true)]
+        value: f32,
+        /// The new frame: between the keys beside it, on a step of the curve
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<f32>,
+        /// Write the change; without it, only say what would change
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+fn parse_anim_kind(s: &str) -> Result<citrustool_model::anim::Kind, String> {
+    match s {
+        "skeletal" | "skeleton" => Ok(citrustool_model::anim::Kind::Skeletal),
+        "material" => Ok(citrustool_model::anim::Kind::Material),
+        _ => Err("skeletal or material".into()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -1391,6 +1446,36 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             },
         ),
         ModelCommand::Restore { project, file } => model_cmd::run_restore(&project, &file),
+        ModelCommand::Anim(AnimCommand::Curves {
+            project,
+            file,
+            animation,
+        }) => model_cmd::run_curves(&project, &file, animation.as_deref()),
+        ModelCommand::Anim(AnimCommand::Set {
+            project,
+            file,
+            animation,
+            kind,
+            target,
+            curve,
+            key,
+            value,
+            frame,
+            apply,
+        }) => model_cmd::run_set_key(
+            &project,
+            &file,
+            &model_cmd::KeyFlags {
+                animation,
+                kind,
+                target,
+                curve,
+                key,
+                value,
+                frame,
+                dry_run: !apply,
+            },
+        ),
         ModelCommand::Anims {
             project,
             file,

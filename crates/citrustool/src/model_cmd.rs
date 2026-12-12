@@ -506,6 +506,115 @@ pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
     print(restore_model(dir, file)?)
 }
 
+/// The BCH bytes of `file`, or why its animations are not written.
+fn bch_bytes(project: &ModelProject, file: &str) -> Result<Vec<u8>> {
+    let bytes = project.read(file)?;
+    if SceneKind::of(&bytes) != Some(SceneKind::Bch) {
+        bail!("{file}: only a BCH's animation keys are written");
+    }
+    Ok(bytes)
+}
+
+/// What `model anim curves` prints: each curve that can be written, by its animation, target
+/// and channel, with its key count and formats.
+pub fn list_curves(dir: &Path, file: &str, animation: Option<&str>) -> Result<String> {
+    let project = ModelProject::open(dir)?;
+    let bytes = bch_bytes(&project, file)?;
+    let lines = bch_write::anim::curves(&bytes)?;
+    let lines: Vec<_> = lines
+        .iter()
+        .filter(|c| animation.is_none_or(|a| c.animation == a))
+        .collect();
+    let mut out = format!("{}\n", count(lines.len(), "curve", "curves"));
+    let mut last = None;
+    for c in lines {
+        if last != Some((&c.animation, c.kind)) {
+            out.push_str(&format!("{} ({}):\n", c.animation, c.kind.word()));
+            last = Some((&c.animation, c.kind));
+        }
+        let formats: Vec<String> = c.formats.iter().map(u8::to_string).collect();
+        out.push_str(&format!(
+            "  {} {}: {}, format {}\n",
+            c.target,
+            c.channel,
+            count(c.keys, "key", "keys"),
+            formats.join("/")
+        ));
+    }
+    Ok(out)
+}
+
+pub fn run_curves(dir: &Path, file: &str, animation: Option<&str>) -> Result<()> {
+    print(list_curves(dir, file, animation)?)
+}
+
+/// How `model anim set` was asked.
+#[derive(Debug, Clone)]
+pub struct KeyFlags {
+    pub animation: String,
+    pub kind: Option<citrustool_model::anim::Kind>,
+    pub target: String,
+    pub curve: String,
+    pub key: usize,
+    pub value: f32,
+    pub frame: Option<f32>,
+    pub dry_run: bool,
+}
+
+/// Changes one key of a BCH animation curve; with `dry_run` only says what would change.
+pub fn set_key(dir: &Path, file: &str, flags: &KeyFlags) -> Result<String> {
+    let project = ModelProject::open(dir)?;
+    let bytes = bch_bytes(&project, file)?;
+    let curve = bch_write::anim::find(
+        &bytes,
+        &flags.animation,
+        flags.kind,
+        &flags.target,
+        &flags.curve,
+    )?;
+    if flags.key >= curve.keys {
+        bail!(
+            "{} {} has {}: give --key 0 to {}",
+            curve.target,
+            curve.channel,
+            count(curve.keys, "key", "keys"),
+            curve.keys.saturating_sub(1)
+        );
+    }
+    let done = bch_write::anim::set_keys(
+        &bytes,
+        &[bch_write::anim::KeyChange {
+            origin: curve.origin,
+            key: flags.key,
+            value: Some(flags.value),
+            frame: flags.frame,
+        }],
+    )?;
+    let mut text = format!(
+        "{} ({}), {} {}:\n",
+        curve.animation,
+        curve.kind.word(),
+        curve.target,
+        curve.channel
+    );
+    for note in &done.notes {
+        text.push_str(&format!("  {note}\n"));
+    }
+    if flags.dry_run {
+        text.push_str(&format!(
+            "Would change {file}; nothing written; --apply writes it.\n"
+        ));
+        return Ok(text);
+    }
+    project.save(file, &done.bytes)?;
+    text.push_str(&format!("Changed {file}; `model restore` puts it back.\n"));
+    Ok(text)
+}
+
+pub fn run_set_key(dir: &Path, file: &str, flags: &KeyFlags) -> Result<()> {
+    print(set_key(dir, file, flags)?)
+}
+
 /// What `model anims` prints.
 pub fn list_animations(dir: &Path, file: &str, name: Option<&str>) -> Result<String> {
     let project = ModelProject::open(dir)?;
@@ -1388,6 +1497,63 @@ mod tests {
         );
         let empty = edit_model(dir.path(), FILE, None, &Edits::default(), false);
         assert!(empty.unwrap_err().to_string().contains("nothing to change"));
+    }
+
+    #[test]
+    fn anim_set_changes_a_bch_key_and_restore_puts_it_back() {
+        use citrustool_h3d::testing::bch_animated;
+        let file = "0000/romfs/a/m.bch";
+        let dir = project(&BTreeMap::from([(file, bch_animated())]));
+        let listed = list_curves(dir.path(), file, None).unwrap();
+        assert!(
+            listed.contains("wave (skeleton):\n  arm rotate Z: 2 keys, format 0"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("glow (material):\n  skin constant0 R"),
+            "{listed}"
+        );
+        let mut flags = KeyFlags {
+            animation: "wave".into(),
+            kind: None,
+            target: "arm".into(),
+            curve: "rotate Z".into(),
+            key: 1,
+            value: 1.0,
+            frame: None,
+            dry_run: true,
+        };
+        let text = set_key(dir.path(), file, &flags).unwrap();
+        assert!(
+            text.contains("value 1.5707964 → frame 20 value 1"),
+            "{text}"
+        );
+        assert!(text.contains("nothing written"), "{text}");
+        assert_eq!(
+            std::fs::read(dir.path().join(file)).unwrap(),
+            bch_animated()
+        );
+        flags.dry_run = false;
+        let text = set_key(dir.path(), file, &flags).unwrap();
+        assert!(text.contains("`model restore` puts it back"), "{text}");
+        let now = std::fs::read(dir.path().join(file)).unwrap();
+        assert_ne!(now, bch_animated());
+        let played = citrustool_model::bch::animations(&now).unwrap();
+        assert!(format!("{:?}", played[0]).contains("value: 1.0"));
+        let said = restore_model(dir.path(), file).unwrap();
+        assert!(said.contains("restored"), "{said}");
+        assert_eq!(
+            std::fs::read(dir.path().join(file)).unwrap(),
+            bch_animated()
+        );
+        // what is not there says what is
+        flags.curve = "rotate X".into();
+        let why = set_key(dir.path(), file, &flags).unwrap_err().to_string();
+        assert!(why.contains("it has rotate Z"), "{why}");
+        flags.curve = "rotate Z".into();
+        flags.key = 2;
+        let why = set_key(dir.path(), file, &flags).unwrap_err().to_string();
+        assert!(why.contains("give --key 0 to 1"), "{why}");
     }
 
     #[test]
