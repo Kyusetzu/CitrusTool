@@ -169,6 +169,9 @@ pub struct KeyNote {
     pub after: (f32, f32),
     /// Whether the segment was re-quantised to hold the value.
     pub requantised: bool,
+    /// Whether the stored raw value was kept for a value it reads as already, where rounding
+    /// gives another raw value that reads the same.
+    pub kept: bool,
     /// The largest change of another key's value the re-quantising made.
     pub moved: f32,
     /// How many other channels name the same curve: they change too.
@@ -202,6 +205,9 @@ struct Place {
     segs: Vec<Seg>,
     named: usize,
 }
+
+/// A key as read back: its frame, its value and its segment's value step (0 unquantised).
+type KeyRead = (f32, f32, f32);
 
 /// Where a channel stands: a curve header, or why it is not one.
 type Site = Result<u32, String>;
@@ -432,7 +438,8 @@ impl AnimPatch {
             .cloned()
             .ok_or_else(|| refuse("the animation has no such element or channel"))?;
         let header = site.map_err(refuse)?;
-        let place = self.curves[&header].clone();
+        let place = &self.curves[&header];
+        let shared = place.named - 1;
         // the key's segment and its place there
         let mut i = e.key;
         let s = place
@@ -459,26 +466,41 @@ impl AnimPatch {
         }
         let before = self.decoded(&s, i);
         let mut requantised = false;
+        let mut kept = false;
         let mut moved = 0.0f32;
-        if let Some(frame) = e.frame
-            && frame != before.0
-        {
-            self.set_frame(&s, i, frame)?;
+        // what reads as it is keeps its stored field; the key is written all the same
+        if let Some(frame) = e.frame {
+            if frame != before.0 {
+                self.set_frame(&s, i, frame)?;
+            } else if s.format < 8 {
+                let k = self.raw(&s, i);
+                self.put_raw(&s, i, k)?;
+            }
         }
-        if let Some(value) = e.value
-            && value != before.1
-        {
+        if let Some(value) = e.value {
             if s.format == 8 {
                 let at = self.main + s.header as usize + 28;
-                self.patch.put(at, &value.to_bits().to_le_bytes())?;
+                let bits = if value == before.1 {
+                    self.word(s.header + 28)
+                } else {
+                    value.to_bits()
+                };
+                self.patch.put(at, &bits.to_le_bytes())?;
                 self.touched.push(at..at + 4);
             } else if value_bits(s.format).is_none() {
                 let mut k = self.raw(&s, i);
-                k.value = value.to_bits();
+                if value != before.1 {
+                    k.value = value.to_bits();
+                }
                 self.put_raw(&s, i, k)?;
-            } else if !self.quantised(&s, i, value)? {
-                moved = self.requantise(&s, i, value)?;
-                requantised = true;
+            } else {
+                match self.quantised(&s, i, value, value == before.1)? {
+                    Some(k) => kept = k,
+                    None => {
+                        moved = self.requantise(&s, i, value)?;
+                        requantised = true;
+                    }
+                }
             }
         }
         let after = self.decoded(&s, i);
@@ -491,8 +513,9 @@ impl AnimPatch {
             before,
             after,
             requantised,
+            kept,
             moved,
-            shared: place.named - 1,
+            shared,
         };
         let edit = KeyEdit {
             frame: Some(e.frame.unwrap_or(before.0)),
@@ -504,22 +527,36 @@ impl AnimPatch {
         Ok(note)
     }
 
-    /// Writes `value` into key `i` inside the segment's quantised range; false when it lies
-    /// outside.
-    fn quantised(&mut self, s: &Seg, i: usize, value: f32) -> Result<bool, H3dError> {
+    /// Writes `value` into key `i` inside the segment's quantised range and says whether the
+    /// stored raw value was kept (`same`: the key reads as `value` already, and rounding would
+    /// give another raw value); None when it lies outside the range.
+    fn quantised(
+        &mut self,
+        s: &Seg,
+        i: usize,
+        value: f32,
+        same: bool,
+    ) -> Result<Option<bool>, H3dError> {
         let max = (1u64 << value_bits(s.format).expect("quantised")) - 1;
         let [scale, offset] = [0, 4].map(|d| self.float(s.scales + d));
-        if scale == 0.0 || !scale.is_finite() {
-            return Ok(false);
-        }
-        let n = ((f64::from(value) - f64::from(offset)) / f64::from(scale)).round();
-        if !(0.0..=max as f64).contains(&n) {
-            return Ok(false);
-        }
         let mut k = self.raw(s, i);
-        k.value = n as u32;
+        let rounded = if scale == 0.0 || !scale.is_finite() {
+            None
+        } else {
+            let n = ((f64::from(value) - f64::from(offset)) / f64::from(scale)).round();
+            (0.0..=max as f64).contains(&n).then_some(n as u32)
+        };
+        let kept = if same {
+            rounded != Some(k.value)
+        } else {
+            match rounded {
+                Some(n) => k.value = n,
+                None => return Ok(None),
+            }
+            false
+        };
         self.put_raw(s, i, k)?;
-        Ok(true)
+        Ok(Some(kept))
     }
 
     /// Re-quantises the segment so that key `i` holds `value`: new value scale and offset,
@@ -638,12 +675,26 @@ impl AnimPatch {
         } = self;
         let bytes = patch.finish()?;
         let wrong = |why: &str| refuse(format!("the changed file would not read back: {why}"));
+        // the ranges merged, so that one search finds a byte's
+        let mut touched = touched;
+        touched.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(touched.len());
+        for r in touched {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        let inside = |p: usize| {
+            let n = merged.partition_point(|r| r.start <= p);
+            n > 0 && merged[n - 1].contains(&p)
+        };
         let changed = original
             .iter()
             .zip(&bytes)
             .enumerate()
             .filter(|(_, (a, b))| a != b)
-            .all(|(p, _)| touched.iter().any(|r| r.contains(&p)));
+            .all(|(p, _)| inside(p));
         if original.len() != bytes.len() || !changed {
             return Err(wrong("bytes changed outside the keys"));
         }
@@ -659,40 +710,47 @@ impl AnimPatch {
             if shape(&before) != shape(&after) {
                 return Err(wrong("its animations"));
             }
+            // each edited curve's keys with their segment's step, as read now
+            let mut keys: HashMap<(usize, usize, usize), Option<Vec<KeyRead>>> = HashMap::new();
             for (e, tolerance) in wanted.iter().filter(|w| w.0.slot == slot) {
-                let curve = after
-                    .get(e.animation)
-                    .and_then(|(_, a)| a.as_ref().ok())
-                    .and_then(|a| a.elements.get(e.element))
-                    .and_then(|el| match &el.value {
-                        H3dValue::Transform(c) => c.get(e.channel),
-                        H3dValue::Channels(c) => c.get(e.channel),
-                        H3dValue::Baked(_) => None,
+                let list = keys
+                    .entry((e.animation, e.element, e.channel))
+                    .or_insert_with(|| {
+                        let channel = after
+                            .get(e.animation)
+                            .and_then(|(_, a)| a.as_ref().ok())
+                            .and_then(|a| a.elements.get(e.element))
+                            .and_then(|el| match &el.value {
+                                H3dValue::Transform(c) => c.get(e.channel),
+                                H3dValue::Channels(c) => c.get(e.channel),
+                                H3dValue::Baked(_) => None,
+                            });
+                        let Some(Channel::Curve(c)) = channel else {
+                            return None;
+                        };
+                        Some(
+                            c.segments
+                                .iter()
+                                .flat_map(|s| {
+                                    let step = if value_bits(s.format).is_some() {
+                                        s.value_scale.abs()
+                                    } else {
+                                        0.0
+                                    };
+                                    s.keys.iter().map(move |k| (k.frame, k.value, step))
+                                })
+                                .collect(),
+                        )
                     });
-                let Some(Channel::Curve(c)) = curve else {
+                let Some(list) = list else {
                     return Err(wrong("an edited curve"));
                 };
-                let Some(k) = c.keys().nth(e.key) else {
+                let Some(&(frame, value, step)) = list.get(e.key) else {
                     return Err(wrong("an edited key"));
                 };
-                // the step of the key's segment as it ends up
-                let mut i = e.key;
-                let step = c
-                    .segments
-                    .iter()
-                    .find(|s| {
-                        let fits = i < s.keys.len();
-                        if !fits {
-                            i -= s.keys.len();
-                        }
-                        fits
-                    })
-                    .filter(|s| value_bits(s.format).is_some())
-                    .map_or(0.0, |s| s.value_scale.abs());
-                let asked = e.value.unwrap_or(k.value);
+                let asked = e.value.unwrap_or(value);
                 let slack = tolerance + step * 0.5 + asked.abs() * 1e-6 + 1e-6;
-                if (k.value - asked).abs() > slack
-                    || (k.frame - e.frame.unwrap_or(k.frame)).abs() > 1e-3
+                if (value - asked).abs() > slack || (frame - e.frame.unwrap_or(frame)).abs() > 1e-3
                 {
                     return Err(wrong("an edited key holds another value"));
                 }
@@ -923,6 +981,23 @@ mod tests {
             }
             assert_eq!(edited(&b, &edits).unwrap().bytes, b, "{compat:#x}");
         }
+    }
+
+    #[test]
+    fn a_raw_value_that_reads_as_another_is_kept() {
+        // at 1000 an f32 step is larger than the curve's: raw 1 reads as raw 0 does
+        let fine = CurveSpec {
+            scale: 1e-5,
+            offset: 1000.0,
+            keys: vec![[0, 1, 0, 0], [10, 0, 0, 0]],
+            ..steps()
+        };
+        let b = arm(0x22, fine);
+        let mut p = AnimPatch::new(&b).unwrap();
+        let note = p.set(&key(5, 0, Some(1000.0), None)).unwrap();
+        assert!(note.kept);
+        assert!(!p.set(&key(5, 1, Some(1000.0), None)).unwrap().kept);
+        assert_eq!(p.finish().unwrap().bytes, b);
     }
 
     #[test]
