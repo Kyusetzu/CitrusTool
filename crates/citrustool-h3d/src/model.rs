@@ -113,11 +113,12 @@ pub struct H3dDrawPlace {
 }
 
 /// A mesh's box (survey §5.2, type-4 metadata): its centre, a 3×3 matrix whose columns are its
-/// axes, and its size along them.
+/// axes, and its size along them. 0x08 stores the matrix transposed (survey §13.7); `axes` is
+/// always in 0x22's order, so a writer of 0x08 boxes must transpose it back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct H3dBox {
     pub center: [f32; 3],
-    /// Row-major, as stored.
+    /// Row-major, as 0x22 stores it (0x08's transposed back).
     pub axes: [f32; 9],
     pub size: [f32; 3],
 }
@@ -524,7 +525,7 @@ fn mesh(
         submeshes,
         vertices,
         bounds: match ctx.offset(at + 52)? {
-            Some(dict) => bounds(ctx, dict)?.map(|(b, values)| {
+            Some(dict) => bounds(ctx, compat, dict)?.map(|(b, values)| {
                 places.box_at = Some(values);
                 b
             }),
@@ -544,7 +545,8 @@ fn mesh(
 
 /// The type-4 entry of a mesh's metadata dict (survey §5.2): an offset to 12-byte entries, their
 /// count and a name tree; each entry a name, a u16 type, a u16 count and an offset to its values.
-fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<(H3dBox, u32)>, H3dError> {
+/// 0x08 stores the axis matrix transposed (survey §13.7): it is read back into 0x22's order.
+fn bounds(ctx: &Ctx, compat: u8, dict: u32) -> Result<Option<(H3dBox, u32)>, H3dError> {
     ctx.item(dict, 12, "mesh metadata")?;
     let count = ctx.word(dict + 4)?;
     if count == 0 {
@@ -563,10 +565,16 @@ fn bounds(ctx: &Ctx, dict: u32) -> Result<Option<(H3dBox, u32)>, H3dError> {
             .offset(e + 8)?
             .ok_or_else(|| bad("mesh box", "its values have no offset"))?;
         ctx.item(values, 60, "mesh box")?;
+        let stored: [f32; 9] = ctx.floats(values + 12)?;
+        let axes = if compat == 0x08 {
+            std::array::from_fn(|i| stored[(i % 3) * 3 + i / 3])
+        } else {
+            stored
+        };
         return Ok(Some((
             H3dBox {
                 center: ctx.floats(values)?,
-                axes: ctx.floats(values + 12)?,
+                axes,
                 size: ctx.floats(values + 48)?,
             },
             values,

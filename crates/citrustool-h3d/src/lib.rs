@@ -1784,6 +1784,33 @@ mod tests {
     }
 
     #[test]
+    fn a_0x08_box_is_stored_transposed() {
+        // a box turned about z: 0x22 stores the axes as columns, 0x08 the transpose
+        let (c, s) = (0.6f32, 0.8f32);
+        let axes = [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0];
+        let transposed = [c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0];
+        let read = |compat: u8, stored: [f32; 9]| {
+            let mut b = testing::scene(compat, 15, &[], &testing::model_scene());
+            let m = models(&Bch::parse(&b).unwrap()).unwrap().remove(0).unwrap();
+            let main = header(&b).unwrap().main.offset as usize;
+            let values = main + m.meshes[0].places.box_at.unwrap() as usize;
+            for (i, v) in stored.iter().enumerate() {
+                put_u32(&mut b, values + 12 + 4 * i, v.to_bits());
+            }
+            let m = models(&Bch::parse(&b).unwrap()).unwrap().remove(0).unwrap();
+            m.meshes[0].bounds.unwrap()
+        };
+        let modern = read(0x22, axes);
+        assert_eq!(modern.axes, axes);
+        assert_eq!(read(0x08, transposed), modern);
+        // the other versions store it as 0x22 does
+        assert_eq!(read(0x21, axes), modern);
+        assert_eq!(read(0x07, axes), modern);
+        let p = [modern.center[0] + 0.1, modern.center[1], modern.center[2]];
+        assert_eq!(read(0x08, transposed).excess(p), modern.excess(p));
+    }
+
+    #[test]
     fn a_0x20_bch_reads_its_models() {
         reads_as_0x22(0x20, &testing::model_scene());
         // 0x20 has no lookup tables in the samples: not read
