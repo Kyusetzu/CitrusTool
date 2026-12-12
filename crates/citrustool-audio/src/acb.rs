@@ -98,10 +98,18 @@ pub fn read(b: &[u8]) -> Result<Acb, AudioError> {
             Memory::Cpk(r)
         }
     });
-    let stream_header = nested(&t, b, "StreamAwbAfs2Header").and_then(|(r, h)| {
-        let inner = h.data(&b[r.clone()], 0, "Header")?;
-        Some(r.start + inner.start..r.start + inner.end)
-    });
+    // the first bytes in a `Header` table, or (older sheets) as they are
+    let stream_header = match t
+        .data(b, 0, "StreamAwbAfs2Header")
+        .filter(|r| !r.is_empty())
+    {
+        Some(r) if b[r.clone()].starts_with(b"AFS2") => Some(r),
+        Some(r) => utf::read(&b[r.clone()]).ok().and_then(|h| {
+            let inner = h.data(&b[r.clone()], 0, "Header")?;
+            Some(r.start + inner.start..r.start + inner.end)
+        }),
+        None => None,
+    };
     let mut stream_hashes = Vec::new();
     if let Some((r, h)) = nested(&t, b, "StreamAwbHash") {
         for row in 0..h.rows as usize {
@@ -119,15 +127,108 @@ pub fn read(b: &[u8]) -> Result<Acb, AudioError> {
     })
 }
 
-/// Waveform row → cue name, through the cues that play a waveform or a synth of waveforms.
+/// How deep a cue's references are followed (synths in synths, sequences of synths).
+const DEPTH: u32 = 8;
+
+/// The tables a cue's references go through, read once.
+struct Refs<'a> {
+    b: &'a [u8],
+    synth: Option<(Range<usize>, Table)>,
+    sequence: Option<(Range<usize>, Table)>,
+    track: Option<(Range<usize>, Table)>,
+    events: Option<(Range<usize>, Table)>,
+}
+
+impl Refs<'_> {
+    /// The waveform rows reference `(kind, index)` plays: 1 a waveform, 2 a synth (its
+    /// `ReferenceItems`), 3 a sequence (its tracks' note-on commands).
+    fn waves(&self, kind: u64, index: usize, depth: u32, out: &mut Vec<usize>) {
+        if depth > DEPTH {
+            return;
+        }
+        match kind {
+            1 => out.push(index),
+            2 => {
+                let Some((r, t)) = &self.synth else { return };
+                let b = &self.b[r.clone()];
+                let Some(items) = t.data(b, index, "ReferenceItems") else {
+                    return;
+                };
+                for p in b[items].chunks_exact(4) {
+                    let (k, i) = (
+                        u16::from_be_bytes([p[0], p[1]]),
+                        u16::from_be_bytes([p[2], p[3]]),
+                    );
+                    self.waves(u64::from(k), usize::from(i), depth + 1, out);
+                }
+            }
+            3 => {
+                let (Some((sr, st)), Some((tr, tt)), Some((er, et))) =
+                    (&self.sequence, &self.track, &self.events)
+                else {
+                    return;
+                };
+                let sb = &self.b[sr.clone()];
+                let Some(tracks) = st.data(sb, index, "TrackIndex") else {
+                    return;
+                };
+                for p in sb[tracks].chunks_exact(2) {
+                    let track = usize::from(u16::from_be_bytes([p[0], p[1]]));
+                    let tb = &self.b[tr.clone()];
+                    let Some(event) = tt.uint(tb, track, "EventIndex") else {
+                        continue;
+                    };
+                    let eb = &self.b[er.clone()];
+                    let Some(cmd) = et.data(eb, event as usize, "Command") else {
+                        continue;
+                    };
+                    for (k, i) in note_ons(&eb[cmd]) {
+                        self.waves(u64::from(k), usize::from(i), depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The (type, index) references of the note-on commands (2000 and 2003) in a command list: each
+/// command a u16 code, a u8 size and that many bytes.
+fn note_ons(cmd: &[u8]) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 3 <= cmd.len() {
+        let code = u16::from_be_bytes([cmd[at], cmd[at + 1]]);
+        let size = usize::from(cmd[at + 2]);
+        let Some(data) = cmd.get(at + 3..at + 3 + size) else {
+            break;
+        };
+        if matches!(code, 2000 | 2003) && size >= 4 {
+            out.push((
+                u16::from_be_bytes([data[0], data[1]]),
+                u16::from_be_bytes([data[2], data[3]]),
+            ));
+        }
+        at += 3 + size;
+    }
+    out
+}
+
+/// Waveform row → cue name, through what each named cue plays.
 fn names(t: &Table, b: &[u8], waves: usize) -> BTreeMap<usize, String> {
     let mut out = BTreeMap::new();
     let (Some((nr, n)), Some((cr, c))) = (nested(t, b, "CueNameTable"), nested(t, b, "CueTable"))
     else {
         return out;
     };
+    let refs = Refs {
+        b,
+        synth: nested(t, b, "SynthTable"),
+        sequence: nested(t, b, "SequenceTable"),
+        track: nested(t, b, "TrackTable"),
+        events: nested(t, b, "TrackEventTable").or_else(|| nested(t, b, "CommandTable")),
+    };
     let (nb, cb) = (&b[nr], &b[cr]);
-    let synths = nested(t, b, "SynthTable");
     for row in 0..n.rows as usize {
         let Some(utf::Value::Str(name)) = n.get(nb, row, "CueName") else {
             continue;
@@ -141,24 +242,9 @@ fn names(t: &Table, b: &[u8], waves: usize) -> BTreeMap<usize, String> {
         ) else {
             continue;
         };
-        let rows: Vec<usize> = match kind {
-            1 => vec![index],
-            2 => synths
-                .as_ref()
-                .and_then(|(sr, s)| {
-                    let sb = &b[sr.clone()];
-                    let items = s.data(sb, index, "ReferenceItems")?;
-                    Some(
-                        sb[items]
-                            .chunks_exact(4)
-                            .filter(|p| u16::from_be_bytes([p[0], p[1]]) == 1)
-                            .map(|p| usize::from(u16::from_be_bytes([p[2], p[3]])))
-                            .collect(),
-                    )
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        let mut rows = Vec::new();
+        refs.waves(kind, index, 0, &mut rows);
+        rows.dedup();
         for (k, w) in rows.into_iter().filter(|&w| w < waves).enumerate() {
             let named = if k == 0 {
                 name.clone()
@@ -238,7 +324,43 @@ mod tests {
             synths: vec![vec![(1, 1), (1, 0)]],
             memory: Some(awb_bytes(&[b"m0", b"m1"], 32, 4)),
             stream: Some(awb_bytes(&[b"stream wave"], 32, 4)),
+            ..AcbSpec::default()
         }
+    }
+
+    #[test]
+    fn acb_names_waves_through_synths_and_sequences() {
+        let s = AcbSpec {
+            waves: vec![(2, false, 0), (2, false, 1), (2, false, 2)],
+            // a synth of a synth; a sequence whose track plays a synth and a waveform
+            cues: vec![("deep", 2, 0), ("song", 3, 0)],
+            synths: vec![vec![(2, 1)], vec![(1, 0)], vec![(1, 1)]],
+            sequences: vec![vec![0]],
+            tracks: vec![vec![(2, 2), (1, 2)]],
+            ..AcbSpec::default()
+        };
+        let acb = read(&acb_bytes(&s)).unwrap();
+        assert_eq!(acb.name_of(0, false), Some("deep"));
+        assert_eq!(acb.name_of(1, false), Some("song"));
+        assert_eq!(acb.name_of(2, false), Some("song #2"));
+    }
+
+    #[test]
+    fn acb_with_a_raw_stream_header_pairs_by_it() {
+        let s = AcbSpec {
+            waves: vec![(2, true, 0)],
+            stream: Some(awb_bytes(&[b"stream wave"], 32, 4)),
+            raw_stream_header: true,
+            ..AcbSpec::default()
+        };
+        let b = acb_bytes(&s);
+        let old = s.stream.unwrap();
+        let acb = read(&b).unwrap();
+        assert!(acb.stream_hashes.is_empty());
+        assert!(acb.pairs(&b, &old));
+        let new = crate::awb::replace(&old, &BTreeMap::from([(0, vec![1u8; 99])])).unwrap();
+        let out = with_stream(&b, &old, &new).unwrap();
+        assert!(read(&out).unwrap().pairs(&out, &new));
     }
 
     #[test]

@@ -670,6 +670,12 @@ pub struct AcbSpec {
     pub memory: Option<Vec<u8>>,
     /// The streamed bank beside the sheet: its first bytes and MD5 are kept.
     pub stream: Option<Vec<u8>>,
+    /// Keep the streamed bank's first bytes raw instead of in a `Header` table, and no MD5.
+    pub raw_stream_header: bool,
+    /// Sequence rows: their track indices.
+    pub sequences: Vec<Vec<u16>>,
+    /// Track rows: the (type, index) of their note-on commands.
+    pub tracks: Vec<Vec<(u16, u16)>>,
 }
 
 /// A CRI cue sheet ([`crate::acb`]) as the samples lay it out, built with `utf::build`.
@@ -762,6 +768,10 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
         spec.synths.len(),
     );
     let (header, hash) = match &spec.stream {
+        Some(s) if spec.raw_stream_header => {
+            let first = crate::awb::read(s).unwrap().entries[0].start;
+            (s[..first].to_vec(), Vec::new())
+        }
         Some(s) => {
             let first = crate::awb::read(s).unwrap().entries[0].start;
             (
@@ -790,6 +800,49 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
         }
         None => (Vec::new(), Vec::new()),
     };
+    let sequences = build(
+        "Sequence",
+        &[per(
+            "TrackIndex",
+            Type::Data,
+            spec.sequences
+                .iter()
+                .map(|t| Cell::Data(t.iter().flat_map(|i| i.to_be_bytes()).collect()))
+                .collect(),
+        )],
+        spec.sequences.len(),
+    );
+    let tracks = build(
+        "Track",
+        &[per(
+            "EventIndex",
+            Type::U16,
+            (0..spec.tracks.len()).map(|i| int(i as u64)).collect(),
+        )],
+        spec.tracks.len(),
+    );
+    let events = build(
+        "TrackEvent",
+        &[per(
+            "Command",
+            Type::Data,
+            spec.tracks
+                .iter()
+                .map(|notes| {
+                    // a wait command first, then the note-ons, then the end
+                    let mut c = vec![0x07, 0xD1, 4, 0, 0, 0, 0];
+                    for (t, i) in notes {
+                        c.extend([0x07, 0xD0, 4]);
+                        c.extend(t.to_be_bytes());
+                        c.extend(i.to_be_bytes());
+                    }
+                    c.extend([0, 0, 0]);
+                    Cell::Data(c)
+                })
+                .collect(),
+        )],
+        spec.tracks.len(),
+    );
     let data = |v: Vec<u8>| per("", Type::Data, vec![Cell::Data(v)]);
     let mut cols = Vec::new();
     for (name, v) in [
@@ -797,6 +850,9 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
         ("CueTable", cues),
         ("CueNameTable", names),
         ("SynthTable", synths),
+        ("SequenceTable", sequences),
+        ("TrackTable", tracks),
+        ("TrackEventTable", events),
         ("StreamAwbAfs2Header", header),
         ("StreamAwbHash", hash),
         ("AwbFile", spec.memory.clone().unwrap_or_default()),
