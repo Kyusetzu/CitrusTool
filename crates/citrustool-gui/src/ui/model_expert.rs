@@ -2698,27 +2698,47 @@ fn key_editor(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<KeyAct
                 .id_salt("model-key-value"),
         ))
         .labelled_by(label.id);
+        // a write reloads the file, which would let go of material changes not saved
+        let staged = !open.edits.is_empty();
+        let held = "Save or discard the material changes first";
         if ui
-            .add(widgets::filled(&t, "Write key").icon(Icon::Save))
+            .add_enabled(!staged, widgets::filled(&t, "Write key").icon(Icon::Save))
             .on_hover_text(format!("Write this key into {file} now"))
+            .on_disabled_hover_text(held)
             .clicked()
         {
+            // what is as it was filled in stays as stored
+            let (frame_was, value_was) = key_texts(&track, row).unwrap_or_default();
             let number = |s: &str| s.trim().parse::<f32>().ok().filter(|v| v.is_finite());
-            match (number(&curves.key_value), number(&curves.key_frame)) {
-                (Some(v), frame) => {
-                    let v = if degrees { v.to_radians() } else { v };
-                    out = Some(KeyAction::Write(Some(v), if ends { None } else { frame }));
-                }
-                (None, _) => {
+            let value = (curves.key_value.trim() != value_was).then(|| number(&curves.key_value));
+            let frame =
+                (!ends && curves.key_frame.trim() != frame_was).then(|| number(&curves.key_frame));
+            match (value, frame) {
+                (Some(None), _) | (_, Some(None)) => {
                     open.status = Some(crate::state::Status::Error(
-                        "The value is not a number.".to_string(),
+                        "The frame or value is not a number.".to_string(),
                     ));
+                }
+                (None, None) => {
+                    open.status = Some(crate::state::Status::Info(
+                        "Nothing to write: the key is as stored.".to_string(),
+                    ));
+                }
+                (value, frame) => {
+                    let value = value
+                        .flatten()
+                        .map(|v| if degrees { v.to_radians() } else { v });
+                    out = Some(KeyAction::Write(value, frame.flatten()));
                 }
             }
         }
         if ui
-            .add(widgets::text(&t, "Restore original").icon(Icon::History))
+            .add_enabled(
+                !staged,
+                widgets::text(&t, "Restore original").icon(Icon::History),
+            )
             .on_hover_text(format!("Put {file} back as it was before the first change"))
+            .on_disabled_hover_text(held)
             .clicked()
         {
             out = Some(KeyAction::Restore);
@@ -5145,6 +5165,85 @@ mod tests {
         assert_eq!(
             std::fs::read(&path).unwrap(),
             citrustool_h3d::testing::bch_animated()
+        );
+    }
+
+    #[test]
+    fn a_key_as_stored_writes_nothing_and_staged_changes_hold_the_buttons() {
+        let (_f, path, mut h) = bch_curves();
+        h.get_by_label("90.0°").click();
+        h.run();
+        h.get_by_label("Write key").click();
+        h.run();
+        assert!(
+            matches!(&open(&h).status, Some(crate::state::Status::Info(s)) if s.contains("Nothing to write")),
+            "{:?}",
+            open(&h).status
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            citrustool_h3d::testing::bch_animated()
+        );
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .edits
+            .shown
+            .push(("body".into(), false));
+        h.run();
+        assert!(h.get_by_label("Write key").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_key_of_an_animation_in_another_file_goes_into_that_file() {
+        let f = fixture();
+        let dir = f.dir.path().join("project");
+        let model = dir.join("0000/romfs/Model/thing.bch");
+        let other = dir.join("0000/romfs/Anim/moves.bch");
+        for p in [&model, &other] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&model, citrustool_h3d::testing::bch_model()).unwrap();
+        std::fs::write(&other, citrustool_h3d::testing::bch_animated()).unwrap();
+        let state = state_at(&f, "project/");
+        let mut h = super::super::tests::harness_sized(state, 0.25, egui::vec2(1440.0, 1000.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("thing.bch").click();
+        h.run();
+        expert(&mut h);
+        h.get_by_label("Animation curves").click();
+        h.run();
+        let wave = open(&h)
+            .player
+            .choices
+            .iter()
+            .position(|c| c.name == "wave" && c.file.ends_with("moves.bch"))
+            .expect("wave from the other file");
+        h.state_mut().model_panes[0].choose_animation(Some(wave));
+        h.run();
+        show_track(&mut h, "arm", "rotate Z");
+        h.get_by_label("90.0°").click();
+        h.run();
+        h.state_mut().model_panes[0]
+            .open
+            .as_mut()
+            .unwrap()
+            .curves
+            .as_mut()
+            .unwrap()
+            .key_value = "30".into();
+        h.run();
+        h.get_by_label("Write key").click();
+        h.run();
+        assert_eq!(
+            turn_at(&std::fs::read(&other).unwrap(), 1),
+            30f32.to_radians()
+        );
+        assert_eq!(
+            std::fs::read(&model).unwrap(),
+            citrustool_h3d::testing::bch_model()
         );
     }
 
