@@ -627,3 +627,183 @@ pub fn panics_on_mutations(
     std::panic::set_hook(hook);
     out
 }
+
+/// A CRI wave bank (`AFS2`) of `waves` with IDs 0, 1, …, aligned to `align`, with `osize`-byte
+/// offsets and 2-byte IDs ([`crate::awb`]).
+pub fn awb_bytes(waves: &[&[u8]], align: u16, osize: u8) -> Vec<u8> {
+    let n = waves.len();
+    let os = usize::from(osize);
+    let mut b = b"AFS2".to_vec();
+    b.extend_from_slice(&[1, osize, 2, 0]);
+    b.extend_from_slice(&(n as u32).to_le_bytes());
+    b.extend_from_slice(&align.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    for k in 0..n {
+        b.extend_from_slice(&(k as u16).to_le_bytes());
+    }
+    let offsets_at = b.len();
+    b.resize(offsets_at + (n + 1) * os, 0);
+    let mut ends = vec![b.len() as u64];
+    for w in waves {
+        let start = (b.len() as u64).next_multiple_of(u64::from(align.max(1))) as usize;
+        b.resize(start, 0);
+        b.extend_from_slice(w);
+        ends.push(b.len() as u64);
+    }
+    for (k, e) in ends.iter().enumerate() {
+        let at = offsets_at + k * os;
+        b[at..at + os].copy_from_slice(&e.to_le_bytes()[..os]);
+    }
+    b
+}
+
+/// What [`acb_bytes`] builds a cue sheet of.
+#[derive(Debug, Clone, Default)]
+pub struct AcbSpec {
+    /// Waveform rows: (encode type, streaming, ID in its bank).
+    pub waves: Vec<(u8, bool, u16)>,
+    /// Cues in name order: (name, reference type, reference index).
+    pub cues: Vec<(&'static str, u8, u16)>,
+    /// Synth rows: their (type, index) reference items.
+    pub synths: Vec<Vec<(u16, u16)>>,
+    /// The memory wave bank (`AwbFile`).
+    pub memory: Option<Vec<u8>>,
+    /// The streamed bank beside the sheet: its first bytes and MD5 are kept.
+    pub stream: Option<Vec<u8>>,
+}
+
+/// A CRI cue sheet ([`crate::acb`]) as the samples lay it out, built with `utf::build`.
+pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
+    use citrustool_archive::utf::{Cell, Col, Storage, Type, build};
+    use md5::Digest;
+    let per = |name: &str, ty: Type, v: Vec<Cell>| Col::new(name, Storage::PerRow, ty, v);
+    let int = |v: u64| Cell::Int(v);
+    let w = &spec.waves;
+    let waves = build(
+        "Waveform",
+        &[
+            per(
+                "EncodeType",
+                Type::U8,
+                w.iter().map(|x| int(u64::from(x.0))).collect(),
+            ),
+            per(
+                "Streaming",
+                Type::U8,
+                w.iter().map(|x| int(u64::from(x.1))).collect(),
+            ),
+            per(
+                "MemoryAwbId",
+                Type::U16,
+                w.iter()
+                    .map(|x| int(if x.1 { 0xFFFF } else { u64::from(x.2) }))
+                    .collect(),
+            ),
+            per(
+                "StreamAwbId",
+                Type::U16,
+                w.iter()
+                    .map(|x| int(if x.1 { u64::from(x.2) } else { 0xFFFF }))
+                    .collect(),
+            ),
+        ],
+        w.len(),
+    );
+    let c = &spec.cues;
+    let cues = build(
+        "Cue",
+        &[
+            per(
+                "ReferenceType",
+                Type::U8,
+                c.iter().map(|x| int(u64::from(x.1))).collect(),
+            ),
+            per(
+                "ReferenceIndex",
+                Type::U16,
+                c.iter().map(|x| int(u64::from(x.2))).collect(),
+            ),
+        ],
+        c.len(),
+    );
+    let names = build(
+        "CueName",
+        &[
+            per(
+                "CueName",
+                Type::Str,
+                c.iter().map(|x| Cell::Str(x.0.to_string())).collect(),
+            ),
+            per(
+                "CueIndex",
+                Type::U16,
+                (0..c.len()).map(|i| int(i as u64)).collect(),
+            ),
+        ],
+        c.len(),
+    );
+    let synths = build(
+        "Synth",
+        &[per(
+            "ReferenceItems",
+            Type::Data,
+            spec.synths
+                .iter()
+                .map(|items| {
+                    Cell::Data(
+                        items
+                            .iter()
+                            .flat_map(|(t, i)| [t.to_be_bytes(), i.to_be_bytes()].concat())
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )],
+        spec.synths.len(),
+    );
+    let (header, hash) = match &spec.stream {
+        Some(s) => {
+            let first = crate::awb::read(s).unwrap().entries[0].start;
+            (
+                build(
+                    "Header",
+                    &[per(
+                        "Header",
+                        Type::Data,
+                        vec![Cell::Data(s[..first].to_vec())],
+                    )],
+                    1,
+                ),
+                build(
+                    "StreamAwb",
+                    &[
+                        per("Name", Type::Str, vec![Cell::Str("stream".into())]),
+                        per(
+                            "Hash",
+                            Type::Data,
+                            vec![Cell::Data(md5::Md5::digest(s).to_vec())],
+                        ),
+                    ],
+                    1,
+                ),
+            )
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let data = |v: Vec<u8>| per("", Type::Data, vec![Cell::Data(v)]);
+    let mut cols = Vec::new();
+    for (name, v) in [
+        ("WaveformTable", waves),
+        ("CueTable", cues),
+        ("CueNameTable", names),
+        ("SynthTable", synths),
+        ("StreamAwbAfs2Header", header),
+        ("StreamAwbHash", hash),
+        ("AwbFile", spec.memory.clone().unwrap_or_default()),
+    ] {
+        let mut c = data(v);
+        c.name = name.to_string();
+        cols.push(c);
+    }
+    build("Header", &cols, 1)
+}

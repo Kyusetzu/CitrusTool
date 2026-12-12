@@ -19,6 +19,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 sha2.workspace = true
+md-5.workspace = true
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "ogg", "vorbis", "mp3"] }
 
 [dev-dependencies]

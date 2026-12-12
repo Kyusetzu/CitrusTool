@@ -836,6 +836,7 @@ dependencies = [
  "citrustool-archive",
  "citrustool-audio",
  "citrustool-texture",
+ "md-5",
  "serde",
  "sha2",
  "symphonia",
