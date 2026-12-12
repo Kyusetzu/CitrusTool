@@ -329,14 +329,22 @@ impl AnimPatch {
                 }
             }
         }
-        // key bytes that two segments reach: an edit of one would change the other
+        // bytes an edit may write (keys, a quantised segment's scale and offset, a constant)
+        // that two segments reach: an edit of one would change the other
         let mut ranges: Vec<(u32, u32, u32, usize)> = curves
             .iter()
             .flat_map(|(&h, p)| {
-                p.segs.iter().enumerate().filter_map(move |(i, s)| {
-                    let at = s.keys?;
-                    let len = (s.count * KEY_SIZE[usize::from(s.format)]) as u32;
-                    (len > 0).then_some((at, at + len, h, i))
+                p.segs.iter().enumerate().flat_map(move |(i, s)| {
+                    let keys = s.keys.and_then(|at| {
+                        let len = (s.count * KEY_SIZE[usize::from(s.format)]) as u32;
+                        (len > 0).then_some((at, at + len, h, i))
+                    });
+                    let fields = if s.format == 8 {
+                        Some((s.header + 28, s.header + 32, h, i))
+                    } else {
+                        value_bits(s.format).map(|_| (s.scales, s.scales + 8, h, i))
+                    };
+                    keys.into_iter().chain(fields)
                 })
             })
             .collect();
@@ -500,7 +508,7 @@ impl AnimPatch {
             )));
         }
         if s.shared_keys {
-            return Err(refuse("its keys are shared with another curve"));
+            return Err(refuse("its keys or segment are shared with another curve"));
         }
         let before = self.decoded(&s, i);
         let mut requantised = false;
@@ -1198,6 +1206,36 @@ mod tests {
             why.to_string().contains("shared with another curve"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn segments_two_older_curves_share_are_refused() {
+        // channel 4's wrapper names channel 5's segments: the constant would change both
+        let z = CurveSpec {
+            end: 10.0,
+            segments: vec![CurveSpec {
+                format: 8,
+                keys: vec![[0, 9.0f32.to_bits(), 0, 0]],
+                ..CurveSpec::floats(20.0, 30.0, 0, &[])
+            }],
+            ..steps()
+        };
+        let b = arm(0x08, z);
+        let p = AnimPatch::new(&b).unwrap();
+        let (y, z) = (header_of(&p, 4), header_of(&p, 5));
+        let main = Bch::parse(&b).unwrap().span(Section::Main).offset as usize;
+        let mut one = b.clone();
+        let (from, to) = (main + z as usize + 12, main + y as usize + 12);
+        let words = one[from..from + 8].to_vec();
+        one[to..to + 8].copy_from_slice(&words);
+        assert_eq!(read_keys(&one, 4), read_keys(&one, 5));
+        for k in [1, 3] {
+            let why = edited(&one, &[key(5, k, Some(4.0), None)]).unwrap_err();
+            assert!(
+                why.to_string().contains("shared with another curve"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
