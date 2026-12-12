@@ -1557,6 +1557,36 @@ mod tests {
     }
 
     #[test]
+    fn anim_set_writes_into_an_archive_member() {
+        use citrustool_archive::testing::rzpk_bytes;
+        use citrustool_h3d::testing::bch_animated;
+        let member = "0000/romfs/a/c.rzpk::m.bch";
+        let archive = rzpk_bytes(true, (1, 2), &[("m.bch", &bch_animated())]);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/c.rzpk", archive.clone())]));
+        let flags = KeyFlags {
+            animation: "wave".into(),
+            kind: Some(citrustool_model::anim::Kind::Skeletal),
+            target: "arm".into(),
+            curve: "rotate Z".into(),
+            key: 0,
+            value: 0.5,
+            frame: None,
+            dry_run: false,
+        };
+        let text = set_key(dir.path(), member, &flags).unwrap();
+        assert!(text.contains("Changed"), "{text}");
+        let p = ModelProject::open(dir.path()).unwrap();
+        let now = p.read(member).unwrap();
+        let played = citrustool_model::bch::animations(&now).unwrap();
+        assert!(format!("{:?}", played[0]).contains("value: 0.5"));
+        restore_model(dir.path(), member).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("0000/romfs/a/c.rzpk")).unwrap(),
+            archive
+        );
+    }
+
+    #[test]
     fn edits_on_the_command_line_parse_or_say_why_not() {
         let c = parse_color_edit("a.b.constant2=00FF0080").unwrap();
         assert_eq!(c.material, "a.b");
