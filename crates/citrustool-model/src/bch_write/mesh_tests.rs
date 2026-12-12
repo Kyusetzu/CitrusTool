@@ -1480,3 +1480,24 @@ fn two_meshes_grow_in_one_import() {
     assert_ne!(a, b2);
     assert_eq!(h3d::reloc_check(&done.bytes).unwrap().outside, 0);
 }
+
+#[test]
+fn a_buffer_not_in_first_use_order_comes_back_byte_for_byte() {
+    for compat in [0x22u8, 0x21, 0x07, 0x04] {
+        let mut s = plain_scene();
+        // the triangles use vertex 3 first: the reader numbers it 0
+        s.models[0].meshes[0].indices = vec![3, 1, 2, 2, 1, 0];
+        let b = file(compat, &s);
+        let done = run(&b, &exported(&b));
+        assert_eq!(done.report.done.len(), 2, "{compat:#x}: {:?}", done.report);
+        assert!(done.bytes == b, "{compat:#x}");
+        // an edit still reads back as imported
+        let mut gltf = only(exported(&b), &[0]);
+        gltf.meshes[0].positions[0] = [3.5, 2.0, 3.0];
+        let done = run(&b, &gltf);
+        assert!(near(
+            scene_meshes(&done.bytes)[0].positions[0],
+            [3.5, 2.0, 3.0]
+        ));
+    }
+}

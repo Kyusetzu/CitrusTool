@@ -620,6 +620,40 @@ fn take_vertices(
     Ok(out)
 }
 
+/// The buffer place of each (vertex, part) of `order`, where every vertex of the file is the
+/// reader's: the reader numbers a mesh's vertices part by part in the order its indices first
+/// use them, so vertex i of an unedited export is buffer vertex `first[i]`. None unless the file
+/// has as many vertices as the reader gave, every pair is its part's own, and the places are
+/// each buffer vertex once.
+fn buffer_places(h: &H3dMesh, order: &[(u32, usize)], vertices: usize) -> Option<Vec<u32>> {
+    let mut first: Vec<(u32, usize)> = Vec::new();
+    for (sub, s) in h.submeshes.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for d in &s.draws {
+            for &i in &d.indices {
+                if seen.insert(i) {
+                    first.push((i, sub));
+                }
+            }
+        }
+    }
+    if first.len() != vertices || order.len() != h.vertices as usize {
+        return None;
+    }
+    let mut used = vec![false; order.len()];
+    order
+        .iter()
+        .map(|&(i, sub)| {
+            let &(place, own) = first.get(i as usize)?;
+            let slot = used.get_mut(place as usize)?;
+            (own == sub && !*slot).then(|| {
+                *slot = true;
+                place
+            })
+        })
+        .collect()
+}
+
 /// Encodes a mesh's vertices and triangles in its layout.
 fn encode(
     mesh: &GltfMesh,
@@ -737,6 +771,20 @@ fn encode(
             });
             lists[sub].push(new);
         }
+    }
+    // where the file's vertex i (as the reader numbers them) is each part's own, it goes back
+    // to its place in the buffer: an unedited mesh keeps its buffer's order
+    if let Some(places) = buffer_places(h, &order, mesh.positions.len()) {
+        let mut sorted = vec![(0u32, 0usize); order.len()];
+        for (k, &pair) in order.iter().enumerate() {
+            sorted[places[k] as usize] = pair;
+        }
+        for list in &mut lists {
+            for v in list.iter_mut() {
+                *v = places[*v as usize];
+            }
+        }
+        order = sorted;
     }
     let attr = |input: u8| {
         l.attribute(input)
