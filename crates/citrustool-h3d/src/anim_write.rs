@@ -243,6 +243,9 @@ pub struct AnimPatch {
     /// half the step it was stored with (a later re-quantising adds half the final step).
     wanted: Vec<(KeyEdit, f32)>,
     notes: Vec<KeyNote>,
+    /// The bytes the edit under way overwrote, each with its place: a refused edit puts them
+    /// back.
+    undo: Vec<(usize, Vec<u8>)>,
 }
 
 impl AnimPatch {
@@ -367,6 +370,7 @@ impl AnimPatch {
             touched: Vec::new(),
             wanted: Vec::new(),
             notes: Vec::new(),
+            undo: Vec::new(),
         })
     }
 
@@ -385,14 +389,26 @@ impl AnimPatch {
         decode_raw(s.format, &self.patch.bytes()[p..p + size])
     }
 
+    /// Writes `new` at file position `at`, keeping what it overwrites for [`AnimPatch::set`]
+    /// to put back if the edit is refused.
+    fn put(&mut self, at: usize, new: &[u8]) -> Result<(), H3dError> {
+        let old = self
+            .patch
+            .bytes()
+            .get(at..at + new.len())
+            .map(<[u8]>::to_vec);
+        self.patch.put(at, new)?;
+        self.undo.push((at, old.expect("put checks the range")));
+        self.touched.push(at..at + new.len());
+        Ok(())
+    }
+
     fn put_raw(&mut self, s: &Seg, i: usize, k: RawKey) -> Result<(), H3dError> {
         let size = KEY_SIZE[usize::from(s.format)];
         let p = self.main + s.keys.expect("keys") as usize + i * size;
         let mut b = self.patch.bytes()[p..p + size].to_vec();
         encode_raw(s.format, k, &mut b);
-        self.patch.put(p, &b)?;
-        self.touched.push(p..p + size);
-        Ok(())
+        self.put(p, &b)
     }
 
     /// A key's (frame, value) as the reader decodes it.
@@ -416,8 +432,22 @@ impl AnimPatch {
         }
     }
 
-    /// Changes one key; nothing is written past the patch until [`AnimPatch::finish`].
+    /// Changes one key; nothing is written past the patch until [`AnimPatch::finish`]. A
+    /// refused edit leaves the patch as it was.
     pub fn set(&mut self, e: &KeyEdit) -> Result<KeyNote, H3dError> {
+        self.undo.clear();
+        let touched = self.touched.len();
+        let done = self.edit(e);
+        if done.is_err() {
+            for (at, old) in std::mem::take(&mut self.undo).into_iter().rev() {
+                self.patch.put(at, &old)?;
+            }
+            self.touched.truncate(touched);
+        }
+        done
+    }
+
+    fn edit(&mut self, e: &KeyEdit) -> Result<KeyNote, H3dError> {
         if e.value.is_none() && e.frame.is_none() {
             return Err(refuse("give a value or a frame"));
         }
@@ -493,8 +523,7 @@ impl AnimPatch {
                 } else {
                     value.to_bits()
                 };
-                self.patch.put(at, &bits.to_le_bytes())?;
-                self.touched.push(at..at + 4);
+                self.put(at, &bits.to_le_bytes())?;
             } else if value_bits(s.format).is_none() {
                 let mut k = self.raw(&s, i);
                 if value != before.1 {
@@ -615,8 +644,7 @@ impl AnimPatch {
         let at = self.main + s.scales as usize;
         let mut q = scale.to_le_bytes().to_vec();
         q.extend(offset.to_le_bytes());
-        self.patch.put(at, &q)?;
-        self.touched.push(at..at + 8);
+        self.put(at, &q)?;
         let mut moved = 0.0f32;
         for (j, &n) in raws.iter().enumerate() {
             let mut k = self.raw(s, j);
@@ -1170,6 +1198,19 @@ mod tests {
             why.to_string().contains("shared with another curve"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_refused_edit_leaves_nothing_behind() {
+        let b = arm(0x22, steps());
+        // a span of 6e38 overflows f32 in the decode: the value is refused after the frame moved
+        let first = key(3, 0, Some(-3e38), None);
+        let mut p = AnimPatch::new(&b).unwrap();
+        p.set(&first).unwrap();
+        let why = p.set(&key(3, 1, Some(3e38), Some(6.0))).unwrap_err();
+        assert!(why.to_string().contains("cannot hold"), "{why}");
+        let (got, want) = (p.finish().unwrap(), edited(&b, &[first]).unwrap());
+        assert!(got.bytes == want.bytes && got.notes == want.notes);
     }
 
     #[test]
