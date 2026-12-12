@@ -274,8 +274,10 @@ impl AudioPane {
         })
     }
 
+    /// When the file at `path` last changed: a member's top file, which every write rewrites.
     fn stamp(&self, path: &str) -> Option<std::time::SystemTime> {
-        std::fs::metadata(self.project.join(path))
+        let file = path.split_once("::").map_or(path, |(f, _)| f);
+        std::fs::metadata(self.project.join(file))
             .and_then(|m| m.modified())
             .ok()
     }
@@ -1831,6 +1833,35 @@ mod tests {
     }
 
     #[test]
+    fn cri_waves_play_and_replace_in_the_simple_view() {
+        use citrustool_audio::project::Holder;
+        let dir = citrustool_audio::testing::cri_project();
+        let mut pane = AudioPane::open(dir.path()).unwrap();
+        let bank = citrustool_audio::project::AudioProject::open(dir.path())
+            .unwrap()
+            .files()
+            .into_iter()
+            .find(|f| f.holder == Holder::CriBank)
+            .unwrap()
+            .path;
+        pane.choose(&bank);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.items[0].name, "song");
+        assert!(!open.changed);
+        assert_eq!(pane.pcm().unwrap()[0].len(), 9000);
+        let wav = dir.path().join("mine.wav");
+        let tone = citrustool_audio::testing::cri_tone(16_000, 500.0);
+        std::fs::write(&wav, citrustool_audio::wav::write(32_000, &[tone], None)).unwrap();
+        pane.replace_with(&wav);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.changed, "{:?}", pane.status);
+        assert_eq!(
+            (open.items[0].name.as_str(), open.items[0].samples),
+            ("song", 16_000)
+        );
+    }
+
+    #[test]
     fn opening_reads_the_file_once() {
         let dir = citrustool_audio::testing::sample_project();
         let mut pane = AudioPane::open(dir.path()).unwrap();
@@ -1857,6 +1888,7 @@ mod tests {
             tracks: Vec::new(),
             track_volumes: Vec::new(),
             used_by: Vec::new(),
+            codec: None,
         };
         let mut f = EditForm::of(&item, 1000);
         assert_eq!(f.loop_range, (200, 1000));

@@ -111,6 +111,8 @@ pub struct AudioItem {
     pub track_volumes: Vec<u8>,
     /// What plays a wave (sounds and banks).
     pub used_by: Vec<String>,
+    /// A CRI wave's codec ("HCA", "ADX", "CWAV"); None for the 3DS's own files.
+    pub codec: Option<&'static str>,
 }
 
 /// The name a file's imported audio is kept under: a GARC member's `::` becomes `@-` and a `@`
@@ -184,11 +186,12 @@ impl AudioItem {
 
     /// The facts, the rate with or without thousands separators.
     fn fact_parts(&self, grouped: bool) -> Vec<String> {
-        let mut parts = vec![if self.channels == 1 {
+        let mut parts: Vec<String> = self.codec.map(str::to_string).into_iter().collect();
+        parts.push(if self.channels == 1 {
             "1 channel".to_string()
         } else {
             format!("{} channels", self.channels)
-        }];
+        });
         match self.tracks.len() {
             0 => {}
             1 => parts.push("1 track".into()),
@@ -1112,6 +1115,7 @@ fn wave_item(path: &str, name: String, wave: Option<(usize, usize)>, w: &cwav::W
         tracks: Vec::new(),
         track_volumes: Vec::new(),
         used_by: Vec::new(),
+        codec: None,
     }
 }
 
@@ -1164,6 +1168,7 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
                     .collect(),
                 track_volumes: cstm::tracks(&s).iter().map(|t| t.volume).collect(),
                 used_by: Vec::new(),
+                codec: None,
             }])
         }
         Holder::Archive => {
@@ -1199,6 +1204,7 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
                     tracks: Vec::new(),
                     track_volumes: Vec::new(),
                     used_by: w.used_by,
+                    codec: None,
                 });
             }
             Ok(out)
@@ -1285,6 +1291,7 @@ fn cri_items(
             tracks: Vec::new(),
             track_volumes: Vec::new(),
             used_by: Vec::new(),
+            codec: Some(f.codec.name()),
         });
     }
     name_waves(&mut items, &named);
@@ -2061,60 +2068,7 @@ mod track_tests {
         assert!(neighbour.is_file(), "another file's audio");
     }
 
-    const CPK: &str = "0000/romfs/s.cpk";
-
-    fn cri_tone(n: usize, f: f64) -> Vec<i16> {
-        tone(n, 32_000, f, 9000.0)
-    }
-
-    /// A CPK of: 0 a sheet keeping an HCA and an ADX wave in a bank, 1 a sheet streaming bank 2
-    /// (one HCA wave), 2 that bank, 3 a sheet keeping two HCA waves in a CPK of waves.
-    fn cri_project() -> tempfile::TempDir {
-        use crate::testing::{AcbSpec, acb_bytes, adx_wave, awb_bytes, hca_wave};
-        use citrustool_archive::testing::cpk_bytes;
-        let hca = hca_wave(&[cri_tone(6000, 440.0)], Some((0, 6000)));
-        let adx = adx_wave(&[cri_tone(3000, 300.0)], None);
-        let memory = acb_bytes(&AcbSpec {
-            waves: vec![(2, false, 0), (0, false, 1)],
-            cues: vec![("jump", 1, 0), ("voice", 1, 1)],
-            memory: Some(awb_bytes(&[&hca, &adx], 32, 4)),
-            ..AcbSpec::default()
-        });
-        let bank = awb_bytes(&[&hca_wave(&[cri_tone(9000, 220.0)], None)], 32, 4);
-        let streamed = acb_bytes(&AcbSpec {
-            waves: vec![(2, true, 0)],
-            cues: vec![("song", 1, 0)],
-            stream: Some(bank.clone()),
-            ext_loops: true,
-            ..AcbSpec::default()
-        });
-        let waves = cpk_bytes(0x20, &[(&hca, hca.len() as u64), (&hca, hca.len() as u64)]);
-        let in_cpk = acb_bytes(&AcbSpec {
-            waves: vec![(2, false, 0), (2, false, 1)],
-            cues: vec![("a", 1, 0), ("b", 1, 1)],
-            memory: Some(waves),
-            ..AcbSpec::default()
-        });
-        let cpk = cpk_bytes(
-            0x20,
-            &[
-                (&memory, memory.len() as u64),
-                (&streamed, streamed.len() as u64),
-                (&bank, bank.len() as u64),
-                (&in_cpk, in_cpk.len() as u64),
-            ],
-        );
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("citrus.toml"),
-            "[[content]]\nfolder = \"0000\"\n",
-        )
-        .unwrap();
-        let full = dir.path().join(CPK);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(full, cpk).unwrap();
-        dir
-    }
+    use crate::testing::{CRI_CPK as CPK, cri_project, cri_tone};
 
     fn sine(n: usize) -> Audio {
         Audio {
@@ -2179,6 +2133,8 @@ mod track_tests {
         p.replace(&item, &sine(12_000), &Edit::default()).unwrap();
         let now = p.items(&at).unwrap();
         assert_eq!((now[0].name.as_str(), now[0].samples), ("song", 12_000));
+        assert!(p.changed(&at), "the bank");
+        assert!(p.changed(&at.replace("::2", "::1")), "its sheet");
         let bank = members::read(&p.root, &at).unwrap();
         let sheet_at = at.replace("::2", "::1");
         let sheet = members::read(&p.root, &sheet_at).unwrap();

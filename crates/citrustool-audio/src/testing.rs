@@ -955,3 +955,60 @@ pub fn adx_wave(pcm: &[Vec<i16>], looping: Option<(u32, u32)>) -> Vec<u8> {
     h[2..4].copy_from_slice(&((at + 2) as u16).to_be_bytes());
     crate::adx::encode(&h, pcm, looping).unwrap()
 }
+
+/// The CPK of [`cri_project`].
+pub const CRI_CPK: &str = "0000/romfs/s.cpk";
+
+/// A sine of `n` samples at 32 kHz.
+pub fn cri_tone(n: usize, f: f64) -> Vec<i16> {
+    tone(n, 32_000, f, 9000.0)
+}
+
+/// A CPK of: 0 a sheet keeping an HCA and an ADX wave in a bank, 1 a sheet streaming bank 2
+/// (one HCA wave), 2 that bank, 3 a sheet keeping two HCA waves in a CPK of waves.
+pub fn cri_project() -> tempfile::TempDir {
+    use crate::testing::{AcbSpec, acb_bytes, adx_wave, awb_bytes, hca_wave};
+    use citrustool_archive::testing::cpk_bytes;
+    let hca = hca_wave(&[cri_tone(6000, 440.0)], Some((0, 6000)));
+    let adx = adx_wave(&[cri_tone(3000, 300.0)], None);
+    let memory = acb_bytes(&AcbSpec {
+        waves: vec![(2, false, 0), (0, false, 1)],
+        cues: vec![("jump", 1, 0), ("voice", 1, 1)],
+        memory: Some(awb_bytes(&[&hca, &adx], 32, 4)),
+        ..AcbSpec::default()
+    });
+    let bank = awb_bytes(&[&hca_wave(&[cri_tone(9000, 220.0)], None)], 32, 4);
+    let streamed = acb_bytes(&AcbSpec {
+        waves: vec![(2, true, 0)],
+        cues: vec![("song", 1, 0)],
+        stream: Some(bank.clone()),
+        ext_loops: true,
+        ..AcbSpec::default()
+    });
+    let waves = cpk_bytes(0x20, &[(&hca, hca.len() as u64), (&hca, hca.len() as u64)]);
+    let in_cpk = acb_bytes(&AcbSpec {
+        waves: vec![(2, false, 0), (2, false, 1)],
+        cues: vec![("a", 1, 0), ("b", 1, 1)],
+        memory: Some(waves),
+        ..AcbSpec::default()
+    });
+    let cpk = cpk_bytes(
+        0x20,
+        &[
+            (&memory, memory.len() as u64),
+            (&streamed, streamed.len() as u64),
+            (&bank, bank.len() as u64),
+            (&in_cpk, in_cpk.len() as u64),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    let full = dir.path().join(CRI_CPK);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, cpk).unwrap();
+    dir
+}

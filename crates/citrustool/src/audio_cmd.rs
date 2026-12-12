@@ -277,6 +277,35 @@ mod tests {
     }
 
     #[test]
+    fn audio_list_shows_cri_waves() {
+        let dir = citrustool_audio::testing::cri_project();
+        let files = list_audio(dir.path(), None).unwrap();
+        assert!(files.contains("Wave bank"), "{files}");
+        assert!(files.contains("Cue sheet"), "{files}");
+        let cue = files
+            .lines()
+            .find(|l| l.starts_with("Cue sheet"))
+            .and_then(|l| l.split_whitespace().last())
+            .unwrap();
+        let waves = list_audio(dir.path(), Some(cue)).unwrap();
+        assert!(
+            waves.contains("jump") && waves.contains("HCA · 1 channel"),
+            "{waves}"
+        );
+        assert!(
+            waves.contains("voice") && waves.contains("ADX · 1 channel"),
+            "{waves}"
+        );
+        let bank = files
+            .lines()
+            .find(|l| l.starts_with("Wave bank"))
+            .and_then(|l| l.split_whitespace().last())
+            .unwrap();
+        let waves = list_audio(dir.path(), Some(bank)).unwrap();
+        assert!(waves.contains("song") && waves.contains("HCA"), "{waves}");
+    }
+
+    #[test]
     fn replace_with_flags_then_restore() {
         let dir = sample_project();
         let src = dir.path().join("../new-theme.wav");

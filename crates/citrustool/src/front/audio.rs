@@ -22,6 +22,8 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Banner => "Title banner sound",
         Holder::Wave => "Sound",
         Holder::WaveArchive => "Wave archive",
+        Holder::CriBank => "Wave bank",
+        Holder::CriCue => "Cue sheet",
     }
 }
 
@@ -263,6 +265,7 @@ mod tests {
                 .collect(),
             track_volumes: vec![127; tracks],
             used_by: Vec::new(),
+            codec: None,
         }
     }
 
