@@ -1243,12 +1243,13 @@ fn key_formats(c: &h3d::H3dCurve) -> Vec<(u8, f32)> {
 
 /// The animation check (criterion 5, survey §13.13): in every distinct BCH whose slot 8 or 9
 /// reads, (1) every key of every curve is set to its own value and frame in one patch: the
-/// file must come back byte for byte; (2) per animation one key (the middle one of its first
-/// curve that takes it) is moved by one step of its segment (1 in the f32 formats); (3) per
-/// animation one key of its first quantised curve is set past its segment's range, which
-/// re-quantises it. (2) and (3) must read back changed, with only the edited keys and scales
-/// different ([`citrustool_h3d::AnimPatch::finish`] checks both). Counted per version and key
-/// format; refusals by reason.
+/// file must come back byte for byte. Then, per animation and key format (the first curve and
+/// segment holding it), the middle key: (2) takes another value inside the segment's range;
+/// (3) goes past the range, which re-quantises the segment, whose other keys must stay within
+/// half the new step with frames and slopes kept; (4) an inner key's frame moves one step (half
+/// way to the next key in the f32 formats). Each must read back changed, with only the edited
+/// keys and scales different ([`citrustool_h3d::AnimPatch::finish`] checks both). Counted per
+/// version and key format; refusals by reason.
 fn anim_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
     let Some(compat) = b.get(4).copied() else {
         return;
@@ -1321,86 +1322,178 @@ fn anim_check(b: &[u8], seen: &Mutex<HashSet<(u64, usize)>>, t: &mut Tally) {
         Ok(_) => t.fail(format!("{c} an unchanged rewrite changed bytes")),
         Err(e) => t.fail(format!("{c} unchanged rewrite: {}", reason(&e.to_string()))),
     }
-    // (2) one key per animation, one step on; (3) one quantised key per animation, past its range
-    for requantise in [false, true] {
-        let what = if requantise {
-            "re-quantised"
-        } else {
-            "changed"
-        };
+    // the animations with curves
+    let animations: HashSet<(u8, usize)> = curves.iter().map(|x| (x.0, x.1)).collect();
+    for _ in &animations {
+        t.add(format!("{c} animations with curves"));
+    }
+    for pass in [Pass::Value, Pass::Requantise, Pass::Frame] {
+        let what = pass.word();
         let Ok(mut p) = h3d::AnimPatch::new(b) else {
             return;
         };
+        // one key per (animation, format), in the first curve and segment that hold the format
         let mut done_for = HashSet::new();
         let mut asked = Vec::new();
         for (slot, a, e, ch, curve) in &curves {
-            if done_for.contains(&(*slot, *a)) {
-                continue;
-            }
-            let formats = key_formats(curve);
-            let keys: Vec<&h3d::H3dKey> = curve.keys().collect();
-            let k = keys.len() / 2;
-            let f = formats[k].0;
-            let quantised = matches!(f, 1 | 2 | 4 | 5 | 7);
-            // the key's segment, and the smallest and largest value there
-            let seg = curve
-                .segments
-                .iter()
-                .scan(0usize, |n, s| {
-                    let from = *n;
-                    *n += s.keys.len();
-                    Some((from, s))
-                })
-                .find(|(from, s)| (*from..*from + s.keys.len()).contains(&k))
-                .map(|(_, s)| s)
-                .unwrap();
-            let high = seg.keys.iter().map(|x| x.value).fold(f32::MIN, f32::max);
-            let low = seg.keys.iter().map(|x| x.value).fold(f32::MAX, f32::min);
-            let v = keys[k].value;
-            let value = if requantise {
-                if !quantised {
+            let mut first = 0usize;
+            for (si, seg) in curve.segments.iter().enumerate() {
+                let from = first;
+                first += seg.keys.len();
+                let f = seg.format;
+                if seg.keys.is_empty() || done_for.contains(&(*slot, *a, f)) {
                     continue;
                 }
-                // past the largest value by the whole span (or 1)
-                high + (high - low).max(1.0)
-            } else if quantised && high > low {
-                // inside the range: its middle, or its bottom for a key near the middle
-                let mid = low + (high - low) / 2.0;
-                if (v - mid).abs() > (high - low) / 8.0 {
-                    mid
-                } else {
-                    low
+                let quantised = matches!(f, 1 | 2 | 4 | 5 | 7);
+                let high = seg.keys.iter().map(|x| x.value).fold(f32::MIN, f32::max);
+                let low = seg.keys.iter().map(|x| x.value).fold(f32::MAX, f32::min);
+                let k = seg.keys.len() / 2;
+                let key = seg.keys[k];
+                let (value, frame) = match pass {
+                    Pass::Value if quantised && high > low => {
+                        // inside the range: its middle, or its bottom for a key near the middle
+                        let mid = low + (high - low) / 2.0;
+                        let v = if (key.value - mid).abs() > (high - low) / 8.0 {
+                            mid
+                        } else {
+                            low
+                        };
+                        (Some(v), None)
+                    }
+                    Pass::Value => (Some(key.value + key.value.abs().max(1.0) * 1e-3), None),
+                    Pass::Requantise if quantised => (Some(high + (high - low).max(1.0)), None),
+                    Pass::Requantise => continue,
+                    Pass::Frame => {
+                        // an inner key with room: one step on (or back), or half way on (f32)
+                        if f == 8 || seg.keys.len() < 3 {
+                            continue;
+                        }
+                        let (prev, next) = (seg.keys[k - 1].frame, seg.keys[k + 1].frame);
+                        let step = match f {
+                            4 => seg.frame_scale / 32.0,
+                            1 | 2 | 5 | 7 => seg.frame_scale,
+                            _ => 0.0,
+                        };
+                        let to = if step == 0.0 {
+                            key.frame + (next - key.frame) / 2.0
+                        } else if key.frame + step < next {
+                            key.frame + step
+                        } else {
+                            key.frame - step
+                        };
+                        if !(prev < to && to < next) || to == key.frame {
+                            continue;
+                        }
+                        (None, Some(to))
+                    }
+                };
+                match p.set(&edit(*slot, *a, *e, *ch, from + k, value, frame)) {
+                    Ok(n) => {
+                        done_for.insert((*slot, *a, f));
+                        asked.push((f, n, (*slot, *a, *e, *ch), si, k, seg.clone()));
+                    }
+                    Err(why) => t.add(format!("{c} {what} refused: {}", reason(&why.to_string()))),
                 }
-            } else {
-                v + v.abs().max(1.0) * 1e-3
-            };
-            match p.set(&edit(*slot, *a, *e, *ch, k, Some(value), None)) {
-                Ok(n) => {
-                    done_for.insert((*slot, *a));
-                    asked.push((f, n, requantise));
-                }
-                Err(why) => t.add(format!("{c} {what} refused: {}", reason(&why.to_string()))),
             }
         }
-        match p.finish() {
-            Ok(_) => {
-                for (f, n, requantise) in asked {
-                    if n.after.1 == n.before.1 {
-                        t.fail(format!("{c} format {f} a {what} key reads as before"));
-                    } else if requantise && !n.requantised {
-                        t.fail(format!("{c} format {f} {what}: not re-quantised"));
-                    } else if n.requantised && !requantise {
-                        // a curve of one value takes no other in range
-                        t.add(format!(
-                            "{c} format {f} {what} keys read back (re-quantised)"
+        let done = match p.finish() {
+            Ok(done) => done,
+            Err(e) => return t.fail(format!("{c} {what}: {}", reason(&e.to_string()))),
+        };
+        let after = h3d::Bch::parse(&done.bytes).ok();
+        for (f, n, (slot, a, e, ch), si, k, old) in asked {
+            if n.after == n.before {
+                t.fail(format!("{c} format {f} a {what} key reads as before"));
+                continue;
+            }
+            match pass {
+                Pass::Value if n.requantised => {
+                    // a segment of one value takes no other in range
+                    t.add(format!(
+                        "{c} format {f} {what} keys read back (re-quantised)"
+                    ));
+                }
+                Pass::Requantise if !n.requantised => {
+                    t.fail(format!("{c} format {f} {what}: not re-quantised"))
+                }
+                Pass::Requantise => {
+                    // the other keys moved by up to half the new step, frames and slopes kept
+                    let now = after
+                        .as_ref()
+                        .and_then(|b| segment_of(b, slot, a, e, ch, si));
+                    let Some(now) = now else {
+                        t.fail(format!(
+                            "{c} format {f} {what}: the curve does not read back"
                         ));
-                    } else {
+                        continue;
+                    };
+                    let half = now.value_scale.abs() * 0.5;
+                    let near = old
+                        .keys
+                        .iter()
+                        .zip(&now.keys)
+                        .enumerate()
+                        .all(|(j, (x, y))| {
+                            x.frame == y.frame
+                                && x.in_slope == y.in_slope
+                                && x.out_slope == y.out_slope
+                                && (j == k
+                                    || (x.value - y.value).abs()
+                                        <= half + x.value.abs() * 1e-6 + 1e-6)
+                        });
+                    if near && old.keys.len() == now.keys.len() {
                         t.add(format!("{c} format {f} {what} keys read back"));
+                    } else {
+                        t.fail(format!("{c} format {f} {what}: another key moved too far"));
                     }
                 }
+                _ => t.add(format!("{c} format {f} {what} keys read back")),
             }
-            Err(e) => t.fail(format!("{c} {what}: {}", reason(&e.to_string()))),
         }
+        let animations_done: HashSet<(u8, usize)> =
+            done_for.iter().map(|&(s, a, _)| (s, a)).collect();
+        for _ in animations_done {
+            t.add(format!("{c} animations with a {what} key"));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pass {
+    Value,
+    Requantise,
+    Frame,
+}
+
+impl Pass {
+    fn word(self) -> &'static str {
+        match self {
+            Pass::Value => "changed",
+            Pass::Requantise => "re-quantised",
+            Pass::Frame => "moved-frame",
+        }
+    }
+}
+
+/// Segment `si` of the curve at (slot, animation, element, channel) as `b` reads.
+fn segment_of(
+    b: &h3d::Bch,
+    slot: u8,
+    a: usize,
+    e: usize,
+    ch: usize,
+    si: usize,
+) -> Option<h3d::H3dSegment> {
+    let list = h3d::animations(b, Slot::Raw(slot)).ok()?;
+    let anim = list.get(a)?.1.as_ref().ok()?;
+    let channel = match &anim.elements.get(e)?.value {
+        h3d::H3dValue::Transform(c) => c.get(ch)?.clone(),
+        h3d::H3dValue::Channels(c) => c.get(ch)?.clone(),
+        h3d::H3dValue::Baked(_) => return None,
+    };
+    match channel {
+        h3d::Channel::Curve(c) => c.segments.get(si).cloned(),
+        _ => None,
     }
 }
 

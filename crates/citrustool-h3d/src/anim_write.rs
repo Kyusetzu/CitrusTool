@@ -601,7 +601,15 @@ impl AnimPatch {
             })
             .collect();
         let back = |n: u32| n as f32 * scale + offset;
-        if (back(raws[i]) - value).abs() > scale * 0.5 + value.abs() * 1e-6 + 1e-6 {
+        // every key, as the reader decodes it in f32, within half a step of its value: a large
+        // offset beside a small step can lose that in the decode
+        let off = |n: u32, v: f64| (f64::from(back(n)) - v).abs();
+        let slack = |v: f64| f64::from(scale) * 0.5 + v.abs() * 1e-6 + 1e-6;
+        if raws
+            .iter()
+            .zip(&values)
+            .any(|(&n, &v)| off(n, v) > slack(v))
+        {
             return Err(cannot());
         }
         let at = self.main + s.scales as usize;
