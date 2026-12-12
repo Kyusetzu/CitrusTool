@@ -63,6 +63,9 @@ pub struct Scene {
     /// (16-bit) or 8 (8-bit) names, followed by a word holding its index count (0x22, §12.3); in
     /// 0x08 flags 8 and 9 (survey §13.7).
     pub index_pairs: Vec<usize>,
+    /// Textures (by place) that are cubes: six faces one after the other, unit 0's list naming
+    /// faces 2–6 in 0x086–0x08A, each relocated as a texture address (survey §13.8).
+    pub cubes: Vec<usize>,
 }
 
 /// Where a flag-4 word ([`Scene::data_pointers`]) points, relative to the data start.
@@ -648,8 +651,10 @@ pub fn scene(
         o.data.resize(o.data.len().next_multiple_of(0x80), 0);
         let address = o.data.len() as u32;
         let size = size_of(width, height, format, levels) as usize;
+        let cube = scene.cubes.contains(&i);
+        let faces = if cube { 6 } else { 1 };
         o.data
-            .extend((0..size).map(|j| (j * 31 + i * 7 + j / 64) as u8));
+            .extend((0..size * faces).map(|j| (j * 31 + i * 7 + j / 64 + j / size) as u8));
         let item = items + i * 32;
         put(&mut o.main, table + i * 4, item as u32);
         o.relocs.push((0, 0, (table + i * 4) as u32));
@@ -669,6 +674,14 @@ pub fn scene(
                 relocate: Some(address_kind),
                 ..cmd(regs[2], address)
             });
+            if cube && unit == 0 {
+                for k in 1..6u32 {
+                    cmds.push(Cmd {
+                        relocate: Some(address_kind),
+                        ..cmd(0x085 + k as u16, address + k * size as u32)
+                    });
+                }
+            }
             cmds.push(cmd(regs[3], u32::from(format)));
             o.list(item + unit * 8, &cmds);
         }

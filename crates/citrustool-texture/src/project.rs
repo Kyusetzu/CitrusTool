@@ -1829,14 +1829,12 @@ impl TextureProject {
             .into_iter()
             .find(|t| t.name == name)
             .ok_or_else(|| TextureError::NotTexture(format!("{path}: {name}")))?;
+        // a BCH counts its levels by halving alone, levels under a whole tile included
+        if holder.is_bch() {
+            return bch::decode_levels(&bytes, &t, t.offset);
+        }
         let mut at = t.offset;
-        // a BCH counts its levels by halving alone: levels under a whole tile are not shown
-        let levels = if holder.is_bch() {
-            bch::whole_levels(&t)
-        } else {
-            t.levels
-        };
-        (0..levels)
+        (0..t.levels)
             .map(|level| {
                 let (w, h) = pica::level_size(t.width, t.height, level);
                 let size = w * h * t.format.bits() / 8;
@@ -1854,7 +1852,63 @@ impl TextureProject {
         path: &str,
         changes: &[(TextureEntry, Rgba)],
     ) -> Result<(), TextureError> {
+        self.replace_with(path, changes, &vec![None; changes.len()])
+    }
+
+    /// [`TextureProject::replace`] for faces of cube textures too: a face (0–5, register order
+    /// +X … −Z, [`bch::FACES`]) or None for a whole texture. Faces are a BCH's alone.
+    pub fn replace_faces(
+        &self,
+        path: &str,
+        changes: &[(TextureEntry, Option<usize>, Rgba)],
+    ) -> Result<(), TextureError> {
+        let (plain, faces): (Vec<_>, Vec<_>) = changes
+            .iter()
+            .map(|(e, f, i)| ((e.clone(), i.clone()), *f))
+            .unzip();
+        self.replace_with(path, &plain, &faces)
+    }
+
+    /// The level 0 of each face of the cube texture `index` of the BCH at `path`, in register
+    /// order; None when it is no cube (or the file no BCH).
+    pub fn cube_faces(&self, path: &str, index: usize) -> Result<Option<Vec<Rgba>>, TextureError> {
         let (holder, bytes) = self.read(path)?;
+        if !holder.is_bch() {
+            return Ok(None);
+        }
+        let bytes = Self::archive(holder, bytes)?;
+        let t = named(holder, &bytes)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| TextureError::NotTexture(format!("{path}: {index}")))?;
+        let Some(faces) = bch::faces(&bytes, &t)? else {
+            return Ok(None);
+        };
+        let size = t.width * t.height * t.format.bits() / 8;
+        faces
+            .iter()
+            .map(|&at| {
+                let data = bytes.get(at..at + size).ok_or_else(|| {
+                    TextureError::format("BCH", format!("a face of {} runs past the file", t.name))
+                })?;
+                pica::decode(t.format, data, t.width, t.height)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    fn replace_with(
+        &self,
+        path: &str,
+        changes: &[(TextureEntry, Rgba)],
+        faces: &[Option<usize>],
+    ) -> Result<(), TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        if !holder.is_bch() && faces.iter().any(Option::is_some) {
+            return Err(TextureError::NotTexture(format!(
+                "{path}: faces are a BCH cube texture's"
+            )));
+        }
         for (entry, image) in changes {
             if entry.file != path {
                 return Err(TextureError::NotTexture(entry.file.clone()));
@@ -1887,7 +1941,7 @@ impl TextureProject {
                     .map_or(full.len(), |e| (e as usize).min(full.len()));
                 let textures = bch::textures(&full[..extent])?;
                 let mut out = full;
-                for (entry, image) in changes {
+                for ((entry, image), face) in changes.iter().zip(faces) {
                     // by its place in the list: two textures may share a name
                     let t = textures
                         .get(entry.index)
@@ -1895,8 +1949,11 @@ impl TextureProject {
                         .ok_or_else(|| {
                             TextureError::NotTexture(format!("{path}: {}", entry.name))
                         })?;
-                    let data = bch::pixels(&out, t, image)?;
-                    out = bch::replace(&out, t, &data)?;
+                    let data = match face {
+                        Some(k) => bch::face_pixels(&out, t, *k, image)?,
+                        None => bch::pixels(&out, t, image)?,
+                    };
+                    out = bch::write(&out, &[(t, *face, data)])?;
                 }
                 if holder == Holder::PackedBch {
                     lz11::repack(&bytes, out)?

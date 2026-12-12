@@ -414,6 +414,118 @@ pub fn encode(format: Format, image: &Rgba) -> Result<Vec<u8>, TextureError> {
     Ok(out)
 }
 
+/// The places of a level of any size in stored order (ledger ruling for BCH levels under a
+/// whole tile): 8×8 tiles in row order over the level, each clipped to it; inside a tile its
+/// pixels in Z order (`blocks` false) or its four 4×4 ETC blocks in Z order (`blocks` true),
+/// skipping places outside the level. For whole tiles this is the tiled layout itself.
+fn clipped_order(width: usize, height: usize, blocks: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for ty in (0..height).step_by(8) {
+        for tx in (0..width).step_by(8) {
+            if blocks {
+                out.extend(
+                    BLOCKS
+                        .iter()
+                        .map(|&(bx, by)| (tx + bx, ty + by))
+                        .filter(|&(x, y)| x < width && y < height),
+                );
+            } else {
+                out.extend(
+                    (0..64)
+                        .map(|k| {
+                            let (x, y) = unmorton(k);
+                            (tx + x, ty + y)
+                        })
+                        .filter(|&(x, y)| x < width && y < height),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// One level's stored bytes for `image` of any size (at least 1×1): `width × height × bits / 8`
+/// bytes, rounded down, laid out by [`clipped_order`]. An ETC block is encoded from the level's
+/// pixels, the last row and column repeated past its edge; the bytes past the level's size are
+/// cut. For whole tiles this is [`encode`].
+pub fn encode_small(format: Format, image: &Rgba) -> Result<Vec<u8>, TextureError> {
+    let (width, height) = (image.width, image.height);
+    if width == 0 || height == 0 {
+        return Err(TextureError::format("texture", "a level of no pixels"));
+    }
+    let size = width * height * format.bits() / 8;
+    let mut out = Vec::new();
+    if format.lossy() {
+        for (bx, by) in clipped_order(width, height, true) {
+            let mut colours = [[[0u8; 3]; 4]; 4];
+            let mut alpha = [[0u8; 4]; 4];
+            for y in 0..4 {
+                for x in 0..4 {
+                    let p = image.get((bx + x).min(width - 1), (by + y).min(height - 1));
+                    colours[y][x] = [p[0], p[1], p[2]];
+                    alpha[y][x] = p[3];
+                }
+            }
+            if format == Format::Etc1A4 {
+                out.extend(etc1::encode_alpha(&alpha).to_le_bytes());
+            }
+            out.extend(etc1::encode_block(&colours).to_le_bytes());
+        }
+    } else {
+        out = vec![0u8; (width * height * format.bits()).div_ceil(8)];
+        for (i, (x, y)) in clipped_order(width, height, false).into_iter().enumerate() {
+            write_pixel(format, &mut out, i, image.get(x, y));
+        }
+    }
+    out.resize(size, 0);
+    Ok(out)
+}
+
+/// One level of any size (at least 1×1) from its stored bytes, as [`encode_small`] lays them
+/// out; bytes the level does not hold read as 0. For whole tiles this is [`decode`].
+pub fn decode_small(
+    format: Format,
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Rgba, TextureError> {
+    if width == 0 || height == 0 {
+        return Err(TextureError::format("texture", "a level of no pixels"));
+    }
+    let size = width * height * format.bits() / 8;
+    let data = &data[..size.min(data.len())];
+    let mut out = Rgba::new(width, height);
+    if format.lossy() {
+        let block = etc_block_bytes(format);
+        let word = |at: usize| {
+            let mut w = [0u8; 8];
+            for (k, b) in w.iter_mut().enumerate() {
+                *b = data.get(at + k).copied().unwrap_or(0);
+            }
+            u64::from_le_bytes(w)
+        };
+        for (n, (bx, by)) in clipped_order(width, height, true).into_iter().enumerate() {
+            let at = n * block;
+            let alpha = (format == Format::Etc1A4).then(|| etc1::decode_alpha(word(at)));
+            let colours = etc1::decode_block(word(at + block - 8));
+            for y in 0..4 {
+                for x in 0..4 {
+                    if bx + x < width && by + y < height {
+                        let [r, g, b] = colours[y][x];
+                        let a = alpha.map_or(255, |a| a[y][x]);
+                        out.set(bx + x, by + y, [r, g, b, a]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (i, (x, y)) in clipped_order(width, height, false).into_iter().enumerate() {
+            out.set(x, y, read_pixel(format, data, i));
+        }
+    }
+    Ok(out)
+}
+
 /// `image` scaled down to `width`×`height` for a mipmap: a Lanczos-3 filter in linear light on
 /// premultiplied alpha, so a checkerboard turns light grey (not sRGB 128) and transparent pixels
 /// do not darken the edges next to them.
@@ -565,6 +677,106 @@ mod tests {
         let mut one = vec![0u8; 8];
         write_pixel(format, &mut one, 0, p);
         read_pixel(format, &one, 0)
+    }
+
+    #[test]
+    fn the_small_codec_is_the_tiled_one_on_whole_tiles() {
+        for format in ALL {
+            let image = gradient(16, 8);
+            let small = encode_small(format, &image).unwrap();
+            assert_eq!(small, encode(format, &image).unwrap(), "{}", format.name());
+            assert_eq!(
+                decode_small(format, &small, 16, 8).unwrap(),
+                decode(format, &small, 16, 8).unwrap(),
+                "{}",
+                format.name()
+            );
+        }
+    }
+
+    #[test]
+    fn small_levels_of_lossless_formats_round_trip_down_to_1x1() {
+        for format in ALL.into_iter().filter(|f| !f.lossy()) {
+            for (w, h) in [
+                (4, 4),
+                (2, 2),
+                (1, 1),
+                (8, 4),
+                (4, 8),
+                (4, 2),
+                (2, 1),
+                (1, 2),
+                (16, 4),
+            ] {
+                let size = w * h * format.bits() / 8;
+                let image = gradient(w, h);
+                let bytes = encode_small(format, &image).unwrap();
+                assert_eq!(bytes.len(), size, "{} {w}×{h}", format.name());
+                if w * h * format.bits() % 8 != 0 {
+                    // a 4-bit 1×1 level holds no whole byte: nothing is stored
+                    continue;
+                }
+                let expected = Rgba {
+                    pixels: image.pixels.iter().map(|&p| kept(format, p)).collect(),
+                    ..image.clone()
+                };
+                let back = decode_small(format, &bytes, w, h).unwrap();
+                assert_eq!(back, expected, "{} {w}×{h}", format.name());
+            }
+        }
+    }
+
+    #[test]
+    fn small_etc_levels_keep_their_size_and_a_4x4_block_round_trips() {
+        for format in [Format::Etc1, Format::Etc1A4] {
+            for (w, h) in [(4, 4), (2, 2), (1, 1), (8, 4), (4, 8)] {
+                let bytes = encode_small(format, &gradient(w, h)).unwrap();
+                assert_eq!(bytes.len(), w * h * format.bits() / 8);
+            }
+            // a 4×4 level is the first block of a tile holding it at (0, 0)
+            let tile = gradient(8, 8);
+            let mut corner = Rgba::new(4, 4);
+            for y in 0..4 {
+                for x in 0..4 {
+                    corner.set(x, y, tile.get(x, y));
+                }
+            }
+            let block = etc_block_bytes(format);
+            let whole = encode(format, &tile).unwrap();
+            let bytes = encode_small(format, &corner).unwrap();
+            assert_eq!(bytes, whole[..block], "{}", format.name());
+            let back = decode_small(format, &bytes, 4, 4).unwrap();
+            let full = decode(format, &whole, 8, 8).unwrap();
+            for y in 0..4 {
+                for x in 0..4 {
+                    assert_eq!(back.get(x, y), full.get(x, y), "{}", format.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_level_lies_in_z_order_inside_its_tile() {
+        // 4×4 of L8: the first 16 places of a tile, which Z order fills with x, y < 4
+        let mut image = Rgba::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                image.set(x, y, grey((y * 4 + x) as u8 * 10, 255));
+            }
+        }
+        let bytes = encode_small(Format::L8, &image).unwrap();
+        let want: Vec<u8> = (0..16)
+            .map(|k| {
+                let (x, y) = unmorton(k);
+                (y * 4 + x) as u8 * 10
+            })
+            .collect();
+        assert_eq!(bytes, want);
+        // 4×8 skips the places right of x = 3 in each half of the tile
+        let order = clipped_order(4, 8, false);
+        assert_eq!(order.len(), 32);
+        assert_eq!(&order[..4], &[(0, 0), (1, 0), (0, 1), (1, 1)]);
+        assert!(order.iter().all(|&(x, y)| x < 4 && y < 8));
     }
 
     #[test]

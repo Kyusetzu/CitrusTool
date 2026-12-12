@@ -160,56 +160,149 @@ pub fn read_plain(path: &std::path::Path, max: u64) -> std::io::Result<Plain> {
     Ok(Plain::Bch(bytes, read))
 }
 
+/// The faces of a cube texture in register order 0x085–0x08A, named by the GPU's register map
+/// (survey §13.8: the addresses are proven, the names bounds-only).
+pub const FACES: [&str; 6] = ["+x", "-x", "+y", "-y", "+z", "-z"];
+
+/// Why a cube texture takes no single image.
+fn cube_refusal(name: &str) -> String {
+    format!(
+        "texture {name} is a cube texture: its six faces go in as PNGs {name}.+x.png … \
+         {name}.-z.png (texture import)"
+    )
+}
+
 /// The BCH that `bytes` start with, `texture`'s pixel data replaced by `data` (as many bytes as
 /// the texture has, all its levels), as [`crate::cgfx::replace`] does for CGFX. Format,
 /// dimensions and levels stay, so no command word changes; every other byte stays, a tail after
 /// the extent included. Refused when another texture's pixels overlap these (a file may share
 /// them): the change would alter both. A texture item that does not read has no known pixels
-/// and is not checked.
+/// and is not checked. A cube texture is written face by face ([`write`]).
 pub fn replace(bytes: &[u8], texture: &CgfxTexture, data: &[u8]) -> Result<Vec<u8>, TextureError> {
-    let need = texture.size;
-    let end = texture.offset.checked_add(need);
-    if data.len() != need || end.is_none_or(|e| e > bytes.len()) {
-        return Err(TextureError::format(
-            WHAT,
-            format!(
-                "{} bytes for texture {} where {need} fit",
-                data.len(),
-                texture.name
-            ),
-        ));
-    }
+    write(bytes, &[(texture, None, data.to_vec())])
+}
+
+/// One patch of the BCH that `bytes` start with: per change a texture, the face of a cube
+/// texture it writes (0–5, [`FACES`]; None for a texture that is no cube) and its bytes (all
+/// levels of the face). A face goes to its own address (0x085–0x08A). Refused, with nothing
+/// written, when the bytes are not the texture's size, when a cube is given no face or a plain
+/// texture one, or when another texture's pixels (any face of any cube included) overlap the
+/// place written.
+pub fn write(
+    bytes: &[u8],
+    changes: &[(&CgfxTexture, Option<usize>, Vec<u8>)],
+) -> Result<Vec<u8>, TextureError> {
     let bch = Bch::parse(bytes)?;
-    let mut found = false;
-    for (_, t) in h3d::textures(&bch)? {
+    let entries = bch.entries(Slot::Textures)?;
+    // every texture that reads: its identity and the places its pixels take
+    let mut places: Vec<(String, u32, u32, Vec<u32>)> = Vec::new();
+    for ((_, t), e) in h3d::textures(&bch)?.into_iter().zip(&entries) {
         let Ok(t) = t else { continue };
-        let (at, size) = (t.offset as usize, t.size as usize);
-        if t.name == texture.name && at == texture.offset && size == texture.size {
-            found = true;
-        } else if at < texture.offset + need && texture.offset < at + size {
+        let at = match h3d::texture::cube_faces(&bch, e.offset, t.size) {
+            Ok(Some(faces)) => faces.to_vec(),
+            Ok(None) => vec![t.offset],
+            // faces that cannot be placed: no write may risk landing on one
+            Err(err) => {
+                return Err(TextureError::format(
+                    WHAT,
+                    format!("texture {}: {err}", t.name),
+                ));
+            }
+        };
+        places.push((t.name, t.offset, t.size, at));
+    }
+    let mut patch = BchPatch::new(bytes)?;
+    for (texture, face, data) in changes {
+        let need = texture.size;
+        if data.len() != need {
             return Err(TextureError::format(
                 WHAT,
                 format!(
-                    "texture {} shares its pixels with texture {}: not changed, it would change both",
-                    texture.name, t.name
+                    "{} bytes for texture {} where {need} fit",
+                    data.len(),
+                    texture.name
                 ),
             ));
         }
+        let own = places
+            .iter()
+            .position(|(name, offset, size, _)| {
+                *name == texture.name
+                    && *offset as usize == texture.offset
+                    && *size as usize == texture.size
+            })
+            .ok_or_else(|| TextureError::NotTexture(texture.name.clone()))?;
+        let faces = &places[own].3;
+        let at = match (face, faces.len()) {
+            (None, 1) => faces[0],
+            (None, _) => return Err(TextureError::format(WHAT, cube_refusal(&texture.name))),
+            (Some(k), 6) if *k < 6 => faces[*k],
+            (Some(_), _) => {
+                return Err(TextureError::format(
+                    WHAT,
+                    format!("texture {} has no such face", texture.name),
+                ));
+            }
+        } as usize;
+        if at.checked_add(need).is_none_or(|e| e > bytes.len()) {
+            return Err(TextureError::format(
+                WHAT,
+                format!("texture {} runs past the file", texture.name),
+            ));
+        }
+        for (k, (name, _, size, starts)) in places.iter().enumerate() {
+            for &s in starts {
+                let (s, size) = (s as usize, *size as usize);
+                if (k, s) != (own, at) && s < at + need && at < s + size {
+                    return Err(TextureError::format(
+                        WHAT,
+                        format!(
+                            "texture {} shares its pixels with texture {name}: not changed, it \
+                             would change both",
+                            texture.name
+                        ),
+                    ));
+                }
+            }
+        }
+        patch.put(at, data)?;
     }
-    if !found {
-        return Err(TextureError::NotTexture(texture.name.clone()));
-    }
-    small_levels(texture)?;
-    // only face 0 would be written: the other five stay old
-    if cube(bytes, texture)? {
-        return Err(TextureError::format(
-            WHAT,
-            format!("texture {}: cube textures: not written yet", texture.name),
-        ));
-    }
-    let mut patch = BchPatch::new(bytes)?;
-    patch.put(texture.offset, data)?;
     Ok(patch.finish()?)
+}
+
+/// The file positions of the six faces of `texture` of the BCH `bytes`, in register order
+/// ([`FACES`]); None when it is no cube texture.
+pub fn faces(bytes: &[u8], texture: &CgfxTexture) -> Result<Option<[usize; 6]>, TextureError> {
+    let bch = Bch::parse(bytes)?;
+    let entries = bch.entries(Slot::Textures)?;
+    let item = h3d::textures(&bch)?
+        .into_iter()
+        .zip(&entries)
+        .find_map(|((_, t), e)| {
+            t.ok()
+                .filter(|t| t.name == texture.name && t.offset as usize == texture.offset)
+                .map(|_| e.offset)
+        })
+        .ok_or_else(|| TextureError::NotTexture(texture.name.clone()))?;
+    let faces = h3d::texture::cube_faces(&bch, item, texture.size as u32)
+        .map_err(|e| TextureError::format(WHAT, format!("texture {}: {e}", texture.name)))?;
+    Ok(faces.map(|f| f.map(|v| v as usize)))
+}
+
+/// The pixel data of face `face` (0–5) of the cube `texture` of `bytes` from `image`, as
+/// [`pixels`] makes a texture's.
+pub fn face_pixels(
+    bytes: &[u8],
+    texture: &CgfxTexture,
+    face: usize,
+    image: &crate::pica::Rgba,
+) -> Result<Vec<u8>, TextureError> {
+    let at = faces(bytes, texture)?
+        .and_then(|f| f.get(face).copied())
+        .ok_or_else(|| {
+            TextureError::format(WHAT, format!("texture {} has no such face", texture.name))
+        })?;
+    level_bytes(bytes, texture, at, image)
 }
 
 /// Whether `texture` of the BCH `bytes` is a cube texture: its unit-0 command list sets a face
@@ -246,12 +339,22 @@ pub fn cube(bytes: &[u8], texture: &CgfxTexture) -> Result<bool, TextureError> {
     Ok(false)
 }
 
-/// The pixel data for `texture` of `bytes` from `image`: every level encoded from it, as for
-/// CGFX. Refused for a texture with a level under a whole tile (8 × 8), whose layout is not
-/// known (none of the samples has one, survey §12): such a texture is not written at all.
+/// The pixel data for `texture` of `bytes` from `image`: every level, as [`encode_levels`]
+/// lays them out. An image equal to the stored level 0 gives the stored bytes of every level,
+/// so an unchanged texture stays byte for byte.
 pub fn pixels(
     bytes: &[u8],
     texture: &CgfxTexture,
+    image: &crate::pica::Rgba,
+) -> Result<Vec<u8>, TextureError> {
+    level_bytes(bytes, texture, texture.offset, image)
+}
+
+/// [`pixels`] for an image of `texture` whose level 0 lies at `at` (a cube's face).
+fn level_bytes(
+    bytes: &[u8],
+    texture: &CgfxTexture,
+    at: usize,
     image: &crate::pica::Rgba,
 ) -> Result<Vec<u8>, TextureError> {
     if whole_levels(texture) == 0 {
@@ -263,36 +366,105 @@ pub fn pixels(
             ),
         ));
     }
-    small_levels(texture)?;
-    let data = crate::pica::encode_levels(texture.format, image, texture.levels)?;
-    let fits = texture
-        .offset
-        .checked_add(data.len())
-        .is_some_and(|end| end <= bytes.len());
-    if data.len() != texture.size || !fits {
-        return Err(TextureError::format(
+    let short = || {
+        TextureError::format(
             WHAT,
             format!(
                 "texture {} has fewer bytes than its size needs",
                 texture.name
             ),
-        ));
+        )
+    };
+    let stored = at
+        .checked_add(texture.size)
+        .and_then(|end| bytes.get(at..end))
+        .ok_or_else(short)?;
+    let same = crate::pica::decode(texture.format, stored, texture.width, texture.height)
+        .is_ok_and(|old| old == *image);
+    if same {
+        return Ok(stored.to_vec());
+    }
+    let data = encode_levels(texture, image)?;
+    if data.len() != texture.size {
+        return Err(short());
     }
     Ok(data)
 }
 
-/// Refuses a texture with a level under a whole tile.
-fn small_levels(texture: &CgfxTexture) -> Result<(), TextureError> {
-    if whole_levels(texture) < texture.levels {
+/// The size of each level of a BCH texture: halving alone, as `citrustool-h3d` sizes the
+/// texture (a side may reach 0; such a level holds no byte).
+pub fn level_dims(texture: &CgfxTexture) -> Vec<(usize, usize)> {
+    (0..texture.levels.max(1))
+        .map(|l| {
+            let half = |v: usize| v.checked_shr(l).unwrap_or(0);
+            (half(texture.width), half(texture.height))
+        })
+        .collect()
+}
+
+/// Every level's bytes of a BCH texture from `image` (its level 0, at the texture's size): each
+/// smaller level scaled down from `image`. Levels of whole tiles are laid out as CGFX lays them
+/// out; levels under a whole tile by the ledger's rule ([`crate::pica::encode_small`]): 8×8 tiles
+/// clipped to the level, Z order inside, `width × height × bits / 8` bytes. None of the samples
+/// has such a level (survey §12.8), so the layout is the most likely one, not a proven one.
+pub fn encode_levels(
+    texture: &CgfxTexture,
+    image: &crate::pica::Rgba,
+) -> Result<Vec<u8>, TextureError> {
+    use crate::pica;
+    if (image.width, image.height) != (texture.width, texture.height) {
         return Err(TextureError::format(
             WHAT,
             format!(
-                "texture {}: small mip levels: not written yet",
-                texture.name
+                "{}×{} for texture {} of {}×{}",
+                image.width, image.height, texture.name, texture.width, texture.height
             ),
         ));
     }
-    Ok(())
+    let mut out = Vec::new();
+    for (l, (w, h)) in level_dims(texture).into_iter().enumerate() {
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let level = if l == 0 {
+            image.clone()
+        } else {
+            pica::shrink(image, w, h)
+        };
+        if w % 8 == 0 && h % 8 == 0 {
+            out.extend(pica::encode(texture.format, &level)?);
+        } else {
+            out.extend(pica::encode_small(texture.format, &level)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Every level of the BCH texture whose level 0 lies at `at` in `bytes`, largest first, by
+/// [`level_dims`]: levels under a whole tile through [`crate::pica::decode_small`]; a level of
+/// no pixels is left out.
+pub fn decode_levels(
+    bytes: &[u8],
+    texture: &CgfxTexture,
+    at: usize,
+) -> Result<Vec<crate::pica::Rgba>, TextureError> {
+    use crate::pica;
+    let mut at = at;
+    let mut out = Vec::new();
+    for (w, h) in level_dims(texture) {
+        let size = w * h * texture.format.bits() / 8;
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let data = bytes.get(at..(at + size).min(bytes.len())).unwrap_or(&[]);
+        out.push(if w % 8 == 0 && h % 8 == 0 {
+            pica::decode(texture.format, data, w, h)?
+        } else {
+            pica::decode_small(texture.format, data, w, h)?
+        });
+        at += size;
+    }
+    Ok(out)
 }
 
 /// How many of a BCH texture's levels are whole tiles (8 × 8 or more): its levels count by
@@ -544,66 +716,188 @@ mod tests {
     }
 
     #[test]
-    fn small_mip_levels_are_refused() {
+    fn small_mip_levels_are_written() {
         const PATH: &str = "0000/romfs/m.bch";
         // 16×16 in three levels: the last is 4×4, under a whole tile
         let b = bch(0x22, &[("small", 16, 16, 0, 3), ("fine", 16, 16, 0, 2)]);
         let list = textures(&b).unwrap();
-        let err = pixels(&b, &list[0], &gradient(16, 16)).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("small mip levels: not written yet"),
-            "{err}"
-        );
-        let err = replace(&b, &list[0], &vec![0u8; list[0].size]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("small mip levels: not written yet"),
-            "{err}"
-        );
+        let data = pixels(&b, &list[0], &gradient(16, 16)).unwrap();
+        assert_eq!(data.len(), list[0].size, "halving alone: 1024 + 256 + 64");
+        assert_eq!(list[0].size, (16 * 16 + 8 * 8 + 4 * 4) * 4);
+        let out = replace(&b, &list[0], &data).unwrap();
+        // the 4×4 level reads back as the shrunk image written
+        let levels = decode_levels(&out, &list[0], list[0].offset).unwrap();
+        assert_eq!(levels.len(), 3);
+        assert_eq!((levels[2].width, levels[2].height), (4, 4));
+        assert_eq!(levels[2], pica::shrink(&gradient(16, 16), 4, 4));
+        // whole levels are as before
         let data = pixels(&b, &list[1], &gradient(16, 16)).unwrap();
         assert_eq!(
             data,
             pica::encode_levels(Format::Rgba8, &gradient(16, 16), 2).unwrap()
         );
+        // through the project: written, and every level shown
         let dir = project_with(&[(PATH, b.clone())]);
         let p = TextureProject::open(dir.path()).unwrap();
         let (entry, _) = p.images(PATH).unwrap().remove(0);
-        assert!(p.replace(PATH, &[(entry, gradient(16, 16))]).is_err());
+        p.replace(PATH, &[(entry, gradient(16, 16))]).unwrap();
+        assert_eq!(p.levels(PATH, "small").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn levels_down_to_1x1_sum_to_the_readers_size_and_read_back() {
+        // every format, square and not: the bytes are h3d's size, and the lossless levels with
+        // whole bytes decode to what was written
+        for format in 0..14u8 {
+            for (w, h, levels) in [(8u16, 8u16, 4u8), (16, 8, 5), (8, 16, 5)] {
+                let b = bch(0x22, &[("t", w, h, format, levels)]);
+                let t = textures(&b).unwrap().remove(0);
+                let image = gradient(usize::from(w), usize::from(h));
+                let data = encode_levels(&t, &image).unwrap();
+                assert_eq!(data.len(), t.size, "format {format} {w}×{h}");
+                let out = replace(&b, &t, &data).unwrap();
+                let back = decode_levels(&out, &t, t.offset).unwrap();
+                if t.format.lossy() {
+                    continue;
+                }
+                for (k, (lw, lh)) in level_dims(&t).into_iter().enumerate().skip(1) {
+                    if lw == 0 || lh == 0 || lw * lh * t.format.bits() % 8 != 0 {
+                        continue;
+                    }
+                    let want = pica::decode_small(
+                        t.format,
+                        &pica::encode_small(t.format, &pica::shrink(&image, lw, lh)).unwrap(),
+                        lw,
+                        lh,
+                    )
+                    .unwrap();
+                    assert_eq!(back[k], want, "format {format} {w}×{h} level {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_image_keeps_the_stored_bytes() {
+        let b = bch(0x22, &[("m", 16, 16, 12, 3)]);
+        let t = textures(&b).unwrap().remove(0);
+        let stored = pica::decode(t.format, &b[t.offset..], 16, 16).unwrap();
+        let data = pixels(&b, &t, &stored).unwrap();
+        assert_eq!(data, b[t.offset..t.offset + t.size]);
+        assert_eq!(replace(&b, &t, &data).unwrap(), b);
+    }
+
+    fn cube_fixture() -> Vec<u8> {
+        let scene = h3d::testing::Scene {
+            cubes: vec![1],
+            ..h3d::testing::Scene::default()
+        };
+        h3d::testing::scene(
+            0x22,
+            15,
+            // the plain texture larger than a face: a face put on it overlaps no other face
+            &[("plain", 32, 32, 0, 1), ("sky", 16, 16, 0, 2)],
+            &scene,
+        )
+    }
+
+    #[test]
+    fn a_cube_texture_is_written_face_by_face() {
+        let b = cube_fixture();
+        let list = textures(&b).unwrap();
+        assert!(!cube(&b, &list[0]).unwrap());
+        assert!(cube(&b, &list[1]).unwrap());
+        assert_eq!(faces(&b, &list[0]).unwrap(), None);
+        let f = faces(&b, &list[1]).unwrap().unwrap();
+        assert_eq!(f[0], list[1].offset);
+        for k in 1..6 {
+            assert_eq!(f[k], f[k - 1] + list[1].size, "faces one size apart");
+        }
+        // a single image for a cube is refused, naming the six PNGs
+        let err = replace(&b, &list[1], &vec![0u8; list[1].size]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is a cube texture: its six faces go in as PNGs sky.+x.png … sky.-z.png"),
+            "{err}"
+        );
+        // face 2 (+y) goes to its own address, nothing else changes
+        let data = face_pixels(&b, &list[1], 2, &gradient(16, 16)).unwrap();
+        let out = write(&b, &[(&list[1], Some(2), data.clone())]).unwrap();
+        let size = list[1].size;
+        assert_eq!(&out[f[2]..f[2] + size], &data[..]);
+        assert_eq!(&out[..f[2]], &b[..f[2]]);
+        assert_eq!(&out[f[2] + size..], &b[f[2] + size..]);
+        let level0 = 16 * 16 * 4;
         assert_eq!(
-            std::fs::read(dir.path().join(PATH)).unwrap(),
-            b,
-            "nothing half updated"
+            pica::decode(Format::Rgba8, &out[f[2]..f[2] + level0], 16, 16).unwrap(),
+            gradient(16, 16)
+        );
+        // no such face, and a face for a plain texture
+        assert!(write(&b, &[(&list[1], Some(6), data.clone())]).is_err());
+        assert!(write(&b, &[(&list[0], Some(0), vec![0; list[0].size])]).is_err());
+        // an unchanged face keeps its bytes, mips included
+        let stored = pica::decode(Format::Rgba8, &b[f[4]..f[4] + level0], 16, 16).unwrap();
+        assert_eq!(
+            face_pixels(&b, &list[1], 4, &stored).unwrap(),
+            b[f[4]..f[4] + size]
         );
     }
 
     #[test]
-    fn a_cube_texture_is_refused() {
-        const PATH: &str = "0000/romfs/m.bch";
-        let mut b = bch(0x22, &[("plain", 16, 16, 0, 1), ("cube", 16, 16, 0, 1)]);
-        // texture 1's format command made a face-address write: a cube texture's list
-        let (list, words) = list_of(&b, 1);
-        let at = h3d::command_words(&b, list, words, 0x08E).unwrap()[0].at;
-        b[at + 4..at + 6].copy_from_slice(&0x086u16.to_le_bytes());
+    fn a_face_overlapping_another_texture_refuses_both() {
+        let mut b = cube_fixture();
+        // face 5 (0x08A) at the plain texture's place
+        let (l, words) = list_of(&b, 1);
+        let at = h3d::command_words(&b, l, words, 0x08A).unwrap()[0].at;
+        let (l0, words0) = list_of(&b, 0);
+        let at0 = h3d::command_words(&b, l0, words0, 0x085).unwrap()[0].at;
+        let plain = word(&b, at0);
+        b[at..at + 4].copy_from_slice(&plain.to_le_bytes());
         let list = textures(&b).unwrap();
-        assert_eq!(list.len(), 2);
-        assert!(!cube(&b, &list[0]).unwrap());
-        assert!(cube(&b, &list[1]).unwrap());
-        let err = replace(&b, &list[1], &vec![0u8; list[1].size]).unwrap_err();
-        assert!(
-            err.to_string().contains("cube textures: not written yet"),
-            "{err}"
-        );
-        assert!(replace(&b, &list[0], &vec![0u8; list[0].size]).is_ok());
+        let err = replace(&b, &list[0], &vec![0u8; list[0].size]).unwrap_err();
+        assert!(err.to_string().contains("shares its pixels"), "{err}");
+        let err = write(&b, &[(&list[1], Some(5), vec![0u8; list[1].size])]).unwrap_err();
+        assert!(err.to_string().contains("shares its pixels"), "{err}");
+    }
+
+    #[test]
+    fn a_cube_goes_out_and_in_as_six_pngs() {
+        const PATH: &str = "0000/romfs/m.bch";
+        let b = cube_fixture();
         let dir = project_with(&[(PATH, b.clone())]);
         let p = TextureProject::open(dir.path()).unwrap();
-        let (entry, _) = p.images(PATH).unwrap().remove(1);
-        let err = p.replace(PATH, &[(entry, gradient(16, 16))]).unwrap_err();
-        assert!(
-            err.to_string().contains("cube textures: not written yet"),
-            "{err}"
-        );
+        // one entry per texture; the single replace of a cube is refused
+        let entries = p.entries(PATH).unwrap();
+        assert_eq!(entries.len(), 2);
+        let err = p
+            .replace(PATH, &[(entries[1].clone(), gradient(16, 16))])
+            .unwrap_err();
+        assert!(err.to_string().contains("is a cube texture"), "{err}");
+        let out = tempfile::tempdir().unwrap();
+        let report =
+            folder::export(&p, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        assert_eq!((report.files, report.textures), (1, 2));
+        let base = out.path().join("0000/romfs/m.bch");
+        for face in FACES {
+            assert!(base.join(format!("sky.{face}.png")).is_file(), "{face}");
+        }
+        assert!(base.join("plain.png").is_file());
+        assert!(!base.join("sky.png").exists());
+        // nothing edited: nothing to do, the file stays
+        let none = folder::import(&p, out.path(), true, &Cancel::default()).unwrap();
+        assert!(none.changes.is_empty(), "{none:?}");
+        assert_eq!(none.unchanged, 7);
         assert_eq!(std::fs::read(dir.path().join(PATH)).unwrap(), b);
+        // one face edited: that face alone changes
+        folder::write_png(&base.join("sky.-y.png"), &gradient(16, 16)).unwrap();
+        let done = folder::import(&p, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!(done.changes.len(), 1, "{done:?}");
+        let after = std::fs::read(dir.path().join(PATH)).unwrap();
+        let f = faces(&b, &textures(&b).unwrap()[1]).unwrap().unwrap();
+        let size = textures(&b).unwrap()[1].size;
+        assert_eq!(&after[..f[3]], &b[..f[3]]);
+        assert_eq!(&after[f[3] + size..], &b[f[3] + size..]);
+        assert_eq!(p.cube_faces(PATH, 1).unwrap().unwrap()[3], gradient(16, 16));
     }
 
     #[test]

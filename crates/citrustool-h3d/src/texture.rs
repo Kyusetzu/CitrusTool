@@ -195,6 +195,76 @@ pub fn textures(bch: &Bch) -> Result<Vec<NamedTexture>, H3dError> {
         .collect())
 }
 
+/// The six face addresses of a cube texture (survey §13.8): body offsets of the faces that
+/// unit 0's list names in registers 0x085–0x08A, in register order (+X, −X, +Y, −Y, +Z, −Z by
+/// the GPU's register map). `item` is the texture item's offset in main and `size` the bytes of
+/// one face (all its levels). None when the list writes none of 0x086–0x08A. An error unless
+/// each of the six registers is written once with all its bytes, relocated as a texture
+/// address into one section, with every face inside it and no two faces overlapping.
+pub fn cube_faces(bch: &Bch, item: u32, size: u32) -> Result<Option<[u32; 6]>, H3dError> {
+    let bad = |why: &str| H3dError::format("cube texture", why.to_string());
+    let compat = bch.header().compat;
+    let body = bch.body();
+    let main = bch.span(Section::Main).offset as usize;
+    let commands = bch.span(Section::Commands).offset as usize;
+    let at = main + item as usize;
+    let (Some(start), Some(words)) = (u32_at(body, at), u32_at(body, at + 4)) else {
+        return Err(bad("its item runs past main"));
+    };
+    let list = commands + start as usize;
+    let mut found = Vec::with_capacity(6);
+    for register in ADDRESS..=ADDRESS + 5 {
+        found.push(crate::command_words(body, list, words as usize, register)?);
+    }
+    if found[1..].iter().all(Vec::is_empty) {
+        return Ok(None);
+    }
+    let mut gpu: Vec<(u32, u8)> = bch
+        .relocs()
+        .iter()
+        .filter(|r| r.source() == 2)
+        .map(|r| (r.position(), r.flag))
+        .collect();
+    gpu.sort_unstable();
+    let mut faces = [0u32; 6];
+    let mut section = None;
+    for (k, words) in found.iter().enumerate() {
+        let [w] = words[..] else {
+            return Err(bad("a face address is not written exactly once"));
+        };
+        if !w.whole() {
+            return Err(bad("a face address is written in part"));
+        }
+        let place = (w.at - commands) as u32;
+        let flag = gpu
+            .binary_search_by_key(&place, |&(p, _)| p)
+            .ok()
+            .map(|i| gpu[i].1)
+            .filter(|&f| reloc::texture_address(compat, f))
+            .ok_or_else(|| bad("a face address is not relocated as a texture's"))?;
+        let to = reloc::target(compat, flag).map(|(_, t)| t);
+        if section.is_some_and(|s| Some(s) != to) {
+            return Err(bad("its faces lie in different sections"));
+        }
+        section = section.or(to);
+        let span = bch.span(to.ok_or_else(|| bad("a face address has no target"))?);
+        let value = u32_at(body, w.at).unwrap_or(0);
+        if u64::from(value) + u64::from(size) > u64::from(span.len) {
+            return Err(bad("a face runs past its section"));
+        }
+        faces[k] = span.offset + value;
+    }
+    let mut sorted = faces;
+    sorted.sort_unstable();
+    if sorted
+        .windows(2)
+        .any(|p| u64::from(p[1]) < u64::from(p[0]) + u64::from(size))
+    {
+        return Err(bad("two faces overlap"));
+    }
+    Ok(Some(faces))
+}
+
 /// One read of a file's texture items.
 struct Items<'b, 'a> {
     bch: &'b Bch<'a>,
@@ -296,5 +366,78 @@ impl Items<'_, '_> {
             bad("the textures decode to more than 8 bytes per byte of the file".into())
         })?;
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod cube_tests {
+    use super::*;
+    use crate::testing::{self, Scene};
+
+    fn cube_file(compat: u8) -> Vec<u8> {
+        let scene = Scene {
+            cubes: vec![1],
+            ..Scene::default()
+        };
+        testing::scene(
+            compat,
+            15,
+            &[("plain", 8, 8, 0, 1), ("sky", 8, 8, 0, 1)],
+            &scene,
+        )
+    }
+
+    fn faces_of(b: &[u8], i: usize) -> Result<Option<[u32; 6]>, H3dError> {
+        let bch = Bch::parse(b).unwrap();
+        let item = bch.entries(Slot::Textures).unwrap()[i].offset;
+        let t = textures(&bch).unwrap()[i].1.clone().unwrap();
+        cube_faces(&bch, item, t.size)
+    }
+
+    #[test]
+    fn a_cube_names_six_faces_in_register_order() {
+        for compat in [0x22u8, 0x21, 0x07] {
+            let b = cube_file(compat);
+            assert_eq!(faces_of(&b, 0).unwrap(), None, "{compat:#x}");
+            let bch = Bch::parse(&b).unwrap();
+            let t = textures(&bch).unwrap()[1].1.clone().unwrap();
+            let faces = faces_of(&b, 1).unwrap().unwrap();
+            assert_eq!(faces[0], t.offset, "{compat:#x}: face 0 is the texture's");
+            for k in 1..6 {
+                assert_eq!(faces[k], faces[k - 1] + t.size, "{compat:#x}");
+            }
+        }
+    }
+
+    /// The file position of the word of `register` in texture 1's unit-0 list.
+    fn word_of(b: &[u8], register: u16) -> usize {
+        let bch = Bch::parse(b).unwrap();
+        let main = bch.span(Section::Main).offset as usize;
+        let commands = bch.span(Section::Commands).offset as usize;
+        let item = main + bch.entries(Slot::Textures).unwrap()[1].offset as usize;
+        let list = commands + u32_at(b, item).unwrap() as usize;
+        let words = u32_at(b, item + 4).unwrap() as usize;
+        crate::command_words(b, list, words, register).unwrap()[0].at
+    }
+
+    #[test]
+    fn a_cube_whose_faces_are_not_as_read_fails() {
+        // a face register written as another: 0x08A missing
+        let mut b = cube_file(0x22);
+        let at = word_of(&b, 0x08A);
+        b[at + 4..at + 6].copy_from_slice(&0x08Bu16.to_le_bytes());
+        assert!(faces_of(&b, 1).is_err());
+        // two faces at one address
+        let mut b = cube_file(0x22);
+        let (a, c) = (word_of(&b, 0x086), word_of(&b, 0x087));
+        let v = u32_at(&b, a).unwrap();
+        b[c..c + 4].copy_from_slice(&v.to_le_bytes());
+        let e = faces_of(&b, 1).unwrap_err();
+        assert!(e.to_string().contains("overlap"), "{e}");
+        // a face past the data
+        let mut b = cube_file(0x22);
+        let at = word_of(&b, 0x089);
+        b[at..at + 4].copy_from_slice(&0x0FFF_0000u32.to_le_bytes());
+        assert!(faces_of(&b, 1).is_err());
     }
 }

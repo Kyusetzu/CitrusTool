@@ -1,7 +1,8 @@
 //! A folder of PNG files for editing textures elsewhere: one PNG per texture at
 //! `<file>/<image path in the archive>.png` or `<file>/<texture name>.png`, and `textures.toml`
 //! naming each PNG's texture and the hash of its pixels as exported. An import takes the PNGs
-//! whose pixels differ from that hash.
+//! whose pixels differ from that hash. A BCH cube texture is six PNGs, `<name>.+x.png` …
+//! `<name>.-z.png` in register order 0x085–0x08A, each imported by itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,9 @@ struct Record {
     height: usize,
     format: Format,
     hash: String,
+    /// The face of a cube texture (0–5, [`crate::bch::FACES`]), None for a whole texture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    face: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -266,27 +270,63 @@ pub fn export(
                 continue;
             }
         };
+        let mut cubes = Vec::new();
+        for (entry, _) in &images {
+            match project.cube_faces(&file.path, entry.index) {
+                Ok(faces) => cubes.push(faces),
+                Err(err) => {
+                    report.skipped.push((file.path.clone(), err.to_string()));
+                    cubes.push(None);
+                }
+            }
+        }
         report.files += 1;
-        for (entry, image) in images {
-            // names that become the same safe path get a number
-            let mut png = png_path(&entry);
-            let stem = png.trim_end_matches(".png").to_string();
+        for ((entry, image), faces) in images.into_iter().zip(cubes) {
+            // a cube texture is six PNGs, one per face; a plain one is one
+            let parts: Vec<(Option<usize>, Rgba)> = match faces {
+                Some(faces) => faces
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, f)| (Some(k), f))
+                    .collect(),
+                None => vec![(None, image)],
+            };
+            // names that become the same safe path get a number, before the face's suffix
+            let base = png_path(&entry);
+            let base = base.trim_end_matches(".png").to_string();
+            let names = |stem: &str| -> Vec<String> {
+                parts
+                    .iter()
+                    .map(|(face, _)| match face {
+                        Some(k) => format!("{stem}.{}.png", crate::bch::FACES[*k]),
+                        None => format!("{stem}.png"),
+                    })
+                    .collect()
+            };
+            let mut stem = base.clone();
             let mut n = 2;
-            while !used.insert(png.to_ascii_lowercase()) {
-                png = format!("{stem}~{n}.png");
+            while names(&stem)
+                .iter()
+                .any(|p| used.contains(&p.to_ascii_lowercase()))
+            {
+                stem = format!("{base}~{n}");
                 n += 1;
             }
-            write_png(&out.join(&png), &image)?;
-            manifest.textures.push(Record {
-                png,
-                file: entry.file,
-                inner: entry.inner,
-                name: entry.name,
-                width: entry.width,
-                height: entry.height,
-                format: entry.format,
-                hash: hash(&image),
-            });
+            for (png, (face, image)) in names(&stem).into_iter().zip(parts) {
+                used.insert(png.to_ascii_lowercase());
+                write_png(&out.join(&png), &image)?;
+                manifest.textures.push(Record {
+                    png,
+                    file: entry.file.clone(),
+                    inner: entry.inner.clone(),
+                    name: entry.name.clone(),
+                    width: entry.width,
+                    height: entry.height,
+                    format: entry.format,
+                    hash: hash(&image),
+                    face,
+                });
+            }
             report.textures += 1;
         }
     }
@@ -294,6 +334,10 @@ pub fn export(
     write_whole(&manifest_path(out), text.as_bytes())?;
     Ok(report)
 }
+
+/// One changed PNG: its record's place, its texture, the face of a cube (None for a whole
+/// texture) and its pixels.
+type Change = (usize, TextureEntry, Option<usize>, Rgba);
 
 /// Finds the PNGs of `folder` that changed since the export; with `apply`, writes them into the
 /// project's files and records their pixels in the manifest, so the same folder imports nothing
@@ -313,7 +357,7 @@ pub fn import(
         toml::from_str(&text).map_err(|e| TextureError::Png(format!("{MANIFEST}: {e}")))?;
     let mut report = ImportReport::default();
     // per file: (record index, entry, image)
-    let mut changes: BTreeMap<String, Vec<(usize, TextureEntry, Rgba)>> = BTreeMap::new();
+    let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
     let mut entries: BTreeMap<String, Result<Vec<TextureEntry>, String>> = BTreeMap::new();
     for (k, record) in manifest.textures.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -392,23 +436,23 @@ pub fn import(
         changes
             .entry(record.file.clone())
             .or_default()
-            .push((k, entry, image));
+            .push((k, entry, record.face, image));
     }
     if apply {
         for (file, list) in changes {
             if cancel.is_cancelled() {
                 return Err(TextureError::Cancelled);
             }
-            let pairs: Vec<(TextureEntry, Rgba)> = list
+            let parts: Vec<(TextureEntry, Option<usize>, Rgba)> = list
                 .iter()
-                .map(|(_, e, i)| (e.clone(), i.clone()))
+                .map(|(_, e, f, i)| (e.clone(), *f, i.clone()))
                 .collect();
-            if let Err(err) = project.replace(&file, &pairs) {
+            if let Err(err) = project.replace_faces(&file, &parts) {
                 // what was written stays recorded, so the next import does not count it again
                 save_manifest(folder, &manifest)?;
                 return Err(err);
             }
-            for (k, _, image) in &list {
+            for (k, _, _, image) in &list {
                 manifest.textures[*k].hash = hash(image);
             }
             report.written.push(file);
