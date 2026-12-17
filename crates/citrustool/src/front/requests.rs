@@ -646,6 +646,11 @@ impl KeysExportRequest {
 mod tests {
     use super::*;
 
+    /// `name` in the folder `dir`, with the platform's separator, as the requests join them.
+    fn beside(dir: &str, name: &str) -> String {
+        Path::new(dir).join(name).display().to_string()
+    }
+
     #[test]
     fn crypto_choices_say_what_the_emulator_gets() {
         assert_eq!(
@@ -681,7 +686,7 @@ mod tests {
     #[test]
     fn extract_defaults_to_the_stem_beside_the_source() {
         let request = ExtractRequest::new(Path::new("/x/game.cia"));
-        assert_eq!(request.output, "/x/game");
+        assert_eq!(request.output, beside("/x", "game"));
         assert!(!request.replace);
     }
 
@@ -690,7 +695,7 @@ mod tests {
         let request = ExtractRequest::new(Path::new(
             "/x/000400000008C400 Tomodachi Life (CTR-P-EC6P) (v2.3.0) (E).legit.cia",
         ));
-        assert_eq!(request.output, "/x/Tomodachi Life v2.3.0");
+        assert_eq!(request.output, beside("/x", "Tomodachi Life v2.3.0"));
         let f = fixture();
         let request = ExtractRequest::new(&f.dir.path().join("game.cia"));
         assert_eq!(
@@ -698,7 +703,7 @@ mod tests {
             f.dir.path().join("game v2.3.0").display().to_string()
         );
         let request = ExtractRequest::new(Path::new("/x/A: B? (v1.0.0).cia"));
-        assert_eq!(request.output, "/x/A- B- v1.0.0");
+        assert_eq!(request.output, beside("/x", "A- B- v1.0.0"));
     }
 
     #[test]
@@ -783,7 +788,7 @@ mod tests {
     #[test]
     fn new_request_defaults_match_the_cli() {
         let request = NewRequest::new(Path::new("/x/my-app.v2.elf"));
-        assert_eq!(request.output, "/x/my-app.v2");
+        assert_eq!(request.output, beside("/x", "my-app.v2"));
         assert_eq!(request.name, "my-appv2");
         assert_eq!(request.title_id, "000400000FF3FF00");
         assert_eq!(request.product_code, "CTR-P-CTAP");
@@ -806,7 +811,7 @@ mod tests {
         assert_eq!(options.icon.as_deref(), Some(Path::new("/base/icon.smdh")));
         assert!(options.romfs.is_none());
         // a logo file named like a keyword is still a file
-        assert_eq!(options.logo.as_deref(), Some("/base/none"));
+        assert_eq!(options.logo, Some(beside("/base", "none")));
         request.logo = LogoChoice::None;
         assert_eq!(
             request.options(Path::new("/base")).logo.as_deref(),
@@ -817,7 +822,7 @@ mod tests {
     #[test]
     fn decompress_default_output() {
         let request = DecompressRequest::new(Path::new("/x/code.lz"));
-        assert_eq!(request.output, "/x/code-decompressed.bin");
+        assert_eq!(request.output, beside("/x", "code-decompressed.bin"));
     }
 
     #[test]

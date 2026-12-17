@@ -946,7 +946,7 @@ pub(crate) mod tests {
             for (n, line) in source.lines().enumerate() {
                 let code = line.trim_start();
                 if !code.starts_with("//") && code.contains(&call) {
-                    bare.push(format!("{}:{}", path.display(), n + 1));
+                    bare.push(format!("{}:{}", path.display(), n + 1).replace('\\', "/"));
                 }
             }
         }

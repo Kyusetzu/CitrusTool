@@ -598,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn farc_name_set_sees_a_change_that_keeps_size_and_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

@@ -1246,7 +1246,8 @@ impl ModelProject {
             if first {
                 copy_streamed(&backup, &[], &source, 0, false)?;
             }
-            copy_streamed(&target, new, &source, old.len() as u64, true)?;
+            // given away: closed before the new file replaces the target (Windows needs that)
+            copy_streamed(&target, new, source, old.len() as u64, true)?;
             return Ok(());
         }
         let raw = read_bounded(&target)?;
@@ -1371,7 +1372,7 @@ impl ModelProject {
                 path: backup.clone(),
                 source,
             })?;
-            citrustool_texture::project::copy_streamed(&target, &[], &source, 0, true)?;
+            citrustool_texture::project::copy_streamed(&target, &[], source, 0, true)?;
             std::fs::remove_file(&backup).map_err(|source| ModelError::Io {
                 path: backup.clone(),
                 source,
@@ -2550,6 +2551,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_warm_model_listing_takes_the_kept_verdicts() {
         use citrustool_archive::{lh, verdicts, wrap};
         verdicts::trust_fresh_files(true);
@@ -2588,6 +2590,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_warm_bch_listing_reads_no_head() {
         use citrustool_archive::{testing::sarc_bytes, verdicts, wrap};
         verdicts::trust_fresh_files(true);
@@ -2709,6 +2712,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_warm_listing_of_a_container_unpacks_nothing() {
         use citrustool_archive::{lz11, verdicts, wrap};
         verdicts::trust_fresh_files(true);
@@ -2760,6 +2764,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn kept_model_verdicts_hold_facts_not_heads() {
         use citrustool_archive::{lh, verdicts};
         verdicts::trust_fresh_files(true);

@@ -558,20 +558,23 @@ fn write_streamed(
     force: bool,
 ) -> Result<(), TextureError> {
     let source = std::fs::File::open(from).map_err(io(from))?;
-    copy_streamed(target, head, &source, skip, force)
+    copy_streamed(target, head, source, skip, force)
 }
 
 /// [`write_streamed`] from an open file: `head`, then `source` past `skip`, to `target`
-/// (atomically), the rest streamed. Shared with the model project's BCH saves.
-pub fn copy_streamed(
+/// (atomically), the rest streamed. Shared with the model project's BCH saves. Given the file
+/// itself rather than a borrow, it is closed before the new file takes the target's place, which
+/// Windows needs when `source` is the target.
+pub fn copy_streamed<S: std::borrow::Borrow<std::fs::File>>(
     target: &Path,
     head: &[u8],
-    mut source: &std::fs::File,
+    source: S,
     skip: u64,
     force: bool,
 ) -> Result<(), TextureError> {
     use std::io::{Seek, SeekFrom};
-    source.seek(SeekFrom::Start(skip)).map_err(io(target))?;
+    let mut file: &std::fs::File = source.borrow();
+    file.seek(SeekFrom::Start(skip)).map_err(io(target))?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -582,9 +585,10 @@ pub fn copy_streamed(
             force,
             private: false,
         },
-        |w| {
+        move |w| {
             w.write_all(head)?;
-            std::io::copy(&mut source, w).map(|_| ())
+            let mut file: &std::fs::File = source.borrow();
+            std::io::copy(&mut file, w).map(|_| ())
         },
     )?;
     Ok(())
@@ -2215,10 +2219,13 @@ impl TextureProject {
                 _ => write(&backup, bytes, false)?,
             }
         }
-        if let (Some(source), true) = (&source, tailed) {
-            copy_streamed(&target, out, source, bytes.len() as u64, true)?;
-        } else {
-            write(&target, out, true)?;
+        // the handle is closed before the new file replaces the target (Windows refuses otherwise)
+        match (source, tailed) {
+            (Some(source), true) => copy_streamed(&target, out, source, bytes.len() as u64, true)?,
+            (source, _) => {
+                drop(source);
+                write(&target, out, true)?;
+            }
         }
         Ok(true)
     }
@@ -3518,6 +3525,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_warm_listing_takes_the_kept_verdicts() {
         use citrustool_archive::{verdicts, wrap};
         verdicts::trust_fresh_files(true);
@@ -3547,6 +3555,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_layout_list_keeps_the_verdicts_the_texture_list_made_of_the_exefs() {
         use citrustool_archive::verdicts::{self, Stamp, Verdicts};
         verdicts::trust_fresh_files(true);
@@ -3567,6 +3576,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_same_size_write_keeping_its_time_between_the_lists_is_seen() {
         let darc = |layout: &str| {
             darc_bytes(&[

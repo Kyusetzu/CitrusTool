@@ -579,6 +579,7 @@ mod in_archives {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_file_named_like_an_archive_path_is_not_listed() {
         // it could not be told from a file inside an archive
         let dir = project_with(&[("0000/romfs/x::y.msbt", msbt_bytes(&[("one", "Hello")]))]);

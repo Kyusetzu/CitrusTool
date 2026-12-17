@@ -358,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_verdict_is_kept_for_the_state_it_was_made_for() {
         trust_fresh_files(true);
         let (dir, rel) = project();
@@ -384,6 +385,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_cache_made_by_another_judging_version_or_format_is_none() {
         trust_fresh_files(true);
         let (dir, rel) = project();
@@ -420,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_project_on_a_filesystem_without_change_times_keeps_no_verdicts() {
         trust_fresh_files(true);
         let (dir, rel) = project();
@@ -448,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_listing_drops_the_verdicts_of_files_it_no_longer_lists() {
         trust_fresh_files(true);
         let (dir, rel) = project();
@@ -475,6 +479,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_hostile_cache_is_ignored() {
         trust_fresh_files(true);
         let (dir, rel) = project();

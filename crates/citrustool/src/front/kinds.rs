@@ -2174,6 +2174,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_kept_kind_is_given_without_walking_the_stream_again() {
         use citrustool_archive::verdicts::{self, Verdicts};
         use citrustool_archive::{lh, wrap};

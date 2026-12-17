@@ -523,9 +523,11 @@ mod tests {
     fn the_exact_title_folder_wins_and_files_do_not_count() {
         let parent = tempfile::tempdir().unwrap();
         fs::create_dir(parent.path().join("0004000000abc000")).unwrap();
-        fs::create_dir(parent.path().join("0004000000ABC000")).unwrap();
-        let sink = LocalSink::new(parent.path(), 0x0004000000ABC000);
-        assert_eq!(sink.title_dir(), parent.path().join("0004000000ABC000"));
+        // a filesystem that ignores case (Windows, macOS) holds only one of the two
+        if fs::create_dir(parent.path().join("0004000000ABC000")).is_ok() {
+            let sink = LocalSink::new(parent.path(), 0x0004000000ABC000);
+            assert_eq!(sink.title_dir(), parent.path().join("0004000000ABC000"));
+        }
         let parent = tempfile::tempdir().unwrap();
         fs::write(parent.path().join("0004000000abc000"), b"a file").unwrap();
         let sink = LocalSink::new(parent.path(), 0x0004000000ABC000);

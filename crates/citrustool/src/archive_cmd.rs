@@ -237,7 +237,11 @@ impl Target {
             if !changed {
                 return Ok(());
             }
-            std::fs::File::open(&from)?.sync_all()?;
+            // written through: Windows flushes only a handle opened for writing
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&from)?
+                .sync_all()?;
             if let Ok(meta) = std::fs::metadata(&to) {
                 let _ = std::fs::set_permissions(&from, meta.permissions());
             }

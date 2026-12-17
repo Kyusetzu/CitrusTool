@@ -659,7 +659,11 @@ mod tests {
         let err = Ftp::connect(&format!("127.0.0.1:{port}"), Duration::from_secs(2))
             .err()
             .unwrap();
-        assert!(matches!(err, FtpError::Unreachable(_)), "{err}");
+        // Windows retries a refused connect until the timeout, so it ends as a timeout there
+        assert!(
+            matches!(err, FtpError::Unreachable(_) | FtpError::Timeout(_)),
+            "{err}"
+        );
         assert!(err.to_string().contains("is ftpd running"), "{err}");
     }
 
