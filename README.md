@@ -89,6 +89,25 @@ speech rule sets open in Text (Shift_JIS kept), Animal Crossing's patterns in Te
 Everything else, such as the games' parameter files, opens in the hex editor (`citrustool hex`), with the same
 original and restore.
 
+## Supported files
+
+The most important formats at a glance. The full list, with what each tool reads, exports and
+puts back, is in **[docs/formats.md](docs/formats.md)**.
+
+| Area | Formats |
+|---|---|
+| Titles | CIA, CCI (`.3ds`), NCCH (`.cxi`, `.cfa`), ExeFS, RomFS, FIRM, CRR; unpack and build back |
+| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK; LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
+| Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text; CSV out and in |
+| Textures | CGFX, BCH, BCLIM, BFLIM, BCFNT, layouts (BCLYT, BCLAN); PNG out and in |
+| Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in |
+| Models | CGFX and BCH models and animations; glTF, FBX, COLLADA, OBJ and more out, glTF in |
+| Code | Game code and CRO modules as ARM ELF for Ghidra; homebrew ELF to CIA |
+
+Anything else opens in the hex editor. Missing a file type? Ask for it with the
+[file type request](https://github.com/Kyusetzu/CitrusTool/issues/new?template=file-type-request.yml):
+the game, the file and what you want to do with it.
+
 ## Repository layout
 
 | Path | What it holds |
@@ -99,6 +118,7 @@ original and restore.
 | `crates/citrustool-text`, `-texture`, `-audio`, `-model` | The tools for what is inside a title |
 | `crates/citrustool-archive`, `-h3d` | Archive containers and codecs; the BCH (H3D) reader and writer |
 | `docs/install.md` | Installation |
+| `docs/formats.md` | File compatibility: what CitrusTool reads, exports and puts back |
 | `docs/keys.md` | Getting the keys: from your emulator or from your console with GodMode9 |
 | `docs/screenshots/` | Screenshots of the GUI, light and dark |
 | `scripts/` | Install and uninstall scripts |

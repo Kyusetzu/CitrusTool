@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: File compatibility list
+    url: https://github.com/Kyusetzu/CitrusTool/blob/main/docs/formats.md
+    about: What CitrusTool can read, export and put back already.

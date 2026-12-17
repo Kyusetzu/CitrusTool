@@ -1,0 +1,128 @@
+# File compatibility
+
+What CitrusTool can read, export and put back into a game. CitrusTool recognises files by their
+content, not by their name, so a file with an unusual extension still opens if its format is known.
+`citrustool files <project>` (or the file view in the GUI) tags every file of an unpacked title
+with what it is.
+
+Every change keeps the original next to the project: `restore` (or **Restore original** in the
+GUI) always brings a file back byte for byte. Unchanged files are written back byte for byte too.
+
+Columns:
+
+- **Read**: open, show, play or check it.
+- **Export**: save it as a common format (PNG, WAV, glTF, CSV, ELF, …).
+- **Put back**: change it, or bring an edited export back, and build the title with it.
+
+A file type you need is missing? [Ask for it](#asking-for-a-file-type).
+
+## Titles and system files
+
+| Format | Extensions | Read | Export | Put back |
+|---|---|---|---|---|
+| CIA | `.cia` | Info, verify (hashes and signatures) | Unpack into a project | Build back: unencrypted (emulator), original encryption (console), or as `.cci` |
+| Game card image (CCI) | `.3ds`, `.cci` | Info, verify | Unpack into a project | Build back, also as an installable CIA |
+| NCCH | `.cxi`, `.cfa` | Info, verify | Unpack | Build back |
+| ExeFS, RomFS | `exefs.bin`, `romfs.bin` | Info, verify | Unpack | Rebuilt with the title |
+| TMD, ticket, certificates | `.tmd`, `.tik`, `certs.bin` | Show, verify | | Rebuilt with the title |
+| FIRM | `.firm` | Show, verify | Unpack its sections | |
+| CRR | `.crr` | Show, verify | | |
+| Game code | ExeFS `.code`, `code.bin` | Decompress (BLZ) | ARM ELF for Ghidra | |
+| Code modules (CRO) | `.cro` | | ARM ELF for Ghidra | |
+| Homebrew | `.elf` | | | New CXI project from an ELF, built as CIA |
+| Mods | | | LayeredFS folder for Luma3DS or AzaharPlus | Only the changed files |
+| Icon and names (SMDH) | `icon.bin` | Icon, names in every language | PNG | Icon, names |
+| Banner (CBMD) | `banner.bin` | Model, textures, sound | Like models, textures, sound | Textures, sound |
+| Seed database | `seeddb.bin` | Seeds for seed-encrypted titles | | |
+
+## Archives and compression
+
+Archives open like folders, nested up to 8 levels deep. A changed entry is written back into its
+archive, packed again with the codec it came with.
+
+| Format | Typical games | Read | Put back |
+|---|---|---|---|
+| GARC (v4, v6) and its two-letter packs | Pokémon X/Y to Ultra Sun/Moon | Entries | Entries |
+| SARC | Many Nintendo games | Entries | Entries |
+| NARC | | Entries | Entries |
+| DARC (`.arc`) | Layout archives | Entries | Entries |
+| BG4 | Mario & Luigi | Entries (names by hash) | Entries |
+| OBT | Puzzle & Dragons | Entries | Entries |
+| FARC | | Entries (names from the project) | Entries |
+| RZPK, NDCF | | Entries (zlib) | Entries |
+| CPK (ID mode) | CRI middleware games | Entries | Entries, packed again with CRILAYLA |
+| LZ11 chains | | Entries | Entries |
+| Compression: LZ10, LZ11, Yaz0, BLZ, CX LH (`.cx`), Camelot 0x60, CRILAYLA | | Unpacked on the fly | Packed again on write |
+
+## Text
+
+| Format | Extensions | Read | Export | Put back |
+|---|---|---|---|---|
+| MSBT, UMSBT | `.msbt`, `.umsbt` | Messages with tags shown as marks, search, length limits | CSV | Edit or CSV import, byte for byte when unchanged |
+| MSBP | `.msbp` | Colours and tag names | | |
+| MSBF flows | `.msbf` | Conversation flows | | |
+| Game Freak text (Gen 6/7) | GARC entries | Lines, control codes with names, search, limits | CSV | Edit or CSV import |
+| Plain text | `.txt`, packed XML, `.rst` speech rules | Text (Shift_JIS kept) | | Edit |
+
+Game profile with named tags and text box limits: Animal Crossing: New Leaf - Welcome amiibo.
+
+## Textures and layouts
+
+All 14 PICA200 pixel formats, ETC1 and ETC1A4 included (encoded by CitrusTool itself).
+
+| Format | Extensions | Read | Export | Put back |
+|---|---|---|---|---|
+| CGFX textures | `.bcres`, `.bctex`, `.bcmdl` | Every mip level, alpha | PNG | PNG of the same size |
+| BCH textures | `.bch` and inside archives | Every mip level, cube faces | PNG, six PNGs per cube | PNG of the same size, cube faces |
+| BCLIM, BFLIM | `.bclim`, `.bflim` | Image | PNG | PNG of the same size |
+| Layouts BCLYT, BCLAN | `.bclyt`, `.bclan` | Both screens drawn, animations played | PNG | Pane positions, sizes, colours, visibility |
+| Fonts | `.bcfnt`, packed `.bcfnz` | Glyph sheets, glyph widths | PNG | Glyph sheets as PNG (not in packed fonts) |
+| Particle images | Effect files | Images | PNG | PNG |
+| Raw images, save icon | | Image | PNG | PNG (packed ones are read only) |
+| Animal Crossing: New Leaf patterns | Pattern files | With the game's colour table | PNG | PNG |
+
+A whole folder of textures can be exported to PNGs and imported back in one go, with a dry run first.
+
+## Audio
+
+| Format | Extensions | Read | Export | Put back |
+|---|---|---|---|---|
+| BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop |
+| BCWAV, BCWAR | `.bcwav`, `.bcwar` | Play | WAV | Same import as above |
+| BCSAR (sound archive) | `.bcsar` | Sounds, groups, play each | WAV | Same import as above |
+| CRI HCA, ADX | `.hca`, `.adx` | Play | WAV | Same import as above |
+| CRI AWB, ACB | `.awb`, `.acb` (usually inside CPK) | Wave banks and cue sheets with cue names | WAV | Same import; the cue sheet is updated with its bank |
+
+Sample rate and channels are converted on import; DSP-ADPCM, HCA and ADX are encoded by
+CitrusTool itself.
+
+## Models and animations
+
+| Format | Extensions | Read | Export | Put back |
+|---|---|---|---|---|
+| CGFX models | `.bcres`, `.bcmdl` | 3D view, skeleton, materials, lights, cameras | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | Colours, texture transforms, visibility, meshes from glTF/GLB |
+| CGFX animations | `.bcres` and animation files | Skeletal, material and visibility animations played | glTF, FBX, COLLADA, SMD, animated PNG | |
+| BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
+| BCH animations | `.bch` | Skeletal and material animations played | Same as CGFX | Animation keys |
+| Shaders, emitters | `.bcsdr`, effect files | Names and settings | | |
+
+Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders, BCH texture transforms.
+
+## Everything else
+
+Any other file opens in the hex editor (`citrustool hex`, or **Hex** in the GUI): view and change
+its bytes, with the same original and restore.
+
+## Asking for a file type
+
+Is a file type missing, or does CitrusTool only open it in the hex editor? Open an issue with the
+[**File type request**](https://github.com/Kyusetzu/CitrusTool/issues/new?template=file-type-request.yml)
+template. Tell us:
+
+- the **game** (name, region, version) and the file's **path** in the title;
+- the **first bytes** of the file: `citrustool hex show <project> <file> --length 64`;
+- what you **suspect** it is and what is inside (text, a model, sounds, a level, …);
+- what you **want to do** with it.
+
+Please do not attach game files or upload them anywhere: they are copyrighted. The first bytes,
+the size and what you see in the game are enough to start.

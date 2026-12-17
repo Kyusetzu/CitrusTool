@@ -1,0 +1,93 @@
+name: File type request
+description: Ask for a file type CitrusTool cannot open yet, or only opens in the hex editor
+title: "[File type] "
+labels: ["file type"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping CitrusTool open more files. Check [docs/formats.md](https://github.com/Kyusetzu/CitrusTool/blob/main/docs/formats.md) first: the type may already be supported.
+
+        **Please do not attach or link game files.** They are copyrighted. The first bytes, the size and what you see in the game are enough to start.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Name, region and version (the title ID helps too).
+      placeholder: "Example: Some Game (EUR) v1.2, 0004000000123400"
+    validations:
+      required: true
+  - type: input
+    id: path
+    attributes:
+      label: File path in the title
+      description: Where the file lies in the unpacked project, with its extension.
+      placeholder: "Example: romfs/Data/Field/map01.xyz"
+    validations:
+      required: true
+  - type: input
+    id: tag
+    attributes:
+      label: What CitrusTool shows
+      description: The tag in the GUI's file view or in `citrustool files <project>` (for example Hex, Compressed, Archive).
+      placeholder: "Example: Hex"
+  - type: textarea
+    id: bytes
+    attributes:
+      label: First bytes and size
+      description: |
+        Output of `citrustool hex show <project> <file> --length 64`, and the file's size in bytes.
+        Several files of the same type? The first bytes of two or three of them help a lot.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: content
+    attributes:
+      label: What do you think is inside?
+      multiple: true
+      options:
+        - Text or messages
+        - Textures or images
+        - 3D models
+        - Animations
+        - Music or sound effects
+        - Menu screens (layouts)
+        - Fonts
+        - Maps, levels or placement data
+        - Game parameters (stats, items, tables)
+        - An archive with other files
+        - Compressed data
+        - Video
+        - Scripts or code
+        - I do not know
+    validations:
+      required: true
+  - type: textarea
+    id: suspect
+    attributes:
+      label: What do you suspect it is?
+      description: Format name, the engine or middleware the game uses, related tools, file names nearby, anything you noticed (for example "changes when I swap the outfit", "the same name as a sound in the sound test").
+  - type: textarea
+    id: usecase
+    attributes:
+      label: What do you want to do with it?
+      description: Your use case. For example translate the text, swap a texture, export models for a render, replace a song.
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: What is needed
+      options:
+        - Reading and exporting is enough
+        - I want to change it and put it back into the game
+    validations:
+      required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you send
+      options:
+        - label: I did not attach or link any game files, keys or console dumps.
+          required: true
