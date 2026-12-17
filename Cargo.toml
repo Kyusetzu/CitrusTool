@@ -44,3 +44,7 @@ citrustool-h3d = { path = "crates/citrustool-h3d" }
 png = "0.18"
 regex = "1.13.1"
 similar = "2.7.0"
+
+[workspace.lints.clippy]
+# index loops over parallel arrays read clearer than zipped iterators here
+needless_range_loop = "allow"

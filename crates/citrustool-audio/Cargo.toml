@@ -27,3 +27,6 @@ symphonia = { version = "0.5.5", default-features = false, features = ["wav", "p
 citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-audio = { path = ".", features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

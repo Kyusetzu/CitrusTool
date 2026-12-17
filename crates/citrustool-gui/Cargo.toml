@@ -34,3 +34,6 @@ citrustool-archive = { workspace = true, features = ["test-support"] }
 citrus-core = { workspace = true, features = ["test-support"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile.workspace = true
+
+[lints]
+workspace = true

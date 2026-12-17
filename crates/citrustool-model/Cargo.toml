@@ -28,3 +28,6 @@ citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-h3d = { workspace = true, features = ["test-support"] }
 citrustool-model = { path = ".", features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

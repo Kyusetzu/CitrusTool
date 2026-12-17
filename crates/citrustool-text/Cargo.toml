@@ -27,3 +27,6 @@ toml.workspace = true
 citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
 citrustool-text = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true
