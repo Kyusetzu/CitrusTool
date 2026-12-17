@@ -114,7 +114,7 @@ jobs:
            change text, textures, audio and models, and builds the title again.
            Ships the command line tool (citrustool) and the GUI (citrustool-gui).
           EOF
-          dpkg-deb --root-owner-group --build "$root" "dist/citrustool_${VERSION}_amd64.deb"
+          dpkg-deb -Zxz --root-owner-group --build "$root" "dist/citrustool_${VERSION}_amd64.deb"
 
       - name: AppImage (Linux)
         if: runner.os == 'Linux'
