@@ -1,8 +1,7 @@
 //! BCLYT: a screen of a game's menu. A header, then sections: the image and font names, the
 //! materials, and panes in a tree (`pas1`/`pae1` open and close a pane's children). Sections this
 //! reader does not know are passed over, and nothing here rewrites a file: each pane and material
-//! keeps its offset, so that `layout_patch` can write single fields. See
-//! `docs/research/2026-11-05-layout-formats.md`.
+//! keeps its offset, so that `layout_patch` can write single fields.
 
 use crate::TextureError;
 use crate::combine::{Combine, Operand};

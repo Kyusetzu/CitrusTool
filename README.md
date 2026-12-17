@@ -17,7 +17,7 @@ It comes as two programs that share one core:
 | `citrustool-gui` | Desktop window: pick a title, unpack it, change what is in it, build it |
 | `citrustool` | Command line, for scripts and every detail |
 
-![The GUI with a game selected and its Unpack card](docs/screenshots/gui-2-unpack-light.png)
+![The GUI with a project open in the texture view](docs/screenshots/gui-28-material-you-image-simple-light.png)
 
 ## Install
 
@@ -72,10 +72,11 @@ command line previews what it would do until you add `--apply`.
 
 | Tool | Reads and changes | On the command line |
 |---|---|---|
-| CitrusTool-Text | MSBT and UMSBT, also inside archives: messages, tags, search, CSV out and in | `citrustool text` |
-| CitrusTool-Texture | CGFX and archive images, packed or not: PNG out and in, a look at every mip level. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
-| CitrusTool-Audio | BCSTM and BCSAR: listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
-| CitrusTool-Model | CGFX models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours and meshes back in from glTF | `citrustool model` |
+| CitrusTool-Text | MSBT and UMSBT, Game Freak text (Pokémon, Gen 6/7), also inside archives: messages, tags, search, length limits, CSV out and in | `citrustool text` |
+| CitrusTool-Texture | CGFX, BCH, BCLIM/BFLIM and archive images, packed or not: PNG out and in, every mip level and cube face. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
+| CitrusTool-Audio | BCSTM, BCSAR, and CRI audio (HCA, ADX, AWB, ACB): listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
+| CitrusTool-Model | CGFX and BCH models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours, meshes and animation keys back in | `citrustool model` |
+| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK and more, nested and packed (LZ10/LZ11, Yaz0, BLZ, CRILAYLA, …): browse, read and write entries in place | `citrustool archive` |
 
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
 banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
@@ -92,17 +93,13 @@ original and restore.
 | `crates/citrustool` | The CLI and the front-end logic it shares with the GUI |
 | `crates/citrustool-gui` | The desktop front end |
 | `crates/citrustool-text`, `-texture`, `-audio`, `-model` | The tools for what is inside a title |
+| `crates/citrustool-archive`, `-h3d` | Archive containers and codecs; the BCH (H3D) reader and writer |
 | `docs/install.md` | Installation and key setup |
-| `docs/*-manual-tests.md` | What only a person, the emulator or a console can check |
-| `docs/research/` | Survey results and other research that shapes the roadmap |
-| `docs/screenshots/` | Current screenshots of the GUI, light and dark |
+| `docs/screenshots/` | Screenshots of the GUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
 | `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |
 | `packaging/linux/` | Desktop entry for the GUI |
 | `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
-| `PRODUCT.md`, `DESIGN.md` | Product brief and visual design system |
-| `IDEAS.md` | Loose ideas for later milestones (for example CTR Studio integration) |
-| `samples/` | Local test titles (ignored by git; never commit games or dumps) |
 
 ## Tests
 
@@ -112,4 +109,19 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 Tests against real titles are ignored by default; each `*_real.rs` file names the environment
-variables it needs, for example `CITRUSTOOL_CIA_DIR="$PWD/samples"`.
+variables it needs, for example `CITRUSTOOL_CIA_DIR="$PWD/samples"`. Real tests read your own
+titles and never write to them; keep games and dumps out of the repository (`samples/` is ignored).
+
+## Legal
+
+CitrusTool is not affiliated with or endorsed by Nintendo. It ships no keys, no firmware and no game
+content: every key comes from your own console. Use it only with titles you own.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your
+option. Material from other projects is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+CitrusTool by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

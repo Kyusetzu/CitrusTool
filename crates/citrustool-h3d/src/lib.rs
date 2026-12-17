@@ -1,7 +1,7 @@
 //! CitrusTool-H3D: BCH files, the model and texture containers of the 3DS's H3D library. This
 //! crate reads a BCH's header, its sections, its relocation table, its content header (the
 //! slots and their items) and its textures. The layouts are the ones measured on the samples in
-//! `docs/research/2026-11-30-bch-struct-survey.md`; what that survey leaves `raw` stays raw here.
+//! the BCH structure survey; what that survey leaves `raw` stays raw here.
 //! Models, materials, the skeleton, lookup tables, lights, fog, shader items and the skeletal
 //! and material animations are read where the gate table of surveys B and C proves them
 //! ([`support`]): all of them in 0x22, fewer in 0x21, 0x07, 0x08, 0x20 and 0x04, whose

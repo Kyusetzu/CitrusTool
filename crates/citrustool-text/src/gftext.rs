@@ -1,5 +1,5 @@
 //! Game Freak text (Pokémon Gen 6/7): one section of lines, each line XOR-encrypted with a rolling
-//! key (survey `docs/research/2026-11-29-bch-gftext-p2-survey.md`, §3).
+//! key.
 //!
 //! Layout: u16 section count (1), u16 line count, u32 section length, u32 initial key (0), u32
 //! section offset (0x10); at 0x10 the section: u32 length, then per line {u32 offset from the

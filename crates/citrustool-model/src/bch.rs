@@ -1,5 +1,5 @@
 //! BCH models in the neutral form, read through `citrustool-h3d` to the layouts of
-//! `docs/research/2026-11-30-bch-struct-survey.md` (survey B), in the compat values its gate
+//! the BCH structure survey (survey B), in the compat values its gate
 //! table reads ([`h3d::support`]); 0x04's material colours are not read yet and take the
 //! display's (white diffuse and ambient). The functions mirror their
 //! [`crate::cgfx`] namesakes, so the renderer, the exports, the project and the front ends take

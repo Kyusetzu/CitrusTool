@@ -2,6 +2,7 @@
 name = "citrustool-gui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 # eframe and egui 0.37 need Rust 1.95; the rest of the workspace keeps 1.85
 rust-version = "1.95"
 publish.workspace = true

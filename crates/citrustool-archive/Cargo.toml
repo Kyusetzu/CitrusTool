@@ -2,6 +2,7 @@
 name = "citrustool-archive"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 description = "CitrusTool-Archive: GARC, Game Freak packs and LZ11 for CitrusTool"

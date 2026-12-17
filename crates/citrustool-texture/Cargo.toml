@@ -2,6 +2,7 @@
 name = "citrustool-texture"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 description = "CitrusTool-Texture: game textures (CGFX, BCLIM, DARC, LZ11) for CitrusTool"

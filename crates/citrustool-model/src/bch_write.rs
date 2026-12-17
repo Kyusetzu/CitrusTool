@@ -1,5 +1,5 @@
 //! Changing a BCH's materials and mesh visibility in place (level A: no length or pointer
-//! changes), to the layouts of survey B (`docs/research/2026-11-30-bch-struct-survey.md`).
+//! changes), to the layouts of survey B (the BCH structure survey).
 //!
 //! - **Colours** are RGBA8 words (R in the low byte) of the material parameters: emission,
 //!   ambient, diffuse, specular 0 and 1 at +88…+104, the six constants at +108…+128, the blend

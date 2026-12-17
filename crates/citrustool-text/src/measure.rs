@@ -123,7 +123,6 @@ pub fn measure(tokens: &[Token], profile: &Profile, text_box: &TextBox, font: &F
                     fit.pages.push(std::mem::take(&mut page));
                 } else if size_tag == Some((*group, *kind)) && params.len() >= 2 {
                     // percent of the normal size; 101 leaves the size as it is
-                    // (docs/research/2026-10-28-acnl-text-tags.md)
                     let value = u16::from_le_bytes([params[0], params[1]]);
                     if value != 101 {
                         percent = value;

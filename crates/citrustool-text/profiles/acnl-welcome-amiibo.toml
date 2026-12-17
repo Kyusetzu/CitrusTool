@@ -1,4 +1,4 @@
-# Animal Crossing: New Leaf – Welcome amiibo. Values from docs/research/2026-10-24-acnl-text-formats.md.
+# Animal Crossing: New Leaf – Welcome amiibo. Values measured on the game's files.
 name = "Animal Crossing: New Leaf – Welcome amiibo"
 title_ids = ["0004000000198F00"]
 # A project whose title ID is not listed (another region) is recognised by this file.
@@ -44,7 +44,7 @@ label = "Keyboard text"
 globs = ["Layout/Swkbd/message/**/*.msbt"]
 
 # Every tag the game's text uses, named after what the game's code does with it
-# (docs/research/2026-10-28-acnl-text-tags.md). "uncertain" marks a guess from where the
+# (from its code). "uncertain" marks a guess from where the
 # tag is used rather than from the code. Group 0 (ruby, font, size, colour, page) comes from
 # the generic profile.
 
