@@ -148,7 +148,7 @@ pub(crate) fn export_into(
 const AZAHAR_EXPORT_NOTICE: &str = "note: AzaharPlus replaces all of its built-in keys with this file; leave its sysdata alone unless you need these keys";
 
 /// `citrustool keys derive`: derives the keys from the console dump in `dump_dir` and writes
-/// them to the default key file, in Azahar format.
+/// them to the default key file, in Azahar format, and copies the dump's `seeddb.bin` next to it.
 ///
 /// The dump files are only read and are protected as inputs. Prints key names, never values.
 pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
@@ -159,6 +159,17 @@ pub fn run_derive(dump_dir: &Path, force: bool) -> Result<()> {
     writeln!(stdout, "Derived {count} keys into {}:", target.display())?;
     for name in DERIVED_KEYS {
         writeln!(stdout, "  {name}")?;
+    }
+    // as the GUI does: the dump's seeds go next to the key file
+    use crate::front::setup::{SeedDb, install_seeddb};
+    match install_seeddb(dump_dir, &target, force) {
+        Ok(SeedDb::Copied) => writeln!(stdout, "Copied seeddb.bin next to it.")?,
+        Ok(SeedDb::Kept) => writeln!(stdout, "Kept the seeddb.bin that was already there.")?,
+        Ok(SeedDb::NotInDump) => writeln!(
+            stdout,
+            "The dump has no seeddb.bin (only needed for seed-encrypted titles)."
+        )?,
+        Err(err) => crate::notes::note(format!("note: could not copy seeddb.bin: {err:#}")),
     }
     Ok(())
 }

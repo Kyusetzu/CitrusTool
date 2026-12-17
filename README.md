@@ -36,7 +36,7 @@ everything again. Details, other systems and building by hand: [docs/install.md]
 1. **Set up the keys once.** CitrusTool ships no keys; they come from your own console. Run
    `tools/gm9/CitrusToolDump.lua` in GodMode9, copy the folder it writes to your computer,
    then open **Keys and seeds** in the CitrusTool menu of the GUI and press **Use console dump…**. An existing
-   `aes_keys.txt` from Azahar or Citra works too. See [docs/install.md](docs/install.md#keys).
+   `aes_keys.txt` from Azahar or Citra works too. Step by step: [docs/keys.md](docs/keys.md).
 2. **Unpack.** Open the folder with your titles, select a game or app and press **Unpack**. The
    project folder is named after the title, for example `Tomodachi Life v2.3.0`.
 3. **Change files and build.** Select the project and press **Build**:
@@ -94,7 +94,8 @@ original and restore.
 | `crates/citrustool-gui` | The desktop front end |
 | `crates/citrustool-text`, `-texture`, `-audio`, `-model` | The tools for what is inside a title |
 | `crates/citrustool-archive`, `-h3d` | Archive containers and codecs; the BCH (H3D) reader and writer |
-| `docs/install.md` | Installation and key setup |
+| `docs/install.md` | Installation |
+| `docs/keys.md` | Getting the keys: from your emulator or from your console with GodMode9 |
 | `docs/screenshots/` | Screenshots of the GUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
 | `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |

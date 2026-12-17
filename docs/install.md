@@ -41,17 +41,10 @@ To try them without installing: `cargo run --release -p citrustool-gui -- <folde
 
 ## Keys
 
-CitrusTool ships no keys. They come from your own console, once:
-
-1. Copy `tools/gm9/CitrusToolDump.lua` to `0:/gm9/luascripts/` on the SD card.
-2. On the 3DS, start GodMode9, open the HOME menu, choose *Lua scripts…* and run `CitrusToolDump`.
-   It only reads from the console and writes a new folder `0:/gm9/out/citrustool-<date>-<time>/`.
-3. Copy that folder to your computer.
-4. In the GUI open **Keys and seeds** in the CitrusTool menu, press **Use console dump…** and pick the folder.
-   On the command line: `citrustool keys derive <folder>`.
-
-Already have an `aes_keys.txt` from Azahar or Citra? Use **Import key file…** in **Keys and seeds** (`citrustool keys import <file>` on the
-command line) instead.
+CitrusTool ships no keys; they come from your own console. **[docs/keys.md](keys.md)** walks through
+both ways step by step: importing the key file your emulator already uses, or dumping a New 3DS
+with the GodMode9 script `tools/gm9/CitrusToolDump.lua` (printed there in full) and running
+`citrustool keys derive <folder>`.
 
 The keys land in CitrusTool's config folder:
 
