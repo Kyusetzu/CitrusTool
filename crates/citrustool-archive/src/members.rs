@@ -3059,6 +3059,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_whole_archive_goes_back_and_no_link_is_written_through() {
         let dir = project();
         let root = dir.path();

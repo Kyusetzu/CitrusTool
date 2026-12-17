@@ -671,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn exports_stay_out_of_the_project_and_do_not_follow_links() {
         let (dir, _, project) = exported();
         let inside = dir.path().join("0000/romfs/pngs");
@@ -686,6 +687,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_apply_that_fails_midway_records_what_it_wrote() {
         let (dir, out, project) = exported();
         for png in [

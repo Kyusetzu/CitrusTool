@@ -858,14 +858,14 @@ fn encode(
             }
         }
         if let Some(a) = attr(3) {
-            for e in 0..usize::from(a.components).min(4) {
-                put(out, a, e, unscaled(v.color[e], w[4])).map_err(|()| fits("colours", 3))?;
+            for (e, c) in v.color.iter().enumerate().take(usize::from(a.components)) {
+                put(out, a, e, unscaled(*c, w[4])).map_err(|()| fits("colours", 3))?;
             }
         }
         for (set, (input, scale)) in [(4u8, w[11]), (5, w[10])].into_iter().enumerate() {
             if let Some(a) = attr(input) {
-                for e in 0..2 {
-                    put(out, a, e, unscaled(v.uv[set][e], scale))
+                for (e, t) in v.uv[set].iter().enumerate().take(2) {
+                    put(out, a, e, unscaled(*t, scale))
                         .map_err(|()| fits("texture coordinates", input))?;
                 }
             }

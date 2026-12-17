@@ -2285,6 +2285,7 @@ mod gui_tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_failed_file_restore_keeps_the_edits() {
         let f = fixture();
         let mut harness = files_harness(&f);

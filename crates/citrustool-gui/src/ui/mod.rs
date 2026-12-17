@@ -922,6 +922,7 @@ pub(crate) mod tests {
     use crate::state::Sheet;
     use crate::state::{Form, ResultLine};
     use citrustool::front::guide::Target;
+    #[cfg(unix)]
     use citrustool::front::listing::EntryKind;
     use citrustool::front::requests::BuildMode;
     use egui_kittest::Harness;

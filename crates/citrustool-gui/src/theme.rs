@@ -1017,10 +1017,20 @@ mod tests {
             shared: false,
             system_fonts: true,
         });
-        collection
+        // as add_system_fonts looks: a listed family counts only if a face of it is installed
+        let families: Vec<_> = collection
             .fallback_families((fontique::Script::from_bytes(*b"Hira"), "ja"))
-            .next()
-            .is_some()
+            .map(fontique::QueryFamily::Id)
+            .collect();
+        let mut cache = fontique::SourceCache::default();
+        let mut query = collection.query(&mut cache);
+        query.set_families(families);
+        let mut found = false;
+        query.matches_with(|_| {
+            found = true;
+            fontique::QueryStatus::Stop
+        });
+        found
     }
 
     #[test]

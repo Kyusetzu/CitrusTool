@@ -1539,6 +1539,7 @@ mod review_tests {
         let _ = LoopChoice::Keep;
     }
 
+    #[cfg(unix)]
     fn stereo(len: usize) -> Audio {
         let c: Vec<f32> = crate::testing::tone(len, 32_728, 220.0, 9000.0)
             .iter()
