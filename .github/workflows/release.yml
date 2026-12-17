@@ -1,7 +1,8 @@
 name: Release
 
-# Builds the CLI and the GUI for every platform. A tag `v*` publishes them as a GitHub release;
-# a manual run only keeps them as workflow artifacts.
+# Builds the CLI and the GUI for every platform, as archives and as installers. A tag `v*`
+# publishes them as a GitHub release (a prerelease while the version is 0.x or carries a
+# suffix such as -rc1); a manual run only keeps them as workflow artifacts.
 on:
   push:
     tags: ["v*"]
@@ -23,19 +24,19 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
+            arch: x86_64
           - name: Windows x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
+            arch: x64
           - name: macOS Apple Silicon
             os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
+            arch: arm64
           - name: macOS Intel
             os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
+            arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -48,33 +49,129 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p citrustool -p citrustool-gui
-      - name: Package
+      - name: Version
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          [ "$GITHUB_REF_TYPE" = tag ] || version="${GITHUB_SHA::7}"
-          name="citrustool-${version}-${{ matrix.target }}"
-          mkdir -p "$name/gm9"
+          crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            # the tag must name the version the binaries report
+            [ "$version" = "$crate" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $crate"; exit 1; }
+          else
+            version="$crate-dev.${GITHUB_SHA::7}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CRATE_VERSION=$crate" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p citrustool -p citrustool-gui
+
+      - name: Archive
+        shell: bash
+        run: |
+          name="citrustool-${VERSION}-${{ matrix.target }}"
+          mkdir -p dist "$name/gm9"
           ext=""
           [ "$RUNNER_OS" = Windows ] && ext=".exe"
           for bin in citrustool citrustool-gui; do
             cp "target/${{ matrix.target }}/release/$bin$ext" "$name/"
           done
-          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md docs/install.md docs/keys.md "$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md docs/install.md docs/keys.md docs/formats.md "$name/"
           cp tools/gm9/CitrusToolDump.lua "$name/gm9/"
-          if [ "${{ matrix.archive }}" = zip ]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "dist/$name.zip" "$name" > /dev/null
           else
-            tar czf "$name.tar.gz" "$name"
-            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+            tar czf "dist/$name.tar.gz" "$name"
           fi
+          echo "PACKAGED=$name" >> "$GITHUB_ENV"
+
+      - name: Debian package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          root="deb/citrustool_${VERSION}_amd64"
+          bin="target/${{ matrix.target }}/release"
+          install -Dm755 "$bin/citrustool" "$root/usr/bin/citrustool"
+          install -Dm755 "$bin/citrustool-gui" "$root/usr/bin/citrustool-gui"
+          install -d "$root/usr/share/applications"
+          sed "s|@BIN@|citrustool-gui|" packaging/linux/citrustool-gui.desktop.in > "$root/usr/share/applications/citrustool-gui.desktop"
+          install -Dm644 assets/logo/citrustool.svg "$root/usr/share/icons/hicolor/scalable/apps/citrustool.svg"
+          install -Dm644 assets/logo/citrustool-light-256.png "$root/usr/share/icons/hicolor/256x256/apps/citrustool.png"
+          doc="$root/usr/share/doc/citrustool"
+          install -d "$doc/gm9"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md docs/install.md docs/keys.md docs/formats.md "$doc/"
+          cp tools/gm9/CitrusToolDump.lua "$doc/gm9/"
+          install -d "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: citrustool
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.35), libasound2 | libasound2t64
+          Maintainer: Kyusetzu <20934631+Kyusetzu@users.noreply.github.com>
+          Homepage: https://github.com/Kyusetzu/CitrusTool
+          Description: Unpack, edit and rebuild Nintendo 3DS titles
+           CitrusTool unpacks CIA, CCI and NCCH titles into a project folder, lets you
+           change text, textures, audio and models, and builds the title again.
+           Ships the command line tool (citrustool) and the GUI (citrustool-gui).
+          EOF
+          dpkg-deb --root-owner-group --build "$root" "dist/citrustool_${VERSION}_amd64.deb"
+
+      - name: AppImage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          app=AppDir
+          bin="target/${{ matrix.target }}/release"
+          install -Dm755 "$bin/citrustool-gui" "$app/usr/bin/citrustool-gui"
+          install -Dm755 "$bin/citrustool" "$app/usr/bin/citrustool"
+          sed "s|@BIN@|citrustool-gui|" packaging/linux/citrustool-gui.desktop.in > "$app/citrustool-gui.desktop"
+          cp assets/logo/citrustool-light-256.png "$app/citrustool.png"
+          cat > "$app/AppRun" <<'EOF'
+          #!/bin/sh
+          here="$(dirname "$(readlink -f "$0")")"
+          # `CitrusTool.AppImage cli …` runs the command line tool
+          if [ "$1" = cli ]; then shift; exec "$here/usr/bin/citrustool" "$@"; fi
+          exec "$here/usr/bin/citrustool-gui" "$@"
+          EOF
+          chmod +x "$app/AppRun"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$app" "dist/CitrusTool-${VERSION}-x86_64.AppImage"
+
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m pip install --quiet pillow
+          python -I -c "from PIL import Image; Image.open('assets/logo/citrustool-light-256.png').save('citrustool.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          choco install innosetup --no-progress -y > /dev/null
+          iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          "$iscc" -Q "-DAppVersion=$VERSION" "-DSourceDir=$PWD/$PACKAGED" "-DOutputDir=$PWD/dist" "-DIconFile=$PWD/citrustool.ico" packaging/windows/citrustool.iss
+
+      - name: App and disk image (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          app="dmg/CitrusTool.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/citrustool-gui" "$app/Contents/MacOS/"
+          cp "target/${{ matrix.target }}/release/citrustool" "$app/Contents/MacOS/"
+          sed "s|@VERSION@|$CRATE_VERSION|" packaging/macos/Info.plist.in > "$app/Contents/Info.plist"
+          set="citrustool.iconset"
+          mkdir -p "$set"
+          for s in 16 32 64 128 256; do
+            sips -z $s $s assets/logo/citrustool-light-256.png --out "$set/icon_${s}x${s}.png" > /dev/null
+          done
+          for s in 16 32 64 128; do cp "$set/icon_$((s*2))x$((s*2)).png" "$set/icon_${s}x${s}@2x.png"; done
+          iconutil -c icns "$set" -o "$app/Contents/Resources/citrustool.icns"
+          # not notarised: signed ad hoc so Apple Silicon runs it after the first "Open"
+          codesign --force --deep --sign - "$app"
+          ln -s /Applications dmg/Applications
+          cp README.md docs/install.md docs/keys.md dmg/
+          hdiutil create -volname "CitrusTool ${VERSION}" -srcfolder dmg -ov -format UDZO "dist/CitrusTool-${VERSION}-macos-${{ matrix.arch }}.dmg"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ASSET }}
-          path: ${{ env.ASSET }}
+          name: citrustool-${{ matrix.target }}
+          path: dist/*
 
   publish:
     name: Publish release
@@ -82,6 +179,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -90,6 +188,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "CitrusTool $GITHUB_REF_NAME" --generate-notes
+          version="${GITHUB_REF_NAME#v}"
+          prerelease=""
+          case "$version" in 0.* | *-*) prerelease="--prerelease" ;; esac
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "CitrusTool $GITHUB_REF_NAME" $prerelease \
+            --notes-file .github/release-notes.md --generate-notes
