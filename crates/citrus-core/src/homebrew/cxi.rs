@@ -376,7 +376,10 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let name = std::ffi::OsStr::from_bytes(b"bad\xFFname.bin");
-        std::fs::write(dir.path().join(name), b"x").unwrap();
+        // APFS (macOS) refuses names that are not UTF-8: nothing to check there
+        if std::fs::write(dir.path().join(name), b"x").is_err() {
+            return;
+        }
         let Err(err) = build_cxi(&input(Some(dir.path().into())), &Cancel::default()) else {
             panic!("a non-UTF-8 name is refused");
         };

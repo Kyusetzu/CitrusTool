@@ -1013,24 +1013,11 @@ mod tests {
 
     /// Whether the platform has a font fontique falls back to for Japanese.
     fn has_japanese_fallback() -> bool {
-        let mut collection = fontique::Collection::new(fontique::CollectionOptions {
-            shared: false,
-            system_fonts: true,
-        });
-        // as add_system_fonts looks: a listed family counts only if a face of it is installed
-        let families: Vec<_> = collection
-            .fallback_families((fontique::Script::from_bytes(*b"Hira"), "ja"))
-            .map(fontique::QueryFamily::Id)
-            .collect();
-        let mut cache = fontique::SourceCache::default();
-        let mut query = collection.query(&mut cache);
-        query.set_families(families);
-        let mut found = false;
-        query.matches_with(|_| {
-            found = true;
-            fontique::QueryStatus::Stop
-        });
-        found
+        // as the app decides: a Japanese face is added only when the platform has one apart
+        // from its UI faces (a system without CJK fonts falls back to a face without kana)
+        let mut fonts = egui::FontDefinitions::default();
+        add_system_fonts(&mut fonts);
+        fonts.font_data.contains_key("system-japanese")
     }
 
     #[test]
