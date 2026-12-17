@@ -21,6 +21,10 @@ It comes as two programs that share one core:
 
 ## Install
 
+Ready-made builds for Linux, Windows and macOS (Apple Silicon and Intel) are on the
+[Releases](https://github.com/Kyusetzu/CitrusTool/releases) page: unpack the archive and start
+`citrustool-gui` (or `citrustool` on the command line). To build it yourself instead:
+
 You need Rust 1.95 or newer ([rustup.rs](https://rustup.rs)). From this folder:
 
 ```sh
