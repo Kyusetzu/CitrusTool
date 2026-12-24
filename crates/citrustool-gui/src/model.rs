@@ -899,7 +899,7 @@ fn load(
         .map(|m| {
             let mut files: Vec<String> = Vec::new();
             for name in m.texture_names() {
-                for file in found.files(&name) {
+                for file in found.files(&name).iter().chain(near.texture_files(&name)) {
                     if file != path && !files.contains(file) {
                         files.push(file.clone());
                     }
@@ -939,9 +939,9 @@ fn load(
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
         animations,
-        light_sets: known.light_sets(path),
-        cameras: known.cameras(path),
-        fogs: known.fogs(path),
+        light_sets: known.light_sets(path, &near),
+        cameras: known.cameras(path, &near),
+        fogs: known.fogs(path, &near),
         similar,
         shaders,
         bch,

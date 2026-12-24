@@ -1,7 +1,7 @@
 //! Fog: what lies far from the camera takes on its colour. A CGFX file has them in dictionary 7 of
 //! its DATA block (type 0x40000042: the colour at +0xB4, and at +0xC8 a pointer to the kind, start,
 //! end and density), a BCH in slot 7. Which one a scene uses is in the game's code, so the viewer
-//! lets a person choose; it colours the materials whose flags ask for fog.
+//! lets a person choose.
 
 use crate::ModelError;
 use crate::bin::Reader;

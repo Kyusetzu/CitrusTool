@@ -367,7 +367,7 @@ fn an_exported_animation_plays_like_the_viewer() {
     let model = project.models(file).unwrap().remove(0);
     let index = project.animation_index();
     let infos: Vec<_> = index
-        .for_model(&model, file, &[])
+        .for_model(&model, file, &Default::default())
         .into_iter()
         .filter(|a| a.name == "npc_dance3")
         .collect();

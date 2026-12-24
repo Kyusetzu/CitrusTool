@@ -221,7 +221,8 @@ pub struct Settings {
     pub environment_maps: bool,
     /// Shape the light through the material's own tables, as the game does.
     pub game_lighting: bool,
-    /// The scene's fog, over the materials that ask for it.
+    /// The scene's fog, over the materials that ask for it; over all of a model where none does.
+    /// Mario Kart 7's courses come with fogs, and no material of theirs asks.
     pub fog: Option<Fog>,
     pub filter: Filter,
     pub mip_bias: f32,
@@ -805,6 +806,8 @@ struct Frame<'a> {
     up: V3,
     /// The way the camera looks.
     forward: V3,
+    /// Whether no material asks for fog, so that each takes it.
+    all_foggy: bool,
 }
 
 /// The six combiner stages of `material` for one fragment.
@@ -1105,7 +1108,7 @@ impl Frame<'_> {
                     secondary,
                     &maps,
                 );
-                match s.fog.filter(|_| material.fog) {
+                match s.fog.filter(|_| material.fog || self.all_foggy) {
                     Some(fog) => fog.over(out, dot(sub(f.world, self.eye), self.forward)),
                     None => out,
                 }
@@ -1737,6 +1740,7 @@ pub fn render(
         right: transform.right,
         up: transform.up,
         forward: transform.forward,
+        all_foggy: !model.materials.iter().any(|m| m.fog),
     };
     let mut tris = Vec::new();
     if settings.shading != Shading::Wireframe {
@@ -2241,6 +2245,42 @@ mod tests {
         assert_eq!(blended(2, 0.5, 0.25, 1.0, 1.0), 0.0);
         assert_eq!(blended(3, 0.5, 0.25, 0.75, 0.5), 0.5);
         assert_eq!(blended(4, 0.5, 0.25, 0.75, 0.5), 0.75);
+    }
+
+    #[test]
+    fn a_fog_colours_the_materials_that_ask_or_all_where_none_does() {
+        // two squares side by side, a material each, wholly in the fog
+        let mut m = square();
+        m.materials.push(m.materials[0].clone());
+        let mut other = m.meshes[0].clone();
+        other.material = 1;
+        for at in &mut other.positions {
+            at[0] += 4.0;
+        }
+        m.meshes.push(other);
+        let s = Settings {
+            shading: Shading::Material,
+            background: Background::Solid([0.0; 3]),
+            fog: Some(Fog {
+                kind: crate::fog::FogKind::Linear,
+                color: [0.0, 1.0, 0.0],
+                start: -2.0,
+                end: -1.0,
+                density: 1.0,
+            }),
+            ..flat()
+        };
+        let green = |m: &Model| {
+            let p = render(m, &Textures::default(), &front(m), &s, 64, 32).pixels;
+            let is = |half: usize| {
+                let mut side = (0..p.len()).filter(|i| (i % 64) / 32 == half);
+                side.any(|i| p[i] == [0, 255, 0, 255])
+            };
+            (is(0), is(1))
+        };
+        assert_eq!(green(&m), (true, true));
+        m.materials[1].fog = true;
+        assert_eq!(green(&m), (false, true));
     }
 
     #[test]

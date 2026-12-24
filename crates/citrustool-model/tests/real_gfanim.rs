@@ -93,14 +93,14 @@ fn check_near(project: &ModelProject, at: &str, counts: &Counts) {
     let near = project.animations_near(at);
     let mut found: Vec<(String, usize)> = Vec::new();
     let mut add = |what: String, n: usize| found.push((format!("{folder}: {what}"), n));
-    if near.is_empty() {
+    if near.sure.is_empty() {
         add("models with no motion beside".into(), 1);
     } else {
         add("models with motions beside".into(), 1);
         let model = project.models(at).unwrap().remove(0);
         let index = citrustool_model::project::AnimationIndex::default();
         let suit = index.for_model(&model, at, &near);
-        add("motions beside".into(), near.len());
+        add("motions beside".into(), near.sure.len());
         add("motions beside that suit".into(), suit.len());
         if suit.is_empty() {
             add("models none beside suits".into(), 1);

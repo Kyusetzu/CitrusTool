@@ -447,7 +447,7 @@ mod tests {
     }
 
     fn near(project: &ModelProject, path: &str) -> Vec<(String, String, f32)> {
-        let near = project.animations_near(path).into_iter();
+        let near = project.animations_near(path).sure.into_iter();
         near.map(|a| (a.file, a.name, a.frames)).collect()
     }
 

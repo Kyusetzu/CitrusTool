@@ -14,7 +14,7 @@ use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
 use citrustool_model::project::{
-    AnimationIndex, AnimationInfo, ModelProject, SceneKind, romfs_path,
+    AnimationIndex, AnimationInfo, ModelProject, Near, SceneKind, romfs_path,
 };
 use citrustool_model::render::{
     Background, Camera, Projection, Settings, Shading, Viewpoint, render,
@@ -225,7 +225,7 @@ pub fn export_models(
         project.animation_index()
     };
     let near = if animation.names.is_empty() {
-        Vec::new()
+        Near::default()
     } else {
         project.animations_near(file)
     };
@@ -315,6 +315,24 @@ fn chosen_animation(
         .animations(&info.file, &info.name)
         .with_context(|| format!("cannot read {}", info.file))?;
     Ok((info, list))
+}
+
+/// The names there are instead of one that was not found: the first few, those nearest first.
+fn others<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let mut list: Vec<&str> = Vec::new();
+    for name in names {
+        if !list.contains(&name.as_str()) {
+            list.push(name);
+        }
+    }
+    match list.len() {
+        0 => " here, nor any other".to_string(),
+        1..=8 => format!(" here; there are: {}", list.join(", ")),
+        n => format!(
+            " here; there are {n}, the nearest: {}",
+            list[..8].join(", ")
+        ),
+    }
 }
 
 fn write_png(out: &Path, png: &[u8]) -> Result<()> {
@@ -727,20 +745,22 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         light::apply(&found, &mut settings);
     }
     if let Some(name) = &flags.fog {
-        let fogs = everything.fogs(file);
+        let fogs = everything.fogs(file, &project.animations_near(file));
         let found = (fogs.iter().find(|f| &f.name == name))
-            .ok_or_else(|| anyhow!("the project holds no fog {name}"))?;
+            .ok_or_else(|| anyhow!("no fog {name}{}", others(fogs.iter().map(|f| &f.name))))?;
         settings.fog = Some(found.fog);
     }
     let camera = Camera::framing(&posed);
     let camera = flags.view.map_or(camera, |v| camera.from(v));
     let camera = match &flags.camera {
         Some(name) => {
-            let cameras = everything.cameras(file);
-            let found = cameras
-                .iter()
-                .find(|c| &c.name == name)
-                .ok_or_else(|| anyhow!("the project holds no camera {name}"))?;
+            let cameras = everything.cameras(file, &project.animations_near(file));
+            let found = cameras.iter().find(|c| &c.name == name).ok_or_else(|| {
+                anyhow!(
+                    "no camera {name}{}",
+                    others(cameras.iter().map(|c| &c.name))
+                )
+            })?;
             settings.projection = Projection::Perspective(found.fov.to_degrees().clamp(5.0, 120.0));
             found.camera
         }
@@ -1596,7 +1616,7 @@ mod tests {
         assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&lit).unwrap());
         asked.fog = Some("smoke".into());
         let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
-        assert!(e.to_string().contains("no fog smoke"));
+        assert!(e.to_string().contains("no fog smoke here; there are: haze"));
     }
 
     #[test]
