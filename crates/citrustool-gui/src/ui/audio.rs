@@ -635,17 +635,20 @@ pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     }
 }
 
-/// What an archive that names files past its end can and cannot do.
-pub(super) fn outside_note(files: usize) -> String {
+/// What an archive with files in loose groups that are not there can do; `cut`: none of the
+/// groups is there.
+pub(super) fn outside_note(files: usize, cut: bool) -> String {
     let lie = if files == 1 {
-        "1 file of this archive lies".to_string()
+        "1 file of this archive lies"
     } else {
-        format!("{files} files of this archive lie")
+        &format!("{files} files of this archive lie")
     };
-    format!(
-        "{lie} past its end: the game keeps such files in loose group files beside it, which are \
-         not read yet. The waves here can be played and exported, not replaced."
-    )
+    let can = if cut {
+        "The waves here can be played and exported, not replaced."
+    } else {
+        "All that is here plays and can be replaced."
+    };
+    format!("{lie} in loose group files that are not in this project. {can}")
 }
 
 /// What a sequence plays or a bank's instruments, line by line, in a list `height` high.
@@ -740,14 +743,14 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
         ui.label(RichText::new("This file has no audio.").color(roles.on_surface_variant));
         return true;
     }
-    let outside = pane
+    let (outside, cut) = pane
         .open
         .as_ref()
         .and_then(|o| o.tree.as_ref())
-        .map_or(0, |t| t.outside());
+        .map_or((0, false), |t| (t.outside(), t.cut()));
     if outside > 0 {
         let t = crate::look::of(ui);
-        widgets::info_card(ui, &t, &outside_note(outside));
+        widgets::info_card(ui, &t, &outside_note(outside, cut));
         ui.add_space(4.0);
     }
     let r = crate::look::of(ui).roles;
@@ -1020,9 +1023,8 @@ pub(super) fn only_read(pane: &AudioPane) -> Option<String> {
             "It plays and goes out as a WAV; {VIDEO_ONLY_READ}."
         ));
     }
-    let outside = open.tree.as_ref().map_or(0, |t| t.outside());
-    if outside > 0 {
-        return Some(outside_note(outside));
+    if let Some(tree) = open.tree.as_ref().filter(|t| t.cut()) {
+        return Some(outside_note(tree.outside(), true));
     }
     open.facts.as_ref().and_then(read_only_line)
 }

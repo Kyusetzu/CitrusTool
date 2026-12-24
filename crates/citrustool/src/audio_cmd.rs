@@ -52,10 +52,11 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
                 out.push('\n');
             }
             out.push_str(&format!("{}\n", count(items.len(), "item", "items")));
-            let outside = csar::read(&bytes).map_or(0, |a| a.outside());
+            let (outside, cut) = csar::read(&bytes).map_or((0, false), |a| (a.outside(), a.cut()));
             if outside > 0 {
+                let can = if cut { ": it can only be read" } else { "" };
                 out.push_str(&format!(
-                    "{} past the archive's end, in loose group files beside it where the title has them, not read yet: the waves here can be exported, not replaced\n",
+                    "{} in loose group files that are not in this project{can}\n",
                     count(outside, "file", "files")
                 ));
             }
@@ -306,12 +307,16 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 /// Puts a changed file back.
 pub fn restore_audio(dir: &Path, file: &str) -> Result<String> {
     let project = open(dir)?;
-    Ok(crate::front::restore_said_by(
-        dir,
-        file,
-        "CitrusTool-Audio",
-        || project.restore(file),
-    )?)
+    let with = project.goes_with(file);
+    let mut said =
+        crate::front::restore_said_by(dir, file, "CitrusTool-Audio", || project.restore(file))?;
+    if !with.is_empty() {
+        said.push_str(&format!(
+            "a sound archive and its loose group files belong together; back too: {}\n",
+            with.join(", ")
+        ));
+    }
+    Ok(said)
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {

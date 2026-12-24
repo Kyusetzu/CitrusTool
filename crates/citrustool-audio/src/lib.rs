@@ -21,6 +21,7 @@ pub mod golf;
 pub mod hca;
 pub mod ima;
 pub mod inspect;
+pub mod loose;
 pub mod moflex;
 pub mod project;
 pub mod resample;

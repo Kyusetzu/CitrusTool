@@ -93,7 +93,7 @@ pub struct Detail {
     pub pan: bool,
     /// The groups holding it: (name, "embedded" or "link").
     pub groups: Vec<(String, &'static str)>,
-    /// The archive goes on in loose group files, so others may hold it too.
+    /// The archive goes on in loose group files that are not there: one may hold it too.
     pub more_groups: bool,
     /// The heading over `same` and the sounds there: (name, volume).
     pub same_title: &'static str,
@@ -321,7 +321,7 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
     let beyond = a.outside() > 0;
     for (i, &waves) in counts.iter().enumerate() {
         let holds = match tree.archive_sizes[i] {
-            None if beyond => "past the archive's end".to_string(),
+            None if beyond => "in a loose group file that is not there".to_string(),
             _ => count(waves, "wave", "waves"),
         };
         let name = format!("{}, {holds}", tree.labels[i]);
@@ -810,6 +810,11 @@ impl SoundTree {
         self.archive.as_ref().map_or(0, Archive::outside)
     }
 
+    /// Whether none of the loose group files of the archive is there: then it is only read.
+    pub fn cut(&self) -> bool {
+        self.archive.as_ref().is_some_and(Archive::cut)
+    }
+
     /// What the File tab says section `name` holds.
     pub fn holds(&self, name: &str) -> Option<String> {
         match (&self.archive, name) {
@@ -931,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wave_archive_past_the_end_is_not_called_empty() {
+    fn a_wave_archive_of_a_missing_group_is_not_called_empty() {
         let mut b = archive();
         let third = b
             .windows(4)
@@ -942,16 +947,20 @@ mod tests {
             .0;
         b.truncate(third);
         let mut t = sound_tree(Holder::Archive, &b, &[]).unwrap();
-        assert!(t.outside() > 0);
+        assert!(t.outside() > 0 && t.cut());
         let of = |s| t.rows.iter().position(|r| r.source == s).unwrap();
         let (here, past) = (of(Source::WaveArchive(0)), of(Source::WaveArchive(2)));
         assert!(t.rows[here].name.ends_with(", 2 waves"));
-        assert!(t.rows[past].name.ends_with(", past the archive's end"));
+        assert!(
+            t.rows[past]
+                .name
+                .ends_with(", in a loose group file that is not there")
+        );
         t.chosen = Some(past);
         let d = t.detail(&[]).unwrap();
         assert!(d.more_groups);
         let waves = &d.facts.iter().find(|f| f.0 == "Waves").unwrap().1;
-        assert!(waves.contains("not read yet"), "{waves}");
+        assert!(waves.contains("not there"), "{waves}");
         assert!(d.facts.iter().all(|f| f.0 != "Size"));
     }
 

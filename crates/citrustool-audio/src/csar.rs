@@ -2,7 +2,8 @@
 //! groups and files (internal ones point into the FILE block, external ones name a stream's path);
 //! FILE holds the archive's files. Groups (CGRP) embed files too, and in ACNL file entries point
 //! into those groups' bytes. Replacing a file rebuilds every group that embeds it, the FILE block,
-//! and every offset and size; all other files keep their bytes.
+//! and every offset and size; all other files keep their bytes. An archive cut on purpose goes on in
+//! loose group files ([`crate::loose`]).
 
 use std::collections::HashMap;
 
@@ -71,8 +72,9 @@ pub enum FileData {
     Internal(Option<(usize, usize)>),
     /// A path outside the archive (a stream).
     External(String),
-    /// Past the archive's end: a title that cuts its archive keeps these in loose group files.
-    Outside,
+    /// In a loose group file that is not there: (offset in the whole archive, size). Past the end
+    /// of an archive cut on purpose, or in the empty place of a group ([`crate::loose`]).
+    Outside(usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +131,15 @@ pub struct Archive {
     /// The FILE block comes after the header's table and every other block, so a rebuild can
     /// grow or shrink it in place.
     file_last: bool,
+    /// The file ends before the size it states: its loose groups were not joined to it.
+    cut: bool,
+}
+
+/// Whether a file at `at` is the empty place of a loose group that is not there: every kind of
+/// file starts with its letters.
+fn is_hole(b: &[u8], at: usize, size: usize) -> bool {
+    let head = b.get(at..at.saturating_add(size.min(16)));
+    size > 0 && head.is_some_and(|h| h.iter().all(|&v| v == 0))
 }
 
 /// The archive's tables.
@@ -295,10 +306,11 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
                     return Err(r.bad("a file past the end"));
                 }
                 FileEntry {
-                    data: if end > b.len() {
-                        FileData::Outside
-                    } else {
-                        FileData::Internal(data)
+                    data: match data {
+                        Some((o, s)) if end > b.len() || is_hole(b, o, s) => {
+                            FileData::Outside(o, s)
+                        }
+                        _ => FileData::Internal(data),
                     },
                     record: Some(at + 4),
                 }
@@ -345,6 +357,7 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             && blocks
                 .values()
                 .all(|b| b.0 == file.0 || b.0 + b.1 <= file.0),
+        cut: stated > b.len(),
     })
 }
 
@@ -427,12 +440,17 @@ impl Archive {
             .and_then(|e| b.get(e.at..e.at + e.size))
     }
 
-    /// How many of its files lie past its end, in loose group files beside it.
+    /// How many of its files lie in loose group files that are not there.
     pub fn outside(&self) -> usize {
         self.files
             .iter()
-            .filter(|f| f.data == FileData::Outside)
+            .filter(|f| matches!(f.data, FileData::Outside(..)))
             .count()
+    }
+
+    /// Whether the archive ends before its loose groups: then it can only be read.
+    pub fn cut(&self) -> bool {
+        self.cut
     }
 
     /// The paths of the streams the archive names.
@@ -441,7 +459,7 @@ impl Archive {
             .iter()
             .filter_map(|f| match &f.data {
                 FileData::External(p) => Some(p.as_str()),
-                FileData::Internal(_) | FileData::Outside => None,
+                FileData::Internal(_) | FileData::Outside(..) => None,
             })
             .collect()
     }
@@ -671,9 +689,9 @@ pub fn replace(
         ));
     }
     // the loose groups may hold copies of what changes
-    if archive.outside() > 0 {
+    if archive.cut {
         return Err(AudioError::Unsupported(
-            "changing a sound archive that continues in loose group files".into(),
+            "changing a sound archive without its loose group files".into(),
         ));
     }
     for id in changes.keys() {
@@ -711,7 +729,10 @@ pub fn replace(
         .iter()
         .enumerate()
         .filter_map(|(id, f)| match f.data {
-            FileData::Internal(Some((at, size))) => Some((at, size, id as u32)),
+            // an empty place moves along
+            FileData::Internal(Some((at, size))) | FileData::Outside(at, size) => {
+                Some((at, size, id as u32))
+            }
             _ => None,
         })
         .collect();
@@ -767,7 +788,9 @@ pub fn replace(
         })
         .collect();
     for (id, f) in archive.files.iter().enumerate() {
-        let (Some(record), FileData::Internal(Some(_))) = (f.record, &f.data) else {
+        let (Some(record), FileData::Internal(Some((_, own))) | FileData::Outside(_, own)) =
+            (f.record, &f.data)
+        else {
             continue;
         };
         let id = id as u32;
@@ -783,13 +806,7 @@ pub fn replace(
                 )));
             }
             let offset = moved_to.unwrap_or(offset);
-            let size = changes.get(&id).map_or_else(
-                || match f.data {
-                    FileData::Internal(Some((_, s))) => s,
-                    _ => 0,
-                },
-                Vec::len,
-            );
+            let size = changes.get(&id).map_or(*own, Vec::len);
             (placed[i].0 + offset, size)
         } else {
             continue;

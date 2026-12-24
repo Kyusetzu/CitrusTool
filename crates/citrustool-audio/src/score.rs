@@ -68,9 +68,7 @@ fn bank_listing(b: &bank::Bank, names: &HashMap<(usize, usize), String>) -> List
 /// Why a sequence or a bank of the archive has no bytes.
 pub fn missing(a: &Archive) -> AudioError {
     AudioError::Audio(if a.outside() > 0 {
-        "it lies past the archive's end; the game keeps such files in loose group files beside \
-         it, which are not read yet"
-            .into()
+        "it lies in a loose group file that is not there".into()
     } else {
         "the archive has no file for it".into()
     })
@@ -267,8 +265,7 @@ mod tests {
         let all = entries(&b).unwrap();
         assert_eq!(
             all[0].facts.as_ref().unwrap_err(),
-            "it lies past the archive's end; the game keeps such files in loose group files \
-             beside it, which are not read yet"
+            "it lies in a loose group file that is not there"
         );
         assert!(all[1].facts.is_ok());
     }

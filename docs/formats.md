@@ -99,7 +99,7 @@ A whole folder of textures can be exported to PNGs and imported back in one go, 
 |---|---|---|---|---|
 | BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop, the IMA-ADPCM songs of Mario Golf: World Tour and Mario Tennis Open included (not into streams with regions) |
 | BCWAV, BCWAR | `.bcwav`, `.bcwar` | Play | WAV | Same import as above |
-| BCSAR (sound archive) | `.bcsar` | Sounds, groups, play each | WAV | Same import as above (not in archives that go on in loose group files, as Mario Kart 7's) |
+| BCSAR (sound archive) | `.bcsar`, with loose `.bcgrp` groups | Sounds, groups, play each | WAV | Same import as above; loose group files (`.bcgrp`), as beside Mario Kart 7's archive, are read and written with it |
 | Sequences and instruments (BCSEQ, BCBNK) | `.bcseq`, `.bcbnk`, usually inside a BCSAR | What a sequence plays, command by command; the waves, keys and envelopes of a bank | | |
 | Videos (MOFLEX) | `.moflex`, Mario Sports Superstars `fs1.dat` and so on | Picture size, rate, length, 3D; the sound plays where it is IMA-ADPCM (not in FastAudio, as in Mario & Luigi: Paper Jam) | Sound as WAV | |
 | CRI HCA, ADX | `.hca`, `.adx` | Play | WAV | Same import as above |

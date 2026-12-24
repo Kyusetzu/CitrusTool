@@ -541,6 +541,27 @@ pub fn crafted_archive(sounds: u32, files: u32, file: &[u8]) -> Vec<u8> {
 /// and 1, group "GROUP_B" linking wave archive 1 and the CWSD, and players "PLAYER_SE" (4 voices)
 /// and "PLAYER_BGM" (1 voice).
 pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
+    csar_ordered(spec, false).0
+}
+
+/// [`csar_bytes`] of three wave archives, cut on purpose before its two groups; and those as the
+/// loose files a game keeps beside it: name, bytes.
+pub fn loose_archive() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let spec = ArchiveSpec {
+        wave_archives: vec![sample_warc(300), sample_warc(400), sample_warc(500)],
+        extra_sounds: 0,
+    };
+    let (mut b, groups) = csar_ordered(&spec, true);
+    let parts = groups
+        .iter()
+        .map(|(name, at, size)| (format!("{name}.bcgrp"), b[*at..at + size].to_vec()))
+        .collect();
+    b.truncate(groups[0].1);
+    (b, parts)
+}
+
+/// The archive, and each group's name, place and size; with `groups_last` they lie behind all else.
+fn csar_ordered(spec: &ArchiveSpec, groups_last: bool) -> (Vec<u8>, Vec<(String, usize, usize)>) {
     let mut names: Vec<String> = [
         "SE_SEQ",
         "BANK_A",
@@ -577,7 +598,15 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
     top.push(&group_b);
     let sequence = sample_sequence();
     top.push(&sequence);
-    let (payload, at) = pack(&top);
+    let mut order: Vec<usize> = (0..top.len()).collect();
+    if groups_last {
+        order.sort_by_key(|&i| i == 2 || i == top.len() - 2);
+    }
+    let (payload, placed) = pack(&order.iter().map(|&i| top[i]).collect::<Vec<_>>());
+    let mut at = placed.clone();
+    for (k, &i) in order.iter().enumerate() {
+        at[i] = placed[k];
+    }
     // where warc 0 lies inside the group, from FILE + 8
     let inner = crate::csar::test_group_offsets(&group);
     let file_entry = |data: Option<(usize, usize)>| -> (u16, Vec<u8>) {
@@ -729,7 +758,7 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         p.extend(table);
         p
     };
-    container(
+    let whole = container(
         b"CSAR",
         0x0203_0000,
         &[
@@ -737,7 +766,16 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
             (0x2001, named_block(b"INFO", 8, &info)),
             (0x2002, named_block(b"FILE", 8, &payload[..])),
         ],
-    )
+    );
+    // the FILE block is the third in the header
+    let row = 0x14 + 2 * 12 + 4;
+    let base = 8 + u32::from_le_bytes(whole[row..row + 4].try_into().expect("4 bytes")) as usize;
+    let places = [
+        ("GROUP_A", at[2], group.len()),
+        ("GROUP_B", at[top.len() - 2], group_b.len()),
+    ]
+    .map(|(name, at, size)| (name.to_string(), base + at, size));
+    (whole, places.to_vec())
 }
 
 /// A stream in [`sample_project`]: two channels, one track, looping from 14,336.
@@ -1378,4 +1416,25 @@ pub fn moflex_with(codec: Option<u8>) -> Vec<u8> {
     }
     end(&mut out, start);
     out
+}
+
+/// The cut sound archive in [`loose_project`].
+pub const LOOSE_ARCHIVE: &str = "0000/romfs/Sound/cut.bcsar";
+
+/// An unpacked project with [`LOOSE_ARCHIVE`] and its groups ([`loose_archive`]) in a folder below.
+pub fn loose_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let sound = dir.path().join("0000/romfs/Sound");
+    std::fs::create_dir_all(sound.join("extData")).expect("a folder");
+    let put = |at: std::path::PathBuf, b: &[u8]| std::fs::write(at, b).expect("a file");
+    put(
+        dir.path().join("citrus.toml"),
+        b"[[content]]\nfolder = \"0000\"\n",
+    );
+    let (archive, groups) = loose_archive();
+    put(dir.path().join(LOOSE_ARCHIVE), &archive);
+    for (name, b) in groups {
+        put(sound.join("extData").join(name), &b);
+    }
+    dir
 }

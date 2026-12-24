@@ -736,7 +736,7 @@ fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
     heading(ui, "In groups");
     if d.groups.is_empty() {
         let line = if d.more_groups {
-            "No group in this file holds it; the loose group files are not read yet."
+            "No group here holds it; a loose group file that is not in this project may."
         } else {
             "No group holds it."
         };
@@ -865,7 +865,7 @@ fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     heading(ui, "Writing back");
     let outside = tree.map_or(0, |t| t.outside());
     let line = if outside > 0 {
-        &super::audio::outside_note(outside)
+        &super::audio::outside_note(outside, tree.is_some_and(|t| t.cut()))
     } else if open.holder == Holder::Archive {
         "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt."
     } else {
