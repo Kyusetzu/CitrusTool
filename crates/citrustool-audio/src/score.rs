@@ -460,7 +460,12 @@ impl<'a> Writer<'a> {
             let note = "its volume in the archive is 0: here it plays at full volume";
             heard.notes.insert(0, note.into());
         }
-        heard.notes.splice(0..0, song.notes);
+        let mut notes = song.notes;
+        if heard.faded {
+            // nobody hears those go on
+            notes.retain(|n| !n.contains(midi::GOES_ON));
+        }
+        heard.notes.splice(0..0, notes);
         Ok(heard)
     }
 
@@ -527,11 +532,15 @@ mod tests {
     use crate::testing::{ArchiveSpec, csar_bytes, cwar_bytes, sample_sequence, tone};
 
     fn archive() -> Vec<u8> {
+        archive_of(None)
+    }
+
+    fn archive_of(looping: Option<(usize, usize)>) -> Vec<u8> {
         let wave = crate::cwav::write(
             0x0201_0000,
             16_000,
             &[tone(300, 16_000, 200.0, 9000.0)],
-            None,
+            looping,
         )
         .unwrap();
         let warc = cwar_bytes(&[wave.clone(), wave]);
@@ -563,6 +572,29 @@ mod tests {
             w.heard("SE_SEQ", &[], &|| true),
             Err(AudioError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn a_note_that_has_faded_away_is_not_said_to_go_on() {
+        let heard = |stream: &[u8]| {
+            let mut b = archive_of(Some((0, 300)));
+            let own = [
+                0xE1, 0, 120, 0x81, 0, 60, 100, 48, 64, 90, 48, 0x89, 0, 0, 8,
+            ];
+            let at = b.windows(own.len()).position(|w| w == own).unwrap();
+            b[at..at + own.len()].fill(0xFF);
+            b[at..at + stream.len()].copy_from_slice(stream);
+            let mut w = Writer::new(&b).unwrap();
+            w.heard("SE_SEQ", &[], &|| false).unwrap()
+        };
+        // a note until its wave ends, which goes round
+        let h = heard(&[0x81, 0, 60, 100, 0]);
+        assert!(h.notes[0].contains("until the game stops it: here for 10 seconds"));
+        assert!(h.channels[0].len() > 9 * synth::RATE as usize);
+        // and one that falls to nothing by itself
+        let h = heard(&[0x81, 0, 0xD1, 110, 0xD2, 0, 60, 100, 0]);
+        assert!(h.notes.is_empty(), "{:?}", h.notes);
+        assert!(h.faded && h.channels[0].len() < 3 * synth::RATE as usize);
     }
 
     #[test]

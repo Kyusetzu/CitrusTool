@@ -2872,6 +2872,7 @@ mod tests {
             channels: vec![vec![100; 50]; 2],
             looped: None,
             notes: Vec::new(),
+            faded: false,
         };
         type Leave = fn(&mut H);
         let leaves: [Leave; 4] = [
@@ -2898,7 +2899,8 @@ mod tests {
             assert!(out.is_file() && !h.state().is_busy(), "{i}");
             // and says what came of it
             h.run_steps(2);
-            h.get_by_label(&format!("Saved SE_SEQ as left{i}.wav"));
+            let said = format!("Saved SE_SEQ as left{i}.wav");
+            assert!(h.query_all_by_label(&said).count() > 0);
             // nor does it begin to play then
             assert!(h.state().player.playing().is_none());
         }
@@ -2932,6 +2934,14 @@ mod tests {
             h.run_steps(3);
             *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
             crate::close_step(h.state_mut(), false);
+            h.run_steps(3);
+            assert!(h.query_all_by_label("Not saved: it plays no note").count() > 0);
+            // also for whoever comes back when the window has long said something else
+            h.state_mut().status = None;
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
             h.run_steps(3);
             h.get_by_label("Not saved: it plays no note");
         }

@@ -36,6 +36,8 @@ const HELD: f64 = 10.0;
 const LONG: f64 = 60.0;
 /// The longest a song is played, in seconds.
 pub(crate) const MOST: f64 = 15.0 * 60.0;
+/// How the remark on notes held for that long goes on.
+pub(crate) const GOES_ON: &str = "until the game stops it";
 /// The fewest ticks a round has to be heard as one: at any tempo more than a frame of the engine.
 const SHORT: u64 = 48;
 /// Tracks whose rounds are not as long as each other's go round together after this many of the
@@ -1545,7 +1547,7 @@ impl Player<'_> {
         match held.count() {
             0 => None,
             n => Some(format!(
-                "{} until the game stops it: here for {HELD} seconds, or as long as the rest plays",
+                "{} {GOES_ON}: here for {HELD} seconds, or as long as the rest plays",
                 count(n, "note goes on", "notes go on, each")
             )),
         }

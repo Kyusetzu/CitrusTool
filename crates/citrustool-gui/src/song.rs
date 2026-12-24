@@ -277,7 +277,7 @@ impl AudioPane {
     }
 
     /// Writes the sequences that were left while they were worked out to be saved, once they are;
-    /// what that did is for the window to say: their controls are gone.
+    /// what that did is for the window to say too: their controls are gone.
     pub fn step_song_saves(&mut self) -> Option<Status> {
         let mut said = None;
         self.song_saves.retain_mut(|song| {
@@ -287,6 +287,10 @@ impl AudioPane {
             }
             !done
         });
+        if said.is_some() {
+            // and for whoever comes back to them
+            self.status = said.clone();
+        }
         said
     }
 

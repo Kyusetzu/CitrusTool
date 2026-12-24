@@ -109,6 +109,8 @@ pub struct Heard {
     /// The samples it goes round between: its second round, which has what the first left behind.
     pub looped: Option<(usize, usize)>,
     pub notes: Vec<String>,
+    /// It is over sooner than its commands are: all that was held has faded away.
+    pub faded: bool,
 }
 
 /// A value that can move over time, in ticks.
@@ -1128,20 +1130,12 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     // nor go on
     let loud = |v: &i16| v.unsigned_abs() > FAINT;
     let idle = looped.filter(|&(from, to)| !channels.iter().any(|c| c[from..to].iter().any(loud)));
-    if idle.is_some() || stays {
-        let last = channels
-            .iter()
-            .filter_map(|c| c.iter().rposition(loud))
-            .max();
-        let end = match (last, idle) {
-            (Some(last), _) => last + 1,
-            (None, Some((from, _))) => from,
-            (None, None) => len,
-        };
-        if idle.is_some() || len - end > FADE {
-            channels.iter_mut().for_each(|c| c.truncate(end));
-        }
-        looped = looped.filter(|_| idle.is_none());
+    // (what is silent from the start only waits for the game to turn it up)
+    let last = channels.iter().filter_map(|c| c.iter().rposition(loud));
+    let faded = (last.max()).filter(|last| idle.is_some() || stays && len - last > FADE);
+    if let Some(last) = faded {
+        channels.iter_mut().for_each(|c| c.truncate(last + 1));
+        looped = None;
     }
     if let Some((from, to)) = looped {
         // what the first round left sounding does not lie as what the second leaves does: the
@@ -1181,6 +1175,7 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
         looped,
         channels: channels.into(),
         notes,
+        faded: faded.is_some(),
     })
 }
 
@@ -1712,22 +1707,20 @@ mod tests {
         let round = Some((0, 10 * SECOND));
         for looped in [None, round] {
             let h = play(looped, &faded);
-            assert_eq!(h.looped, None);
+            assert_eq!((h.looped, h.faded), (None, true));
             let len = h.channels[0].len();
             assert!((1000..3 * RATE as usize).contains(&len), "{len}");
             assert!(h.channels.iter().all(|c| c.len() == len));
         }
-        // one that is held as loud as before goes round
-        let h = play(round, &region());
-        assert!(h.looped.is_some());
-        near(h.channels[0].len() as f64, 20.0 * f64::from(RATE), 500.0);
-        // and what is silent from the start keeps its length
+        // one that is held as loud as before goes round, and so does what is silent from the
+        // start: the game may turn it up
         let mut silent = region();
         silent.volume = Some(0);
-        let h = play(round, &silent);
-        assert_eq!(h.looped, None);
-        near(h.channels[0].len() as f64, 10.0 * f64::from(RATE), 500.0);
-        assert!(h.notes[0].contains("nothing is heard"), "{:?}", h.notes);
+        for region in [region(), silent] {
+            let h = play(round, &region);
+            assert!(h.looped.is_some() && !h.faded);
+            near(h.channels[0].len() as f64, 20.0 * f64::from(RATE), 500.0);
+        }
     }
 
     #[test]
