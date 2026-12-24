@@ -182,14 +182,31 @@ enum Frame {
     Loop { start: usize, left: u8 },
 }
 
-/// When a track was at a command a jump can lead to, and what the variables held then.
+/// What a track holds beside its variables that commands set and later ones go by, counted on
+/// from the variables: a round is like another only when these are too.
+mod state {
+    use super::VARIABLES;
+
+    pub const TRANSPOSE: usize = VARIABLES;
+    pub const NOTES_WAIT: usize = VARIABLES + 1;
+    pub const TIE: usize = VARIABLES + 2;
+    pub const MUTED: usize = VARIABLES + 3;
+    /// Whether the last comparison held.
+    pub const FLAG: usize = VARIABLES + 4;
+    pub const ALL: usize = VARIABLES + 5;
+    /// What a note goes by.
+    pub const OF_A_NOTE: [usize; 4] = [TRANSPOSE, NOTES_WAIT, TIE, MUTED];
+}
+
+/// When a track was at a command a jump can lead to, and what the variables and [`state`] held
+/// then.
 struct Visit {
     tick: u64,
     time: u64,
-    held: [i16; VARIABLES],
+    held: [i32; state::ALL],
 }
 
-/// When a track asked for a variable. Times count the commands run.
+/// When a track asked for a variable or a [`state`]. Times count the commands run.
 #[derive(Default)]
 struct Asked {
     /// When the track last gave it a value that does not depend on the one before.
@@ -230,7 +247,9 @@ struct Track {
     muted: bool,
     /// By [`Player::place`].
     visits: HashMap<u64, Vec<Visit>>,
-    asked: [Asked; VARIABLES],
+    asked: [Asked; state::ALL],
+    /// When it last changed each variable of the whole song.
+    changed: [u64; 32],
     /// Commands run since time last went on.
     still: usize,
     /// The first time it started over: from which tick, at which.
@@ -256,6 +275,7 @@ impl Track {
             muted: false,
             visits: HashMap::new(),
             asked: std::array::from_fn(|_| Asked::default()),
+            changed: [0; 32],
             still: 0,
             looped: None,
             endless: false,
@@ -455,17 +475,23 @@ impl Player<'_> {
         h.finish()
     }
 
-    /// What all variables hold for track `t`.
-    fn variables(&self, t: &Track) -> [i16; VARIABLES] {
-        let mut all = [UNSET; VARIABLES];
-        all[..32].copy_from_slice(&self.globals);
-        all[32..].copy_from_slice(&t.variables);
+    /// What all variables and [`state`]s hold for track `t`.
+    fn held(&self, t: &Track) -> [i32; state::ALL] {
+        let mut all = [0; state::ALL];
+        let variables = self.globals.iter().chain(&t.variables);
+        for (slot, v) in all.iter_mut().zip(variables) {
+            *slot = i32::from(*v);
+        }
+        all[state::TRANSPOSE] = t.transpose;
+        all[state::NOTES_WAIT] = i32::from(t.notes_wait);
+        all[state::TIE] = i32::from(t.tie);
+        all[state::MUTED] = i32::from(t.muted);
+        all[state::FLAG] = i32::from(t.flag);
         all
     }
 
     /// Jumps to `to`. Where the track has been before and everything it asked for since then is
-    /// as it was, it starts over. (Whether the last comparison held is left out: a round compares
-    /// anew before it asks.)
+    /// as it was, it starts over; not so while it moves on what another track asks for.
     fn back(&mut self, t: &mut Track, to: usize) {
         t.pc = to;
         if t.looped.is_some() {
@@ -475,9 +501,16 @@ impl Player<'_> {
             return;
         };
         self.steps += visits.len();
-        let now = self.variables(t);
-        let same =
-            |v: &&Visit| (0..VARIABLES).all(|n| v.held[n] == now[n] || !t.asked[n].since(v.time));
+        let now = self.held(t);
+        let waits = |n: usize, v: &Visit| {
+            let mut others = self.tracks.iter().flatten().filter(|o| !o.done);
+            (t.changed.get(n)).is_some_and(|at| *at >= v.time)
+                && others.any(|o| o.asked[n].since(v.time))
+        };
+        let same = |v: &&Visit| {
+            (0..state::ALL)
+                .all(|n| v.held[n] == now[n] || !(t.asked[n].since(v.time) || waits(n, v)))
+        };
         let round = visits.iter().rev().find(same);
         let endless = round.is_none() && visits.len() >= MAX_TURNS;
         if let Some(from) = round.or(visits.last().filter(|_| endless)).map(|v| v.tick) {
@@ -515,14 +548,36 @@ impl Player<'_> {
             let visit = Visit {
                 tick: t.tick,
                 time: self.time,
-                held: self.variables(t),
+                held: self.held(t),
             };
             let place = Self::place(t, at);
             t.visits.entry(place).or_default().push(visit);
         }
         t.pc += 1;
-        if c.only_if && !t.flag {
-            return Ok(());
+        if c.only_if {
+            t.asked[state::FLAG].ask(self.time);
+            if !t.flag {
+                return Ok(());
+            }
+        }
+        let goes_by: &[usize] = match c.code {
+            0..=0x7F => &state::OF_A_NOTE,
+            0xC9 => &[state::TRANSPOSE],
+            _ => &[],
+        };
+        for n in goes_by {
+            t.asked[*n].ask(self.time);
+        }
+        let sets = match c.code {
+            0xC3 => Some(state::TRANSPOSE),
+            0xC7 => Some(state::NOTES_WAIT),
+            0xC8 => Some(state::TIE),
+            0xDD => Some(state::MUTED),
+            0xF090..=0xF095 => Some(state::FLAG),
+            _ => None,
+        };
+        if let Some(n) = sets {
+            t.asked[n].set = self.time;
         }
         let compared = (0xF090..=0xF095).contains(&c.code).then_some(c.first);
         let used = [c.value, c.over].into_iter().filter_map(|v| match v {
@@ -531,8 +586,8 @@ impl Player<'_> {
         });
         // what the game is told is not played here
         for n in used.chain(compared).filter(|_| c.code != 0xF0E0) {
-            if let Some(asked) = t.asked.get_mut(usize::from(n)) {
-                asked.ask(self.time);
+            if usize::from(n) < VARIABLES {
+                t.asked[usize::from(n)].ask(self.time);
             }
         }
         let value = c.value.map(|v| self.value(t, v));
@@ -676,10 +731,8 @@ impl Player<'_> {
             _ => old,
         } as i16;
         // set anew, or made at random
-        if matches!(code, 0xF080 | 0xF086)
-            && let Some(asked) = t.asked.get_mut(usize::from(n))
-        {
-            asked.set = self.time;
+        if matches!(code, 0xF080 | 0xF086) && usize::from(n) < VARIABLES {
+            t.asked[usize::from(n)].set = self.time;
         }
         match usize::from(n) {
             n @ 0..32 => {
@@ -692,6 +745,7 @@ impl Player<'_> {
                     }
                 }
                 self.globals[n] = new;
+                t.changed[n] = self.time;
             }
             n @ 32..48 => t.variables[n - 32] = new,
             _ => {}
@@ -1327,6 +1381,38 @@ mod tests {
         ]);
         assert_eq!(notes(&events, 2), [(24, 72)]);
         assert!(markers(&events).is_empty());
+    }
+
+    #[test]
+    fn a_track_that_waits_for_a_looping_one_goes_on() {
+        // the first track counts variable 0 up each round; the second (at 22) asks for it every
+        // 6 ticks until it is 3
+        let (_, events) = song(&[
+            0xF0, 0x80, 0, 0, 0, 0x88, 1, 0, 0, 22, 60, 100, 12, 0xF0, 0x81, 0, 0, 1, 0x89, 0, 0,
+            10, 0x80, 6, 0xF0, 0x94, 0, 0, 3, 0xA2, 0x89, 0, 0, 22, 72, 100, 12, 0xFF,
+        ]);
+        assert_eq!(notes(&events, 2), [(36, 72)]);
+        assert_eq!(markers(&events).len(), 2);
+    }
+
+    #[test]
+    fn a_round_under_another_transposition_or_tie_is_another_round() {
+        // transposed by 5 after its first note, for good: the second round repeats
+        let (_, events) = song(&[60, 100, 12, 0xC3, 5, 62, 100, 12, 0x89, 0, 0, 0, 0xFF]);
+        assert_eq!(notes(&events, 1), [(0, 60), (12, 67), (24, 65), (36, 67)]);
+        let at = |events| -> Vec<u64> { markers(events).iter().map(|m| m.0).collect() };
+        assert_eq!(at(&events), [24, 48]);
+        // transposed anew before its first note, every round is the same
+        let (_, events) = song(&[
+            0xC3, 5, 60, 100, 12, 0xC3, 0, 62, 100, 12, 0x89, 0, 0, 0, 0xFF,
+        ]);
+        assert_eq!(at(&events), [0, 24]);
+        // a note on a condition that the first round starts with and the later ones do not
+        let (_, events) = song(&[
+            0xA2, 60, 100, 12, 62, 100, 12, 0xF0, 0x90, 0, 0, 5, 0x89, 0, 0, 0, 0xFF,
+        ]);
+        assert_eq!(notes(&events, 1), [(0, 60), (12, 62), (24, 62)]);
+        assert_eq!(at(&events), [24, 36]);
     }
 
     #[test]

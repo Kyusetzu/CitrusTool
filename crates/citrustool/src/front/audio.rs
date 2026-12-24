@@ -331,11 +331,11 @@ fn write_songs(
         move |source| AudioError::Io { path, source }
     };
     std::fs::create_dir_all(out).map_err(io(out))?;
-    // one that was there before and could not be written over is not this export's to remove
+    // one that was there before is not this export's to remove
     let mut write = |path: PathBuf, bytes: &[u8]| {
         let there = path.exists();
         let done = std::fs::write(&path, bytes).map_err(io(&path));
-        if done.is_ok() || !there {
+        if !there {
             written.push(path);
         }
         done
@@ -502,6 +502,16 @@ mod tests {
         assert!(midi_folder_within(&b, &out, &[], &go, 100).is_err());
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
         assert!(midi_folder(&b, &out, &[], &go).is_ok());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4);
+        // written over in part: what an earlier export left stays, the SoundFont first
+        let mut font = 0;
+        for e in std::fs::read_dir(&out).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|e| e == "sf2") {
+                font = std::fs::metadata(&path).unwrap().len();
+            }
+        }
+        assert!(font > 0 && midi_folder_within(&b, &out, &[], &go, font).is_err());
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4);
     }
 
