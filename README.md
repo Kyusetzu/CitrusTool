@@ -99,7 +99,7 @@ puts back, is in **[docs/formats.md](docs/formats.md)**.
 | Area | Formats |
 |---|---|
 | Titles | CIA, CCI (`.3ds`), NCCH (`.cxi`, `.cfa`), ExeFS, RomFS, FIRM, CRR; unpack and build back |
-| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, GF model packs; LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
+| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, GF model packs, 2D bundles (Super Mario Maker); LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
 | Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text, Mario Kart 7 tables and courses (KMP), BYML parameters; CSV and YAML out and in |
 | Textures | CGFX, BCH, BCLIM, BFLIM, CTPK, GF textures (Pokémon Gen 7), BCFNT, BCFNA (read only), layouts (BCLYT, BCLAN); PNG out and in |
 | Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in; BCSEQ and BCBNK listed; the sound of MOFLEX videos out |

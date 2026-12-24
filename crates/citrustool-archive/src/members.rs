@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, camelot, cpk, farc, gfmodel, lh, lz10, lz11, lzchain, obt};
+use crate::{bg4, bundle2d, camelot, cpk, farc, gfmodel, lh, lz10, lz11, lzchain, obt};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -587,7 +587,7 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 }
 
 /// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
-/// NARC, BG4, RZPK, LCPK, GF model pack, FARC or CPK; a GARC's come from the file tree), plain or packed: a look at
+/// NARC, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC or CPK; a GARC's come from the file tree), plain or packed: a look at
 /// its magic in its first bytes only, cheap enough for every file of a project; an OBT, which has
 /// no magic, by its table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its
 /// first bytes say how long it is); an LZ chain by the head probe a listing uses
@@ -618,7 +618,8 @@ pub fn may_walk(path: &Path) -> bool {
     let Ok(mut head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
         return false;
     };
-    let known = |b: &[u8]| magic(b) || gfmodel::head_len(b).is_some();
+    let known =
+        |b: &[u8]| magic(b) || gfmodel::head_len(b).is_some() || bundle2d::head_len(b).is_some();
     if known(&head) || wrap::head(&head, size, gfmodel::HEADER + 4).is_some_and(|(_, b)| known(&b))
     {
         return true;
@@ -4632,7 +4633,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, FARC, LZ chain or CPK)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC, LZ chain or CPK)"
         );
     }
 
@@ -5390,14 +5391,13 @@ mod tests {
                 .collect();
             assert_eq!(walked(), (want.clone(), 1));
             assert_eq!(walked(), (want.clone(), 0), "from the cache");
-            // a v8 file (LCPKs and GF model packs no containers) is no cache: scanned again,
-            // written anew as v9
+            // a v9 file (2D bundles no containers) is no cache: scanned again, written anew as v10
             let mut b = std::fs::read(&cache).unwrap();
-            assert_eq!(&b[..8], b"CTWALK\x00\x09");
-            b[7] = 8;
+            assert_eq!(&b[..8], b"CTWALK\x00\x0A");
+            b[7] = 9;
             std::fs::write(&cache, &b).unwrap();
             assert_eq!(walked(), (want.clone(), 1));
-            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x09");
+            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x0A");
             // a record whose streams are sound but do not fit the file: the chain is checked in
             // full, its members as they are
             let key = file_key(&root.join(&file)).unwrap();

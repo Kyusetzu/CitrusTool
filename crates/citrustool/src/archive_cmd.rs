@@ -805,7 +805,8 @@ mod tests {
     #[test]
     fn archive_cli_takes_new_kinds() {
         use citrustool_archive::testing::{
-            cpk_bytes, crilayla_literals, farc_bytes, gf_model_bytes, lcpk_bytes, rzpk_bytes,
+            bundle2d_bytes, cpk_bytes, crilayla_literals, farc_bytes, gf_model_bytes, lcpk_bytes,
+            rzpk_bytes,
         };
         use citrustool_archive::{lz11, members};
         let mut text = b"MsgStdBn and some text, some more text, the end".repeat(8);
@@ -816,7 +817,7 @@ mod tests {
         chain.extend(lz11::compress(b"a second stream, a second stream"));
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         let cri = crilayla_literals(&text);
-        let cases: [(&str, Vec<u8>, &str, &str); 6] = [
+        let cases: [(&str, Vec<u8>, &str, &str); 7] = [
             (
                 "a.rzpk",
                 rzpk_bytes(false, (7, 9), &[("t.msbt", &text), ("u.bin", b"blob")]),
@@ -834,6 +835,12 @@ mod tests {
                 gf_model_bytes([&[("t", &text)], &[("u", b"blob")], &[], &[], &[]]),
                 "GF model pack",
                 "models/t",
+            ),
+            (
+                "actors.bin",
+                bundle2d_bytes(&[("t", &text, b"blob")]),
+                "2D bundle",
+                "t.anim",
             ),
             (
                 "b.farc",

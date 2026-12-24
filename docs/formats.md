@@ -53,6 +53,7 @@ archive, packed again with the codec it came with.
 | RZPK, NDCF | | Entries (zlib) | Entries |
 | LCPK | Mario Party: Island Tour | Entries (zlib) | Entries |
 | GF model packs | Pokémon Sun/Moon, Ultra Sun/Moon | Models, textures and shaders by name | Entries |
+| 2D bundles (`A2D/*.bin`, `actor2DData.bin`) | Super Mario Maker, Mario vs. Donkey Kong: Minna de Mini-Land | Per figure its animations and its images (CTPK), by name | Entries |
 | CPK (ID mode) | CRI middleware games | Entries | Entries, packed again with CRILAYLA |
 | LZ11 chains | | Entries | Entries |
 | Compression: LZ10, LZ11, Yaz0, BLZ, CX LH (`.cx`), Camelot 0x60, CRILAYLA | | Unpacked on the fly | Packed again on write |

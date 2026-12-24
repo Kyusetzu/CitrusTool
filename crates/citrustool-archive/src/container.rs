@@ -11,8 +11,8 @@ use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
 use crate::{
-    ArchiveError, address, bg4, cpk, crilayla, darc, farc, garc, gfmodel, lcpk, lzchain, narc, obt,
-    pack, rzpk, sarc, zlib,
+    ArchiveError, address, bg4, bundle2d, cpk, crilayla, darc, farc, garc, gfmodel, lcpk, lzchain,
+    narc, obt, pack, rzpk, sarc, zlib,
 };
 
 const WHAT: &str = "container";
@@ -32,6 +32,8 @@ pub enum Kind {
     Lcpk,
     /// A model with its textures and shaders, of Pokémon Sun and Moon on ([`gfmodel`]).
     GfModel,
+    /// 2D figures: animations and images ([`bundle2d`]).
+    Bundle2d,
     Farc,
     /// LZ10 or LZ11 streams one after another ([`lzchain`]): found by its full check on the
     /// whole file, never by [`detect`].
@@ -42,7 +44,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Garc,
         Kind::Pack,
         Kind::Sarc,
@@ -53,6 +55,7 @@ impl Kind {
         Kind::Rzpk,
         Kind::Lcpk,
         Kind::GfModel,
+        Kind::Bundle2d,
         Kind::Farc,
         Kind::LzChain,
         Kind::Cpk,
@@ -71,6 +74,7 @@ impl Kind {
             Kind::Rzpk => "RZPK",
             Kind::Lcpk => "LCPK",
             Kind::GfModel => "GF model pack",
+            Kind::Bundle2d => "2D bundle",
             Kind::Farc => "FARC",
             Kind::LzChain => "LZ chain",
             Kind::Cpk => "CPK",
@@ -181,6 +185,9 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     if gfmodel::is_model_pack(head, len) {
         return Some(Kind::GfModel);
     }
+    if bundle2d::is_bundle(head, len) {
+        return Some(Kind::Bundle2d);
+    }
     if farc::is_farc(head, len) {
         return Some(Kind::Farc);
     }
@@ -208,6 +215,7 @@ pub fn table_len(head: &[u8]) -> Option<usize> {
         .or_else(|| rzpk::head_len(head))
         .or_else(|| lcpk::head_len(head))
         .or_else(|| gfmodel::head_len(head))
+        .or_else(|| bundle2d::head_len(head))
         .or_else(|| bg4::head_len(head))
 }
 
@@ -273,7 +281,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, FARC, LZ chain or CPK)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC, LZ chain or CPK)"
     ))
 }
 
@@ -536,6 +544,12 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
             let head = first(r, n as u64)?;
             Ok(gfmodel::members(&gfmodel::read_head(&head, len)?))
         }
+        Kind::Bundle2d => {
+            let bad = || ArchiveError::format("2D bundle", "no 2D bundle header");
+            let n = bundle2d::head_len(&first(r, bundle2d::HEADER as u64)?).ok_or_else(bad)?;
+            let head = first(r, n as u64)?;
+            Ok(bundle2d::members(&bundle2d::read_head(&head, len)?))
+        }
         Kind::Farc => {
             let bad = || ArchiveError::format("FARC", "no FARC header");
             let n = farc::head_len(&first(r, farc::HEADER as u64)?).ok_or_else(bad)?;
@@ -587,7 +601,7 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             }
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
-        Kind::Rzpk | Kind::Lcpk | Kind::GfModel => {
+        Kind::Rzpk | Kind::Lcpk | Kind::GfModel | Kind::Bundle2d => {
             rzpk::index_of(members, segment).and_then(|i| members.get(i))
         }
         Kind::Farc => farc::index_of(members, segment).and_then(|i| members.get(i)),
@@ -768,6 +782,11 @@ pub fn rebuild_stated(
         Kind::GfModel => {
             let b = read_all(kind, src, max)?;
             out.write_all(&gfmodel::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
+        Kind::Bundle2d => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&bundle2d::rebuild(&b, replace, max)?)?;
             Ok(())
         }
     }

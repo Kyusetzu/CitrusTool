@@ -850,6 +850,7 @@ fn judged(
                 | Kind::Rzpk
                 | Kind::Lcpk
                 | Kind::GfModel
+                | Kind::Bundle2d
                 | Kind::Farc
                 | Kind::Cpk,
                 _,
@@ -909,7 +910,7 @@ enum Got {
 }
 
 /// Whether a member of `len` bytes in a `holder` container, whose first stored bytes are `head`,
-/// may hold a container: its head says so, starts a BG4, OBT, RZPK, LCPK, GF model pack, FARC or CPK
+/// may hold a container: its head says so, starts a BG4, OBT, RZPK, LCPK, GF model pack, 2D bundle, FARC or CPK
 /// whose table runs past it, or starts an LZ chain by the head probe ([`citrustool_archive::wrap::chain_by_head`]).
 fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
     use citrustool_archive::{obt, wrap};

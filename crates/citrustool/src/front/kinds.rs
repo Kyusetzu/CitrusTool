@@ -175,6 +175,7 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         | Kind::Rzpk
         | Kind::Lcpk
         | Kind::GfModel
+        | Kind::Bundle2d
         | Kind::Farc
         | Kind::Cpk),
     ) = citrustool_archive::container::detect_file(&head, len, Some(name), None, &tail)
@@ -256,8 +257,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// of their own (BCLYT, BCLAN, BFLYT, BFLAN), a CTPK's count of textures. 10: LCPK, GF model packs
 /// and textures, parameter tables, the streams of Mario Golf. 11: archive fonts (BCFNA) and videos
 /// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
-/// pictures as tables, course layouts (KMP). 14: collision (KCL).
-pub const VERDICT_JUDGE: u32 = 14;
+/// pictures as tables, course layouts (KMP). 14: collision (KCL). 15: 2D
+/// bundles.
+pub const VERDICT_JUDGE: u32 = 15;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -748,6 +750,12 @@ pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> 
                 .len();
             Some(members_kind("GF model pack", n))
         }
+        Kind::Bundle2d => {
+            let n = citrustool_archive::bundle2d::read_head(head, len)
+                .ok()?
+                .len();
+            Some(members_kind("2D bundle", 2 * n))
+        }
         Kind::Farc => {
             let n = citrustool_archive::farc::read_head(head, len)
                 .ok()?
@@ -991,6 +999,7 @@ pub const FORMATS: &[&str] = &[
     "RZPK",
     "LCPK",
     "GF model pack",
+    "2D bundle",
     "FARC",
     "CPK",
     "CRI audio",
@@ -1534,8 +1543,9 @@ mod tests {
         index.truncate(u32::from_le_bytes(index[8..12].try_into().unwrap()) as usize);
         use citrustool_archive::Kind;
         use citrustool_archive::testing::{
-            cpk_bytes, farc_bytes, gf_model_bytes, lcpk_bytes, rzpk_bytes,
+            bundle2d_bytes, cpk_bytes, farc_bytes, gf_model_bytes, lcpk_bytes, rzpk_bytes,
         };
+        let bundle = bundle2d_bytes(&[("a", b"ab", b"cd")]);
         let rzpk = rzpk_bytes(true, (0, 0), &[("a", b"ab")]);
         let lcpk = lcpk_bytes(&[("a", b"ab")]);
         let gf = gf_model_bytes([&[("a", b"ab")], &[("b", b"cd")], &[], &[], &[]]);
@@ -1548,6 +1558,7 @@ mod tests {
             (Kind::Rzpk, &rzpk),
             (Kind::Lcpk, &lcpk),
             (Kind::GfModel, &gf),
+            (Kind::Bundle2d, &bundle),
             (Kind::Farc, &farc),
             (Kind::Cpk, &cpk),
         ] {
@@ -2045,9 +2056,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                19,
-                17,
-                14,
+                20,
+                18,
+                15,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
@@ -2265,6 +2276,7 @@ mod tests {
             "RZPK",
             "LCPK",
             "GF model pack",
+            "2D bundle",
             "FARC",
             "CPK",
             "CRI audio",

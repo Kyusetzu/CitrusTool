@@ -799,3 +799,24 @@ pub fn camelot_bytes(size: u32, tokens: &[CamToken]) -> Vec<u8> {
     }
     out
 }
+
+/// A 2D bundle of `figures`: name, animations, images.
+pub fn bundle2d_bytes(figures: &[(&str, &[u8], &[u8])]) -> Vec<u8> {
+    let start = crate::bundle2d::HEADER + 60 * figures.len();
+    let mut out = Vec::new();
+    out.extend((start as u32).to_le_bytes());
+    out.extend((figures.len() as u16).to_le_bytes());
+    out.extend([16, 0, 0, 0, 1, 0]);
+    let mut at = start;
+    for (name, moves, images) in figures {
+        let mut field = [0; 36];
+        field[..name.len()].copy_from_slice(name.as_bytes());
+        out.extend(field);
+        for v in [at, moves.len(), images.len(), 0, 0, 0] {
+            out.extend((v as u32).to_le_bytes());
+        }
+        at += moves.len() + images.len();
+    }
+    out.extend(figures.iter().flat_map(|f| [f.1, f.2].concat()));
+    out
+}

@@ -694,6 +694,7 @@ fn import(
             | Kind::Rzpk
             | Kind::Lcpk
             | Kind::GfModel
+            | Kind::Bundle2d
             | Kind::Farc
     );
     let here = found(dir, named)?;
