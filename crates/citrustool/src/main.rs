@@ -130,7 +130,7 @@ enum Command {
         /// The project folder
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// Only files of this kind (text, model, texture, animation, layout, archive, font, sound, shader, effect, code, system, compressed)
+        /// Only files of this kind (text, model, texture, animation, layout, archive, font, sound, video, shader, effect, code, system, compressed, empty)
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
         /// Only files changed since unpacking
@@ -589,7 +589,8 @@ enum HexCommand {
 
 #[derive(Subcommand)]
 enum PlainCommand {
-    /// The plain text files, and the parameter tables (shown and set as CSV)
+    /// The plain text files, the parameter tables (shown and set as CSV) and the parameter trees
+    /// (BYML, shown and set as YAML)
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
@@ -1036,7 +1037,7 @@ enum AudioCommand {
         /// Only files changed since unpacking
         #[arg(long)]
         changed: bool,
-        /// Only the music streams
+        /// Only the music streams and the sound of videos
         #[arg(long)]
         streams: bool,
         /// Only the sound effects (the sound archive's waves)
@@ -1106,7 +1107,8 @@ enum TextCommand {
     /// Conversation flows (MSBF): their nodes and where they go
     #[command(subcommand)]
     Flow(FlowCommand),
-    /// Plain text files: loose `.txt`, packed XML, and parameter tables as CSV
+    /// Plain text files: loose `.txt`, packed XML, parameter tables as CSV, and parameters
+    /// (BYML) as YAML
     #[command(subcommand)]
     Plain(PlainCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply

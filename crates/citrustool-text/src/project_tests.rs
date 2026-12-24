@@ -1564,3 +1564,40 @@ fn gf_text_is_measured_with_the_font_of_its_garcs_in_both_index_modes() {
         assert_eq!(font.advance('a'), 10, "tree mode {tree}");
     }
 }
+
+/// Loose, and in a packed archive.
+#[test]
+fn a_tree_of_parameters_is_changed_as_yaml() {
+    use citrustool_archive::{testing::narc_bytes, yaz0};
+    let yaml = "Scale: 1.5\nObjs:\n  - Id: 7\n    Name: Goomba\n";
+    let b = crate::testing::byml_bytes(yaml);
+    let narc = narc_bytes(false, true, 4, &[("s.byml", &b), ("x.bin", b"none")]);
+    let dir = crate::testing::project_with(&[
+        ("0000/romfs/a.byaml", b.clone()),
+        ("0000/romfs/c.szs", yaz0::compress(&narc)),
+    ]);
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let all = p.plain_files();
+    assert_eq!(all, ["0000/romfs/a.byaml", "0000/romfs/c.szs::s.byml"]);
+    for path in all {
+        assert!(p.is_plain(&path), "{path}");
+        let top = dir.path().join(path.split("::").next().unwrap());
+        let before = std::fs::read(&top).unwrap();
+        let (text, encoding, packed) = p.plain(&path).unwrap();
+        assert_eq!(
+            (text.as_str(), encoding, packed),
+            (yaml, Encoding::Tree, false)
+        );
+        // another way to write the same changes nothing
+        let same = yaml.replace("Scale: 1.5", "Scale: 1.50 # as before");
+        assert!(!p.save_plain(&path, &same).unwrap());
+        let err = p.check_plain(&path, "Scale: \"").unwrap_err().to_string();
+        assert!(err.contains("line 1"), "{err}");
+        let new = format!("{yaml}  - Id: 8\n    Name: Koopa\n");
+        assert!(p.check_plain(&path, &new).unwrap());
+        assert!(p.save_plain(&path, &new).unwrap(), "{path}");
+        assert_eq!(p.plain(&path).unwrap().0, new);
+        assert!(p.restore_file(&path).unwrap());
+        assert_eq!(std::fs::read(&top).unwrap(), before);
+    }
+}

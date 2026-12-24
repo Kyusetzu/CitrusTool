@@ -2422,9 +2422,14 @@ mod tests {
         use citrustool_texture::pica::Format;
         let one = 1i32.to_le_bytes().to_vec();
         let table = citrustool_text::testing::table_bytes(0, &["Mario"], &["Speed"], &[one]);
+        let tree = citrustool_text::testing::byml_bytes("Id: 7\n");
         let cup = citrustool_texture::testing::gftex_bytes("cup.tga", 16, 8, Format::Rgba8, 1);
         let pack = gf_model_bytes([&[("m", &[7; 9])], &[("cup", &cup)], &[], &[], &[]]);
-        let sarc = sarc_bytes(false, 0x80, &[("p.bin", &pack), ("t.bin", &table)]);
+        let sarc = sarc_bytes(
+            false,
+            0x80,
+            &[("p.bin", &pack), ("t.bin", &table), ("y.bin", &tree)],
+        );
         let f = garc_fixture(&sarc);
         let mut h = files(state_at(&f, "project/"));
         press(&mut h, "7", egui::Key::ArrowRight);
@@ -2438,6 +2443,9 @@ mod tests {
             view.plain_files
         );
         h.get_by_label_contains("Table as CSV");
+        press(&mut h, "y.bin", egui::Key::Enter);
+        settle(&mut h);
+        h.get_by_label_contains("Parameters as YAML");
         let view = h.state().files.as_ref().unwrap();
         assert!(
             view.texture_files.contains(&at("p.bin::textures/cup")),

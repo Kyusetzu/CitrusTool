@@ -13,6 +13,7 @@ use crate::TextError;
 use crate::bcfnt::FontWidths;
 use crate::gftext;
 use crate::lms::TextFile;
+use crate::plain::Encoding;
 use crate::profile::{FileClass, Profile};
 use crate::table;
 
@@ -202,6 +203,11 @@ struct LastArchive {
     size: u64,
     modified: Option<std::time::SystemTime>,
     bytes: Arc<Vec<u8>>,
+}
+
+/// [`Encoding::of_data`] of a whole file.
+fn data_of(b: &[u8]) -> Option<Encoding> {
+    Encoding::of_data(b, b.len() as u64)
 }
 
 impl TextProject {
@@ -528,7 +534,7 @@ impl TextProject {
         if !flow
             && (!self.profile.class_of(named).is_some_and(|c| c.editable)
                 || umsbt_or_msbt(named).is_none())
-            && !self.is_table(path)
+            && !self.is_data(path)
         {
             return Err(refuse());
         }
@@ -538,12 +544,12 @@ impl TextProject {
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
         let bytes = self.bytes_at(&self.root, path)?;
-        // a numbered member is messages or a flow only by its content
+        // a numbered member is messages, a flow or parameters only by its content
         if self.by_content(path)
             && !(bytes.starts_with(b"MsgStdBn")
                 || bytes.starts_with(b"MsgFlwBn")
                 || gftext::is_gf_text(&bytes)
-                || table::is_table(&bytes, bytes.len() as u64))
+                || data_of(&bytes).is_some())
         {
             return Err(TextError::NotText(path.to_string()));
         }
@@ -656,13 +662,13 @@ impl TextProject {
         self.kept_bytes(path)
     }
 
-    /// Whether `path` was a text file or a parameter table when this tool changed it, whatever it
+    /// Whether `path` was a text file, a parameter table or tree when this tool changed it, whatever it
     /// has become since.
     pub fn was_text(&self, path: &str) -> bool {
         let own = || self.inside(&self.root.join(ORIGINALS).join(path), path);
         self.in_romfs(path).is_ok()
             && (own().is_ok_and(|b| b.is_file())
-                || matches!(self.kept_bytes(path), Ok(Some(b)) if table::is_table(&b, b.len() as u64)))
+                || matches!(self.kept_bytes(path), Ok(Some(b)) if data_of(&b).is_some()))
     }
 
     /// Refuses what is no text file and was none.
@@ -904,22 +910,23 @@ impl TextProject {
         Ok(Some(backup))
     }
 
-    /// Whether the file or member at `path` is a parameter table, by its content.
-    fn is_table(&self, path: &str) -> bool {
+    /// Whether the file or member at `path` is a parameter table or tree, by its content.
+    fn is_data(&self, path: &str) -> bool {
         if members::is_member(&self.root, path) {
             return self
                 .bytes_at(&self.root, path)
-                .is_ok_and(|b| table::is_table(&b, b.len() as u64));
+                .is_ok_and(|b| data_of(&b).is_some());
         }
         std::fs::File::open(self.root.join(path)).is_ok_and(|mut f| {
             use std::io::Read;
             let mut head = Vec::new();
             let len = f.metadata().map_or(0, |m| m.len());
-            (&mut f).take(0x40).read_to_end(&mut head).is_ok() && table::is_table(&head, len)
+            (&mut f).take(0x40).read_to_end(&mut head).is_ok()
+                && Encoding::of_data(&head, len).is_some()
         })
     }
 
-    /// The parameter tables inside the archives of the project. GARCs are left out: no title is known
+    /// The parameter tables and trees inside the archives of the project. GARCs are left out: no title is known
     /// to keep one there, and walking them takes a minute (the file tree tells one all the same).
     fn tables_inside(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -932,7 +939,7 @@ impl TextProject {
                 if !is_garc(&full) && members::may_walk(&full) {
                     // a table of 0x40 bytes shows its kind, its size and its first name
                     let _ = members::walk(&self.root, &path, &mut |m| {
-                        if table::is_table(m.head, m.len) {
+                        if Encoding::of_data(m.head, m.len).is_some() {
                             out.push(m.address.to_string());
                             return members::Step::Skip;
                         }
@@ -944,7 +951,7 @@ impl TextProject {
         out
     }
 
-    /// The plain text files: loose `.txt`, packed XML and parameter tables. This looks into the head
+    /// The plain text files: loose `.txt`, packed XML, parameter tables and trees. This looks into the head
     /// of each file. Tables inside archives only when [`Self::leave_nested_to_tree`] was not
     /// asked for: the file tree tells them then.
     pub fn plain_files(&self) -> Vec<String> {
@@ -960,7 +967,7 @@ impl TextProject {
                 let lower = path.to_ascii_lowercase();
                 if lower.ends_with(".txt")
                     || (lower.ends_with("_lz.bin") && self.packed_xml(&path))
-                    || self.is_table(&path)
+                    || self.is_data(&path)
                 {
                     out.push(path);
                 }
@@ -988,12 +995,12 @@ impl TextProject {
         let lower = path.to_ascii_lowercase();
         if path.contains(IN_ARCHIVE) {
             return (lower.ends_with(".rst") && self.bytes_at(&self.root, path).is_ok())
-                || self.is_table(path);
+                || self.is_data(path);
         }
         self.root.join(path).is_file()
             && (lower.ends_with(".txt")
                 || (lower.ends_with("_lz.bin") && self.packed_xml(path))
-                || self.is_table(path))
+                || self.is_data(path))
     }
 
     fn packed_xml(&self, path: &str) -> bool {
@@ -1015,26 +1022,26 @@ impl TextProject {
     }
 
     /// The text of a plain file, its encoding, and whether it is packed.
-    pub fn plain(&self, path: &str) -> Result<(String, crate::plain::Encoding, bool), TextError> {
+    pub fn plain(&self, path: &str) -> Result<(String, Encoding, bool), TextError> {
         let (text, encoding, packed, _) = self.plain_raw(path)?;
         Ok((text, encoding, packed))
     }
 
-    /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst`, a packed file of XML or a table is
-    /// plain text.
-    fn plain_raw(
-        &self,
-        path: &str,
-    ) -> Result<(String, crate::plain::Encoding, bool, Vec<u8>), TextError> {
+    /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst`, a packed file of XML, a table or a
+    /// tree of parameters is plain text.
+    fn plain_raw(&self, path: &str) -> Result<(String, Encoding, bool, Vec<u8>), TextError> {
         let lower = path.to_ascii_lowercase();
         let named = lower.ends_with(".txt") || lower.ends_with(".rst") || self.packed_xml(path);
         if !named {
             let bytes = Some(path)
-                .filter(|p| self.is_table(p))
+                .filter(|p| self.is_data(p))
                 .and_then(|p| self.read(p).ok());
-            if let Some(bytes) = bytes {
-                let text = table::to_csv(&bytes)?;
-                return Ok((text, crate::plain::Encoding::Table, false, bytes));
+            if let Some((bytes, kind)) = bytes.and_then(|b| data_of(&b).map(|kind| (b, kind))) {
+                let text = match kind {
+                    Encoding::Tree => crate::byml::to_yaml(&bytes)?,
+                    _ => table::to_csv(&bytes)?,
+                };
+                return Ok((text, kind, false, bytes));
             }
             return Err(TextError::NotText(path.to_string()));
         }
@@ -1052,7 +1059,7 @@ impl TextProject {
         let (text, mut encoding) = crate::plain::decode(&bytes)?;
         // ASCII reads as UTF-8 whatever it was meant as: the folder's other text files say
         if bytes.is_ascii() && lower.ends_with(".txt") && self.folder_is_shift_jis(path) {
-            encoding = crate::plain::Encoding::ShiftJis;
+            encoding = Encoding::ShiftJis;
         }
         Ok((text, encoding, packed, bytes))
     }
@@ -1070,12 +1077,8 @@ impl TextProject {
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .ends_with(".txt")
-                && std::fs::read(e.path()).is_ok_and(|b| {
-                    matches!(
-                        crate::plain::decode(&b),
-                        Ok((_, crate::plain::Encoding::ShiftJis))
-                    )
-                })
+                && std::fs::read(e.path())
+                    .is_ok_and(|b| matches!(crate::plain::decode(&b), Ok((_, Encoding::ShiftJis))))
         })
     }
 

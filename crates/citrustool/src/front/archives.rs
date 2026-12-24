@@ -44,14 +44,15 @@ pub use nested::{ContainerKinds, Nested, Slot, is_container_kind};
 /// (older versions' animations, 0x21 lights, 0x04 materials). 14: layouts and layout animations of
 /// their own, a CTPK's count of textures. 15: LCPK, GF model packs and textures, parameter tables,
 /// the streams of Mario Golf. 16: archive fonts (BCFNA) and videos (MOFLEX).
-const RULES: u32 = 16;
+/// 17: trees of parameters (BYML).
+const RULES: u32 = 17;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
 /// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8. 7: as `RULES` 9. 8: as
 /// `RULES` 10. 9: as `RULES` 11. 10: as `RULES` 12. 11: as `RULES` 13. 12: as
-/// `RULES` 14. 13: as `RULES` 15. 14: as `RULES` 16.
-const NESTED_RULES: u32 = 14;
+/// `RULES` 14. 13: as `RULES` 15. 14: as `RULES` 16. 15: as `RULES` 17.
+const NESTED_RULES: u32 = 15;
 
 /// [`RULES`] and [`NESTED_RULES`], for the test that pins them to the BCH gate table.
 #[cfg(test)]

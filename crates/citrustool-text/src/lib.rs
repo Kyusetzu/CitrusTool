@@ -4,6 +4,7 @@
 //! this crate.
 
 pub mod bcfnt;
+pub mod byml;
 pub mod checks;
 pub mod csv_io;
 pub mod diff;

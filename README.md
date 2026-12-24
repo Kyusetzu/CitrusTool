@@ -87,7 +87,7 @@ command line previews what it would do until you add `--apply`.
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
 banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
 (Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. Plain text files, packed XML and
-speech rule sets open in Text (Shift_JIS kept), Mario Kart 7's parameter tables too, as CSV; Animal Crossing's patterns in Texture with the game's own colours.
+speech rule sets open in Text (Shift_JIS kept), Mario Kart 7's parameter tables too, as CSV, and the parameters (BYML) of Super Mario 3D Land and Super Mario Maker, as YAML; Animal Crossing's patterns in Texture with the game's own colours.
 Everything else, such as other games' parameter files, opens in the hex editor (`citrustool hex`), with the same
 original and restore.
 
@@ -100,7 +100,7 @@ puts back, is in **[docs/formats.md](docs/formats.md)**.
 |---|---|
 | Titles | CIA, CCI (`.3ds`), NCCH (`.cxi`, `.cfa`), ExeFS, RomFS, FIRM, CRR; unpack and build back |
 | Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, GF model packs; LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
-| Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text, Mario Kart 7 tables; CSV out and in |
+| Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text, Mario Kart 7 tables, BYML parameters; CSV and YAML out and in |
 | Textures | CGFX, BCH, BCLIM, BFLIM, CTPK, GF textures (Pokémon Gen 7), BCFNT, BCFNA (read only), layouts (BCLYT, BCLAN); PNG out and in |
 | Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in; BCSEQ and BCBNK listed; the sound of MOFLEX videos out |
 | Models | CGFX and BCH models and animations; glTF, FBX, COLLADA, OBJ and more out, glTF in |

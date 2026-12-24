@@ -1,4 +1,5 @@
-//! Plain text files: loose `.txt` files and LZ11-packed XML; parameter tables ([`crate::table`]) as CSV. Their encoding and line ends stay as
+//! Plain text files: loose `.txt` files and LZ11-packed XML; parameter tables ([`crate::table`]) as CSV; parameter trees ([`crate::byml`])
+//! as YAML. Their encoding and line ends stay as
 //! they are: UTF-8 when the bytes are that, else Shift_JIS, as the games\' own text files are.
 
 use crate::TextError;
@@ -10,6 +11,8 @@ pub enum Encoding {
     ShiftJis,
     /// No text file: a parameter table, its text is CSV.
     Table,
+    /// No text file: a tree of parameters (BYML), its text is YAML.
+    Tree,
 }
 
 impl Encoding {
@@ -18,6 +21,17 @@ impl Encoding {
             Encoding::Utf8 => "UTF-8",
             Encoding::ShiftJis => "Shift_JIS",
             Encoding::Table => "a table, as CSV",
+            Encoding::Tree => "parameters, as YAML",
+        }
+    }
+
+    /// What a file of `len` bytes that starts with `head` is, when it is one of the formats shown as
+    /// text that are none. `head` holds its first 0x40 bytes or more.
+    pub fn of_data(head: &[u8], len: u64) -> Option<Encoding> {
+        if crate::table::is_table(head, len) {
+            Some(Encoding::Table)
+        } else {
+            crate::byml::is_byml(head, len).then_some(Encoding::Tree)
         }
     }
 }
@@ -36,8 +50,8 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Encoding), TextError> {
 /// The bytes of `text` in `encoding`; a character it cannot hold is refused.
 pub fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, TextError> {
     match encoding {
-        // a table's bytes need the table: [`encode_keeping`]
-        Encoding::Utf8 | Encoding::Table => Ok(text.as_bytes().to_vec()),
+        // these need the old bytes: [`encode_keeping`]
+        Encoding::Utf8 | Encoding::Table | Encoding::Tree => Ok(text.as_bytes().to_vec()),
         Encoding::ShiftJis => {
             let (bytes, _, unmappable) = encoding_rs::SHIFT_JIS.encode(text);
             if unmappable {
@@ -66,8 +80,10 @@ pub fn encode_keeping(
     old_text: &str,
     old_bytes: &[u8],
 ) -> Result<Vec<u8>, TextError> {
-    if encoding == Encoding::Table {
-        return crate::table::from_csv(old_bytes, text);
+    match encoding {
+        Encoding::Table => return crate::table::from_csv(old_bytes, text),
+        Encoding::Tree => return crate::byml::from_yaml(old_bytes, text),
+        Encoding::Utf8 | Encoding::ShiftJis => {}
     }
     let old_lines: Vec<&str> = old_text.split('\n').collect();
     let old_raw: Vec<&[u8]> = old_bytes.split(|&b| b == b'\n').collect();

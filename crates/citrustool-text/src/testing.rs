@@ -472,3 +472,10 @@ pub fn table_bytes(kind: u32, rows: &[&str], columns: &[&str], cells: &[Vec<u8>]
     b.extend(cells.concat());
     b
 }
+
+/// A BYML of the parameters `yaml` says.
+pub fn byml_bytes(yaml: &str) -> Vec<u8> {
+    let mut empty = b"YB\x01\x00".to_vec();
+    empty.resize(16, 0);
+    crate::byml::from_yaml(&empty, yaml).expect("the parameters of a test")
+}

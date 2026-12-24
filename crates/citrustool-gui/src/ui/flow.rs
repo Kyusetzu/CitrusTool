@@ -147,6 +147,9 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
                 citrustool_text::plain::Encoding::Table => {
                     "Table as CSV: change the cells; rows, columns and names stay".into()
                 }
+                citrustool_text::plain::Encoding::Tree => "Parameters as YAML: a value marked &1 \
+                     stands at every *1 too, and changes there with it"
+                    .into(),
                 encoding => format!("Plain text, {}", encoding.name()),
             })
             .color(roles.on_surface_variant),

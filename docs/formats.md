@@ -67,6 +67,7 @@ archive, packed again with the codec it came with.
 | Game Freak text (Gen 6/7) | GARC entries | Lines, control codes with names, search, limits | CSV | Edit or CSV import |
 | Plain text | `.txt`, packed XML, `.rst` speech rules | Text (Shift_JIS kept) | | Edit |
 | Parameter tables | Mario Kart 7: kart points, item odds, computer drivers | Rows and columns with their names | CSV | Edit or CSV: cells change, rows, columns and names stay |
+| Parameter trees (BYML) | Super Mario 3D Land (stages, objects, cameras, rails), Super Mario Maker: `.byml`, `.byaml`, loose or in Yaz0-packed NARC files | Names, values, lists and maps | YAML | Edit or YAML: values, names, new and removed entries |
 
 Game profile with named tags and text box limits: Animal Crossing: New Leaf - Welcome amiibo.
 
