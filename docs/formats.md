@@ -70,7 +70,7 @@ archive, packed again with the codec it came with.
 | Parameter tables | Mario Kart 7: kart points, item odds, computer drivers | Rows and columns with their names | CSV | Edit or CSV: cells change, rows, columns and names stay |
 | Course tables | Mario Kart 7: the list of course objects (`FBOC`), what happens when each is hit, the places of a course's map pictures | Rows and columns | CSV | Edit or CSV: cells change, rows and columns stay |
 | Course layouts (KMP) | Mario Kart 7: `.kmp`, in the course archives and loose under `Patch` | Start positions, routes of drivers, items and gliders, checkpoints, objects, areas, cameras, respawn points | Text with a table per section | Edit or that text: rows change, come and go |
-| Parameter trees (BYML) | Super Mario 3D Land (stages, objects, cameras, rails), Super Mario Maker: `.byml`, `.byaml`, loose or in Yaz0-packed NARC files | Names, values, lists and maps | YAML | Edit or YAML: values, names, new and removed entries; a number stays whole or decimal, as its name has it (under a name with both, as typed) |
+| Parameter trees (BYML) | Super Mario 3D Land (stages, objects, cameras, rails), Super Mario Maker: `.byml`, `.byaml`, loose or in Yaz0-packed NARC files | Names, values, lists and maps | YAML | Edit or YAML: values, names, new and removed entries; a number stays whole or decimal, as its name has it (as typed where the name has both, or where the game writes whole decimals as whole numbers) |
 
 Game profile with named tags and text box limits: Animal Crossing: New Leaf - Welcome amiibo.
 

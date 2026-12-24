@@ -424,8 +424,7 @@ impl Tree {
                         name => name,
                     };
                     return Err(bad(format!(
-                        "{place}: {typed:?} is not a whole number, and the file has whole numbers \
-                         there"
+                        "{place}: {typed:?} is a decimal, and the file has whole numbers there"
                     )));
                 }
                 (Value::Float(_), Some(name)) if !turned.contains(name) => {
@@ -1105,7 +1104,7 @@ Objects:
         let shown = "Count: 4\nNew: 7\nScale: 2.0\nMixed:\n  - 3\n  - 4.0\nAngles:\n  - 90.0\n  -\n    - 45.0\n";
         assert_eq!(to_yaml(&from_yaml(&b, typed).unwrap()).unwrap(), shown);
         let err = from_yaml(&b, "Count: 4.5\n").unwrap_err().to_string();
-        assert!(err.contains("Count: 4.5 is not a whole number"), "{err}");
+        assert!(err.contains("Count: 4.5 is a decimal"), "{err}");
         assert!(to_yaml(&from_yaml(&b, "Count: -0\n").unwrap()).unwrap() == "Count: 0\n");
         let zero = from_yaml(&b, "Scale: -0\nNew: -1\n").unwrap();
         assert_eq!(to_yaml(&zero).unwrap(), "New: -1\nScale: -0.0\n");
@@ -1120,7 +1119,10 @@ Objects:
         assert_eq!(back, "- 2.0\n-\n  - 3.0\n");
         let b = from_yaml(&sample(), "- 1\n-\n  Size: 2.0\n").unwrap();
         let err = written(&b, "- 1.5\n").unwrap_err().to_string();
-        assert!(err.contains("in the outermost list: 1.5"), "{err}");
+        assert!(
+            err.contains("in the outermost list: 1.5 is a decimal"),
+            "{err}"
+        );
         // one list under two names, then under each on its own, and the other way round
         let shared = "Again: &1\n  - 90.0\n  - 45.0\nAngles: *1\n";
         let b = from_yaml(&sample(), shared).unwrap();
