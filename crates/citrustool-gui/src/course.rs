@@ -35,6 +35,8 @@ pub struct Spot {
 struct Drag {
     spot: Spot,
     from: Place,
+    /// Where on the course the pointer took hold of it.
+    held: [f32; 2],
     /// How high above the ground it was.
     above: Option<f32>,
 }
@@ -155,13 +157,23 @@ impl CourseMap {
         names.get(&u16::try_from(id).ok()?).map(String::as_str)
     }
 
-    /// Whether the chosen entry is there.
-    fn chosen_there(&self) -> bool {
-        let Ok(edit) = &self.edit else {
-            return false;
-        };
-        self.chosen
-            .is_some_and(|s| edit.place(s.layer, s.n, s.place).is_some())
+    /// How many entries there are like the chosen one, while that is there.
+    fn like_chosen(&self) -> Option<usize> {
+        let (edit, s) = (self.edit.as_ref().ok()?, self.chosen?);
+        edit.place(s.layer, s.n, s.place)?;
+        Some(edit.count(s.layer))
+    }
+
+    /// Takes over other entries. With more or fewer of a kind the chosen number may mean another
+    /// one now: then none is chosen.
+    fn take(&mut self, edit: Result<Edit, String>) {
+        let before = self.like_chosen();
+        self.edit = edit;
+        self.drag = None;
+        self.typed = None;
+        if before.is_none() || self.like_chosen() != before {
+            self.chosen = None;
+        }
     }
 
     /// Takes over `text`, which `read` makes entries of, where it is another one than before.
@@ -178,12 +190,7 @@ impl CourseMap {
             // it could not be read before either
             return;
         }
-        self.edit = read(text);
-        self.drag = None;
-        self.typed = None;
-        if !self.chosen_there() {
-            self.chosen = None;
-        }
+        self.take(read(text));
     }
 
     /// Keeps the text there is for taking a step back.
@@ -361,8 +368,8 @@ impl CourseMap {
         nearest(&mut shown.into_iter())
     }
 
-    /// Takes hold of a place.
-    pub fn grab(&mut self, spot: Spot) {
+    /// Takes hold of a place, with the pointer at `held` on the course.
+    pub fn grab(&mut self, spot: Spot, held: [f32; 2]) {
         self.chosen = Some(spot);
         let Some(from) =
             (self.edit.as_ref().ok()).and_then(|e| e.place(spot.layer, spot.n, spot.place))
@@ -370,22 +377,33 @@ impl CourseMap {
             return;
         };
         let above = from.y.and_then(|y| {
-            let floor = self.ground()?.height(from.x, from.z, y)?;
+            let floor = self.ground()?.under(from.x, from.z, y)?;
             Some(y - floor)
         });
-        self.drag = Some(Drag { spot, from, above });
+        self.drag = Some(Drag {
+            spot,
+            from,
+            held,
+            above,
+        });
     }
 
     pub fn drags(&self) -> bool {
         self.drag.is_some()
     }
 
-    /// Moves what is held as far as `by` from where it was taken.
-    pub fn drag_by(&mut self, by: [f32; 2]) {
-        let Some(Drag { spot, from, above }) = self.drag else {
+    /// Moves what is held as far as the pointer has gone, which is at `to` on the course now.
+    pub fn drag_to(&mut self, to: [f32; 2]) {
+        let Some(Drag {
+            spot,
+            from,
+            held,
+            above,
+        }) = self.drag
+        else {
             return;
         };
-        let (x, z) = (from.x + by[0], from.z + by[1]);
+        let (x, z) = (from.x + to[0] - held[0], from.z + to[1] - held[1]);
         let mut y = from.y;
         if self.follow
             && let (Some(old), Some(above)) = (from.y, above)
@@ -435,6 +453,14 @@ impl TextPane {
         result
     }
 
+    /// Takes over what is typed in a field beside the map, before its place is left.
+    pub fn settle_course(&mut self) {
+        let typed = self.map.as_mut().and_then(|m| m.typed.take());
+        if let Some((s, name, text)) = typed {
+            self.change_course(|e| e.set(s.layer, s.n, name, &text));
+        }
+    }
+
     /// Lets go of what is dragged: where it lies now goes into the text.
     pub fn drop_course(&mut self) {
         if let Some(map) = &mut self.map
@@ -476,14 +502,59 @@ impl TextPane {
         } else {
             map.redo.push(now);
         }
-        map.edit = (self.text.course_with(&map.path, &text)).map_err(|e| e.to_string());
-        map.drag = None;
-        map.typed = None;
+        map.take((self.text.course_with(&map.path, &text)).map_err(|e| e.to_string()));
         map.status = None;
-        if !map.chosen_there() {
-            map.chosen = None;
-        }
         open.text = text;
         open.status = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use citrustool_model::kcl;
+
+    #[test]
+    fn a_floor_overhead_is_no_ground_to_follow() {
+        // the flat ground at 0, and over the corner of it a bridge at 50
+        let mut c = kcl::read(&citrustool_model::testing::kcl_bytes(true)).unwrap();
+        let bridge = c.prisms[0];
+        c.vertices.push([0.0, 50.0, 0.0]);
+        c.prisms.push(kcl::Prism {
+            height: bridge.height / 2.0,
+            vertex: c.vertices.len() as u16 - 1,
+            ..bridge
+        });
+        let ground = Ground::new(&c);
+        assert_eq!(ground.height(3.0, 3.0, 40.0), Some(50.0));
+        assert_eq!(ground.height(13.0, 13.0, 40.0), Some(0.0));
+        let mut map = CourseMap::new(PathBuf::from("nowhere"), "a.kmp", None);
+        map.arrive();
+        map.around = Some(Around {
+            ground: Some(Arc::new(ground)),
+            names: HashMap::new(),
+        });
+        let bytes = citrustool_text::testing::course_bytes(3100);
+        map.edit = Ok(Edit::read(&bytes).unwrap());
+        let spot = Spot {
+            layer: Layer::Drivers,
+            n: 0,
+            place: 0,
+        };
+        let mut lands = |y: f32| {
+            let (x, z) = (3.0, 3.0);
+            let from = Place { x, y: Some(y), z };
+            let edit = map.edit.as_mut().unwrap();
+            edit.move_to(spot.layer, 0, 0, from);
+            map.grab(spot, [x, z]);
+            map.drag_to([13.0, 13.0]);
+            let edit = map.edit.as_ref().unwrap();
+            edit.place(spot.layer, 0, 0).unwrap().y.unwrap()
+        };
+        // between the two it stays as high over the road
+        assert!((lands(40.0) - 40.0).abs() < 1e-3);
+        // from the bridge it comes down to the road
+        assert!((lands(52.0) - 2.0).abs() < 1e-3);
+        assert!((lands(48.0) + 2.0).abs() < 1e-3);
     }
 }

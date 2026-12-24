@@ -40,9 +40,12 @@ pub struct Screening {
     /// The picture last decoded, and why the newest one could not be.
     texture: Option<egui::TextureHandle>,
     pub wrong: Option<String>,
-    /// Where a film without sound stands, in seconds, and since when it runs (the UI's time).
+    /// Where the film's own clock stands, in seconds, and since when it runs (the UI's time):
+    /// that of a film without sound, or whose sound cannot be heard.
     at: f64,
     since: Option<f64>,
+    /// Its sound was heard last time.
+    heard: bool,
 }
 
 fn project(projector: &mut Projector, (moment, look): Asked) -> Shown {
@@ -77,6 +80,7 @@ impl Screening {
             wrong: None,
             at: 0.0,
             since: None,
+            heard: false,
         }
     }
 
@@ -144,7 +148,22 @@ impl Screening {
         self.texture.as_ref()
     }
 
-    /// Where a film without sound stands at `now`; it stops at its end.
+    /// Whether its sound, which `plays` or not, has ended by itself since this was last asked.
+    pub fn sound_ended(&mut self, plays: bool) -> bool {
+        std::mem::replace(&mut self.heard, plays) && !plays
+    }
+
+    /// Its view is left, or its sound is paused: it stays where it is.
+    pub fn pause(&mut self) {
+        self.heard = false;
+        if self.since.take().is_some()
+            && let Some((moment, _)) = self.asked
+        {
+            self.at = self.film.seconds(moment);
+        }
+    }
+
+    /// Where the film's own clock stands at `now`; it stops at its end.
     pub fn silent_at(&mut self, now: f64) -> f64 {
         if let Some(since) = self.since {
             let at = self.at + (now - since).max(0.0);
@@ -161,7 +180,7 @@ impl Screening {
         self.since.is_some()
     }
 
-    /// Plays a film without sound, or pauses it where it is. At its end it starts again.
+    /// Plays a film by its own clock, or pauses it where it is. At its end it starts again.
     pub fn silent_toggle(&mut self, now: f64) {
         self.at = self.silent_at(now);
         self.since = match self.since {
@@ -175,7 +194,7 @@ impl Screening {
         };
     }
 
-    /// Goes to `seconds` in a film without sound.
+    /// Goes to `seconds` by the film's own clock.
     pub fn silent_seek(&mut self, seconds: f64, now: f64) {
         self.at = seconds.clamp(0.0, self.film.length());
         self.since = self.since.map(|_| now);
@@ -207,6 +226,11 @@ impl SaveRun {
     pub fn share(&self) -> f32 {
         let (done, all) = (&self.progress.0, &self.progress.1);
         done.load(Ordering::Relaxed) as f32 / all.load(Ordering::Relaxed).max(1) as f32
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot(&self) -> Arc<Mutex<Option<Status>>> {
+        self.slot.clone()
     }
 
     /// One that waits for its slot to be filled.
@@ -253,7 +277,15 @@ impl AudioPane {
         let Some(screening) = open.screening.as_ref() else {
             return;
         };
-        if let Err(why) = self.outside(&out) {
+        let place = self.outside(&out).and_then(|()| {
+            // of a file the dialog has asked whether it goes
+            if what == Saves::Pictures && out.exists() {
+                let out = out.display();
+                return Err(format!("{out} already exists: move or delete it first"));
+            }
+            Ok(())
+        });
+        if let Err(why) = place {
             self.status = Some(Status::Error(format!("Not saved: {why}")));
             return;
         }
@@ -301,6 +333,32 @@ impl AudioPane {
             work();
             self.film_saves();
         }
+    }
+
+    /// Whether a film or a folder of MIDI files is being written.
+    pub fn writes(&self) -> bool {
+        self.saving.is_some() || self.writes_midi()
+    }
+
+    /// Whether anything is worked out to be saved, on the screen or not.
+    pub fn saves(&self) -> bool {
+        self.writes() || !self.song_saves.is_empty()
+    }
+
+    /// Takes over what was saved off the UI thread, whatever is on the screen.
+    pub fn step_saves(&mut self) {
+        self.film_saves();
+        self.midi_runs();
+        self.step_song_saves();
+    }
+
+    /// Stops all that is being saved; what is being written still needs a moment to clean up.
+    pub fn stop_saves(&mut self) {
+        if let Some(run) = &self.saving {
+            run.cancel.cancel();
+        }
+        self.stop_midi();
+        self.song_saves.clear();
     }
 
     /// The film being saved; one that is done leaves what it says in [`AudioPane::status`].
@@ -379,6 +437,11 @@ mod tests {
         assert!((s.silent_at(5.2) - 0.3).abs() < 1e-9);
         s.silent_toggle(5.2);
         assert!((s.silent_at(9.0) - 0.3).abs() < 1e-9 && !s.silent_runs());
+        // it waits where it was seen last while another view shows
+        s.silent_toggle(9.0);
+        s.ask(s.film.seconds(4), None);
+        s.pause();
+        assert!((s.silent_at(99.0) - s.film.seconds(4)).abs() < 1e-9 && !s.silent_runs());
         // at its end it stops, and starts again from there
         s.silent_toggle(9.0);
         assert_eq!(s.silent_at(99.0), end);

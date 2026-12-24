@@ -1,7 +1,8 @@
 //! Plays a sequence: what its tracks did ([`crate::midi::run`]) with the instruments of its
 //! banks, worked out the way the console's sound engine does, one frame of 160 samples at a time.
-//! What the engine leaves to its signal processor (how it reads between samples, the shape of the
-//! second filter) is close, not exact, and the reverb a game adds is not there.
+//! How the console's signal processor reads between samples is not known, so that is close, not
+//! exact; the shape of the second filter is a fit to what it does, within about 1 decibel (more
+//! below 100 Hz); and the reverb a game adds is not there.
 
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -74,11 +75,23 @@ pub struct Tone {
     pub wave: Arc<Pcm>,
 }
 
+/// Why a note stays silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lacks {
+    /// The banks have no instrument for it.
+    Instrument,
+    /// They have one, but its wave is not to be had, for this reason.
+    Wave(String),
+}
+
 /// What a sequence is played with.
 pub struct Setup<'a> {
-    pub tone: &'a mut dyn FnMut(Played) -> Option<Tone>,
+    pub tone: &'a mut dyn FnMut(Played) -> Result<Tone, Lacks>,
     /// The sound's own volume, of 127.
     pub volume: u8,
+    /// How much its notes count for when voices run short, and whether (not 0) they still do
+    /// once let go.
+    pub priority: [u8; 2],
     /// How a stereo wave takes its place (0: each side moves, 1: balance) and how loud the
     /// middle is, as the sound's entry in its archive gives them.
     pub pan: [u8; 2],
@@ -260,7 +273,8 @@ struct Envelope {
     stage: Stage,
     /// In decibels.
     level: f64,
-    held: i32,
+    /// How long it still holds, in milliseconds: from the end of the attack on.
+    rest: i32,
     /// What the level becomes of itself in each millisecond of the attack.
     attack: f64,
     hold: i32,
@@ -275,7 +289,7 @@ impl Envelope {
         Envelope {
             stage: Stage::Attack,
             level: SILENCE,
-            held: 0,
+            rest: 0,
             attack: 0.0,
             hold: 0,
             decay: 0.0,
@@ -284,30 +298,36 @@ impl Envelope {
         }
     }
 
-    /// Takes the rates of `region`, or those the track sets.
-    fn set(&mut self, region: &Region, track: &[Option<u8>; 5]) {
+    /// One that starts, with the rates of `region`.
+    fn of(region: &Region) -> Envelope {
+        let mut new = Envelope::new();
         let own = region.envelope.unwrap_or([127, 127, 127, 0, 127]);
-        let [a, d, s, h, r] = std::array::from_fn(|n| track[n].unwrap_or(own[n]).min(127));
-        // full is counted from this close on
-        let ms = attack(a) * 1000.0;
-        self.attack = if ms > 0.0 {
-            ((-FULL / -SILENCE).ln() / ms).exp()
-        } else {
-            0.0
-        };
-        self.hold = (i32::from(h) + 1).pow(2) / 4;
-        self.decay = fall_per_ms(d);
-        self.sustain = -f64::from(sustain(s)) / 10.0;
-        self.release = fall_per_ms(r);
+        new.set(&own.map(|v| Some(v.min(127))));
+        new
     }
 
-    /// Lets go, as fast as `at` says or as its own release does.
-    fn let_go(&mut self, at: Option<u8>) {
-        if self.stage != Stage::Release {
-            self.stage = Stage::Release;
-            if let Some(v) = at {
-                self.release = fall_per_ms(v);
-            }
+    /// Takes the rates that are given and leaves the others as they are.
+    fn set(&mut self, [a, d, s, h, r]: &[Option<u8>; 5]) {
+        if let Some(a) = a {
+            // full is counted from this close on
+            let ms = attack(*a) * 1000.0;
+            self.attack = if ms > 0.0 {
+                ((-FULL / -SILENCE).ln() / ms).exp()
+            } else {
+                0.0
+            };
+        }
+        if let Some(h) = h {
+            self.hold = (i32::from(*h) + 1).pow(2) / 4;
+        }
+        if let Some(d) = d {
+            self.decay = fall_per_ms(*d);
+        }
+        if let Some(s) = s {
+            self.sustain = -f64::from(sustain(*s)) / 10.0;
+        }
+        if let Some(r) = r {
+            self.release = fall_per_ms(*r);
         }
     }
 
@@ -320,17 +340,17 @@ impl Envelope {
                     left -= 1;
                     if self.level > FULL {
                         self.level = 0.0;
+                        self.rest = self.hold;
                         self.stage = Stage::Hold;
                         return;
                     }
                 }
                 Stage::Hold => {
-                    let rest = self.hold - self.held;
-                    if rest > left {
-                        self.held += left;
+                    if self.rest > left {
+                        self.rest -= left;
                         return;
                     }
-                    left -= rest;
+                    left -= self.rest;
                     self.stage = Stage::Decay;
                 }
                 Stage::Decay => {
@@ -373,7 +393,9 @@ struct Wobble {
 
 impl Wobble {
     fn value(&self, h: &Held) -> f64 {
-        let Some(p) = self.phase.filter(|_| h.deep != 0.0) else {
+        // a longer delay set meanwhile has to pass first
+        let on = h.deep != 0.0 && self.waited >= h.delay;
+        let Some(p) = self.phase.filter(|_| on) else {
             return 0.0;
         };
         h.deep
@@ -448,42 +470,63 @@ fn low_pass(v: i32) -> Option<f32> {
 }
 
 /// The second filter: `kind` low-pass, high-pass or one of three band-passes, narrower the
-/// higher `v`. Where they cut off was measured at both ends and in the middle.
+/// higher `v`. Where they cut off was measured at a few places from one end of `v` to the other;
+/// between those it goes on evenly, in octaves.
 fn shape((kind, v): (i32, i32)) -> Option<Shape> {
     let v = f64::from(v.clamp(0, 127)) / 127.0;
     if v == 0.0 {
         return None;
     }
-    let along = |v: f64, [a, b, c]: [f64; 3]| {
-        // through all three, in octaves
-        let (a, b, c) = (a.log2(), b.log2(), c.log2());
-        (a + v * (4.0 * b - 3.0 * a - c) + v * v * 2.0 * (a + c - 2.0 * b)).exp2()
+    let along = |v: f64, hz: &[f64]| {
+        let at = v * (hz.len() - 1) as f64;
+        let n = (at as usize).min(hz.len() - 2);
+        hz[n] * (hz[n + 1] / hz[n]).powf(at - n as f64)
     };
-    let bent = v * (2.0 - v);
-    let band = |low: [f64; 3], high: [f64; 3]| {
-        let (low, high) = (along(bent, low), along(bent, high));
-        let middle = (low * high).sqrt();
-        (middle, middle / (high - low).max(1.0))
+    // the sine and cosine of the middle, and how wide it is
+    let pass = |hz: &[f64]| {
+        let (sin, cos) = (2.0 * PI * along(v, hz) / f64::from(RATE)).sin_cos();
+        (cos, sin / (2.0 * STEEP))
     };
-    let (hz, q) = match kind {
-        1 => (along(v, [16_100.0, 1960.0, 178.0]), 0.5f64.sqrt()),
-        2 => (along(v, [79.0, 755.0, 6700.0]), 0.5f64.sqrt()),
-        3 => band([11.0, 45.0, 356.0], [12_700.0, 5370.0, 738.0]),
-        4 => band([10.0, 43.0, 723.0], [12_700.0, 7060.0, 1330.0]),
-        5 => band([11.0, 87.0, 1445.0], [16_200.0, 11_000.0, 2655.0]),
+    let band = |low: &[f64], high: &[f64]| {
+        let edge = |hz: &[f64]| (PI * along(v * (2.0 - v), hz) / f64::from(RATE)).tan();
+        let (low, high) = (edge(low), edge(high));
+        let middle = low * high;
+        (
+            (1.0 - middle) / (1.0 + middle),
+            (high - low) / (1.0 + middle),
+        )
+    };
+    let (cos, alpha) = match kind {
+        1 => pass(&[16_106.0, 5740.0, 1779.0, 536.0, 159.0]),
+        2 => pass(&[107.0, 301.0, 852.0, 2427.0, 7299.0]),
+        3 => band(
+            &[11.5, 17.8, 27.9, 44.6, 74.0, 139.0, 356.0],
+            &[12_754.0, 10_373.0, 7829.0, 5430.0, 3433.0, 1878.0, 738.0],
+        ),
+        4 => band(
+            &[5.6, 11.1, 21.7, 43.4, 89.9, 210.0, 723.0],
+            &[12_758.0, 10_974.0, 9054.0, 7079.0, 5131.0, 3202.0, 1332.0],
+        ),
+        5 => band(
+            &[11.4, 22.3, 43.6, 86.7, 179.0, 419.0, 1443.0],
+            &[
+                16_253.0, 14_548.0, 12_877.0, 11_011.0, 8799.0, 6026.0, 2658.0,
+            ],
+        ),
         _ => return None,
     };
-    let w = 2.0 * PI * hz.min(16_000.0) / f64::from(RATE);
-    let (sin, cos) = w.sin_cos();
-    let alpha = sin / (2.0 * q);
     let b = match kind {
-        1 => [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0],
-        2 => [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0],
+        1 => [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0].map(|b| b * PEAK),
+        2 => [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0].map(|b| b * PEAK),
         _ => [alpha, 0.0, -alpha],
     };
     let a0 = 1.0 + alpha;
     Some([b[0], b[1], b[2], 2.0 * cos, alpha - 1.0].map(|v| (v / a0) as f32))
 }
+
+/// How steep the low-pass and the high-pass are, and what brings their highest point to 1.
+const STEEP: f64 = 0.864;
+const PEAK: f64 = 0.944;
 
 /// How loud a side is at `x` (-1 to 1, away from the side), after the curve `curve`.
 fn side(curve: u8, x: f64) -> f64 {
@@ -525,7 +568,9 @@ struct Voice {
     loud: f64,
     /// Ticks to come; below 0 without end.
     length: i32,
+    /// How much it counts for, and its turn among those that count the same: the first goes.
     priority: i32,
+    turn: u64,
     envelope: Envelope,
     wobble: Wobble,
     sweep: Sweep,
@@ -541,12 +586,36 @@ struct Voice {
 }
 
 impl Voice {
+    fn is_of(&self, track: usize) -> bool {
+        self.track == track && self.kept && !self.cut
+    }
+
     fn takes(&self) -> usize {
         self.tone.wave.channels.len()
     }
 
     fn releasing(&self) -> bool {
         self.envelope.stage == Stage::Release
+    }
+
+    /// Whether nothing the song does ends it any more, once its tracks are through.
+    fn stays(&self) -> bool {
+        self.kept && !self.releasing() && self.length < 0 && self.tone.wave.looping.is_some()
+    }
+
+    /// Lets go, as fast as `at` says or as its own release does.
+    fn let_go(&mut self, at: Option<u8>, rank: &mut Rank) {
+        if let Some(v) = at {
+            self.envelope.release = fall_per_ms(v);
+        }
+        if self.releasing() {
+            return;
+        }
+        self.envelope.stage = Stage::Release;
+        if !rank.keeps {
+            self.priority = 1;
+            self.turn = rank.next();
+        }
     }
 
     /// One frame of it onto `out`; false once it has ended.
@@ -661,30 +730,52 @@ fn between(s: &[f32], part: f32) -> f32 {
     ((three * part + two) * part + one) * part + b
 }
 
+/// What the voices of a sound count for.
+struct Rank {
+    /// Of the sound itself; a track's comes on top.
+    own: i32,
+    /// Whether they still do once let go.
+    keeps: bool,
+    turns: u64,
+}
+
+impl Rank {
+    fn next(&mut self) -> u64 {
+        self.turns += 1;
+        self.turns
+    }
+}
+
 struct Synth {
     tracks: Vec<Track>,
     voices: Vec<Voice>,
+    rank: Rank,
     /// The whole song's: tempo, ticks per quarter, volume.
     tempo: i32,
     quarter: i32,
     master: Dial,
     seed: u32,
-    /// Notes that an instrument plays, and those that none does.
+    /// Notes that an instrument plays, those that none does, and those whose wave is not to be
+    /// had, with the first reason.
     heard: usize,
     unheard: usize,
+    lacking: usize,
+    lacks: String,
 }
 
 impl Synth {
-    /// Lets a track's voices go: they end by themselves from here on.
-    fn let_go(&mut self, track: usize, at: Option<u8>) {
-        for v in self.of(track) {
-            v.envelope.let_go(at);
+    /// Lets a track's voices go: they end by themselves from here on, as the track is now.
+    fn let_go(&mut self, track: usize) {
+        let held = self.tracks[track].held(self.master.now());
+        for v in self.voices.iter_mut().filter(|v| v.is_of(track)) {
+            v.held = held;
+            v.let_go(None, &mut self.rank);
             v.kept = false;
         }
     }
 
     fn of(&mut self, track: usize) -> impl Iterator<Item = &mut Voice> {
-        (self.voices.iter_mut()).filter(move |v| v.track == track && v.kept && !v.cut)
+        self.voices.iter_mut().filter(move |v| v.is_of(track))
     }
 
     /// What passes with a tick before its commands run.
@@ -698,7 +789,7 @@ impl Synth {
             }
             let held = v.kept && self.tracks[v.track].damper;
             if v.length == 0 && !held && !v.tone.region.whole {
-                v.envelope.let_go(None);
+                v.let_go(None, &mut self.rank);
             }
         }
         self.master.tick();
@@ -711,11 +802,8 @@ impl Synth {
 
     fn act(&mut self, track: usize, what: What, with: &mut Setup) {
         match what {
-            What::Start => {
-                self.let_go(track, None);
-                self.tracks[track] = Track::new();
-            }
-            What::End => self.let_go(track, None),
+            // one that runs already goes on with all it was set to
+            What::Start | What::End => self.let_go(track),
             What::Note {
                 key,
                 velocity,
@@ -729,23 +817,29 @@ impl Synth {
     fn set(&mut self, track: usize, code: u16, v: i32, over: i32) {
         let t = &mut self.tracks[track];
         let byte = |v: i32| u8::try_from(v).ok().filter(|v| *v <= 127);
+        // most keep the lowest byte of their value, some with a sign
+        let (low, signed) = (i32::from(v as u8), i32::from(v as i8));
         match code {
-            0x81 => t.program = v.max(0) as u32,
-            0xB6 => t.slot = v.clamp(0, 3) as u8,
+            0x81 => {
+                if let Ok(program @ 0..=0xFFFF) = u32::try_from(v) {
+                    t.program = program;
+                }
+            }
+            0xB6 => t.slot = v as u8,
             0xE1 => self.tempo = v,
             0xB0 => self.quarter = v,
-            0xC2 => self.master.turn(v, over),
-            0xC1 => t.volume.turn(v, over),
-            0xD5 => t.expression.turn(v, over),
-            0xC0 => t.pan.turn(v, over),
-            0xC4 => t.bend.turn(v, over),
+            0xC2 => self.master.turn(low, over),
+            0xC1 => t.volume.turn(low, over),
+            0xD5 => t.expression.turn(low, over),
+            0xC0 => t.pan.turn(signed, over),
+            0xC4 => t.bend.turn(signed, over),
             0xC5 => t.bend_range = v,
             0xDC => t.initial_pan = v,
             0xD8 => t.low_pass = v,
             0xB4 => t.filter.0 = v,
             0xB5 => t.filter.1 = v,
-            0xDB => t.main_send = v,
-            0xB3 => t.velocity_range = v,
+            0xDB => t.main_send = low,
+            0xB3 => t.velocity_range = low,
             0xC6 => t.priority = v,
             0xCA => t.depth = v,
             0xCB => t.speed = v,
@@ -764,21 +858,25 @@ impl Synth {
             0xC9 => (t.slide, t.slide_key) = (true, v),
             0xCE => t.slide = v != 0,
             0xCF => t.slide_time = v,
-            0xDF => t.damper = v >= 64,
+            0xDF => t.damper = low >= 64,
             0xC8 => {
                 t.tie = v != 0;
-                self.let_go(track, None);
+                self.let_go(track);
             }
             0xB2 => {
                 t.mono = v != 0;
                 if v != 0 {
-                    self.let_go(track, None);
+                    self.let_go(track);
                 }
             }
             0xDD => {
-                t.mute = v;
-                match v {
-                    2 => self.let_go(track, None),
+                match low {
+                    0..=3 => t.mute = low,
+                    // it knows no others
+                    _ => return,
+                }
+                match low {
+                    2 => self.let_go(track),
                     3 => self.of(track).for_each(|v| v.cut = true),
                     _ => {}
                 }
@@ -818,14 +916,14 @@ impl Synth {
             key: key as u8,
             velocity: velocity as u8,
         };
-        let priority = t.priority;
+        let priority = self.rank.own + t.priority;
         let pan = f64::from(t.initial_pan - 64) / 63.0;
         if (tie || one)
             && let Some(v) = self.of(track).last()
         {
             if !v.releasing() {
                 (v.key, v.loud, v.sweep) = (key, loud, sweep);
-                v.envelope.set(&v.tone.region, &envelope);
+                v.envelope.set(&envelope);
                 if one && !tie {
                     v.length = if length > 0 { length } else { -1 };
                 }
@@ -833,15 +931,26 @@ impl Synth {
             }
             v.cut = true;
         }
-        let Some(tone) = (with.tone)(played) else {
-            self.unheard += 1;
-            return;
+        let tone = match (with.tone)(played) {
+            Ok(tone) => tone,
+            Err(Lacks::Instrument) => {
+                self.unheard += 1;
+                return;
+            }
+            Err(Lacks::Wave(why)) => {
+                if self.lacking == 0 {
+                    self.lacks = why;
+                }
+                self.lacking += 1;
+                return;
+            }
         };
         self.heard += 1;
         let group = tone.region.group;
         if group != 0 {
-            for v in self.of(track).filter(|v| v.tone.region.group == group) {
-                v.envelope.let_go(Some(126));
+            let voices = self.voices.iter_mut().filter(|v| v.is_of(track));
+            for v in voices.filter(|v| v.tone.region.group == group) {
+                v.let_go(Some(126), &mut self.rank);
             }
         }
         let room = self.room(tone.wave.channels.len(), priority);
@@ -850,8 +959,8 @@ impl Synth {
         if !room {
             return;
         }
-        let mut own = Envelope::new();
-        own.set(&tone.region, &envelope);
+        let mut own = Envelope::of(&tone.region);
+        own.set(&envelope);
         self.voices.push(Voice {
             track,
             kept: true,
@@ -859,6 +968,7 @@ impl Synth {
             loud,
             length: if length > 0 && !tie { length } else { -1 },
             priority,
+            turn: self.rank.next(),
             envelope: own,
             wobble: Wobble::default(),
             sweep,
@@ -880,11 +990,9 @@ impl Synth {
             if sounding.map(Voice::takes).sum::<usize>() + needs <= VOICES {
                 return true;
             }
-            let counts = |v: &Voice| if v.releasing() { 1 } else { v.priority };
             let voices = self.voices.iter_mut().filter(|v| !v.cut);
-            // the first of the least: they stand in the order they came
-            match voices.min_by_key(|v| counts(v)) {
-                Some(v) if counts(v) <= priority => v.cut = true,
+            match voices.min_by_key(|v| (v.priority, v.turn)) {
+                Some(v) if v.priority <= priority => v.cut = true,
                 _ => return false,
             }
         }
@@ -896,12 +1004,19 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     let mut s = Synth {
         tracks: (0..TRACKS).map(|_| Track::new()).collect(),
         voices: Vec::new(),
+        rank: Rank {
+            own: i32::from(with.priority[0]),
+            keeps: with.priority[1] != 0,
+            turns: 0,
+        },
         tempo: 120,
         quarter: 48,
         master: Dial::at(127),
         seed: 0x1234_5678,
         heard: 0,
         unheard: 0,
+        lacking: 0,
+        lacks: String::new(),
     };
     // the first tick of the song's second round, and the one that ends it
     let round = run.looped.filter(|(from, to)| from < to);
@@ -956,7 +1071,8 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
                 break;
             }
             tail += 1;
-            if tail > MAX_TAIL {
+            // one that a track holds for ever has had its time
+            if tail > MAX_TAIL || s.voices.iter().any(Voice::stays) {
                 cut = true;
                 break;
             }
@@ -979,6 +1095,12 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
         }
         frames += 1;
     }
+    if s.heard == 0 && s.lacking > 0 {
+        return Err(AudioError::Audio(format!(
+            "none of its waves plays ({})",
+            s.lacks
+        )));
+    }
     if s.heard == 0 && s.unheard > 0 {
         return Err(AudioError::Audio(
             "the banks have no instrument for any of its notes".into(),
@@ -988,16 +1110,17 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     let mut notes = Vec::new();
     if cut {
         for channel in &mut channels {
-            let from = len.saturating_sub(FADE);
-            for (n, v) in channel[from..].iter_mut().enumerate() {
-                *v = (f64::from(*v) * (1.0 - (n + 1) as f64 / FADE as f64)) as i16;
+            let over = len.min(FADE);
+            for (n, v) in channel[len - over..].iter_mut().enumerate() {
+                *v = (f64::from(*v) * (1.0 - (n + 1) as f64 / over as f64)) as i16;
             }
         }
         if frames == MAX_FRAMES {
             notes.push("it ends after 15 minutes, the song goes on".to_string());
         }
     }
-    let looped = second.map(|at| (at, len)).filter(|_| !cut && !stands);
+    let looped = second.map(|at| (at, len));
+    let looped = looped.filter(|(from, to)| from < to && !cut && !stands);
     if let Some((from, to)) = looped {
         // what the first round left sounding does not lie as what the second leaves does: the
         // end goes over into how the first one ended
@@ -1020,14 +1143,17 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     if stands {
         notes.push("it ends where its tempo is 0: only the game goes on from there".to_string());
     }
+    let count = |n: usize| match n {
+        1 => "1 note".to_string(),
+        n => format!("{n} notes"),
+    };
     if s.unheard > 0 {
-        notes.push(format!(
-            "{} the banks have no instrument for",
-            match s.unheard {
-                1 => "1 note".to_string(),
-                n => format!("{n} notes"),
-            }
-        ));
+        let n = count(s.unheard);
+        notes.push(format!("{n} the banks have no instrument for"));
+    }
+    if s.lacking > 0 {
+        let n = count(s.lacking);
+        notes.push(format!("{n} without the wave to play: {}", s.lacks));
     }
     Ok(Heard {
         looped,
@@ -1103,7 +1229,7 @@ mod tests {
 
     fn with(run: &Run, region: &Region, wave: &Arc<Pcm>) -> Heard {
         let mut tone = |_: Played| {
-            Some(Tone {
+            Ok(Tone {
                 region: region.clone(),
                 wave: wave.clone(),
             })
@@ -1111,6 +1237,7 @@ mod tests {
         let setup = Setup {
             tone: &mut tone,
             volume: 127,
+            priority: [64, 0],
             pan: [0, 0],
             stop: &|| false,
         };
@@ -1234,7 +1361,7 @@ mod tests {
         ));
         for mode in [0, 1] {
             let mut tone = |_: Played| {
-                Some(Tone {
+                Ok(Tone {
                     region: region(),
                     wave: two.clone(),
                 })
@@ -1242,6 +1369,7 @@ mod tests {
             let setup = Setup {
                 tone: &mut tone,
                 volume: 127,
+                priority: [64, 0],
                 pan: [mode, 1],
                 stop: &|| false,
             };
@@ -1285,11 +1413,12 @@ mod tests {
         let low = [set(0, 0xD8, 30, 0)];
         assert!(of(4000.0, &low) < open / 4.0);
         near(of(100.0, &low) / of(100.0, &[]), 1.0, 0.1);
-        // half its power at the measured 1960 Hz and 755 Hz
+        // half its power at the measured 1960 Hz and 755 Hz (nearly: it comes a little closer
+        // to the console elsewhere)
         for (kind, hz, pass, gone) in [(1, 1960.0, 200.0, 9000.0), (2, 755.0, 6000.0, 80.0)] {
             let on = [set(0, 0xB4, kind, 0), set(0, 0xB5, 64, 0)];
             near(of(hz, &on) / of(hz, &[]), 0.5f64.sqrt(), 0.05);
-            near(of(pass, &on) / of(pass, &[]), 1.0, 0.05);
+            near(of(pass, &on) / of(pass, &[]), PEAK, 0.02);
             assert!(of(gone, &on) < of(gone, &[]) / 5.0);
         }
         let band = [set(0, 0xB4, 3, 0), set(0, 0xB5, 127, 0)];
@@ -1382,19 +1511,166 @@ mod tests {
         assert!(h.notes[0].contains("15 minutes"), "{:?}", h.notes);
 
         let run = song(vec![note(0, 60, 127, 48)], 48);
-        let of = |tone: &mut dyn FnMut(Played) -> Option<Tone>, stop: &dyn Fn() -> bool| {
+        let of = |tone: &mut dyn FnMut(Played) -> Result<Tone, Lacks>, stop: &dyn Fn() -> bool| {
             let setup = Setup {
                 tone,
                 volume: 127,
+                priority: [64, 0],
                 pan: [0, 0],
                 stop,
             };
             play(&run, setup)
         };
-        let none = of(&mut |_| None, &|| false).unwrap_err();
+        let none = of(&mut |_| Err(Lacks::Instrument), &|| false).unwrap_err();
         assert!(none.to_string().contains("no instrument"), "{none}");
-        let stopped = of(&mut |_| None, &|| true).unwrap_err();
+        let gone = &mut |_: Played| Err(Lacks::Wave("W is not there".into()));
+        let gone = of(gone, &|| false).unwrap_err().to_string();
+        assert!(gone.contains("none of its waves plays (W is not there)"));
+        let stopped = of(&mut |_| Err(Lacks::Instrument), &|| true).unwrap_err();
         assert!(matches!(stopped, AudioError::Cancelled));
+    }
+
+    #[test]
+    fn the_second_filter_is_as_steep_as_the_consoles() {
+        // by how many decibels a filter turns a tone down, as worked out from the console's
+        let down = |kind: i32, v: i32, hz: f64| {
+            let [b0, b1, b2, a1, a2] = shape((kind, v)).unwrap().map(f64::from);
+            let w = 2.0 * PI * hz / f64::from(RATE);
+            let at = |n: f64| ((n * w).cos(), -(n * w).sin());
+            let ((c1, s1), (c2, s2)) = (at(1.0), at(2.0));
+            let above = (b0 + b1 * c1 + b2 * c2).hypot(b1 * s1 + b2 * s2);
+            let below = (1.0 - a1 * c1 - a2 * c2).hypot(a1 * s1 + a2 * s2);
+            20.0 * (above / below).log10()
+        };
+        near(down(2, 32, 100.0), -19.4, 1.0);
+        near(down(2, 64, 200.0), -25.2, 1.0);
+        near(down(5, 16, 13_900.0), -3.0, 0.5);
+        near(down(5, 64, 7500.0), -3.0, 0.5);
+        for (kind, lowest) in [(1, 40.0), (2, 14_000.0), (3, 513.0), (5, 1960.0)] {
+            near(down(kind, 127, lowest), 0.0, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_track_s_settings_reach_the_notes_it_lets_go() {
+        let mut slow = region();
+        slow.envelope = Some([127, 127, 127, 0, 40]);
+        let end = |acts: Vec<Act>| {
+            let h = with(&song(acts, 96), &slow, &wave(440.0, None));
+            loud(part(&h, 0, 540, 700))
+        };
+        let act = |tick, what| Act {
+            tick,
+            track: 0,
+            what,
+        };
+        let over = |more: &[Act]| {
+            let mut acts = vec![note(0, 60, 127, 0)];
+            acts.extend(more);
+            acts.push(act(48, What::End));
+            end(acts)
+        };
+        assert!(over(&[]) > 3000.0);
+        assert_eq!(over(&[set(48, 0xC1, 0, 0)]), 0.0, "turned down as it ends");
+        // started again while it runs, it goes on with what it was set to
+        let again = |more: &[Act]| {
+            let mut acts = vec![set(0, 0xC1, 40, 0)];
+            acts.extend(more);
+            acts.push(note(24, 60, 127, 96));
+            end(acts)
+        };
+        near(again(&[act(24, What::Start)]), again(&[]), 1.0);
+    }
+
+    #[test]
+    fn values_out_of_range_do_what_the_console_makes_of_them() {
+        let of = |code, value| {
+            let h = heard(vec![set(0, code, value, 0), note(0, 60, 127, 48)], 48);
+            loud(part(&h, 0, 100, 400))
+        };
+        let full = of(0xC1, 127);
+        assert!(full > 3000.0);
+        // a variable nothing set holds -1: the lowest byte of it is loud
+        for code in [0xDD, 0xC1, 0xD5, 0xC2, 0xDB, 0xB3] {
+            near(of(code, -1), full, 1.0);
+        }
+        assert_eq!(of(0xDD, 1), 0.0);
+        near(of(0xDD, 4), full, 1.0);
+        near(of(0xC1, 256 + 127), full, 1.0);
+    }
+
+    #[test]
+    fn a_tied_note_changes_only_what_the_track_sets() {
+        let mut long = region();
+        // a hold of 3.6 seconds, then down fast
+        long.envelope = Some([127, 90, 1, 120, 110]);
+        let after = |more: &[Act], from: usize| {
+            let mut acts = vec![set(0, 0xC8, 1, 0), note(0, 60, 127, 48)];
+            acts.extend(more);
+            acts.extend([note(192, 60, 127, 48), set(240, 0xC8, 0, 0)]);
+            let h = with(&song(acts, 240), &long, &wave(440.0, None));
+            loud(part(&h, 0, from, from + 100))
+        };
+        let as_ever = after(&[], 2100);
+        assert!(as_ever > 3000.0);
+        near(after(&[set(192, 0xB1, 0, 0)], 2100), as_ever, 1.0);
+        // a slower release set for the first note stays its own when the track clears it
+        let slow = [set(1, 0xD3, 10, 0), note(48, 60, 127, 48)];
+        let cleared = [slow[0], slow[1], set(192, 0xFB, 0, 0)];
+        let kept = after(&slow, 2700);
+        assert!(kept > 1.5 * after(&[], 2700), "{kept}");
+        near(after(&cleared, 2700), kept, 1.0);
+    }
+
+    #[test]
+    fn a_group_cuts_notes_that_fade_already() {
+        let mut hat = region();
+        hat.group = 1;
+        hat.envelope = Some([127, 127, 127, 0, 60]);
+        // the second is silent: what is left is the first one's
+        let acts = vec![note(0, 60, 127, 24), note(36, 72, 0, 24)];
+        let h = with(&song(acts, 96), &hat, &wave(440.0, None));
+        assert!(loud(part(&h, 0, 300, 370)) > 1000.0);
+        assert_eq!(loud(part(&h, 0, 440, 500)), 0.0);
+    }
+
+    #[test]
+    fn what_fades_longest_makes_room_first_and_for_any_note() {
+        let mut slow = region();
+        slow.envelope = Some([127, 127, 127, 0, 0]);
+        // 23 quiet notes fade, then the loud one before them does; one more note comes
+        let steal = |priority: i32| {
+            let mut acts = vec![note(0, 60, 127, 40)];
+            acts.extend((1..VOICES).map(|_| note(1, 60, 1, 20)));
+            acts.push(set(44, 0xC6, priority, 0));
+            acts.push(note(48, 72, 100, 48));
+            let h = with(&song(acts, 96), &slow, &wave(440.0, None));
+            part(&h, 0, 700, 900).to_vec()
+        };
+        let both = steal(64);
+        assert!(loud(&both) > 6000.0, "{}", loud(&both));
+        near(loud(&steal(0)), loud(&both), 1.0);
+    }
+
+    #[test]
+    fn a_longer_delay_stops_the_modulation_until_it_is_over() {
+        let acts = vec![
+            set(0, 0xCA, 127, 0),
+            set(0, 0xCD, 2, 0),
+            set(0, 0xCB, 3, 0),
+            note(0, 60, 127, 96),
+            set(24, 0xE0, 400, 0),
+        ];
+        let h = heard(acts, 96);
+        assert!(pitch(part(&h, 0, 180, 240)) > 480.0);
+        near(pitch(part(&h, 0, 300, 900)), 440.0, 4.0);
+    }
+
+    #[test]
+    fn a_note_that_only_the_game_stops_ends_with_the_song() {
+        let h = heard(vec![note(0, 60, 127, 0)], 2 * SECOND);
+        near(h.channels[0].len() as f64, 2.0 * f64::from(RATE), 500.0);
+        assert_eq!(h.channels[0].last(), Some(&0), "faded out");
     }
 
     #[test]
@@ -1460,7 +1736,7 @@ mod tests {
                 r.interpolation = next() as u8 % 5;
                 r.pan = Some(next() as u8);
                 r.original_key = Some(next() as u8);
-                Some(Tone {
+                Ok(Tone {
                     region: r,
                     wave: pcm.clone(),
                 })
@@ -1468,6 +1744,7 @@ mod tests {
             let setup = Setup {
                 tone: &mut tone,
                 volume: 127,
+                priority: [64, 0],
                 pan: [round as u8 % 3, round as u8 % 11],
                 stop: &|| false,
             };

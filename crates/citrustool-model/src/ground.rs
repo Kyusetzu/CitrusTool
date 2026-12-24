@@ -8,6 +8,12 @@ use crate::render::Image;
 const MAX_PIXELS: usize = 16 << 20;
 const MAX_WORK: usize = 1 << 30;
 
+/// How far below its ground something may lie at most, and how many times as far as a floor below
+/// it one overhead counts. Points of courses lie up to about 30 under their road, with the next
+/// floor far below; under a bridge the two are about as near.
+const SUNK: f32 = 30.0;
+const OVERHEAD: f32 = 5.0;
+
 /// What a triangle is on the map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -112,17 +118,31 @@ impl Ground {
         })
     }
 
+    /// How high each floor lies at x and z.
+    fn floors(&self, x: f32, z: f32) -> impl Iterator<Item = f32> + '_ {
+        let floors = self.faces.iter().filter(|f| f.part == Part::Floor);
+        floors.filter_map(move |f| {
+            let weights = weights(&f.corners, x, z)?;
+            let inside = weights.iter().all(|&w| w >= -1e-4);
+            inside.then(|| (0..3).map(|i| weights[i] * f.corners[i][1]).sum::<f32>())
+        })
+    }
+
     /// How high the ground lies at x and z; of several floors above each other, the nearest to
     /// `near`.
     pub fn height(&self, x: f32, z: f32, near: f32) -> Option<f32> {
-        let floors = self.faces.iter().filter(|f| f.part == Part::Floor);
-        floors
-            .filter_map(|f| {
-                let weights = weights(&f.corners, x, z)?;
-                let inside = weights.iter().all(|&w| w >= -1e-4);
-                inside.then(|| (0..3).map(|i| weights[i] * f.corners[i][1]).sum::<f32>())
-            })
-            .min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs()))
+        let far = |v: &f32| (v - near).abs();
+        self.floors(x, z).min_by(|a, b| far(a).total_cmp(&far(b)))
+    }
+
+    /// How high the ground lies that something at x, z and `y` belongs to: the floor below it, or
+    /// one it has sunk into a little; what is overhead is none, unless there is nothing else.
+    pub fn under(&self, x: f32, z: f32, y: f32) -> Option<f32> {
+        let far = |v: &f32| if *v > y { (v - y) * OVERHEAD } else { y - v };
+        self.floors(x, z)
+            .filter(|v| *v <= y + SUNK)
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .or_else(|| self.height(x, z, y))
     }
 
     /// The map of a window, see-through where there is nothing; light or dark, as what it lies on.
@@ -396,6 +416,14 @@ mod tests {
         assert_eq!(g.height(5.0, 5.0, 2.0), Some(0.0));
         let high = g.height(5.0, 5.0, 14.0).unwrap();
         assert!((high - 15.0).abs() < 1e-3, "{high}");
+        // under the bridge the ground is the one below, however near the bridge is
+        assert_eq!(g.under(5.0, 5.0, 10.0), Some(0.0));
+        assert_eq!(g.under(5.0, 35.0, 1.0), g.height(5.0, 35.0, 1.0));
+        let on = |y: f32| (g.under(5.0, 5.0, y).unwrap() - 15.0).abs() < 1e-3;
+        // on it, over it, and sunk in a little
+        assert!(on(15.0) && on(400.0) && on(14.0));
+        // below everything the nearest is all there is
+        assert_eq!(g.under(5.0, 5.0, -500.0), Some(0.0));
     }
 
     #[test]

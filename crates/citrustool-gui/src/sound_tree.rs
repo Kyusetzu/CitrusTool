@@ -801,12 +801,13 @@ impl SoundTree {
             .ok_or_else(|| score::missing(a))
     }
 
-    /// How many sequence sounds the archive has.
+    /// How many sequence sounds the archive has whose sequence is there.
     pub fn sequences(&self) -> usize {
         let sounds = self.archive.as_ref().map_or(&[][..], |a| &a.sounds);
+        let there = |file| self.scores.get(&file).is_some_and(|b| !b.is_empty());
         sounds
             .iter()
-            .filter(|s| s.kind == SoundKind::Sequence)
+            .filter(|s| s.kind == SoundKind::Sequence && there(s.file))
             .count()
     }
 

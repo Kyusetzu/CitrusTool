@@ -1082,7 +1082,8 @@ enum VideoCommand {
         /// The time of the one picture: seconds (12.5) or m:ss.mmm
         #[arg(long, value_name = "TIME", value_parser = parse_seconds)]
         at: Option<f64>,
-        /// Write over a file that is there
+        /// Write over a file that is there; of the folders only an earlier save of pictures is
+        /// replaced
         #[arg(long)]
         force: bool,
     },

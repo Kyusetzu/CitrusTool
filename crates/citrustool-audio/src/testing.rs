@@ -1322,7 +1322,6 @@ pub fn moflex_of(
     codec: Option<u8>,
 ) -> Vec<u8> {
     use crate::ima::State;
-    const PACKET: usize = 4096;
     let sound = codec.is_some();
     let ([w, x], [h, y]) = (width.to_be_bytes(), height.to_be_bytes());
     let mut list = match eyes {
@@ -1387,6 +1386,14 @@ pub fn moflex_of(
         }
         frames.sort_by_key(|f| f.2);
     }
+    moflex_frames(&list, &frames, sound)
+}
+
+/// A MOFLEX of the streams in `list` (its header's records) with `frames` in the order of their
+/// times: the stream, whether it is a key frame, the time in microseconds, the bytes. The packets
+/// are as `long` as they need, or all of 4096 bytes.
+pub fn moflex_frames(list: &[u8], frames: &[(u8, bool, i64, Vec<u8>)], long: bool) -> Vec<u8> {
+    const PACKET: usize = 4096;
     let mut out = Vec::new();
     let mut start = 0;
     let mut time = 0;
@@ -1401,15 +1408,15 @@ pub fn moflex_of(
             out.extend_from_slice(&sum.to_be_bytes());
             out.extend_from_slice(&word);
             out.extend_from_slice(&(PACKET as u16 - 1).to_be_bytes());
-            out.extend_from_slice(&list);
+            out.extend_from_slice(list);
         }
-        out.push(8 | u8::from(sound));
+        out.push(8 | u8::from(long));
         start
     };
     let end = |out: &mut Vec<u8>, start: usize| {
         if out.len() < start + PACKET {
             out.push(0);
-            if !sound {
+            if !long {
                 // what is left holds old bytes
                 out.resize(start + PACKET, 0x55);
             }

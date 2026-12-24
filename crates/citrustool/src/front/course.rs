@@ -21,6 +21,9 @@ pub const AT_FIRST: [Layer; 5] = [
     Layer::Objects,
 ];
 
+/// What lies further out than any course does not count for what a map has to show.
+const FAR: f32 = 1e6;
+
 /// The largest object list read for its names.
 const MAX_NAMES: u64 = 4 << 20;
 
@@ -171,6 +174,10 @@ pub fn extent(edit: &Edit, ground: Option<&Ground>) -> ([f32; 2], [f32; 2]) {
             };
             for n in 0..edit.count(layer) {
                 for p in (0..places).filter_map(|p| edit.place(layer, n, p)) {
+                    // a slip of the keyboard would make a dot of all the rest
+                    if p.x.abs().max(p.z.abs()) > FAR {
+                        continue;
+                    }
                     let (low, high) = all.unwrap_or(([p.x, p.z], [p.x, p.z]));
                     all = Some((
                         [low[0].min(p.x), low[1].min(p.z)],
@@ -193,11 +200,6 @@ pub fn extent(edit: &Edit, ground: Option<&Ground>) -> ([f32; 2], [f32; 2]) {
         .or_else(|| ground.and_then(Ground::bounds))
         .or_else(|| of(&Layer::ALL))
         .unwrap_or(([-1000.0; 2], [1000.0; 2]))
-}
-
-/// Where an entry with a heading points to, from its place, one long: an angle of 0 looks along z.
-pub fn ahead(heading: f32) -> [f32; 2] {
-    [heading.sin(), heading.cos()]
 }
 
 /// The lines between the entries of a layer: from, to, and whether one group ends there and
@@ -263,9 +265,8 @@ pub fn picture(
                 }
                 continue;
             }
-            if let Some(heading) = edit.heading(layer, n) {
+            if let Some(to) = edit.heading(layer, n) {
                 let long = 9.0 * window.pixel;
-                let to = ahead(heading);
                 let tip = [at[0] + to[0] * long, at[1] + to[1] * long];
                 window.line(&mut image, at, tip, color);
             }
@@ -352,6 +353,11 @@ mod tests {
         // the ways say what has to fit
         let (low, high) = extent(&edit, ground.as_ref());
         assert!(low[0] <= 0.0 && high[0] >= 15.0);
+        let mut slip = edit.clone();
+        let x = 3e7;
+        slip.move_to(Layer::Drivers, 0, 0, Place { x, ..to });
+        let (low, high) = extent(&slip, ground.as_ref());
+        assert!(low[0] <= 0.0 && high[0] < 1000.0);
         assert_eq!(ways(&edit, Layer::Drivers), [(0, 1, false), (1, 0, true)]);
         assert!(ways(&edit, Layer::Checkpoints).is_empty());
     }
@@ -363,7 +369,5 @@ mod tests {
             assert!(!word(layer).is_empty());
         }
         assert_eq!(parse_layer("nothing"), None);
-        let [x, z] = ahead(std::f32::consts::FRAC_PI_2);
-        assert!((x - 1.0).abs() < 1e-6 && z.abs() < 1e-6);
     }
 }

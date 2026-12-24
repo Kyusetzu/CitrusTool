@@ -587,6 +587,8 @@ fn sound_detail(
     changed: bool,
     threads: bool,
 ) {
+    // a sequence whose archive changed under it stops, whatever shows now
+    pane.step_song(player);
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -2618,7 +2620,7 @@ mod tests {
 
     /// game.bcsar (with `extra` more wave sounds) in the expert view of a 1440 × 900 window.
     fn archive_expert(f: &Fixture, extra: usize) -> H {
-        use citrustool_audio::testing::{ARCHIVE, ArchiveSpec, csar_bytes, cwar_bytes};
+        use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes};
         super::super::audio::tests::with_audio(f);
         let project = f.dir.path().join("project");
         // waves that loop from sample 50 to their end
@@ -2649,6 +2651,8 @@ mod tests {
         expert(&mut h);
         h
     }
+
+    use citrustool_audio::testing::ARCHIVE;
 
     const WAR: &str = "0000/romfs/Sound/menu.bcwar";
 
@@ -2829,12 +2833,22 @@ mod tests {
         assert!(wav.channels[0].iter().any(|v| *v != 0.0));
         // saving does not play it
         assert!(playing(&h).is_none());
-        assert_eq!(
-            h.state().audio_panes[0].status,
-            Some(crate::state::Status::Info(
-                "Saved SE_SEQ as mine.wav".into()
-            ))
-        );
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        // what it did stands under its own buttons, once
+        assert!(h.state().audio_panes[0].status.is_none());
+        let said = h.get_by_label("Saved SE_SEQ as mine.wav").rect();
+        assert!(said.top() < h.get_by_label("Save as MIDI").rect().top());
+        // the archive changes while it plays: nothing there would stop it any more
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some());
+        let archive = f.dir.path().join("project").join(ARCHIVE);
+        let file = std::fs::File::options().write(true).open(archive).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9);
+        file.set_modified(later).unwrap();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
         // the File tab and the simple view have no control for it
         for leave in [0, 1] {
             let state = h.state_mut();
@@ -2851,12 +2865,94 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_to_be_saved_is_worked_out_though_its_view_is_left() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let sung = || citrustool_audio::synth::Heard {
+            channels: vec![vec![100; 50]; 2],
+            looped: None,
+            notes: Vec::new(),
+        };
+        type Leave = fn(&mut H);
+        let leaves: [Leave; 4] = [
+            |h| h.get_all_by_label("BANK_A").next().unwrap().click(),
+            |h| h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File,
+            |h| h.state_mut().open_files(Some(WAR.into())),
+            |h| h.state_mut().back_to_the_path(),
+        ];
+        for (i, leave) in leaves.into_iter().enumerate() {
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            let out = f.dir.path().join(format!("left{i}.wav"));
+            let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+            h.run_steps(3);
+            leave(&mut h);
+            h.run_steps(3);
+            assert!(!slot.0.is_cancelled() && h.state().is_busy(), "{i}");
+            *slot.1.lock().unwrap() = Some(Ok(sung()));
+            // the window goes on counting, whatever it shows
+            crate::close_step(h.state_mut(), false);
+            assert!(out.is_file() && !h.state().is_busy(), "{i}");
+            let said = h.state().audio_panes[0].status.clone();
+            let text = format!("Saved SE_SEQ as left{i}.wav");
+            assert_eq!(said, Some(crate::state::Status::Info(text)));
+            // nor does it begin to play then
+            assert!(h.state().player.playing().is_none());
+        }
+        // back at its row it shows again, and Cancel means the save too
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+        h.run_steps(3);
+        let out = f.dir.path().join("never.wav");
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("Working out how it sounds…");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(slot.0.is_cancelled() && !h.state().is_busy());
+        assert!(!out.exists());
+        // one that cannot be saved says so
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out));
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+        crate::close_step(h.state_mut(), false);
+        h.run_steps(3);
+        h.get_by_label("Not saved: it plays no note");
+    }
+
+    #[test]
+    fn a_pause_before_the_samples_are_ready_keeps_the_place() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let state = h.state_mut();
+        let pane = &mut state.audio_panes[0];
+        for _ in 0..3 {
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            pane.seek_song(9_000, &mut state.player);
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            assert_eq!(pane.song("SE_SEQ").unwrap().cursor, Some(9_000));
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            assert_eq!(pane.song("SE_SEQ").unwrap().cursor, Some(9_000));
+        }
+    }
+
+    #[test]
     fn a_sequence_being_worked_out_shows_and_stops() {
         let f = fixture();
         let mut h = archive_expert(&f, 0);
         h.get_by_label("SE_SEQ").click();
         h.run();
-        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ");
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", None);
         h.run_steps(3);
         h.get_by_label("Working out how it sounds…");
         assert!(h.query_by_label("Play").is_none());
@@ -2865,7 +2961,7 @@ mod tests {
         assert!(slot.0.is_cancelled());
         h.get_by_label("Play");
         // one that cannot be played says why
-        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ");
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", None);
         *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
         h.run_steps(3);
         h.get_by_label("Cannot play: it plays no note");

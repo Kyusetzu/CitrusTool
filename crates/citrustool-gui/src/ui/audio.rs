@@ -763,17 +763,18 @@ pub(super) fn song(
     threads: bool,
 ) {
     let t = crate::look::of(ui);
+    pane.show_song(name);
     let runs = pane.step_song(player) && pane.song(name).is_some();
     let quiet = |text: String| RichText::new(text).small().color(roles.on_surface_variant);
     let song = pane.song(name);
     let at = song.and_then(|s| {
-        let (_, at) = player.playing().filter(|(key, _)| *key == s.key())?;
-        Some(at)
+        player.playing().filter(|(key, _)| *key == s.key())?;
+        player.place()
     });
     let playing = at.is_some();
     let mut seek = None;
     if let Some((song, Ok(sung))) = song.and_then(|s| Some((s, s.done()?))) {
-        let now = at.flatten().or(song.cursor);
+        let now = at.or(song.cursor);
         let marks = Marks {
             looping: sung.looped,
             playhead: now,
@@ -856,6 +857,7 @@ pub(super) fn song(
     if let Some(err) = &player.error {
         ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
+    status_line(ui, roles, &pane.song(name).and_then(|s| s.status.clone()));
     if runs || playing {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(40));
@@ -923,6 +925,12 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     if outside > 0 {
         let t = crate::look::of(ui);
         widgets::info_card(ui, &t, &outside_note(outside, cut));
+        ui.add_space(4.0);
+    }
+    // one wave has no list to say it above
+    if let Some(text) = sequences.as_ref().filter(|_| total == 1) {
+        let text = RichText::new(text).small().color(roles.on_surface_variant);
+        ui.add(egui::Label::new(text).wrap());
         ui.add_space(4.0);
     }
     let r = crate::look::of(ui).roles;

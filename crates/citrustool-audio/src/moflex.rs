@@ -510,6 +510,13 @@ impl Movie {
         else {
             return Err(bad("not a sound stream"));
         };
+        // its size is only known where the codec is
+        if let Codec::Other(_) = codec {
+            return Err(AudioError::Unsupported(format!(
+                "playing a video's sound in {}",
+                codec.name()
+            )));
+        }
         let mut out = vec![Vec::with_capacity(sound.samples()); channels];
         let mut fast = vec![fast::Decoder::default(); channels];
         for f in &sound.frames {
@@ -527,12 +534,7 @@ impl Movie {
                         fast[i % channels].block(block, &mut out[i % channels]);
                     }
                 }
-                Codec::Other(_) => {
-                    return Err(AudioError::Unsupported(format!(
-                        "playing a video's sound in {}",
-                        codec.name()
-                    )));
-                }
+                Codec::Other(_) => unreachable!("refused above"),
             }
         }
         Ok(out)

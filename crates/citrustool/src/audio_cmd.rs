@@ -204,6 +204,11 @@ pub fn render_audio(
             out.display()
         );
     }
+    // told before the work, not after it
+    if out.exists() && !force {
+        let target = out.to_path_buf();
+        return Err(citrus_core::output::OutputError::Exists { target }.into());
+    }
     let song = heard(&project.bytes(path)?, name, set, cancel)?;
     let options = WriteOptions {
         force,
@@ -580,8 +585,12 @@ mod tests {
         }
         let stop = Cancel::default();
         stop.cancel();
-        assert!(render_audio(dir.path(), &song, &no, &[], false, &stop).is_err());
+        let render = |to: &Path| render_audio(dir.path(), &song, to, &[], false, &stop);
+        assert!(crate::is_cancelled(&render(&no).unwrap_err()));
         assert!(!no.exists());
+        // a file that is there is told before the work, which would have been cancelled
+        let there = render(&wav).unwrap_err().to_string();
+        assert!(there.contains("already exists; use --force"), "{there}");
     }
 
     #[test]

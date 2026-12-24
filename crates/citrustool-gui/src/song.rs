@@ -30,6 +30,8 @@ pub struct Song {
     save: Option<PathBuf>,
     /// Where Pause left it.
     pub cursor: Option<usize>,
+    /// What saving it did.
+    pub status: Option<Status>,
 }
 
 /// What a sequence sounds like.
@@ -69,6 +71,44 @@ impl Song {
     fn is(&self, path: &str, name: &str, stamp: Option<SystemTime>) -> bool {
         self.path == path && self.name == name && self.stamp == stamp
     }
+
+    /// Takes over what was worked out; whether it is done.
+    fn step(&mut self) -> bool {
+        if self.done.is_none() {
+            let done = match self.slot.lock() {
+                Ok(mut s) => s.take(),
+                Err(_) => Some(Err("it could not be read".into())),
+            };
+            self.done = done.map(|done| {
+                done.map(|h| Sung {
+                    peaks: peaks(&h.channels, PEAKS),
+                    pcm: Arc::new(h.channels),
+                    looped: h.looped,
+                    notes: h.notes,
+                })
+            });
+        }
+        self.done.is_some()
+    }
+
+    /// Writes the WAV file that was asked for, once it is done; what that did.
+    fn write(&mut self) -> Option<Status> {
+        let done = self.done.as_ref()?;
+        let out = self.save.take()?;
+        let sung = match done {
+            Ok(sung) => sung,
+            Err(why) => return Some(Status::Error(format!("Not saved: {why}"))),
+        };
+        let file = out
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Some(
+            match std::fs::write(&out, song_wav(&sung.pcm, sung.looped)) {
+                Ok(()) => Status::Info(format!("Saved {} as {file}", self.name)),
+                Err(err) => Status::Error(format!("Not saved: {err}")),
+            },
+        )
+    }
 }
 
 const PREFIX: &str = "song ";
@@ -89,6 +129,7 @@ impl AudioPane {
     /// Asks for the sequence `name` of the open archive. With `threads`, off the UI thread.
     fn ask_song(&mut self, name: &str, threads: bool) -> Option<&mut Song> {
         if self.song(name).is_none() {
+            self.put_song_away();
             let open = self.open.as_ref()?;
             let song = Song {
                 path: open.path.clone(),
@@ -100,6 +141,7 @@ impl AudioPane {
                 play: false,
                 save: None,
                 cursor: None,
+                status: None,
             };
             let (cancel, slot) = (song.cancel.clone(), song.slot.clone());
             let (audio, path, name) = (self.audio.clone(), song.path.clone(), name.to_string());
@@ -129,11 +171,12 @@ impl AudioPane {
     /// Plays the sequence `name`, or pauses it where it is: the next play goes on from there.
     pub fn toggle_song(&mut self, name: &str, player: &mut Player, threads: bool) {
         let key = self.song(name).map(Song::key);
-        if let Some((now, at)) = player.playing()
+        if let Some((now, _)) = player.playing()
             && Some(now) == key
         {
+            // also while the player still makes the samples ready
             if let Some(song) = self.song.as_mut() {
-                song.cursor = at.or(song.cursor);
+                song.cursor = player.place();
             }
             player.stop();
             return;
@@ -147,8 +190,8 @@ impl AudioPane {
 
     /// Writes the sequence `name` as it sounds to the WAV file `out`, once it is worked out.
     pub fn save_song(&mut self, name: &str, out: &Path, player: &mut Player, threads: bool) {
-        self.status = None;
         if let Some(song) = self.ask_song(name, threads) {
+            song.status = None;
             song.save = Some(out.to_path_buf());
         }
         self.step_song(player);
@@ -169,64 +212,90 @@ impl AudioPane {
     /// Takes over what was worked out and does what was asked for; whether it still runs.
     pub fn step_song(&mut self, player: &mut Player) -> bool {
         let Some(song) = self.song.as_mut() else {
+            // its archive changed: nothing on screen would stop it
+            if plays_a_song(player) {
+                player.stop();
+            }
             return false;
         };
-        if song.done.is_none() {
-            let done = match song.slot.lock() {
-                Ok(mut s) => s.take(),
-                Err(_) => Some(Err("it could not be read".into())),
-            };
-            let Some(done) = done else {
-                return true;
-            };
-            song.done = Some(done.map(|h| Sung {
-                peaks: peaks(&h.channels, PEAKS),
-                pcm: Arc::new(h.channels),
-                looped: h.looped,
-                notes: h.notes,
-            }));
+        if !song.step() {
+            return true;
         }
-        let (play, save) = (std::mem::take(&mut song.play), song.save.take());
-        let Some(Ok(sung)) = &song.done else {
-            return false;
-        };
-        if play {
+        if std::mem::take(&mut song.play)
+            && let Some(Ok(sung)) = &song.done
+        {
             player.play(song.key(), sung.pcm.clone(), RATE, sung.looped);
             if let Some(at) = song.cursor.take() {
                 player.seek(at);
             }
         }
-        if let Some(out) = save {
-            let bytes = song_wav(&sung.pcm, sung.looped);
-            let file = out
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            self.status = Some(match std::fs::write(&out, bytes) {
-                Ok(()) => Status::Info(format!("Saved {} as {file}", song.name)),
-                Err(err) => Status::Error(format!("Not saved: {err}")),
-            });
+        if let Some(said) = song.write() {
+            song.status = Some(said);
         }
         false
     }
 
-    /// Stops working a sequence out.
+    /// Stops working a sequence out, and what was to be done with it.
     pub fn cancel_song(&mut self) {
         if self.song.as_ref().is_some_and(|s| s.done.is_none()) {
             self.song = None;
         }
     }
 
+    /// Lets a sequence that is still worked out go, unless it is to be saved: that goes on (see
+    /// [`AudioPane::step_song_saves`]).
+    pub fn put_song_away(&mut self) {
+        let Some(mut song) = self.song.take_if(|s| s.done.is_none()) else {
+            return;
+        };
+        if song.save.is_some() {
+            song.play = false;
+            self.song_saves.push(song);
+        }
+    }
+
     /// Its controls leave the screen: nothing there would stop it.
     pub fn leave_song(&mut self, player: &mut Player) {
-        self.cancel_song();
+        self.put_song_away();
         if plays_a_song(player) {
             player.stop();
         }
     }
 
+    /// The sequence `name` of the open archive shows: if it is still being saved, that is what
+    /// shows.
+    pub fn show_song(&mut self, name: &str) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        let kept = (self.song_saves.iter()).position(|s| s.is(&open.path, name, open.stamp));
+        if let Some(i) = kept {
+            let song = self.song_saves.remove(i);
+            self.put_song_away();
+            self.song = Some(song);
+        }
+    }
+
+    /// Writes the sequences that were left while they were worked out to be saved, once they are;
+    /// what that did is in [`AudioPane::status`]. Whether some still are.
+    pub fn step_song_saves(&mut self) -> bool {
+        let mut said = None;
+        self.song_saves.retain_mut(|song| {
+            let done = song.step();
+            if done {
+                said = song.write().or(said.take());
+            }
+            !done
+        });
+        if said.is_some() {
+            self.status = said;
+        }
+        !self.song_saves.is_empty()
+    }
+
     /// A sequence that is worked out until its slot is filled.
     #[cfg(test)]
-    pub(crate) fn song_waiting(&mut self, name: &str) -> (Cancel, Slot) {
+    pub(crate) fn song_waiting(&mut self, name: &str, save: Option<PathBuf>) -> (Cancel, Slot) {
         let open = self.open.as_ref().unwrap();
         let song = Song {
             path: open.path.clone(),
@@ -236,8 +305,9 @@ impl AudioPane {
             slot: Slot::default(),
             done: None,
             play: true,
-            save: None,
+            save,
             cursor: None,
+            status: None,
         };
         let parts = (song.cancel.clone(), song.slot.clone());
         self.song = Some(song);

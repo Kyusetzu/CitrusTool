@@ -40,7 +40,7 @@ pub(super) fn simple(
         return;
     }
     // a sound that does not play leaves the pictures their own clock
-    let sound = item.as_ref().filter(|i| i.plays());
+    let sound = item.as_ref().filter(|i| i.plays() && !pane.undecoded());
     let now = ui.input(|i| i.time);
     let at = position(pane, player, sound, now);
     let below = egui::Id::unique("video-below");
@@ -73,6 +73,7 @@ pub(super) fn simple(
             let codec = item.codec.unwrap_or_default();
             format!("Its sound is stored as {codec}, which is not decoded yet.")
         }
+        Some(_) if sound.is_none() => "Its sound is damaged: the pictures play without it.".into(),
         Some(item) => format!("Sound: {}", item.facts_list()),
         None => "It has no sound.".into(),
     });
@@ -92,8 +93,61 @@ fn position(pane: &mut AudioPane, player: &Player, item: Option<&AudioItem>, now
     };
     let key = item.key();
     let playing = player.playing().filter(|(k, _)| *k == key);
+    let rate = f64::from(item.rate.max(1));
+    if let Some(s) = open.screening.as_mut() {
+        if s.silent_runs() {
+            // nothing can be heard; the sound's place follows
+            let at = s.silent_at(now);
+            open.cursor = Some((at * rate).round() as usize);
+            return at;
+        }
+        if s.sound_ended(playing.is_some()) {
+            // it stays at its end
+            open.cursor = Some((s.film.length() * rate).ceil() as usize);
+        }
+    }
     let sample = playing.and_then(|(_, at)| at).or(open.cursor).unwrap_or(0);
-    sample as f64 / f64::from(item.rate.max(1))
+    sample as f64 / rate
+}
+
+/// Plays the video, or pauses it where it is. At its end it starts again.
+fn play_or_pause(
+    pane: &mut AudioPane,
+    player: &mut Player,
+    item: Option<&AudioItem>,
+    (at, now): (f64, f64),
+) {
+    let clock = |pane: &mut AudioPane, player: &mut Player| {
+        if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+            player.stop();
+            s.silent_toggle(now);
+        }
+    };
+    if item.is_none() {
+        return clock(pane, player);
+    }
+    let mut from = at;
+    if let Some(open) = pane.open.as_mut()
+        && let Some(s) = open.screening.as_mut()
+    {
+        if s.silent_runs() {
+            return clock(pane, player);
+        }
+        // a pause is no end
+        s.sound_ended(false);
+        if player.playing().is_none() && at >= s.film.length() {
+            open.cursor = Some(0);
+            from = 0.0;
+        }
+    }
+    toggle(pane, player);
+    // nothing to hear it with: the pictures go by their own clock
+    if player.error.is_some() {
+        if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+            s.silent_seek(from, now);
+        }
+        clock(pane, player);
+    }
 }
 
 /// Goes to `seconds`.
@@ -104,19 +158,15 @@ fn seek(
     seconds: f64,
     now: f64,
 ) {
-    match item {
-        Some(item) => {
-            let at = (seconds.max(0.0) * f64::from(item.rate)).round() as usize;
-            let playing = player.playing().map(|(k, _)| k);
-            if let Some(at) = pane.click_at(at, playing.as_deref()) {
-                player.seek(at);
-            }
+    if let Some(item) = item {
+        let at = (seconds.max(0.0) * f64::from(item.rate)).round() as usize;
+        let playing = player.playing().map(|(k, _)| k);
+        if let Some(at) = pane.click_at(at, playing.as_deref()) {
+            player.seek(at);
         }
-        None => {
-            if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
-                s.silent_seek(seconds, now);
-            }
-        }
+    }
+    if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+        s.silent_seek(seconds, now);
     }
 }
 
@@ -194,14 +244,18 @@ fn transport(
     let now = ui.input(|i| i.time);
     let film = pane.open.as_ref().and_then(|o| o.screening.as_ref());
     let film = film.map(|s| s.film.clone());
+    let runs = (pane.open.as_ref())
+        .and_then(|o| o.screening.as_ref())
+        .is_some_and(|s| s.silent_runs());
     let (playing, length, mut to) = match item {
         Some(item) => {
             let key = item.key();
-            let playing = player.playing().is_some_and(|(k, _)| k == key);
+            let playing = runs || player.playing().is_some_and(|(k, _)| k == key);
             let peaks = pane.peaks().unwrap_or_default();
             let len = pane
                 .pcm()
                 .map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));
+            let len = pane.with_pictures(len, item.rate);
             let marks = Marks {
                 playhead: Some((at * f64::from(item.rate)).round() as usize),
                 played: true,
@@ -216,10 +270,6 @@ fn transport(
             let Some(film) = &film else {
                 return;
             };
-            let open = pane.open.as_ref();
-            let runs = open
-                .and_then(|o| o.screening.as_ref())
-                .is_some_and(|s| s.silent_runs());
             let mut value = at as f32;
             let slider = widgets::Slider::new(&t, 0.0..=film.length() as f32, "Position")
                 .width(ui.available_width())
@@ -268,15 +318,7 @@ fn transport(
         }
     }
     if toggled {
-        match item {
-            Some(_) => toggle(pane, player),
-            None => {
-                if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
-                    player.stop();
-                    s.silent_toggle(now);
-                }
-            }
-        }
+        play_or_pause(pane, player, item, (at, now));
     }
     if let Some(to) = to {
         seek(pane, player, item, to, now);
@@ -372,7 +414,9 @@ fn actions(ui: &mut Ui, pane: &mut AudioPane, item: Option<&AudioItem>, at: f64,
 
 #[cfg(test)]
 mod tests {
-    use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos, moflex_of, moflex_with};
+    use citrustool_audio::testing::{
+        SILENT_VIDEO, VIDEO, add_videos, moflex_frames, moflex_of, moflex_with,
+    };
     use citrustool_video::film::{Eye, Look};
     use citrustool_video::testing::{film_bytes, key_picture};
     use eframe::egui::{self, accesskit::Role};
@@ -476,6 +520,139 @@ mod tests {
         assert!(at > 0.0, "{at}");
     }
 
+    /// Runs steps, with the clock of the window going on by a little, until `done`.
+    fn until(h: &mut H, what: &str, done: impl Fn(&mut H) -> bool) {
+        for _ in 0..400 {
+            if done(h) {
+                return;
+            }
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("{what}");
+    }
+
+    #[test]
+    fn the_pictures_go_on_after_a_shorter_sound() {
+        // 0.313 s of sound under 0.334 s of pictures
+        let (_f, mut h) = with(&[(VIDEO, film_bytes(true, true))]);
+        open(&mut h, VIDEO);
+        h.get_by_label("0:00.000 / 0:00.334");
+        let film = screening(&mut h).film.clone();
+        let pane = &mut h.state_mut().audio_panes[0];
+        let pcm = pane.pcm().unwrap();
+        assert_eq!(pcm[0].len(), 10_240);
+        let long = (film.length() * 32_728.0).ceil() as usize;
+        let played = pane.mixed(&pcm);
+        assert!(played.iter().all(|c| c.len() == long));
+        assert!(played[0][10_240..].iter().all(|v| *v == 0));
+        // what is over stays at its end, and starts again from there
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        assert!(h.state().player.playing().is_some());
+        h.state_mut().player.end();
+        h.run_steps(3);
+        h.get_by_label("0:00.334 / 0:00.334");
+        h.get_by_label("Picture at 0:00.334");
+        h.key_press(egui::Key::Space);
+        h.run_steps(1);
+        assert!(h.state().player.playing().is_some());
+        let place = h.state().player.place().unwrap();
+        assert!(place < 5_000, "{place}");
+    }
+
+    #[test]
+    fn a_video_whose_sound_cannot_be_heard_plays_by_its_own_clock() {
+        // its one frame of sound is damaged
+        let list = [
+            1, 12, 0, 0, 0, 30, 0, 1, 0, 64, 0, 48, 1, 1, 2, 6, 1, 1, 0, 0x7F, 0xD7, 1, 0, 0,
+        ];
+        let picture = |i: i64| (0, true, 33_400 * i, key_picture(4, &[[90, 128, 128]; 12]));
+        let mut frames: Vec<_> = (0..90).map(picture).collect();
+        frames.insert(1, (1, true, 0, vec![0xFF; 8 + 2 * 128]));
+        let damaged = moflex_frames(&list, &frames, true);
+        let (_f, mut h) = with(&[(VIDEO, damaged), (SILENT_VIDEO, film_bytes(true, true))]);
+        open(&mut h, VIDEO);
+        h.get_by_label("Its sound is damaged: the pictures play without it.");
+        h.key_press(egui::Key::Space);
+        h.run_steps(1);
+        assert!(screening(&mut h).silent_runs());
+        assert!(h.state().player.playing().is_none());
+        // it waits while another file shows
+        open(&mut h, SILENT_VIDEO);
+        open(&mut h, VIDEO);
+        assert!(!screening(&mut h).silent_runs());
+
+        // a sound that is fine, on a computer that has nothing to play it with
+        open(&mut h, SILENT_VIDEO);
+        h.state_mut().player.no_output = true;
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(3);
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(3);
+        h.key_press(egui::Key::Space);
+        h.run_steps(1);
+        h.get_by_label("Cannot play: no audio output device found");
+        assert!(screening(&mut h).silent_runs());
+        h.get_by_label("Pause");
+        until(&mut h, "it stands still", |h| !screening(h).silent_runs());
+        // it went on from where it was to its end
+        h.get_by_label("0:00.334 / 0:00.334");
+        h.get_by_label("Play");
+        // with an output again it is heard
+        h.state_mut().player.no_output = false;
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(h.state().player.playing().is_some() && !screening(&mut h).silent_runs());
+    }
+
+    #[test]
+    fn the_window_waits_for_a_save_and_keeps_its_project() {
+        let (f, mut h) = with(&[(VIDEO, film_bytes(true, true))]);
+        open(&mut h, VIDEO);
+        let run = crate::video::SaveRun::waiting(VIDEO);
+        let (cancel, slot) = (run.cancel.clone(), run.slot());
+        let state = h.state_mut();
+        state.audio_panes[0].saving = Some(run);
+        assert!(state.is_busy());
+        // the project keeps its place while other ones are looked at
+        let mine = state.audio_panes[0].project.clone();
+        let other = |name: &str| {
+            let to = f.dir.path().join(name);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(mine.join("citrus.toml"), to.join("citrus.toml")).unwrap();
+            crate::audio::AudioPane::open(&to).unwrap()
+        };
+        let pane = state.audio_panes.remove(0);
+        state.audio_panes = vec![other("a"), other("b")];
+        state.audio_panes[0].saving = Some(crate::video::SaveRun::waiting("a"));
+        state.audio_pane().unwrap();
+        let shown = |state: &GuiState| -> Vec<String> {
+            let name = |p: &crate::audio::AudioPane| {
+                p.project
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            state.audio_panes.iter().map(name).collect()
+        };
+        assert_eq!(shown(state), ["a", "project"]);
+        state.audio_panes[1] = pane;
+        state.audio_panes.push(other("b"));
+        state.audio_panes[2].saving = Some(crate::video::SaveRun::waiting("b"));
+        state.audio_pane().unwrap();
+        assert_eq!(shown(state).len(), 3);
+        state.audio_panes.truncate(2);
+        state.audio_panes.remove(0);
+        // a close stops the save, and waits until it has cleaned up
+        assert_eq!(crate::close_step(state, true), crate::CloseStep::Hold);
+        assert!(cancel.is_cancelled());
+        assert_eq!(crate::close_step(state, false), crate::CloseStep::Hold);
+        *slot.lock().unwrap() = Some(Status::Info("Stopped".into()));
+        assert_eq!(crate::close_step(state, false), crate::CloseStep::Close);
+    }
+
     #[test]
     fn what_cannot_be_shown_or_heard_says_so() {
         let odd = moflex_of((40, 48), false, &[vec![0; 40]], Some(1));
@@ -534,7 +711,7 @@ mod tests {
         assert!(said(&pane.status).starts_with("Saved 10 pictures in all"));
         // a folder with something in it stays as it is
         pane.save_film(Saves::Pictures, folder, false);
-        assert!(said(&pane.status).starts_with("Not saved: "));
+        assert!(said(&pane.status).ends_with("already exists: move or delete it first"));
         // while one is saved, that shows instead of the buttons
         let run = crate::video::SaveRun::waiting(VIDEO);
         let cancel = run.cancel.clone();

@@ -1,7 +1,7 @@
 //! The map of a course layout (KMP): the course from above with all that lies on it. Entries are
 //! chosen and dragged with the mouse; beside the map stand the values of the chosen one.
 
-use citrustool::front::course::{ahead, ink, ways, word};
+use citrustool::front::course::{ink, ways, word};
 use citrustool_model::ground::Window;
 use citrustool_text::course::edit::{Edit, Layer, Place};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2};
@@ -50,6 +50,7 @@ fn map_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, threads: bool) {
     if let Err(why) = &map.edit {
         let text = format!("The tables in the expert view have to be right first: {why}");
         ui.add(egui::Label::new(RichText::new(text).color(roles.warning)).wrap());
+        keys(ui, pane);
         foot(ui, roles, pane);
         return;
     }
@@ -119,9 +120,11 @@ fn layers(ui: &mut Ui, map: &mut CourseMap) {
 }
 
 /// Ctrl Z and Ctrl Shift Z take steps back and forth, Delete takes the chosen entry away, unless
-/// something is typed in.
+/// something is typed in, a point is being dragged, or a sheet or question lies over the map.
 fn keys(ui: &mut Ui, pane: &mut TextPane) {
-    if ui.ctx().egui_wants_keyboard_input() {
+    let covered = ui.ctx().memory(|m| m.top_modal_layer().is_some());
+    let drags = pane.map.as_ref().is_some_and(CourseMap::drags);
+    if covered || drags || ui.ctx().egui_wants_keyboard_input() {
         return;
     }
     use egui::{Key, Modifiers};
@@ -227,7 +230,7 @@ fn map_view(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, size: egui::Vec2, t
     {
         // showing all of the course would move the map under what is dragged
         map.look(screen.window);
-        map.grab(spot);
+        map.grab(spot, screen.on_course(from));
     }
     if response.clicked()
         && let Some(at) = pointer
@@ -236,9 +239,8 @@ fn map_view(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, size: egui::Vec2, t
     }
     let mut dropped = false;
     if map.drags() {
-        if let (Some(at), Some(from)) = (pointer, ui.input(|i| i.pointer.press_origin())) {
-            let by = (at - from) * scale * screen.window.pixel;
-            map.drag_by([by.x, by.y]);
+        if let Some(at) = pointer {
+            map.drag_to(screen.on_course(at));
         }
         dropped = response.drag_stopped() || !response.dragged();
     } else if response.dragged() {
@@ -355,7 +357,7 @@ fn draw(painter: &egui::Painter, screen: &Screen, edit: &Edit, layer: Layer) {
             continue;
         }
         if let Some(heading) = edit.heading(layer, n) {
-            let to = from + egui::Vec2::from(ahead(heading)) * 11.0;
+            let to = from + egui::Vec2::from(heading) * 11.0;
             painter.line_segment([from, to], Stroke::new(1.5, color));
         }
         painter.circle_filled(from, DOT, color);
@@ -383,10 +385,9 @@ fn draw_chosen(painter: &egui::Painter, screen: &Screen, edit: &Edit, s: Spot, r
 /// The chosen entry: what it is, going to the next, adding, deleting, and its values.
 fn side(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
     // what was typed for one that is no longer chosen counts too
-    if let Some(map) = &mut pane.map
-        && let Some((s, name, text)) = map.typed.take_if(|t| Some(t.0) != map.chosen)
+    if (pane.map.as_ref()).is_some_and(|m| m.typed.as_ref().is_some_and(|t| Some(t.0) != m.chosen))
     {
-        pane.change_course(|e| e.set(s.layer, s.n, name, &text));
+        pane.settle_course();
     }
     let t = crate::look::of(ui);
     let quiet = |text: String| RichText::new(text).color(roles.on_surface_variant);
@@ -470,12 +471,13 @@ fn side(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
         .max_height(left)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            egui::Grid::new("course-values-grid")
-                .num_columns(2)
-                .show(ui, |ui| {
+            // the fields of another entry are others: what was typed there cannot be undone here
+            let grid = egui::Grid::new("course-values-grid").num_columns(2);
+            ui.push_id((layer, n), |ui| {
+                grid.show(ui, |ui| {
                     for (name, value) in cells {
                         let label = ui.label(quiet(name.into()));
-                        let mine = matches!(typed, Some((s, c, _)) if *s == spot && *c == name);
+                        let mut mine = matches!(typed, Some((s, c, _)) if *s == spot && *c == name);
                         let mut text = match typed {
                             Some((_, _, text)) if mine => text.clone(),
                             _ => value,
@@ -486,14 +488,26 @@ fn side(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
                             ))
                             .labelled_by(label.id);
                         if input.changed() {
-                            *typed = Some((spot, name, text));
-                        } else if input.lost_focus() && mine {
+                            *typed = Some((spot, name, text.clone()));
+                            mine = true;
+                        }
+                        // a press anywhere else leaves the field at once: the click may lead away
+                        // from the map, and working on the map gives it the keys
+                        let beside = input.has_focus()
+                            && ui.input(|i| i.pointer.any_pressed())
+                            && !input.contains_pointer();
+                        if beside {
+                            input.surrender_focus();
+                        }
+                        // also after the map did not show for a while
+                        if mine && (beside || !input.has_focus()) {
                             *typed = None;
                             done = Some((name, text));
                         }
                         ui.end_row();
                     }
                 });
+            });
         });
     if let Some((name, text)) = done {
         pane.change_course(|e| e.set(layer, n, name, &text));
@@ -534,7 +548,9 @@ fn side(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
 /// Saving, taking steps back, and what became of it.
 fn foot(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
     let t = crate::look::of(ui);
-    let unsaved = pane.plain.as_ref().is_some_and(|p| p.text != p.saved);
+    // what is being typed counts: the press on the button takes it over
+    let typed = pane.map.as_ref().is_some_and(|m| m.typed.is_some());
+    let unsaved = typed || pane.plain.as_ref().is_some_and(|p| p.text != p.saved);
     let (mut save, mut restore, mut back, mut again) = (false, false, false, false);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -775,21 +791,22 @@ mod tests {
                 z: 5.0,
             },
         );
-        map.grab(spot);
-        map.drag_by([-5.0, 2.0]);
+        map.grab(spot, [100.0, 100.0]);
+        map.drag_to([95.0, 102.0]);
         let at = |map: &CourseMap| map.edit.as_ref().unwrap().place(Layer::Drivers, 0, 0);
         let near = |p: Option<Place>, y: f32| (p.unwrap().y.unwrap() - y).abs() < 1e-3;
         assert!(near(at(map), 12.0));
         // off the ground it stays as high
-        map.drag_by([500.0, 0.0]);
+        map.drag_to([600.0, 100.0]);
         assert!(near(at(map), 12.0));
         // a checkpoint has no height to follow with
-        map.grab(Spot {
+        let end = Spot {
             layer: Layer::Checkpoints,
             n: 0,
             place: 1,
-        });
-        map.drag_by([1.0, 1.0]);
+        };
+        map.grab(end, [0.0, 0.0]);
+        map.drag_to([1.0, 1.0]);
         let end = map.edit.as_ref().unwrap().place(Layer::Checkpoints, 0, 1);
         assert_eq!(end.map(|p| (p.x, p.y, p.z)), Some((-39.0, None, 91.0)));
         assert!(h.state().texts[0].plain.is_some());
@@ -858,6 +875,156 @@ mod tests {
         assert_eq!(object(&mut h), Some(104));
     }
 
+    fn choose(h: &mut Harness<'static, GuiState>, layer: Layer, n: usize) {
+        map(h).chosen = Some(Spot { layer, n, place: 0 });
+        h.run_steps(2);
+    }
+
+    /// Types `text` over the value `name` of the chosen entry, and stays in the field.
+    fn type_in(h: &mut Harness<'static, GuiState>, name: &str, text: &str) {
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, name)
+            .click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(1);
+    }
+
+    fn object(h: &mut Harness<'static, GuiState>) -> Option<i64> {
+        let edit = map(h).edit.as_ref().unwrap();
+        edit.number(Layer::Objects, 0, "object")
+    }
+
+    #[test]
+    fn a_typed_value_counts_whichever_way_the_field_is_left() {
+        let (f, mut h) = open();
+        choose(&mut h, Layer::Objects, 0);
+        type_in(&mut h, "object", "103");
+        assert_eq!(object(&mut h), Some(101));
+        h.get_by_label("Expert").click();
+        h.run_steps(3);
+        assert!(text(&h).contains("\n0,103,"));
+        h.get_by_label("Simple").click();
+        h.run_steps(3);
+        // to another file, first without the mouse
+        type_in(&mut h, "object", "106");
+        assert_eq!(h.state().texts[0].unsaved_flow(), Some(COURSE));
+        h.state_mut()
+            .open_files(Some("0000/romfs/Course/Test.szs::Test.kcl".into()));
+        h.run_steps(3);
+        h.state_mut().open_files(Some(COURSE.into()));
+        h.run_steps(6);
+        assert_eq!(object(&mut h), Some(106));
+        choose(&mut h, Layer::Objects, 0);
+        type_in(&mut h, "object", "104");
+        h.get_by_label("a.txt").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Map of the course").is_none());
+        h.state_mut().open_files(Some(COURSE.into()));
+        h.run_steps(6);
+        assert_eq!(object(&mut h), Some(104));
+        // and with one click it is saved
+        choose(&mut h, Layer::Objects, 0);
+        type_in(&mut h, "object", "105");
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Saved to the project");
+        let project = f.dir.path().join("project");
+        let b = citrustool_archive::members::read(&project, COURSE).unwrap();
+        let there = Edit::read(&b).unwrap().number(Layer::Objects, 0, "object");
+        assert_eq!(there, Some(105));
+    }
+
+    #[test]
+    fn work_on_the_map_gives_it_the_keys() {
+        let (_f, mut h) = open();
+        choose(&mut h, Layer::Respawns, 0);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "x")
+            .click();
+        h.run_steps(2);
+        let before = text(&h);
+        let from = on_screen(&mut h, Layer::Drivers, 0, 0);
+        drag(&mut h, from, from + vec2(30.0, 20.0));
+        assert_ne!(text(&h), before);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(text(&h), before);
+        assert_eq!(map(&mut h).edit.as_ref().unwrap().count(Layer::Drivers), 2);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(2);
+        let left = map(&mut h).edit.as_ref().unwrap().count(Layer::Drivers);
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn no_key_changes_a_course_that_is_dragged_or_covered() {
+        let (_f, mut h) = open();
+        let other = place(&mut h, Layer::Drivers, 1);
+        let from = on_screen(&mut h, Layer::Drivers, 0, 0);
+        let before = text(&h);
+        h.hover_at(from);
+        h.run_steps(1);
+        h.drag_at(from);
+        h.run_steps(1);
+        h.hover_at(from + vec2(20.0, 0.0));
+        h.run_steps(1);
+        h.key_press(egui::Key::Delete);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(1);
+        // the wheel turns under it: it stays under the pointer
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 60.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(8);
+        let to = from + vec2(40.0, 10.0);
+        h.hover_at(to);
+        h.run_steps(1);
+        h.drop_at(to);
+        h.run_steps(2);
+        let landed = on_screen(&mut h, Layer::Drivers, 0, 0);
+        assert!((landed - to).length() < 1.5, "{landed:?} {to:?}");
+        assert_eq!(map(&mut h).edit.as_ref().unwrap().count(Layer::Drivers), 2);
+        assert_eq!(place(&mut h, Layer::Drivers, 1), other);
+        // under a sheet the course is safe
+        let dragged = text(&h);
+        assert_ne!(dragged, before);
+        h.state_mut().sheet = Some(crate::state::Sheet::Shortcuts);
+        h.run_steps(3);
+        h.get_by_label("Take the chosen point of the course map away");
+        h.key_press(egui::Key::Delete);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(text(&h), dragged);
+    }
+
+    #[test]
+    fn after_a_step_back_no_point_is_chosen_that_was_not() {
+        let (_f, mut h) = open();
+        choose(&mut h, Layer::Drivers, 0);
+        let before = text(&h);
+        h.get_by_label("Add after").click();
+        h.run_steps(2);
+        assert_eq!(map(&mut h).chosen.map(|s| s.n), Some(1));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(text(&h), before);
+        assert_eq!(map(&mut h).chosen, None);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(2);
+        assert_eq!(text(&h), before);
+        // a step that only moved something keeps it
+        let from = on_screen(&mut h, Layer::Drivers, 0, 0);
+        drag(&mut h, from, from + vec2(30.0, 20.0));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(map(&mut h).chosen.map(|s| s.n), Some(0));
+    }
+
     #[test]
     fn the_tables_and_the_map_are_the_same_layout() {
         let (_f, mut h) = open();
@@ -882,6 +1049,13 @@ mod tests {
         h.run_steps(3);
         h.get_by_label_contains("The tables in the expert view have to be right first");
         h.get_by_label("Undo").click();
+        h.run_steps(2);
+        assert_eq!(text(&h), good);
+        // by the key as well, and there is nothing there to delete
+        h.state_mut().texts[0].plain.as_mut().unwrap().text = "[areas]".into();
+        h.run_steps(3);
+        h.key_press(egui::Key::Delete);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
         h.run_steps(2);
         assert_eq!(text(&h), good);
         h.get_by_label_contains("Map of the course");

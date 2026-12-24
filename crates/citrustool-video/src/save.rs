@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use citrus_core::output::{
-    Cancel, DirWriter, OutputError, WriteOptions, write_file_atomic, write_file_atomic_seek,
+    Cancel, DirWriter, OutputError, Replaceable, WriteOptions, write_file_atomic,
+    write_file_atomic_seek,
 };
 use citrustool_audio::wav;
 
@@ -167,8 +168,27 @@ pub fn sound(film: &Film, target: &Path, force: bool) -> Result<(), VideoError> 
     Ok(())
 }
 
+/// What [`pictures`] may replace: only what it wrote itself.
+const PICTURES: Replaceable = Replaceable {
+    what: "an earlier save of pictures",
+    is: |target| {
+        let ours = |entry: io::Result<std::fs::DirEntry>| {
+            entry.is_ok_and(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap_or_default();
+                let number = (name.strip_prefix("picture_")).and_then(|n| n.strip_suffix(".png"));
+                let number = number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+                (number || name == "sound.wav") && entry.file_type().is_ok_and(|t| t.is_file())
+            })
+        };
+        let own = std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir());
+        own && std::fs::read_dir(target).is_ok_and(|mut entries| entries.all(ours))
+    },
+};
+
 /// Saves every picture as `picture_00001.png` and so on into the new folder `target`, with the
-/// sound beside them as `sound.wav`. Returns how many pictures a second they are.
+/// sound beside them as `sound.wav`. With `force` an earlier such folder is replaced, no other.
+/// Returns how many pictures a second they are.
 pub fn pictures(
     film: &Arc<Film>,
     look: Look,
@@ -176,12 +196,14 @@ pub fn pictures(
     force: bool,
     run: (Progress, &Cancel),
 ) -> Result<f64, VideoError> {
-    let folder = DirWriter::create(target, &[], force)?;
+    // a sound that cannot be read is told before all the work
+    let sound = film.sound()?;
+    let folder = DirWriter::create_replacing(target, &[], force, &PICTURES)?;
     packed(film, look, run, Picture::png, |i, png| {
         let name = format!("picture_{:05}.png", i + 1);
         Ok(folder.write_file(Path::new(&name), |out| out.write_all(&png))?)
     })?;
-    if let Some(sound) = film.sound()? {
+    if let Some(sound) = sound {
         let wav = wav::write(sound.rate, &sound.channels, None);
         folder.write_file(Path::new("sound.wav"), |out| out.write_all(&wav))?;
     }
@@ -259,6 +281,50 @@ mod tests {
         let err = avi(&film, look, &other, false, (QUIET, &cancel)).unwrap_err();
         assert!(matches!(err, VideoError::Cancelled));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_an_earlier_save_of_pictures_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let film = film(false, true);
+        let out = dir.path().join("pictures");
+        let save = |force| {
+            let run: (Progress, &Cancel) = (QUIET, &Cancel::default());
+            pictures(&film, Look::default(), &out, force, run).map_err(|e| e.to_string())
+        };
+        save(false).unwrap();
+        std::fs::write(out.join("picture_00011.png"), b"of a longer video").unwrap();
+        assert!(save(false).is_err());
+        save(true).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 11);
+        // a project, or a file of the user's beside the pictures
+        for (name, there) in [("citrus.toml", 1), ("picture_1.txt", 12)] {
+            if there == 1 {
+                std::fs::remove_dir_all(&out).unwrap();
+                std::fs::create_dir(&out).unwrap();
+            } else {
+                std::fs::remove_dir_all(&out).unwrap();
+                save(false).unwrap();
+            }
+            std::fs::write(out.join(name), b"mine").unwrap();
+            let err = save(true).unwrap_err();
+            assert!(err.contains("not an earlier save of pictures"), "{err}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), there);
+        }
+    }
+
+    #[test]
+    fn a_sound_that_cannot_be_read_is_told_before_the_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = citrustool_audio::testing::moflex_with(Some(7));
+        let film = Arc::new(Film::read(bytes).unwrap());
+        let seen = std::sync::atomic::AtomicBool::new(false);
+        let progress = |_, _| seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        let run: (Progress, &Cancel) = (&progress, &Cancel::default());
+        let err = pictures(&film, Look::default(), &dir.path().join("a"), false, run).unwrap_err();
+        assert!(err.to_string().contains("an unknown codec"), "{err}");
+        assert!(!seen.into_inner());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

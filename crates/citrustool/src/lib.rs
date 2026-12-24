@@ -95,6 +95,17 @@ pub fn is_cancelled(err: &anyhow::Error) -> bool {
     if let Some(err) = err.downcast_ref::<citrustool_archive::ArchiveError>() {
         return matches!(err, citrustool_archive::ArchiveError::Cancelled);
     }
+    use citrustool_audio::AudioError;
+    use citrustool_video::VideoError;
+    if let Some(err) = err.downcast_ref::<AudioError>() {
+        return matches!(err, AudioError::Cancelled);
+    }
+    if let Some(err) = err.downcast_ref::<VideoError>() {
+        return matches!(
+            err,
+            VideoError::Cancelled | VideoError::Sound(AudioError::Cancelled)
+        );
+    }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,
         Some(_) => return false,

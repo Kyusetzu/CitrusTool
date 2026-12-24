@@ -206,13 +206,28 @@ impl Edit {
         }
     }
 
-    /// The angle around the upright axis the entry looks along, in radians, where it has one.
-    pub fn heading(&self, layer: Layer, n: usize) -> Option<f32> {
-        let column = self.column(layer, "rotation y")?;
-        match self.rows(layer).get(n)?.get(column) {
-            Some(Value::Float(v)) => Some(*v),
-            _ => None,
-        }
+    /// Where the entry points to on the map, along x and z and one long: a camera at what it looks
+    /// at first, others as they are turned. None for what has no direction, or points up or down.
+    pub fn heading(&self, layer: Layer, n: usize) -> Option<[f32; 2]> {
+        let [x, z] = if layer == Layer::Cameras {
+            let (from, to) = (self.place(layer, n, 0)?, self.place(layer, n, 1)?);
+            [to.x - from.x, to.z - from.z]
+        } else {
+            let turn = |name| {
+                let column = self.column(layer, name)?;
+                match self.rows(layer).get(n)?.get(column) {
+                    Some(Value::Float(v)) => Some(v.sin_cos()),
+                    _ => None,
+                }
+            };
+            // turned around x, then y, then z, from looking along z
+            let (sx, cx) = turn("rotation x")?;
+            let (sy, cy) = turn("rotation y")?;
+            let (sz, cz) = turn("rotation z")?;
+            [cx * sy * cz + sx * sz, cx * cy]
+        };
+        let long = x.hypot(z);
+        (long.is_finite() && long > 0.05).then(|| [x / long, z / long])
     }
 
     /// The number in the column `name` of the entry `n`.
@@ -621,8 +636,45 @@ mod tests {
             e.move_to(Layer::Objects, 0, 0, at(f32::NAN, f32::INFINITY, 3.0));
             assert_eq!(e.bytes().unwrap(), b);
         }
-        assert_eq!(open().heading(Layer::Respawns, 0), Some(1.5));
-        assert_eq!(open().heading(Layer::Drivers, 0), None);
+    }
+
+    #[test]
+    fn an_entry_points_where_it_is_turned_to_and_a_camera_at_what_it_looks_at() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let mut e = open();
+        let is = |e: &Edit, layer, to: Option<[f32; 2]>| match (e.heading(layer, 0), to) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4,
+            (a, b) => a == b,
+        };
+        let around = |v: f32| [v.sin(), v.cos()];
+        assert!(is(&e, Layer::Respawns, Some(around(1.5))));
+        assert!(is(&e, Layer::Drivers, None));
+        let mut turn = |x: f32, y: f32, z: f32| {
+            for (name, v) in [("rotation x", x), ("rotation y", y), ("rotation z", z)] {
+                e.set(Layer::Objects, 0, name, &v.to_string()).unwrap();
+            }
+            e.clone()
+        };
+        assert!(is(&turn(0.0, 0.5, 0.0), Layer::Objects, Some(around(0.5))));
+        // more than a quarter turn, as it is mostly written: turned over around x and z as well
+        let over = turn(PI, 0.5, PI);
+        assert!(is(&over, Layer::Objects, Some(around(PI - 0.5))));
+        assert!(is(
+            &turn(-PI, 0.5, PI),
+            Layer::Objects,
+            Some(around(PI - 0.5))
+        ));
+        // straight up
+        assert!(is(&turn(FRAC_PI_2, 0.0, 0.0), Layer::Objects, None));
+        // a camera's own turn says nothing
+        let from = e.place(Layer::Cameras, 0, 0).unwrap();
+        let (x, z) = (from.x + 30.0, from.z + 40.0);
+        e.move_to(Layer::Cameras, 0, 1, Place { x, z, ..from });
+        assert!(is(&e, Layer::Cameras, Some([0.6, 0.8])));
+        e.move_to(Layer::Cameras, 0, 1, from);
+        assert!(is(&e, Layer::Cameras, None));
+        assert!(is(&e, Layer::Checkpoints, None));
+        assert_eq!(e.heading(Layer::Objects, 999), None);
     }
 
     #[test]

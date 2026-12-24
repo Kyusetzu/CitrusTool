@@ -931,9 +931,14 @@ impl TextPane {
             .or(self
                 .plain
                 .as_ref()
-                .filter(|p| p.text != p.saved)
+                .filter(|p| p.text != p.saved || self.types_on_the_map())
                 .map(|p| p.path.as_str()))
             .or(self.plain_drafts.keys().next().map(String::as_str))
+    }
+
+    /// Whether a value beside the map of a course is being typed.
+    fn types_on_the_map(&self) -> bool {
+        self.map.as_ref().is_some_and(|m| m.typed.is_some())
     }
 
     /// Opens the plain file at `path`, with what was not saved of it.
@@ -944,6 +949,7 @@ impl TextPane {
         if let Some((_, why)) = self.plain_error.as_ref().filter(|(p, _)| p == path) {
             return Err(why.clone());
         }
+        self.settle_course();
         if let Some(old) = self.plain.take().filter(|p| p.text != p.saved) {
             self.plain_drafts.insert(old.path, old.text);
         }
@@ -971,6 +977,7 @@ impl TextPane {
 
     /// Writes the open plain file.
     pub fn save_plain(&mut self) {
+        self.settle_course();
         let Some(open) = self.plain.as_mut() else {
             return;
         };

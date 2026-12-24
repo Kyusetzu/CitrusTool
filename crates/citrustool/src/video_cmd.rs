@@ -295,6 +295,11 @@ mod tests {
         let look = Look::default();
         assert!(save_video(dir.path(), FILM, &inside, look, None, true, &cancel).is_err());
         // all of them
+        let stop = Cancel::default();
+        stop.cancel();
+        let never = out.path().join("never.avi");
+        let err = save_video(dir.path(), FILM, &never, look, None, false, &stop).unwrap_err();
+        assert!(crate::is_cancelled(&err) && !never.exists());
         let folder = out.path().join("videos");
         let text = export_videos(dir.path(), &folder, None, look, false, &cancel).unwrap();
         assert!(text.contains("2 videos written"), "{text}");

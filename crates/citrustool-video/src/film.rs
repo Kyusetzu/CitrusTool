@@ -10,7 +10,7 @@ use crate::mobiclip::{Decoder, Planes};
 use crate::picture::Picture;
 
 /// What a video shows on one screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub width: usize,
     pub height: usize,
@@ -18,9 +18,10 @@ pub struct Screen {
     pub two_eyes: bool,
     /// "400 x 240, 29.9 pictures a second, 0:12, 3D, left eye first".
     pub facts: String,
-    /// The stream it comes from, and its moments.
+    /// The stream it comes from, and when each of its pictures shows, in microseconds from the
+    /// first one of the video.
     stream: usize,
-    moments: usize,
+    times: Vec<f64>,
 }
 
 /// Which eye's pictures to show, of a video in 3D.
@@ -46,8 +47,9 @@ pub struct Film {
     bytes: Arc<[u8]>,
     movie: Movie,
     screens: Vec<Screen>,
-    /// Microseconds from one moment to the next.
+    /// Microseconds from one moment to the next, and how many there are.
     step: f64,
+    moments: usize,
 }
 
 /// A video's sound.
@@ -67,6 +69,20 @@ fn eyes(stream: &Stream) -> usize {
         } => 2,
         _ => 1,
     }
+}
+
+/// Microseconds from one picture to the next: the mean of the steps between `times`, without
+/// pauses.
+fn step(times: &[f64]) -> f64 {
+    let mut steps: Vec<f64> = (times.windows(2).map(|w| w[1] - w[0]))
+        .filter(|s| *s > 0.0)
+        .collect();
+    steps.sort_by(f64::total_cmp);
+    let Some(middle) = steps.get(steps.len() / 2) else {
+        return 33_333.0;
+    };
+    let even = steps.partition_point(|s| *s <= 1.5 * middle);
+    (steps[..even].iter().sum::<f64>() / even as f64).clamp(1000.0, 1e7)
 }
 
 impl Film {
@@ -108,20 +124,39 @@ impl Film {
                 two_eyes: layout == Eyes::Alternate,
                 facts: stream.facts(),
                 stream: i,
-                moments: stream.frames.len().div_ceil(eyes(stream)),
+                times: (stream.frames.iter().step_by(eyes(stream)))
+                    .map(|f| f.time as f64)
+                    .collect(),
             });
         }
-        if screens.is_empty() {
-            return Err(VideoError::Damaged("no pictures".into()));
+        let first = (screens.iter().map(|s| s.times[0])).fold(f64::INFINITY, f64::min);
+        for time in screens.iter_mut().flat_map(|s| &mut s.times) {
+            *time -= first;
         }
-        let longest = screens.iter().max_by_key(|s| s.moments).expect("not empty");
-        let a_second = movie.streams[longest.stream].pictures_a_second();
-        let step = a_second.map_or(33_333.0, |n| (1e6 / n).clamp(1000.0, 1e7));
+        let Some(longest) = screens.iter().max_by_key(|s| s.times.len()) else {
+            return Err(VideoError::Damaged("no pictures".into()));
+        };
+        let (step, count) = (step(&longest.times), longest.times.len());
+        let last = |s: &Screen| (s.times[s.times.len() - 1] / step).round();
+        let end = screens.iter().map(last).fold(0.0, f64::max);
+        let sorted = screens.iter().all(|s| s.times.is_sorted());
+        let sense = 2.0 * end + 2.0 > count as f64 && end < (8 * count + 1000) as f64;
+        // times that make no sense: the pictures one after the other
+        let moments = if sorted && sense {
+            end as usize + 1
+        } else {
+            for screen in &mut screens {
+                let times = screen.times.iter_mut().enumerate();
+                times.for_each(|(i, t)| *t = i as f64 * step);
+            }
+            count
+        };
         Ok(Film {
             bytes,
             movie,
             screens,
             step,
+            moments,
         })
     }
 
@@ -136,7 +171,7 @@ impl Film {
 
     /// How many moments it has.
     pub fn moments(&self) -> usize {
-        self.screens.iter().map(|s| s.moments).max().unwrap_or(0)
+        self.moments
     }
 
     /// Microseconds from one moment to the next.
@@ -199,7 +234,7 @@ struct Reel {
     decoder: Decoder,
     /// The picture of the stream it decodes next.
     next: usize,
-    /// The moment it shows.
+    /// The picture it shows.
     shown: Option<(usize, [Option<Arc<Planes>>; 2])>,
     /// Pictures that cannot be decoded, up to the next key picture, and why.
     broken: Option<(std::ops::Range<usize>, String)>,
@@ -229,14 +264,21 @@ impl Projector {
         &self.film
     }
 
-    /// The picture of a moment. A screen that ends before the others keeps its last one.
+    /// The picture of a moment: on each screen the one whose time has come. A screen that begins
+    /// after the others is black until then, one that ends before them keeps its last picture.
     pub fn picture(&mut self, moment: usize, look: Look) -> Result<Picture, VideoError> {
         let film = self.film.clone();
         let (width, height) = film.size(look);
         let mut out = Picture::black(width, height);
         let mut top = 0;
         for (i, screen) in film.chosen(look) {
-            let [left, right] = self.reels[i].at(&film, screen, moment)?;
+            // the nearest one, as the times are not quite even
+            let time = (moment as f64 + 0.5) * film.step;
+            let Some(n) = (screen.times.partition_point(|t| *t <= time)).checked_sub(1) else {
+                top += screen.height;
+                continue;
+            };
+            let [left, right] = self.reels[i].at(&film, screen, n)?;
             let both = [left.clone(), right.clone().or(left.clone())];
             let shown = match look.eye {
                 _ if !screen.two_eyes => &both[..1],
@@ -259,13 +301,12 @@ impl Reel {
         &mut self,
         film: &Film,
         screen: &Screen,
-        moment: usize,
+        n: usize,
     ) -> Result<&[Option<Arc<Planes>>; 2], VideoError> {
-        let moment = moment.min(screen.moments - 1);
-        if self.shown.as_ref().is_none_or(|(m, _)| *m != moment) {
+        if self.shown.as_ref().is_none_or(|(m, _)| *m != n) {
             self.shown = None;
-            let planes = self.decode(film, screen, moment)?;
-            self.shown = Some((moment, planes));
+            let planes = self.decode(film, screen, n)?;
+            self.shown = Some((n, planes));
         }
         Ok(&self.shown.as_ref().expect("just set").1)
     }
@@ -274,11 +315,11 @@ impl Reel {
         &mut self,
         film: &Film,
         screen: &Screen,
-        moment: usize,
+        n: usize,
     ) -> Result<[Option<Arc<Planes>>; 2], VideoError> {
         let stream = &film.movie.streams[screen.stream];
         let eyes = eyes(stream);
-        let from = moment * eyes;
+        let from = n * eyes;
         let to = (from + eyes).min(stream.frames.len());
         // go on from where the decoder is, unless a key picture is nearer
         let key = stream.frames[..=from].iter().rposition(|f| f.key);
@@ -324,7 +365,7 @@ impl Reel {
 mod tests {
     use super::*;
     use crate::testing::{colour, film_bytes, key_picture, same_picture};
-    use citrustool_audio::testing::moflex_of;
+    use citrustool_audio::testing::{moflex_frames, moflex_of};
 
     fn open(bytes: Vec<u8>) -> Projector {
         Projector::new(Arc::new(Film::read(bytes).unwrap()))
@@ -382,6 +423,67 @@ mod tests {
         assert_eq!(at(5).unwrap(), 100);
         assert!(at(3).is_err());
         assert_eq!(at(0).unwrap(), 81);
+    }
+
+    /// A film of screens of 32 x 16: for each the times of its pictures, in milliseconds. The
+    /// brightness of a picture is its number and 20.
+    fn timed(screens: &[&[i64]]) -> Projector {
+        let mut list = Vec::new();
+        let mut frames = Vec::new();
+        for (s, times) in (0..).zip(screens) {
+            list.extend([1, 12, s, 0, 0, 30, 0, 1, 0, 32, 0, 16, 1, 1]);
+            frames.extend((20..).zip(*times).map(|(n, t)| {
+                let picture = key_picture(2, &[[n, 128, 128]; 2]);
+                (s, true, 1000 * t, picture)
+            }));
+        }
+        list.extend([0, 0]);
+        frames.sort_by_key(|f| f.2);
+        open(moflex_frames(&list, &frames, false))
+    }
+
+    /// Which picture each screen shows in every moment; none is a black one.
+    fn shown(p: &mut Projector) -> Vec<Vec<Option<u8>>> {
+        let (moments, screens) = (p.film().moments(), p.film().screens().len());
+        let one = |p: &mut Projector, n: usize, s: usize| {
+            let picture: Picture = p.picture(n, Look::default()).unwrap();
+            picture.planes[0][s * 16 * 32].checked_sub(20)
+        };
+        (0..screens)
+            .map(|s| (0..moments).map(|n| one(p, n, s)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn each_screen_shows_the_picture_whose_time_has_come() {
+        let some = |list: &[u8]| list.iter().map(|n| Some(*n)).collect::<Vec<_>>();
+        // half as many pictures a second, up to the same end
+        let mut p = timed(&[&[0, 33, 67, 100, 133, 167], &[0, 67, 133]]);
+        assert_eq!(
+            shown(&mut p),
+            [some(&[0, 1, 2, 3, 4, 5]), some(&[0, 0, 1, 1, 2, 2])]
+        );
+        // one that begins later, and ends later
+        let mut p = timed(&[&[0, 33, 67, 100], &[67, 100, 133]]);
+        let late = [None, None, Some(0), Some(1), Some(2)];
+        assert_eq!(shown(&mut p), [some(&[0, 1, 2, 3, 3]), late.to_vec()]);
+        // a pause
+        let mut p = timed(&[&[0, 33, 67, 200, 233]]);
+        assert_eq!(shown(&mut p), [some(&[0, 1, 2, 2, 2, 2, 3, 4])]);
+        assert!((p.film().length() - 0.266).abs() < 0.003);
+        for n in 0..8 {
+            assert_eq!(p.film().moment_at(p.film().seconds(n)), n);
+        }
+    }
+
+    #[test]
+    fn times_that_make_no_sense_do_not_make_a_film_of_years() {
+        let mut p = timed(&[&[0, 33, 67, 268_000, 268_033]]);
+        assert_eq!(p.film().moments(), 5);
+        assert_eq!(shown(&mut p)[0].len(), 5);
+        let mut p = timed(&[&[0, 0, 0]]);
+        assert_eq!(p.film().moments(), 3);
+        assert_eq!(shown(&mut p)[0], [Some(0), Some(1), Some(2)]);
     }
 
     #[test]

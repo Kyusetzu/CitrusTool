@@ -259,6 +259,8 @@ pub struct AudioPane {
     midi: Option<MidiRun>,
     /// The sequence asked for last.
     pub(crate) song: Option<crate::song::Song>,
+    /// Sequences left while they were worked out to be saved.
+    pub(crate) song_saves: Vec<crate::song::Song>,
     /// A running [`AudioPane::save_film`].
     pub(crate) saving: Option<crate::video::SaveRun>,
 }
@@ -295,6 +297,7 @@ impl AudioPane {
             score: None,
             midi: None,
             song: None,
+            song_saves: Vec::new(),
             saving: None,
         })
     }
@@ -336,6 +339,7 @@ impl AudioPane {
         {
             return;
         }
+        self.put_song_away();
         self.song = None;
         let kept = self.open.take().filter(|o| o.path == path);
         // the file is read once for its items, facts, sections and tree
@@ -485,7 +489,27 @@ impl AudioPane {
         } else {
             &[]
         };
-        citrustool_audio::edit::mix(pcm, tracks, &item.track_volumes, &chosen)
+        let mut mixed = citrustool_audio::edit::mix(pcm, tracks, &item.track_volumes, &chosen);
+        // the pictures of a video go on after its sound
+        let sound = mixed.first().map_or(0, Vec::len);
+        let long = self.with_pictures(sound, item.rate);
+        mixed.iter_mut().for_each(|c| c.resize(long, 0));
+        mixed
+    }
+
+    /// How many samples at `rate` the open file plays whose sound has `sound`: as many as the
+    /// pictures last, if it is a video.
+    pub fn with_pictures(&self, sound: usize, rate: u32) -> usize {
+        let screening = self.open.as_ref().and_then(|o| o.screening.as_ref());
+        let pictures = screening.map_or(0.0, |s| s.film.length() * f64::from(rate));
+        // a sound that is over ten minutes early is no mistake of seconds
+        let most = sound.saturating_add(600 * rate as usize);
+        sound.max((pictures.ceil() as usize).min(most))
+    }
+
+    /// Whether the selected item's samples cannot be decoded.
+    pub fn undecoded(&self) -> bool {
+        (self.open.as_ref()).is_some_and(|o| o.pcm_failed == Some(o.selected))
     }
 
     /// The selected item's samples now (decoded once).
@@ -925,6 +949,11 @@ impl AudioPane {
         self.status = said;
         self.midi = None;
         false
+    }
+
+    /// Whether an [`AudioPane::export_midi`] was running when last asked.
+    pub(crate) fn writes_midi(&self) -> bool {
+        self.midi.is_some()
     }
 
     /// An export that runs until its slot is filled.
@@ -1602,8 +1631,11 @@ impl GuiState {
         let project = self.text_project()?;
         if !self.audio_panes.iter().any(|t| t.project == project) {
             let pane = AudioPane::open(&project).ok()?;
-            while self.audio_panes.len() >= PANES {
-                self.audio_panes.remove(0);
+            // one that still saves something stays
+            while self.audio_panes.len() >= PANES
+                && let Some(i) = self.audio_panes.iter().position(|t| !t.saves())
+            {
+                self.audio_panes.remove(i);
             }
             self.audio_panes.push(pane);
         }

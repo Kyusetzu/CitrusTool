@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::csar::{self, Archive, Sound, SoundKind, index};
 use crate::folder::safe;
-use crate::midi::Played;
-use crate::synth::{self, Heard, Pcm, Tone};
+use crate::midi::{Played, Wave};
+use crate::synth::{self, Heard, Lacks, Pcm, Tone};
 use crate::{AudioError, bank, cwar, cwav, midi, seq, sf2};
 
 /// A listing as front ends show it.
@@ -229,7 +229,7 @@ pub fn file_as_midi(b: &[u8], name: &str, set: &[(u8, i16)]) -> Result<Written, 
             "a bank of its own does not hold the waves its instruments play".into(),
         ));
     }
-    let lasts = &|_| None;
+    let lasts = &|_| Wave::Unknown;
     let song = midi::write(&seq::read(b)?, 0, &midi::Setup { name, lasts, set })?;
     Ok(Written {
         file: format!("{}.mid", file_name(name)),
@@ -256,8 +256,8 @@ struct Piece {
     sequence: seq::Sequence,
     /// As far as they read.
     banks: Vec<Option<bank::Bank>>,
-    /// How long each wave plays as recorded, and nothing for one that goes round.
-    seconds: HashMap<(u32, u32), Option<f64>>,
+    /// How long each wave plays as recorded.
+    waves: HashMap<(u32, u32), Wave>,
 }
 
 impl Piece {
@@ -271,13 +271,27 @@ impl Piece {
         Some((bank, region))
     }
 
-    /// How long a note plays that ends with its wave, in seconds.
-    fn lasts(&self, p: Played) -> Option<f64> {
-        let (bank, region) = self.region(p)?;
-        let recorded = (*self.seconds.get(bank.waves.get(region.wave as usize)?)?)?;
+    /// How long a note plays that ends with its wave.
+    fn lasts(&self, p: Played) -> Wave {
+        let Some((bank, region)) = self.region(p) else {
+            // a bank the archive does not have may well play it
+            return match self.banks.get(usize::from(p.slot)) {
+                Some(None) => Wave::Unknown,
+                _ => Wave::Nothing,
+            };
+        };
+        let wave = bank.waves.get(region.wave as usize);
+        let recorded = match wave.and_then(|w| self.waves.get(w)) {
+            Some(Wave::Ends(recorded)) => recorded,
+            Some(other) => return *other,
+            None => return Wave::Unknown,
+        };
         let keys = f64::from(p.key) - f64::from(region.original_key.unwrap_or(60));
         let faster = f64::from(region.pitch.unwrap_or(1.0)) * (keys / 12.0).exp2();
-        Some(recorded / faster).filter(|s| s.is_finite())
+        match recorded / faster {
+            s if s.is_finite() => Wave::Ends(s),
+            _ => Wave::Unknown,
+        }
     }
 }
 
@@ -307,6 +321,14 @@ impl<'a> Writer<'a> {
                 .map(|(n, x)| named(&x.name, "bank", n))
                 .collect(),
         )
+    }
+
+    /// What a wave is called.
+    fn label(&self, archive: u32, i: u32) -> String {
+        match self.names.get(&(index(archive), i as usize)) {
+            Some(name) => name.clone(),
+            None => format!("WARC_{}/{i:03}", index(archive)),
+        }
     }
 
     fn wave(&mut self, archive: u32, i: u32) -> Option<&'a [u8]> {
@@ -340,18 +362,21 @@ impl<'a> Writer<'a> {
             .ok_or_else(|| AudioError::Audio(format!("no sequence sound called {name}")))?;
         let sequence = seq::read(bytes(&self.a, self.b, sound.file)?)?;
         let banks = self.banks(&sound);
-        let mut seconds = HashMap::new();
+        let mut waves = HashMap::new();
         for w in banks.iter().flatten().flat_map(|b| &b.waves) {
-            seconds.entry(*w).or_insert_with(|| {
-                let w = cwav::read(self.wave(w.0, w.1)?).ok()?;
-                (!w.looping).then(|| f64::from(w.samples) / f64::from(w.rate))
+            waves.entry(*w).or_insert_with(|| {
+                match self.wave(w.0, w.1).and_then(|b| cwav::read(b).ok()) {
+                    Some(w) if w.looping => Wave::GoesOn,
+                    Some(w) => Wave::Ends(f64::from(w.samples) / f64::from(w.rate)),
+                    None => Wave::Unknown,
+                }
             });
         }
         Ok(Piece {
             sound,
             sequence,
             banks,
-            seconds,
+            waves,
         })
     }
 
@@ -398,20 +423,25 @@ impl<'a> Writer<'a> {
             }));
         }
         let mut room = MAX_DECODED;
-        let mut waves: HashMap<(u32, u32), Option<Arc<Pcm>>> = HashMap::new();
+        let mut waves: HashMap<(u32, u32), Result<Arc<Pcm>, String>> = HashMap::new();
         let mut tone = |p: Played| {
-            let (bank, region) = piece.region(p)?;
-            let at = *bank.waves.get(region.wave as usize)?;
+            let (bank, region) = piece.region(p).ok_or(Lacks::Instrument)?;
+            let at = bank.waves.get(region.wave as usize);
+            let at = *at.ok_or_else(|| Lacks::Wave("its bank does not name one".into()))?;
             let wave = waves.entry(at).or_insert_with(|| {
-                let b = self.wave(at.0, at.1)?;
-                room = room.checked_sub(cwav::read(b).ok()?.samples as usize)?;
-                let (w, channels) = cwav::decode(b).ok()?;
+                let label = self.label(at.0, at.1);
+                let b = self.wave(at.0, at.1);
+                let b = b.ok_or_else(|| format!("{label} is not in the archive"))?;
+                let failed = |e: AudioError| format!("{label}: {e}");
+                let samples = cwav::read(b).map_err(failed)?.samples as usize;
+                room = (room.checked_sub(samples)).ok_or("more waves than any real song has")?;
+                let (w, channels) = cwav::decode(b).map_err(failed)?;
                 let looping = w.looping.then_some(w.loop_start as usize);
-                Some(Arc::new(Pcm::new(w.rate, &channels, looping)))
+                Ok(Arc::new(Pcm::new(w.rate, &channels, looping)))
             });
-            Some(Tone {
+            Ok(Tone {
                 region: region.clone(),
-                wave: wave.clone()?,
+                wave: wave.clone().map_err(Lacks::Wave)?,
             })
         };
         // some are at 0 there, and only the game turns them up
@@ -421,6 +451,7 @@ impl<'a> Writer<'a> {
             synth::Setup {
                 tone: &mut tone,
                 volume: if own == 0 { 127 } else { own },
+                priority: piece.sound.voice,
                 pan: piece.sound.pan,
                 stop,
             },
@@ -465,16 +496,11 @@ impl<'a> Writer<'a> {
             read.push(bank::read(bytes(&self.a, self.b, x.file)?)?);
         }
         let name = names.join("+");
-        let called = std::mem::take(&mut self.names);
-        let label = |archive: u32, i: u32| match called.get(&(index(archive), i as usize)) {
-            Some(name) => name.clone(),
-            None => format!("WARC_{}/{i:03}", index(archive)),
-        };
         let font = sf2::write(
             &name,
             &read.iter().collect::<Vec<_>>(),
             &mut |archive, i| {
-                let label = label(archive, i);
+                let label = self.label(archive, i);
                 let b = self
                     .wave(archive, i)
                     .ok_or_else(|| format!("{label} is not in the archive"))?;
@@ -486,9 +512,7 @@ impl<'a> Writer<'a> {
                     looping: w.looping.then_some(w.loop_start as usize),
                 })
             },
-        );
-        self.names = called;
-        let font = font?;
+        )?;
         Ok(Written {
             file: format!("{}.sf2", file_name(&name)),
             bytes: font.bytes,
@@ -539,6 +563,20 @@ mod tests {
             w.heard("SE_SEQ", &[], &|| true),
             Err(AudioError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn waves_that_do_not_play_are_told_from_instruments_that_are_not_there() {
+        let mut b = archive();
+        for at in 0..b.len() - 4 {
+            if &b[at..at + 4] == b"CWAV" {
+                b[at..at + 4].copy_from_slice(b"none");
+            }
+        }
+        let err = Writer::new(&b).unwrap().heard("SE_SEQ", &[], &|| false);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("none of its waves plays ("), "{err}");
+        assert!(!err.contains("no instrument"), "{err}");
     }
 
     #[test]

@@ -41,6 +41,9 @@ pub struct Sound {
     /// The player priority and the actor player, when the sound's flags carry them.
     pub priority: Option<u8>,
     pub actor: Option<u8>,
+    /// How much a sequence's voices count for when they run short (tracks add their own), and
+    /// whether (not 0) they still do once let go.
+    pub voice: [u8; 2],
     /// How a stereo wave takes its place, and the curve that goes by.
     pub pan: [u8; 2],
     /// A wave sound's place among its CWSD's wave sounds.
@@ -245,6 +248,10 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             volume: r.get::<1>(s + 8).ok().map(|v| v[0]),
             priority: priority.map(|p| p[0]),
             actor: priority.map(|p| p[1]),
+            voice: match (kind, detail) {
+                (SoundKind::Sequence, Some((_, d))) => r.get::<2>(d + 20).unwrap_or([64, 0]),
+                _ => [64, 0],
+            },
             pan: (value(1).and_then(|at| r.get::<2>(at).ok())).unwrap_or([0; 2]),
             // a wave sound's info starts with its index among the CWSD's wave sounds
             wave_index: match (kind, detail) {

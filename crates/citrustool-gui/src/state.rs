@@ -1444,7 +1444,10 @@ impl GuiState {
         if now != self.heard_in {
             self.player.stop();
             for pane in &mut self.audio_panes {
-                pane.cancel_song();
+                pane.put_song_away();
+                if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+                    s.pause();
+                }
             }
             self.heard_in = now;
         }
@@ -1850,9 +1853,11 @@ impl GuiState {
         self.job.as_ref().and_then(|(job, _)| job.share())
     }
 
-    /// Whether something still needs frames: a running action or files not yet detected.
+    /// Whether something still needs frames: a running action, files not yet detected or sound and
+    /// videos being saved.
     pub fn is_busy(&self) -> bool {
-        self.job.is_some() || self.listing.has_pending()
+        let saves = || self.audio_panes.iter().any(|p| p.saves());
+        self.job.is_some() || self.listing.has_pending() || saves()
     }
 
     /// The running action's title and how long it has run.
@@ -1871,6 +1876,8 @@ impl GuiState {
             self.settings
                 .remember_folder(&self.listing.dir, self.settings_file.as_deref());
         }
+        // also those whose view is not on the screen
+        self.audio_panes.iter_mut().for_each(|p| p.step_saves());
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;
@@ -2130,6 +2137,7 @@ impl GuiState {
     /// The window was asked to close: cancel the running action and close once it has ended.
     pub fn request_close(&mut self) {
         self.cancel();
+        self.audio_panes.iter_mut().for_each(|p| p.stop_saves());
         self.closing.get_or_insert_with(Instant::now);
     }
 
@@ -2138,10 +2146,10 @@ impl GuiState {
         self.closing.is_some()
     }
 
-    /// Whether the window may close now: no action runs, or the cancelled one did not end in
-    /// [`CLOSE_WAIT`].
+    /// Whether the window may close now: no action runs and nothing is being written, or what was
+    /// cancelled did not end in [`CLOSE_WAIT`].
     pub fn can_close(&self) -> bool {
-        self.job.is_none()
+        self.job.is_none() && !self.audio_panes.iter().any(|p| p.writes())
             || self
                 .closing
                 .is_some_and(|since| since.elapsed() > CLOSE_WAIT)
