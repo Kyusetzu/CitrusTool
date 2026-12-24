@@ -141,8 +141,14 @@ fn every_light_table_a_bch_material_switches_on_is_named() {
     for (what, n) in &counts {
         eprintln!("0x00 {what}: {n}");
     }
-    assert_eq!(counts.get("looked up, found false"), None);
-    // a few materials switch on a table they do not name; the Fresnel table is often left out
+    // the tables of an object of Mario Golf's courses come with the hole it stands on
+    let looked_up = |found: bool| {
+        let n = counts.get(&format!("looked up, found {found}"));
+        n.copied().unwrap_or(0)
+    };
+    assert!(looked_up(false) <= looked_up(true) / 5);
+    // some materials switch on a table they do not name (a seventh of Mario Party: Star Rush's);
+    // the Fresnel table is often left out
     for what in ["D0", "D1", "reflection"] {
         let sum = |end: &str| -> usize {
             (counts.iter().filter(|(k, _)| k.ends_with(end)))
@@ -150,6 +156,6 @@ fn every_light_table_a_bch_material_switches_on_is_named() {
                 .sum()
         };
         let (named, unnamed) = (sum(&format!(" {what}")), sum(&format!(" {what} unnamed")));
-        assert!(unnamed <= 5 + named / 100, "{what}: {unnamed} of {named}");
+        assert!(unnamed <= 5 + named / 6, "{what}: {unnamed} of {named}");
     }
 }

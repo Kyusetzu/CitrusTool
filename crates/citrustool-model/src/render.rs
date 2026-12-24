@@ -987,8 +987,11 @@ impl Frame<'_> {
             Some(lut.at(cosine) * table.scale)
         };
         let t = &material.tables;
-        let d0 = read(&t.distribution0);
-        let d1 = read(&t.distribution1);
+        // a highlight whose table no file holds stays away: without its shape it would cover
+        // the whole surface. One without a table is even
+        let shape = |table: &Option<LightTable>| read(table).unwrap_or(f32::from(table.is_none()));
+        let d0 = shape(&t.distribution0);
+        let d1 = shape(&t.distribution1);
         // green and blue without a table of their own take the red one's value
         let red = read(&t.reflection[0]);
         let reflection = [
@@ -1023,10 +1026,10 @@ impl Frame<'_> {
                 + material.ambient[i] * ambient
                 + material.diffuse[i] * lit * s.light_color[i])
                 .clamp(0.0, 1.0);
-            let first = material.specular[i] * d0.unwrap_or(1.0) * weak[0];
+            let first = material.specular[i] * d0 * weak[0];
             // a reflection takes the light's own colour, not the material's second highlight
             let own = reflection[i].unwrap_or(material.specular2[i]);
-            let second = own * d1.unwrap_or(1.0) * weak[1];
+            let second = own * d1 * weak[1];
             let shine = if s.specular { s.highlight } else { 0.0 };
             secondary[i] =
                 ((first + second) * highlight * shine * s.light_strength * s.light_color[i])
@@ -2471,6 +2474,16 @@ mod tests {
         m.materials[0].tables.reflection[0] = Some(table);
         let lit = middle(&m);
         assert!(lit[0] > 0, "{lit:?}");
+        // the first highlight: even without a table, away when its table is in no file
+        m.materials[0].tables.reflection[0] = None;
+        m.materials[0].specular = [0.5; 4];
+        assert!(middle(&m)[0] > 0);
+        m.materials[0].tables.distribution0 = Some(LightTable {
+            key: "set/nowhere".into(),
+            input: 2,
+            scale: 1.0,
+        });
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
     }
 
     #[test]
