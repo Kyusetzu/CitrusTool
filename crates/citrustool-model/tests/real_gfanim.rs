@@ -53,6 +53,22 @@ fn numbers(a: &Animation) -> (bool, bool) {
     (good, far)
 }
 
+/// Whether the sections of kind 6 in the motion that starts `b` hold a row of bits for each
+/// mesh, padded to a byte each and to four bytes at the end, with no bit set past the frames.
+fn rows_fit(b: &[u8]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let sections = (0..word(4)).map(|i| [0, 4, 8].map(|k| word(8 + 12 * i + k)));
+    let frames = word(word(8 + 8)) + 1;
+    sections.filter(|s| s[0] == 6).all(|[_, len, at]| {
+        let (n, names) = (word(at), word(at + 4));
+        let row = frames.div_ceil(8);
+        let bits = &b[at + 8 + names..at + len];
+        let spare = (frames % 8 != 0).then(|| 0xFFu8 << (frames % 8));
+        len == (8 + names + n * row).next_multiple_of(4)
+            && (bits.chunks_exact(row).take(n)).all(|r| r[row - 1] & spare.unwrap_or(0) == 0)
+    })
+}
+
 fn check(at: &str, b: &[u8], counts: &Counts, seen: &Mutex<HashSet<u64>>) {
     let mut hash = DefaultHasher::new();
     b.hash(&mut hash);
@@ -62,6 +78,21 @@ fn check(at: &str, b: &[u8], counts: &Counts, seen: &Mutex<HashSet<u64>>) {
     let n = gfanim::count(b, b.len() as u64).unwrap();
     add("motions", n);
     if new {
+        // a motion alone, or a pack with the places of its motions
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let alone = word(0) == 0x0006_0000;
+        let places: Vec<usize> = match alone {
+            true => vec![0],
+            false => (1..=word(0))
+                .map(|i| word(4 * i))
+                .filter(|p| *p > 0)
+                .collect(),
+        };
+        let start = if alone { 0 } else { 4 };
+        assert!(
+            places.iter().all(|p| rows_fit(&b[p + start..])),
+            "{at}: rows of flags of another length"
+        );
         match gfanim::animations(at, b) {
             Err(e) => {
                 eprintln!("not read: {at}");

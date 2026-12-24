@@ -202,6 +202,17 @@ pub struct Near {
 }
 
 impl Near {
+    /// That its archive holds more than was looked through, for the reader.
+    pub fn note(&self) -> Option<String> {
+        self.around.cut.then(|| {
+            format!(
+                "its archive holds more than {} MiB of model files: what lies in the last of them \
+                 is not listed",
+                AROUND >> 20
+            )
+        })
+    }
+
     /// The files of the archive that hold the texture of this name.
     pub fn texture_files(&self, name: &str) -> &[String] {
         self.around.textures.files(name)
@@ -213,6 +224,8 @@ impl Near {
 struct Around {
     textures: TextureIndex,
     animations: AnimationIndex,
+    /// The archive holds more than was looked through.
+    cut: bool,
 }
 
 /// See [`ModelProject::around`]: what was found last.
@@ -222,8 +235,8 @@ struct KeptAround {
     key: String,
     /// The archive's size and time then.
     state: (u64, Option<std::time::SystemTime>),
-    /// The files looked at, where the archive holds more than was looked through.
-    part: Option<HashSet<String>>,
+    /// The files looked at.
+    looked_at: HashSet<String>,
     found: std::sync::Arc<Around>,
 }
 
@@ -1960,15 +1973,13 @@ impl ModelProject {
         let mut looked_at = HashSet::from([path.to_string()]);
         let mut walk = !numbered;
         if let Some(kept) = last.as_ref().filter(|l| l.key == key && l.state == state) {
-            match &kept.part {
-                // only its own is to be added to what is there
-                Some(part) if !part.contains(path) => {
-                    found = Around::clone(&kept.found);
-                    looked_at.extend(part.iter().cloned());
-                    walk = false;
-                }
-                _ => return kept.found.clone(),
+            if !kept.found.cut || kept.looked_at.contains(path) {
+                return kept.found.clone();
             }
+            // only its own is to be added to what is there
+            found = Around::clone(&kept.found);
+            looked_at.extend(kept.looked_at.iter().cloned());
+            walk = false;
         }
         let mut take = |at: &str, bytes: &[u8]| {
             found.textures.add(at, bytes);
@@ -1979,7 +1990,8 @@ impl ModelProject {
             take(path, &own);
         }
         let mut left = self.around_limit;
-        let mut cut = !walk && !numbered;
+        let mut cut = found.cut;
+        let mut counted = String::new();
         if walk {
             let _ = members::walk(&self.root, &place.file, &mut |m| {
                 if m.address == path
@@ -1990,12 +2002,16 @@ impl ModelProject {
                 {
                     return members::Step::Enter;
                 }
-                if !m.whole {
+                // once each, whether it shows whole at once (unpacked just now) or by its head
+                if counted != m.address {
                     let Some(rest) = left.checked_sub(m.len) else {
                         cut = true;
                         return members::Step::Skip;
                     };
                     left = rest;
+                }
+                if !m.whole {
+                    counted = m.address.to_string();
                     return members::Step::Whole;
                 }
                 looked_at.insert(m.address.to_string());
@@ -2003,11 +2019,12 @@ impl ModelProject {
                 members::Step::Skip
             });
         }
+        found.cut = cut;
         let found = std::sync::Arc::new(found);
         *last = Some(KeptAround {
             key: key.to_string(),
             state,
-            part: cut.then_some(looked_at),
+            looked_at,
             found: found.clone(),
         });
         found
@@ -2076,7 +2093,7 @@ impl ModelProject {
     pub fn animations_near(&self, path: &str) -> Near {
         let gf = |b: Vec<u8>| SceneKind::of(&b) == Some(SceneKind::Gf);
         let around = self.around(path);
-        let sure = if self.member_bytes(path).is_ok_and(|b| b.is_some_and(gf)) {
+        let mut sure = if self.member_bytes(path).is_ok_and(|b| b.is_some_and(gf)) {
             self.gf_motions(path)
         } else {
             (self.near(path).into_iter())
@@ -2085,6 +2102,18 @@ impl ModelProject {
                 })
                 .collect()
         };
+        // a pack holds the model's own file too, whose animations are listed as that file's
+        let own = |a: &AnimationInfo| {
+            (around.animations.list.iter()).any(|b| {
+                b.file == path
+                    && *a
+                        == AnimationInfo {
+                            file: a.file.clone(),
+                            ..b.clone()
+                        }
+            })
+        };
+        sure.retain(|a| !own(a));
         Near { sure, around }
     }
 
@@ -2179,11 +2208,15 @@ impl ModelProject {
             || keys.iter().any(|k| !out.luts.contains_key(k))
         {
             let around = self.around(path);
-            self.fill_from(&around.textures, path, &names, &keys, &mut out);
-        }
-        if let Some(index) = index {
             let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
-            self.fill_from(index, folder, &names, &keys, &mut out);
+            let places = [Some((&around.textures, path)), index.map(|i| (i, folder))];
+            for (index, near) in places.iter().flatten() {
+                self.fill_from(index, near, &names, &keys, &mut out);
+            }
+            // only what no file holds is taken from another set
+            for (index, near) in places.iter().flatten() {
+                self.fill_with_others(index, near, &keys, &mut out);
+            }
         }
         Ok(out)
     }
@@ -2211,6 +2244,24 @@ impl ModelProject {
                 decode_tables(&bytes, keys, out);
             }
         }
+        let missing: Vec<&String> = names.iter().filter(|n| !out.map.contains_key(*n)).collect();
+        let files = files(&index.by_name, &missing);
+        let missing: Vec<String> = missing.into_iter().cloned().collect();
+        for file in files {
+            if let Ok(bytes) = self.read(&file) {
+                decode_textures(&bytes, &missing, out);
+            }
+        }
+    }
+
+    /// Adds for each table still missing the one that stands in for it ([`TextureIndex::stand_in`]).
+    fn fill_with_others(
+        &self,
+        index: &TextureIndex,
+        near: &str,
+        keys: &[String],
+        out: &mut Textures,
+    ) {
         for wanted in keys {
             if out.luts.contains_key(wanted) {
                 continue;
@@ -2221,14 +2272,6 @@ impl ModelProject {
                 && let Some((_, table)) = tables.into_iter().find(|(k, _)| k == key)
             {
                 out.luts.insert(wanted.clone(), table);
-            }
-        }
-        let missing: Vec<&String> = names.iter().filter(|n| !out.map.contains_key(*n)).collect();
-        let files = files(&index.by_name, &missing);
-        let missing: Vec<String> = missing.into_iter().cloned().collect();
-        for file in files {
-            if let Ok(bytes) = self.read(&file) {
-                decode_textures(&bytes, &missing, out);
             }
         }
     }
@@ -3631,10 +3674,97 @@ mod tests {
         assert_eq!(offered(&still), 0);
         assert_eq!(offered(&format!("{FILE}::animated.bcres")), 3);
         assert_eq!(offered(&still), 2, "what is there is kept");
+        assert!(p.animations_near(&still).note().is_some());
         // a changed archive is looked through again
         let one: [(&str, &[u8]); 1] = [("still.bcres", files[2].1)];
         std::fs::write(dir.path().join(FILE), narc_bytes(false, true, 0x80, &one)).unwrap();
         assert_eq!(offered(&still), 0);
+    }
+
+    #[test]
+    fn a_packed_archive_offers_the_same_each_time() {
+        use citrustool_archive::testing::narc_bytes;
+        // two files of 600 KiB, of which one fits; packed they take little
+        let mut large = testing::cgfx_animated();
+        large.resize(600 << 10, 0);
+        let packed = lz11::compress(&large);
+        let still = cgfx_model();
+        let files: [(&str, &[u8]); 3] = [
+            ("a.bcres", &packed),
+            ("b.bcres", &packed),
+            ("still.bcres", &still),
+        ];
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/a/pack.narc",
+            narc_bytes(false, true, 0x80, &files),
+        )]));
+        let offered = || {
+            let mut p = ModelProject::open(dir.path()).unwrap();
+            p.around_limit = 1 << 20;
+            let near = p.animations_near("0000/romfs/a/pack.narc::still.bcres");
+            assert!(near.note().is_some());
+            near.around.animations.list.len()
+        };
+        // unpacked on the first walk, from the walk cache on the second
+        assert_eq!((offered(), offered()), (3, 3));
+    }
+
+    #[test]
+    fn the_very_table_comes_before_one_of_another_set() {
+        use citrustool_archive::testing::narc_bytes;
+        let model = cgfx_model();
+        // the same table in a set of another name, with another first value
+        let mut exact = model.clone();
+        let names: Vec<usize> = (exact.windows(7).enumerate())
+            .filter(|(_, w)| *w == b"Lut_set")
+            .map(|(i, _)| i)
+            .collect();
+        for at in names {
+            exact[at..at + 7].copy_from_slice(b"Lut_alt");
+        }
+        // its second value, after the header of the command that loads them
+        let load = 0x0FFF_01C8u32.to_le_bytes();
+        let at = exact.windows(4).position(|w| w == load).unwrap() + 4;
+        exact[at] ^= 0xFF;
+        let table = |b: &[u8]| luts_of(b).unwrap().remove(0).1;
+        assert_ne!(table(&exact), table(&model));
+        const FILE: &str = "0000/romfs/a/pack.narc";
+        let dir = project(&BTreeMap::from([
+            (
+                FILE,
+                narc_bytes(false, true, 0x80, &[("m.bcres", &model[..])]),
+            ),
+            ("0000/romfs/a/tables.bcres", exact.clone()),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{FILE}::m.bcres");
+        let mut m = p.models(&path).unwrap().remove(0);
+        let wanted = "Lut_alt/glow";
+        let asks = m.materials[0].tables.distribution0.as_mut().unwrap();
+        asks.key = wanted.into();
+        let index = p.texture_index();
+        let found = |index| p.textures(&path, &[&m], index).unwrap().luts[wanted].clone();
+        assert_eq!(found(Some(&index)), table(&exact));
+        assert_eq!(found(None), table(&model), "without it the archive's own");
+    }
+
+    #[test]
+    fn what_a_pack_holds_of_its_model_is_listed_once() {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_h3d::testing::{animated_scene, scene};
+        let both = scene(0x22, 15, &[], &animated_scene());
+        let pack = pack_bytes(b"PC", 4, &[&both]);
+        let entries = [vec![(0, pack, 0)]];
+        let dir = project(&BTreeMap::from([(GARC, garc_bytes(0x0400, 4, &entries))]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000::0");
+        let near = p.animations_near(&path);
+        let model = p.models(&path).unwrap().remove(0);
+        let list = AnimationIndex::default().for_model(&model, &path, &near);
+        let mut names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["blink", "glow", "wave"]);
+        assert!(list.iter().all(|a| a.file == path));
     }
 
     #[test]

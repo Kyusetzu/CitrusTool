@@ -187,7 +187,7 @@ impl ModelProject {
         };
         let mut note = None;
         if let Some(entry) = self.gf_entry(path) {
-            if let Some(bytes) = self.member_bytes(&entry)? {
+            if let Some(bytes) = self.gf_plain(&entry)? {
                 search.look(&entry, &bytes);
             }
             if !search.complete() {
@@ -196,7 +196,8 @@ impl ModelProject {
                     !search.complete()
                 });
             }
-            if search.shaders.is_empty()
+            if own != Wants::default()
+                && search.shaders.is_empty()
                 && search.textures.is_empty()
                 && let Some((at, of)) = self.gf_elsewhere(path, &own)
                 && let Some(bytes) = self.member_bytes(&at)?
@@ -229,7 +230,7 @@ impl ModelProject {
         let Some(entry) = self.gf_entry(path) else {
             return out;
         };
-        if let Ok(Some(bytes)) = self.member_bytes(&entry) {
+        if let Ok(Some(bytes)) = self.gf_plain(&entry) {
             let mut closest = 0;
             motions_in(&entry, &bytes, &mut |at, bytes| {
                 let common = shared(at, path);
@@ -267,6 +268,14 @@ impl ModelProject {
             file: place.file,
             segments: vec![place.segments.first()?.clone()],
         }))
+    }
+
+    /// The plain bytes of what [`Self::gf_entry`] gives.
+    fn gf_plain(&self, entry: &str) -> Result<Option<Vec<u8>>, ModelError> {
+        if entry.contains(address::JOIN) {
+            return self.member_bytes(entry);
+        }
+        Ok(self.top_plain(entry)?.map(|b| b.to_vec()))
     }
 
     fn is_garc(&self, file: &str) -> bool {
@@ -320,6 +329,10 @@ impl ModelProject {
         let mut entries: Vec<Entry> = Vec::new();
         if self.is_garc(file) {
             let mut see = |m: &members::Seen| {
+                // a pack tells by all of its names
+                if !m.whole && pack::head_len(m.head).is_some_and(|n| n > m.head.len()) {
+                    return members::Step::More;
+                }
                 // what lies in a model's own pack is that model's
                 if pack::is_model_pack(m.head, m.len) {
                     return members::Step::Skip;
@@ -438,6 +451,82 @@ mod tests {
         );
     }
 
+    /// A character's pack: its model, texture and shader.
+    fn character(shade: u8) -> Vec<u8> {
+        citrustool_archive::testing::gf_model_bytes([
+            &[("tr0001_00", &gf_model("Fs", "skin"))],
+            &[("skin.tga", &texture("skin", shade))],
+            &[],
+            &[],
+            &[("Fs", &gf_shader("Fs", true, 0))],
+        ])
+    }
+
+    #[test]
+    fn a_characters_pack_offers_nothing_to_a_map_however_it_is_read() {
+        let model = gf_model("Fs", "skin");
+        let packed = citrustool_archive::lz11::compress(&character(7));
+        let with = pack_bytes(b"BG", &[&texture("skin", 6), &gf_shader("Fs", true, 0)]);
+        let (dir, p) = opened(&[
+            ("0000/romfs/a/0/0/1", vec![packed, with]),
+            ("0000/romfs/a/0/0/5", vec![pack_bytes(b"BG", &[&model])]),
+        ]);
+        let path = "0000/romfs/a/0/0/5::0000::0";
+        // unpacked, then from the first bytes the walk cache keeps
+        for p in [p, ModelProject::open(dir.path()).unwrap()] {
+            assert_eq!(shade(&p, path), Some(6));
+            assert!(p.models(path).unwrap()[0].notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_loose_pack_holds_what_its_model_needs() {
+        let model = gf_model("Fs", "skin");
+        let parts = [
+            texture("skin", 8),
+            gf_shader("Fs", true, 0),
+            moves(3),
+            model,
+        ];
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let files = [
+            ("0000/romfs/m/thing.bin", character(7)),
+            ("0000/romfs/m/before.bin", pack_bytes(b"BG", &parts)),
+        ];
+        let dir = project(&files.into());
+        let p = ModelProject::open(dir.path()).unwrap();
+        for (path, shown) in [
+            ("0000/romfs/m/thing.bin::models/tr0001_00", 7),
+            ("0000/romfs/m/before.bin::3", 8),
+        ] {
+            assert_eq!(p.models(path).unwrap()[0].notes, Vec::<String>::new());
+            assert_eq!(shade(&p, path), Some(shown));
+        }
+        assert_eq!(near(&p, "0000/romfs/m/before.bin::3").len(), 1);
+    }
+
+    #[test]
+    fn a_model_that_wants_nothing_takes_nothing() {
+        let mut m = gf_model("Fs", "skin");
+        // its head alone, without the names of its material and mesh
+        let len = u32::from_le_bytes(m[0x18..0x1C].try_into().unwrap()) as usize;
+        let mut head = m[0x20..0x20 + len].to_vec();
+        let names = 4 + 68 + 4 + 2 * 68;
+        head.splice(names..names + 2 * (4 + 68), [0u8; 8]);
+        m.truncate(0x20);
+        m[4] = 1;
+        m[0x18..0x1C].copy_from_slice(&(head.len() as u32).to_le_bytes());
+        m.extend(&head);
+        let with = pack_bytes(b"BG", &[&texture("other", 6), &gf_shader("Fs", true, 0)]);
+        let (_dir, p) = opened(&[
+            ("0000/romfs/a/0/0/1", vec![with]),
+            ("0000/romfs/a/0/0/5", vec![pack_bytes(b"BG", &[&m])]),
+        ]);
+        let path = "0000/romfs/a/0/0/5::0000::0";
+        assert_eq!(gfmodel::wants(&m).unwrap(), Wants::default());
+        assert_eq!(p.gf_beside(path, &m, &[]).unwrap().note, None);
+    }
+
     fn moves(frames: u32) -> Vec<u8> {
         use crate::testing::GfCurve::{One, Rest};
         let mut arm = [const { Rest }; 9];
@@ -496,14 +585,7 @@ mod tests {
     #[test]
     fn a_model_of_a_pack_goes_by_the_packs_name_and_is_not_written() {
         let model = gf_model("Fs", "skin");
-        let entry = citrustool_archive::testing::gf_model_bytes([
-            &[("tr0001_00", &model)],
-            &[("skin.tga", &texture("skin", 7))],
-            &[],
-            &[],
-            &[("Fs", &gf_shader("Fs", true, 0))],
-        ]);
-        let (_dir, p) = opened(&[("0000/romfs/a/0/0/1", vec![entry])]);
+        let (_dir, p) = opened(&[("0000/romfs/a/0/0/1", vec![character(7)])]);
         let path = "0000/romfs/a/0/0/1::0000::models/tr0001_00";
         assert_eq!(p.model_names(path).unwrap(), ["tr0001_00"]);
         assert_eq!(p.models(path).unwrap()[0].name, "tr0001_00");

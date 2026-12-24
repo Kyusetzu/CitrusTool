@@ -1621,8 +1621,8 @@ pub fn gf_anim_meshes(meshes: &[(&str, Vec<bool>)]) -> (u32, Vec<u8>) {
     let mut out = Vec::new();
     gf_words(&mut out, &[meshes.len() as u32, names.len() as u32]);
     out.extend(names);
-    let bits: Vec<bool> = meshes.iter().flat_map(|m| m.1.iter().copied()).collect();
-    for eight in bits.chunks(8) {
+    // each mesh starts on a new byte
+    for eight in meshes.iter().flat_map(|m| m.1.chunks(8)) {
         let byte = (eight.iter().enumerate()).fold(0, |b, (i, on)| b | u8::from(*on) << i);
         out.push(byte);
     }

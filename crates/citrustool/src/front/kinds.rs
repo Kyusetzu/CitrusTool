@@ -548,7 +548,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         _ if citrustool_model::gfmodel::is_model(head) => {
             let mut k = FileKind::new(Category::Model, "GF model");
             if !citrustool_model::gfmodel::reads(head) {
-                k.detail = Some("not read yet".into());
+                k.detail = Some(GF_NOTE.into());
             }
             k
         }
@@ -841,6 +841,15 @@ const BCH_NOTE: &str = "not readable yet";
 /// What a BCH's detail says when a slot that holds items is one CitrusTool does not read yet
 /// in its compat value ([`citrustool_h3d::support`]).
 const BCH_PART: &str = "partly not read yet";
+
+/// What a GF model's detail says when it is of a version that is not read.
+const GF_NOTE: &str = "not read yet";
+
+/// Whether a kind is a GF model that the model tool does not read ([`GF_NOTE`]).
+pub fn gf_unreadable(kind: &FileKind) -> bool {
+    let note = kind.detail.as_deref();
+    kind.format == "GF model" && note.is_some_and(|d| d.starts_with(GF_NOTE))
+}
 
 /// Whether a kind is a BCH that no tool reads ([`BCH_NOTE`]).
 pub fn bch_unreadable(kind: &FileKind) -> bool {

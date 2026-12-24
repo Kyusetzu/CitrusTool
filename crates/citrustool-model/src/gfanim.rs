@@ -342,20 +342,21 @@ fn colours(cut: &mut Cut) -> Option<Vec<Element>> {
     Some(out)
 }
 
-/// When meshes show.
+/// When meshes show: a bit a frame, each mesh from a new byte on.
 fn meshes(cut: &mut Cut) -> Option<Vec<Element>> {
     let (n, size) = (cut.u32()? as usize, cut.u32()? as usize);
     let names = cut.names(n, size)?;
     let each = cut.frames as usize + 1;
     let all = n.checked_mul(each)?;
     cut.spend(all / FLAGS_PER_CURVE + n)?;
-    let bits = cut.take(all.div_ceil(8))?;
-    let shows = |i: usize| bits[i / 8] >> (i % 8) & 1 != 0;
+    let row = each.div_ceil(8);
+    let bits = cut.take(n.checked_mul(row)?)?;
+    let shows = |m: usize, f: usize| bits[m * row + f / 8] >> (f % 8) & 1 != 0;
     let element = |(m, name): (usize, String)| Element {
         name: format!("MeshNodeVisibilities[\"{name}\"].IsVisible"),
         value: Value::Flags(Flags {
             end: cut.frames as f32,
-            values: (0..each).map(|f| shows(m * each + f)).collect(),
+            values: (0..each).map(|f| shows(m, f)).collect(),
             ..Flags::default()
         }),
     };
@@ -486,6 +487,22 @@ mod tests {
                 (7, vec![0; 4]),
             ],
         )
+    }
+
+    #[test]
+    fn each_mesh_starts_on_a_byte() {
+        let mut b = Vec::new();
+        [2u32, 4].iter().for_each(|w| b.extend(w.to_le_bytes()));
+        b.extend([1, b'a', 1, b'b']);
+        // five flags each: the first never shows, the second always
+        b.extend([0x00, 0x1F, 0, 0]);
+        let read = animations("a", &gf_anim(4, false, &[(6, b)])).unwrap();
+        for (element, shows) in read[0].elements.iter().zip([false, true]) {
+            let Value::Flags(flags) = &element.value else {
+                panic!("no flags")
+            };
+            assert_eq!(flags.values, [shows; 5], "{}", element.name);
+        }
     }
 
     #[test]

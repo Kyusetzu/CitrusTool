@@ -890,6 +890,9 @@ fn load(
         list.push(Model::joined(ALL_MODELS, &list));
     }
     let near = models.animations_near(path);
+    if let Some(note) = near.note() {
+        list.iter_mut().for_each(|m| m.notes.push(note.clone()));
+    }
     let animations: Vec<Vec<AnimationInfo>> = list
         .iter()
         .map(|m| known.for_model(m, path, &near))
@@ -1176,6 +1179,7 @@ impl ModelPane {
             } else {
                 self.choose_camera(None);
             }
+            self.leave_lights_not_there();
             self.choose_animation(again);
             if let Some(open) = self.open.as_mut()
                 && open.player.chosen.is_some()
@@ -1314,6 +1318,19 @@ impl ModelPane {
         });
         if let Some(open) = self.open.as_mut() {
             open.take_fogs(loaded.fogs);
+        }
+        self.leave_lights_not_there();
+    }
+
+    /// Goes back to the viewer's own light when the file whose lights are on is not among those
+    /// to choose from: the list is that of the project and the model's own archive.
+    fn leave_lights_not_there(&mut self) {
+        let gone = self.open.as_ref().is_some_and(|open| {
+            (open.file_light.as_ref())
+                .is_some_and(|(file, _)| open.light_sets.iter().all(|s| s.file != *file))
+        });
+        if gone {
+            self.choose_lights(None);
         }
     }
 

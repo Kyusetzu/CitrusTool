@@ -2633,6 +2633,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn lights_of_another_archive_do_not_stay_on() {
+        use citrustool_archive::testing::narc_bytes;
+        let f = fixture();
+        let dir = f.dir.path().join("project/0000/romfs");
+        let model = citrustool_model::testing::cgfx_model();
+        let lit = citrustool_model::testing::cgfx_lit();
+        let both: [(&str, &[u8]); 2] = [("lit.bcres", &lit), ("m.bcres", &model)];
+        std::fs::write(dir.join("a.narc"), narc_bytes(false, true, 0x80, &both)).unwrap();
+        std::fs::write(
+            dir.join("b.narc"),
+            narc_bytes(false, true, 0x80, &both[1..]),
+        )
+        .unwrap();
+        let mut pane = crate::model::ModelPane::open(&f.dir.path().join("project")).unwrap();
+        pane.choose("0000/romfs/a.narc::m.bcres", false);
+        let own = pane.open.as_ref().unwrap().settings.clone();
+        pane.choose_lights(Some(0));
+        assert!(pane.open.as_ref().unwrap().file_light.is_some());
+        pane.choose("0000/romfs/b.narc::m.bcres", false);
+        let open = pane.open.as_ref().unwrap();
+        assert!(open.light_sets.is_empty() && open.file_light.is_none());
+        assert_eq!(open.settings, own);
+    }
+
+    #[test]
     fn how_the_viewer_looks_is_remembered() {
         let f = fixture();
         let mut h = animated_harness(&f);

@@ -13,7 +13,7 @@
 //! constants in place of the stages'. Bones name their parents; vertices stand in the model's
 //! space, also those of a part that hangs on one bone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use citrustool_h3d as h3d;
 
@@ -199,8 +199,8 @@ pub fn places(b: &[u8]) -> Option<Vec<(String, usize, usize)>> {
 
 /// The first section of a model.
 struct Head {
-    /// The textures' and light tables' names, as the file has them.
-    textures: Vec<String>,
+    /// What the light tables are called ([`stem`]), by the hash of the name the file has.
+    tables: HashMap<u32, String>,
     materials: Vec<String>,
     meshes: Vec<String>,
     bones: Vec<Bone>,
@@ -221,6 +221,11 @@ fn head(b: &[u8]) -> Result<Head, ModelError> {
         Ok(out)
     };
     let (_, textures, materials, meshes) = (names()?, names()?, names()?, names()?);
+    let mut tables = HashMap::new();
+    for name in &textures {
+        let known = tables.entry(hash(name));
+        known.or_insert_with(|| stem(name).to_string());
+    }
     // the box and a matrix: the vertices already stand where the model does
     cut.take(4 * (8 + 16))?;
     let (block, tail) = (cut.len()?, cut.len()?);
@@ -270,7 +275,7 @@ fn head(b: &[u8]) -> Result<Head, ModelError> {
         luts.push((hash, words.take(TABLE).collect()));
     }
     Ok(Head {
-        textures,
+        tables,
         materials,
         meshes,
         bones,
@@ -293,9 +298,8 @@ fn stem(name: &str) -> &str {
 }
 
 /// What the light table with this hash is called: its name where the model lists it.
-fn table_name(textures: &[String], wanted: u32) -> String {
-    (textures.iter().find(|n| hash(n) == wanted))
-        .map_or_else(|| format!("{wanted:08x}"), |n| stem(n).to_string())
+fn table_name(tables: &HashMap<u32, String>, wanted: u32) -> String {
+    (tables.get(&wanted)).map_or_else(|| format!("{wanted:08x}"), String::clone)
 }
 
 /// The light tables of a model.
@@ -305,12 +309,7 @@ pub fn luts(b: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
     Ok((head.luts.iter())
         .filter(|(_, words)| words.len() == TABLE)
         // the materials take every table two-sided (register 0x1D0)
-        .map(|(hash, words)| {
-            (
-                table_name(&head.textures, *hash),
-                Lut::of_words(false, words),
-            )
-        })
+        .map(|(hash, words)| (table_name(&head.tables, *hash), Lut::of_words(false, words)))
         .collect())
 }
 
@@ -381,7 +380,7 @@ struct Read {
     priority: u32,
 }
 
-fn material(b: &[u8], textures: &[String]) -> Result<Read, ModelError> {
+fn material(b: &[u8], tables: &HashMap<u32, String>) -> Result<Read, ModelError> {
     let mut cut = Cut { b, at: 0 };
     let name = cut.hashed()?;
     cut.hashed()?;
@@ -481,7 +480,7 @@ fn material(b: &[u8], textures: &[String]) -> Result<Read, ModelError> {
             // red, green and blue lie at the top, downwards
             let shift = 24 - 4 * i;
             (reflection[i] != 0).then(|| LightTable {
-                key: table_name(textures, reflection[i]),
+                key: table_name(tables, reflection[i]),
                 input: (inputs >> shift & 7) as u8,
                 scale: cgfx::table_scale(scales >> shift),
             })
@@ -558,12 +557,21 @@ struct Part {
     index_bytes: usize,
 }
 
-/// The parts of the mesh in the section `b`, each as a mesh of the scene.
+/// How much the meshes of a model hold together.
+#[derive(Default)]
+struct Total {
+    vertices: usize,
+    indices: usize,
+}
+
+/// The parts of the mesh in the section `b`, each as a mesh of the scene; `places` tells where
+/// the materials of a name are.
 fn mesh(
     b: &[u8],
     head: &Head,
     materials: &[Read],
-    total: &mut usize,
+    places: &HashMap<&str, usize>,
+    total: &mut Total,
 ) -> Result<Vec<Mesh>, ModelError> {
     let mut cut = Cut { b, at: 4 };
     let name = text(cut.take(NAME)?);
@@ -609,12 +617,13 @@ fn mesh(
         let end = cut.at;
         // its length counts what fills it up
         let indices = cut.take(part.index_bytes)?;
-        let material = (materials.iter())
-            .position(|m| m.material.name == part.material)
+        let material = *(places.get(part.material.as_str()))
             .ok_or_else(|| bad(format!("{name}: no material {}", part.material)))?;
-        *total += part.indices;
-        if *total > cgfx::MAX_INDICES {
-            return Err(bad("too many triangles"));
+        // the bytes bound neither: a vertex may take one, and becomes many more here
+        total.indices = total.indices.saturating_add(part.indices);
+        total.vertices = total.vertices.saturating_add(part.vertices as usize);
+        if total.indices > cgfx::MAX_INDICES || total.vertices > cgfx::MAX_VERTICES {
+            return Err(bad("too many triangles or vertices"));
         }
         let indices: Vec<u32> = (indices.chunks_exact(2))
             .take(part.indices - part.indices % 3)
@@ -752,7 +761,7 @@ pub fn wants(b: &[u8]) -> Result<Wants, ModelError> {
     let mut out = Wants::default();
     for (name, bytes) in sections(b)? {
         if name == b"material" {
-            let read = material(bytes, &[])?;
+            let read = material(bytes, &HashMap::new())?;
             out.shaders.insert(read.shader);
             (out.textures).extend(read.material.maps.into_iter().flatten().map(|m| m.texture));
         }
@@ -771,7 +780,7 @@ pub fn model(b: &[u8], shaders: &BTreeMap<String, Shader>) -> Result<Model, Mode
     let mut materials = Vec::new();
     let mut missing = Vec::new();
     for (_, bytes) in of(b"material") {
-        let mut read = material(bytes, &head.textures)?;
+        let mut read = material(bytes, &head.tables)?;
         let shader = shaders.get(&read.shader);
         if shader.is_none() && !missing.contains(&read.shader) {
             missing.push(read.shader.clone());
@@ -780,9 +789,13 @@ pub fn model(b: &[u8], shaders: &BTreeMap<String, Shader>) -> Result<Model, Mode
         materials.push(read);
     }
     let mut meshes = Vec::new();
-    let mut total = 0;
+    let mut total = Total::default();
+    let mut places = HashMap::new();
+    for (i, read) in materials.iter().enumerate() {
+        places.entry(read.material.name.as_str()).or_insert(i);
+    }
     for (_, bytes) in of(b"mesh\0\0\0\0") {
-        meshes.extend(mesh(bytes, &head, &materials, &mut total)?);
+        meshes.extend(mesh(bytes, &head, &materials, &places, &mut total)?);
     }
     if materials.len() != head.materials.len() || of(b"mesh\0\0\0\0").count() != head.meshes.len() {
         return Err(bad("its names and its sections do not agree"));
@@ -835,6 +848,40 @@ mod tests {
         assert_eq!(mesh.weights[2], [0.8, 0.2, 0.0, 0.0]);
         // a white constant is no colour of its own
         assert!(mesh.colors.is_empty() && mesh.normals.is_empty());
+    }
+
+    #[test]
+    fn a_mesh_of_too_many_vertices_is_refused() {
+        let whole = gf_model("Fs", "skin");
+        let find = |b: &[u8], what: &[u8]| b.windows(what.len()).position(|w| w == what).unwrap();
+        let at = find(&whole, b"mesh\0\0\0\0") + 0x10;
+        let mut body = whole[at..].to_vec();
+        let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // one byte a vertex for the position, the other inputs fixed
+        for (register, v) in [
+            (0x201, 0),
+            (0x202, 0x401E_0000),
+            (0x204, 0),
+            (0x205, 0x1001_0000),
+        ] {
+            let value = find(&body, &(0xF_0000u32 | register).to_le_bytes()) - 4;
+            put(&mut body, value, v);
+        }
+        let sizes = find(&body, &[3, 0, 0, 0, 3, 0, 0, 0]);
+        let with = |n: usize| {
+            let mut body = body[..sizes + 16].to_vec();
+            for (k, v) in [n as u32, 0, n as u32, 0].into_iter().enumerate() {
+                put(&mut body, sizes + 4 * k, v);
+            }
+            body.resize(sizes + 16 + n, 0);
+            let mut b = whole[..at].to_vec();
+            put(&mut b, at - 8, body.len() as u32);
+            b.extend(body);
+            model(&b, &BTreeMap::new())
+        };
+        assert_eq!(with(16).unwrap().meshes[0].positions.len(), 16);
+        let why = with(cgfx::MAX_VERTICES + 1).unwrap_err().to_string();
+        assert!(why.contains("too many"), "{why}");
     }
 
     #[test]

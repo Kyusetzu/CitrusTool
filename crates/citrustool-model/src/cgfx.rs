@@ -25,7 +25,7 @@ pub(crate) const MAX_BONES: usize = 4096;
 const SEGMENT_SCALE: u32 = 1 << 5;
 /// Where a bone holds its billboard mode: after its three matrices (local, world, inverse).
 const BILLBOARD: usize = 0xD4;
-const MAX_VERTICES: usize = 1 << 22;
+pub(crate) const MAX_VERTICES: usize = 1 << 22;
 /// Indices of one model. The largest real model has far fewer; lists that point at one big part
 /// many times must not unpack to more than this.
 pub(crate) const MAX_INDICES: usize = 1 << 24;

@@ -1293,6 +1293,34 @@ mod tests {
         assert_eq!(view.own_files.2, 0);
     }
 
+    /// A Pokemon model that is packed on its own opens in the model view as others do; one of a
+    /// version that is not read opens in hex, packed or not.
+    #[test]
+    fn packed_pokemon_models_reach_the_model_view() {
+        use citrustool_texture::lz11::compress;
+        let model = citrustool_model::testing::gf_model("Fs", "skin");
+        let mut later = model.clone();
+        later[..4].copy_from_slice(&0x1504_1213u32.to_le_bytes());
+        let (packed, unread) = (compress(&model), compress(&later));
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[
+                ("a.bin", &model),
+                ("b.bin", &packed),
+                ("c.bin", &later),
+                ("d.bin", &unread),
+            ],
+        );
+        let f = garc_fixture(&sarc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        let there = ["a.bin", "b.bin", "c.bin", "d.bin"].map(|n| view.model_files.contains(&at(n)));
+        assert_eq!(there, [true, true, false, false]);
+    }
+
     /// A DARC's own images are its textures' entries, not texture files of their own: the GUI
     /// lists the same texture files as CitrusTool-Texture does, an old `_LZ.bin` DARC included.
     #[test]

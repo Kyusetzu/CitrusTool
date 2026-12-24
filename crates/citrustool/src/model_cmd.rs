@@ -21,7 +21,9 @@ use citrustool_model::render::{
 };
 use citrustool_model::scene::Model;
 
-use crate::front::model::{batch_summary, describe, export_summary, facts, import_summary};
+use crate::front::model::{
+    batch_summary, describe, export_summary, facts, import_summary, missing_textures,
+};
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -664,6 +666,9 @@ pub fn list_animations(dir: &Path, file: &str, name: Option<&str>) -> Result<Str
     let index = project.animation_index();
     let near = project.animations_near(file);
     let mut out = String::new();
+    if let Some(note) = near.note() {
+        out.push_str(&format!("Note: {note}\n"));
+    }
     for model in chosen(&project, file, name)? {
         let choices = index.for_model(&model, file, &near);
         out.push_str(&format!(
@@ -717,6 +722,16 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     let playing: Vec<&Animation> = animation.iter().flat_map(|(_, list)| list).collect();
     let more = pose::texture_names(&playing);
     let textures = project.textures_and(file, &[&model], &more, Some(&index))?;
+    let mut without = missing_textures(&model, &textures);
+    for name in &more {
+        if !textures.map.contains_key(name) && !without.contains(name) {
+            without.push(name.clone());
+        }
+    }
+    let without = match without.is_empty() {
+        true => String::new(),
+        false => format!("Textures found nowhere: {}\n", without.join(", ")),
+    };
     let mut settings = Settings {
         antialias: flags.antialias.clamp(1, 4),
         wireframe: flags.wireframe,
@@ -795,7 +810,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         })?;
         write_png(out, &png)?;
         return Ok(format!(
-            "{}: {} of {} drawn to {}\n",
+            "{}: {} of {} drawn to {}\n{without}",
             model.name,
             count(frames, "frame", "frames"),
             info.name,
@@ -813,7 +828,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
             write_png(&out.join(format!("frame_{frame:04}.png")), &draw(&posed)?)?;
         }
         return Ok(format!(
-            "{}: {} of {} drawn to {}\n",
+            "{}: {} of {} drawn to {}\n{without}",
             model.name,
             count(frames, "frame", "frames"),
             info.name,
@@ -822,7 +837,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     }
     write_png(out, &draw(&posed)?)?;
     Ok(format!(
-        "{}: {}\nDrawn to {}\n",
+        "{}: {}\n{without}Drawn to {}\n",
         model.name,
         facts(&model),
         out.display()
