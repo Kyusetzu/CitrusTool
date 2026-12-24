@@ -522,7 +522,7 @@ fn side(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, height: f32) {
             });
         });
     if let Some((name, text)) = done {
-        pane.change_course(|e| e.set(layer, n, name, &text));
+        pane.set_course_value(spot, name, &text);
     }
     let go = |pane: &mut TextPane, layer: Layer, n: usize| {
         if let Some(map) = &mut pane.map {
@@ -606,9 +606,6 @@ fn foot(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
             ui.label(RichText::new(line).color(roles.warning));
         }
         None => {}
-    }
-    if let Some(map) = pane.map.as_mut().filter(|_| restore) {
-        map.status = None;
     }
     if save {
         pane.save_plain();
@@ -1022,7 +1019,37 @@ mod tests {
         h.get_by_label_contains("Saved to the project");
         h.get_by_label_contains("Not taken over: course layout: object: a whole number");
         assert_eq!(saved_object(&f), Some(101));
+        // said once, and not of a value that was right in the end
+        type_in(&mut h, "object", "99999999");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        h.get_by_label_contains("a whole number from 0 to 65535");
+        h.get_by_label("Expert").click();
+        h.run_steps(3);
+        let plain = h.state_mut().texts[0].plain.as_mut().unwrap();
+        plain.text = plain.text.replace("\n0,101,", "\n0,107,");
+        h.run_steps(2);
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        assert_eq!(saved_object(&f), Some(107));
+        h.get_by_label_contains("Saved to the project");
+        assert!(h.query_by_label_contains("Not taken over").is_none());
+        h.get_by_label("Simple").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("a whole number from").is_none());
+        // nor of an entry that could not be taken away
+        let from = on_screen(&mut h, Layer::Drivers, 1, 0);
+        drag(&mut h, from, from + vec2(-30.0, -20.0));
+        choose(&mut h, Layer::Respawns, 0);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(2);
+        h.get_by_label_contains("leads to it");
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Saved to the project");
+        assert!(h.query_by_label_contains("Not taken over").is_none());
         // a value that is taken over puts it away
+        choose(&mut h, Layer::Objects, 0);
         type_in(&mut h, "object", "102");
         h.get_by_label("Save to project").click();
         h.run_steps(3);

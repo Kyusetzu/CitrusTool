@@ -149,6 +149,22 @@ pub enum Status {
     Error(String),
 }
 
+impl Status {
+    /// This one and then `other`; an error where one of them is.
+    fn and(self, other: Status) -> Status {
+        let wrong = matches!(self, Status::Error(_)) || matches!(other, Status::Error(_));
+        let text = |s| match s {
+            Status::Info(text) | Status::Error(text) => text,
+        };
+        let both = format!("{}. {}", text(self), text(other));
+        if wrong {
+            Status::Error(both)
+        } else {
+            Status::Info(both)
+        }
+    }
+}
+
 /// The workbench form of the selection: unpacking a title or building a project.
 #[derive(Debug, Clone)]
 pub enum Form {
@@ -516,6 +532,8 @@ pub struct GuiState {
     /// What the last Setup action did, for the setup sheet.
     pub setup_result: Option<Status>,
     pub status: Option<Status>,
+    /// What saves in the background have to say while an action runs: it comes after that.
+    said: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
     /// Where the report view should jump on the next frame.
@@ -758,6 +776,7 @@ impl GuiState {
             pane: Pane::Job,
             setup_result: None,
             status: None,
+            said: None,
             run_now: false,
             scroll_to: None,
             search: Search::default(),
@@ -1882,10 +1901,27 @@ impl GuiState {
                 let path = pane.open.as_ref().map(|a| &a.path);
                 o.project == pane.project && path.is_some() && o.path.as_ref() == path
             });
-            if let Some(said) = pane.step_saves(shown) {
-                self.status = Some(said);
+            if let Some(new) = pane.step_saves(shown) {
+                self.said = Some(match self.said.take() {
+                    Some(said) => said.and(new),
+                    None => new,
+                });
             }
         }
+        let ran = self.job.is_some();
+        self.step_job();
+        if self.job.is_none()
+            && let Some(said) = self.said.take()
+        {
+            self.status = Some(match self.status.take().filter(|_| ran) {
+                Some(result) => said.and(result),
+                None => said,
+            });
+        }
+    }
+
+    /// Takes the result of a finished action.
+    fn step_job(&mut self) {
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;

@@ -79,6 +79,8 @@ pub struct CourseMap {
     /// A field that is being typed in: whose, which column, what.
     pub typed: Option<(Spot, &'static str, String)>,
     pub status: Option<Status>,
+    /// Why what was typed last was not taken over, until the course changes.
+    refused: Option<String>,
     desk: Arc<Mutex<Desk>>,
     asked: Option<Asked>,
     drawn: Option<(Asked, egui::TextureHandle)>,
@@ -125,6 +127,7 @@ impl CourseMap {
             drag: None,
             typed: None,
             status: None,
+            refused: None,
             desk: Arc::default(),
             asked: None,
             drawn: None,
@@ -171,9 +174,18 @@ impl CourseMap {
         self.edit = edit;
         self.drag = None;
         self.typed = None;
+        self.status = None;
+        self.refused = None;
         if before.is_none() || self.like_chosen() != before {
             self.chosen = None;
         }
+    }
+
+    /// The file is written with `text`, or put back: why what was typed last is not in it, if the
+    /// course has not changed since. Nothing else that went wrong before counts any more.
+    pub fn take_refused(&mut self, text: &str) -> Option<String> {
+        self.status = None;
+        self.refused.take().filter(|_| self.text == text)
     }
 
     /// Takes over `text`, which `read` makes entries of, where it is another one than before.
@@ -214,6 +226,7 @@ impl CourseMap {
                 self.keep();
                 self.text = text;
                 self.status = None;
+                self.refused = None;
                 true
             }
             Err(e) => {
@@ -448,10 +461,21 @@ impl TextPane {
             }
         };
         if result.is_some() {
-            map.status = None;
+            (map.status, map.refused) = (None, None);
             self.course_changed();
         }
         result
+    }
+
+    /// Takes what was typed for the value `name` of an entry into the open course.
+    pub fn set_course_value(&mut self, spot: Spot, name: &str, text: &str) {
+        let set = self.change_course(|e| e.set(spot.layer, spot.n, name, text));
+        if set.is_none()
+            && let Some(map) = &mut self.map
+            && let Some(Status::Error(why)) = &map.status
+        {
+            map.refused = Some(why.clone());
+        }
     }
 
     /// Takes over what is typed in a field beside the map, before its place is left.
@@ -461,7 +485,7 @@ impl TextPane {
         let current =
             (self.plain.as_ref()).is_some_and(|p| p.path == map.path && p.text == map.text);
         if let Some((s, name, text)) = map.typed.take().filter(|_| current) {
-            self.change_course(|e| e.set(s.layer, s.n, name, &text));
+            self.set_course_value(s, name, &text);
         }
     }
 
@@ -507,7 +531,6 @@ impl TextPane {
             map.redo.push(now);
         }
         map.take((self.text.course_with(&map.path, &text)).map_err(|e| e.to_string()));
-        map.status = None;
         open.text = text;
         open.status = None;
     }

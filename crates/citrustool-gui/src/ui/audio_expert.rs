@@ -2935,6 +2935,34 @@ mod tests {
             h.run_steps(3);
             h.get_by_label("Not saved: it plays no note");
         }
+        // while an action runs it waits for its end
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.run_steps(3);
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out));
+        h.state_mut().back_to_the_path();
+        h.run_steps(3);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        h.state_mut().run_now = false;
+        h.state_mut().start("verify", move |_| {
+            wait.recv().ok();
+            anyhow::bail!("not now")
+        });
+        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+        crate::close_step(h.state_mut(), false);
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("Not saved").is_none());
+        go.send(()).unwrap();
+        for _ in 0..2000 {
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.state_mut().tick();
+        }
+        h.run_steps(2);
+        h.get_by_label("Not saved: it plays no note. verify: failed");
     }
 
     #[test]

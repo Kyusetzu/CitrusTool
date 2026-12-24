@@ -31,6 +31,8 @@ const MAX_TAIL: usize = 10 * RATE as usize / FRAME;
 const FADE: usize = RATE as usize / 2;
 /// Over how many samples the end of a round goes over into its start.
 const SEAM: usize = 512;
+/// Up to which value of its samples nobody hears a song.
+const FAINT: u16 = 4;
 /// Samples before and after a wave that reading between samples needs.
 const BEFORE: usize = 1;
 const AFTER: usize = 2;
@@ -1024,6 +1026,7 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     let mut channels = [Vec::new(), Vec::new()];
     let (mut tick, mut fraction) = (0u64, 0f64);
     let (mut second, mut tail, mut cut, mut stands) = (None, 0, false, false);
+    let mut stays = false;
     let mut frames = 0;
     'song: loop {
         if frames % 64 == 0 && (with.stop)() {
@@ -1071,7 +1074,8 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
             }
             tail += 1;
             // one that a track holds for ever has had its time
-            if tail > MAX_TAIL || s.voices.iter().any(Voice::stays) {
+            stays = s.voices.iter().any(Voice::stays);
+            if tail > MAX_TAIL || stays {
                 cut = true;
                 break;
             }
@@ -1119,7 +1123,26 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
         }
     }
     let looped = second.map(|at| (at, len));
-    let looped = looped.filter(|(from, to)| from < to && !cut && !stands);
+    let mut looped = looped.filter(|(from, to)| from < to && !cut && !stands);
+    // a note that is only held and has faded away long ago is no sound: neither does it go round
+    // nor go on
+    let loud = |v: &i16| v.unsigned_abs() > FAINT;
+    let idle = looped.filter(|&(from, to)| !channels.iter().any(|c| c[from..to].iter().any(loud)));
+    if idle.is_some() || stays {
+        let last = channels
+            .iter()
+            .filter_map(|c| c.iter().rposition(loud))
+            .max();
+        let end = match (last, idle) {
+            (Some(last), _) => last + 1,
+            (None, Some((from, _))) => from,
+            (None, None) => len,
+        };
+        if idle.is_some() || len - end > FADE {
+            channels.iter_mut().for_each(|c| c.truncate(end));
+        }
+        looped = looped.filter(|_| idle.is_none());
+    }
     if let Some((from, to)) = looped {
         // what the first round left sounding does not lie as what the second leaves does: the
         // end goes over into how the first one ended
@@ -1670,6 +1693,41 @@ mod tests {
         let h = heard(vec![note(0, 60, 127, 0)], 2 * SECOND);
         near(h.channels[0].len() as f64, 2.0 * f64::from(RATE), 500.0);
         assert_eq!(h.channels[0].last(), Some(&0), "faded out");
+    }
+
+    #[test]
+    fn a_held_note_that_has_faded_away_is_over() {
+        // it falls to nothing by itself, and nothing lets it go
+        let mut faded = region();
+        faded.envelope = Some([127, 110, 0, 0, 127]);
+        let tone = wave(440.0, None);
+        let play = |looped, region: &Region| {
+            let run = Run {
+                acts: vec![note(0, 60, 127, 0), set(20 * SECOND, 0xC4, 0, 0)],
+                end: 10 * SECOND,
+                looped,
+            };
+            with(&run, region, &tone)
+        };
+        let round = Some((0, 10 * SECOND));
+        for looped in [None, round] {
+            let h = play(looped, &faded);
+            assert_eq!(h.looped, None);
+            let len = h.channels[0].len();
+            assert!((1000..3 * RATE as usize).contains(&len), "{len}");
+            assert!(h.channels.iter().all(|c| c.len() == len));
+        }
+        // one that is held as loud as before goes round
+        let h = play(round, &region());
+        assert!(h.looped.is_some());
+        near(h.channels[0].len() as f64, 20.0 * f64::from(RATE), 500.0);
+        // and what is silent from the start keeps its length
+        let mut silent = region();
+        silent.volume = Some(0);
+        let h = play(round, &silent);
+        assert_eq!(h.looped, None);
+        near(h.channels[0].len() as f64, 10.0 * f64::from(RATE), 500.0);
+        assert!(h.notes[0].contains("nothing is heard"), "{:?}", h.notes);
     }
 
     #[test]

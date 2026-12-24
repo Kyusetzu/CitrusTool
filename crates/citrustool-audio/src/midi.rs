@@ -455,6 +455,8 @@ struct Player<'a> {
     parts: Vec<Part>,
     /// The whole song's dials, as [`Part::dials`].
     song: Part,
+    /// Its tempo: from which tick on how many ticks a second.
+    pace: Vec<(u64, f64)>,
     steps: usize,
     /// The commands run.
     time: u64,
@@ -607,6 +609,7 @@ fn player<'a>(seq: &'a Sequence, start: u32, with: &Setup<'a>) -> Result<Player<
         tracks: (0..TRACKS).map(|_| None).collect(),
         parts: (0..TRACKS).map(|_| Part::default()).collect(),
         song: Part::default(),
+        pace: Vec::new(),
         steps: 0,
         time: 0,
         events: 0,
@@ -707,6 +710,7 @@ impl Player<'_> {
             asked: self.asked.clone(),
         };
         if loops.is_empty() {
+            whole.remarks.extend(self.endless_notes(once));
             return Ok(whole);
         }
         whole.looped = self.round(&loops, ended, heard);
@@ -717,6 +721,8 @@ impl Player<'_> {
         };
         // the tracks go on for as long as something sounds that they change
         self.run_on(whole.end);
+        // what the sequence itself ends in a later round does not go on
+        whole.remarks.extend(self.endless_notes(once));
         Ok(whole)
     }
 
@@ -742,8 +748,7 @@ impl Player<'_> {
         for len in together.into_iter().chain([longest]) {
             round = self.round_of(len, from, ended, heard);
             // one that nobody would hear to its end is none
-            let most = self.ticks(MOST);
-            if round.is_none_or(|(from, to)| 2 * to - from <= most) {
+            if round.is_none_or(|(from, to)| self.seconds(2 * to - from) <= MOST) {
                 break;
             }
         }
@@ -776,8 +781,13 @@ impl Player<'_> {
         if silent && !parts.any(|(i, p)| p.notes.iter().any(|n| goes_on(i, n))) {
             return None;
         }
+        // as many of them as make a piece that can be heard going round
+        let least = if silent { self.ticks(HELD) } else { SHORT };
+        let longer = len * least.div_ceil(len);
         if !heard {
-            return Some((base, base + len));
+            // a file ends after the one round, and what is held with it
+            let to = base + if silent { longer } else { len };
+            return self.run_on(to).then_some((base, to));
         }
         // the round starts once what began before it, and does not begin again, is over
         let mut over = base + 1;
@@ -788,18 +798,35 @@ impl Player<'_> {
                 over = over.max(n.end.min(n.over).saturating_sub(again));
             }
         }
-        // as many of them as make a piece that can be heard going round
-        let least = if silent { self.ticks(HELD) } else { SHORT };
-        len *= least.div_ceil(len);
+        len = longer;
         let start = base + (over - base).div_ceil(len) * len;
         self.run_on(start + len).then_some((start - len, start))
     }
 
-    /// How many ticks so many seconds are now.
-    fn ticks(&mut self, seconds: f64) -> u64 {
+    /// How many ticks a second has now.
+    fn pace_now(&mut self) -> f64 {
         let quarter = f64::from(self.at(0, Dial::Quarter).max(1));
         let tempo = f64::from(self.at(0, Dial::Tempo).max(1));
-        (seconds * tempo * quarter / 60.0).clamp(1.0, 1e6) as u64
+        tempo * quarter / 60.0
+    }
+
+    /// How many ticks so many seconds are now.
+    fn ticks(&mut self, seconds: f64) -> u64 {
+        (seconds * self.pace_now()).clamp(1.0, 1e6) as u64
+    }
+
+    /// How many seconds the song takes to the tick `to`, as far as it has run.
+    fn seconds(&self, to: u64) -> f64 {
+        let first = f64::from(Dial::Tempo.start()) * f64::from(Dial::Quarter.start()) / 60.0;
+        let (mut from, mut pace, mut seconds) = (0, first, 0.0);
+        let mut changes = self.pace.clone();
+        changes.sort_by_key(|c| c.0);
+        for (tick, next) in changes.into_iter().chain([(to, 0.0)]) {
+            let tick = tick.min(to);
+            seconds += (tick - from) as f64 / pace;
+            (from, pace) = (tick, next);
+        }
+        seconds
     }
 
     fn value(&mut self, t: &Track, v: Value) -> i32 {
@@ -1312,6 +1339,10 @@ impl Player<'_> {
 
     fn turn(&mut self, i: usize, tick: u64, dial: Dial, to: i32) {
         self.part(i, dial).dials.insert(dial, to);
+        if matches!(dial, Dial::Tempo | Dial::Quarter) {
+            let pace = self.pace_now();
+            self.pace.push((tick, pace));
+        }
         let to7 = to.clamp(0, 127) as u8;
         let control = |n: u8, v: u8| vec![0xB0, n, v];
         let message = match dial {
@@ -1497,17 +1528,6 @@ impl Player<'_> {
                 count(self.guessed, "note plays", "notes play")
             ));
         }
-        let notes_of = |p: &Part| {
-            let held = p.notes.iter().filter(|n| n.hold == Some(Hold::Wave));
-            held.count()
-        };
-        let held: usize = self.parts.iter().map(notes_of).sum();
-        if held > 0 {
-            notes.push(format!(
-                "{} until the game stops it: here for {HELD} seconds, or as long as the rest plays",
-                count(held, "note goes on", "notes go on, each")
-            ));
-        }
         let endless = self.tracks.iter().flatten().filter(|t| t.endless).count();
         if endless > 0 {
             notes.push(format!(
@@ -1516,6 +1536,19 @@ impl Player<'_> {
             ));
         }
         notes
+    }
+
+    /// What there is to say of the notes up to the tick `until` that nothing has ended.
+    fn endless_notes(&self, until: u64) -> Option<String> {
+        let notes = self.parts.iter().flat_map(|p| &p.notes);
+        let held = notes.filter(|n| n.hold == Some(Hold::Wave) && n.at < until);
+        match held.count() {
+            0 => None,
+            n => Some(format!(
+                "{} until the game stops it: here for {HELD} seconds, or as long as the rest plays",
+                count(n, "note goes on", "notes go on, each")
+            )),
+        }
     }
 }
 
@@ -1748,7 +1781,7 @@ mod tests {
         let s = seq::read(&cseq_bytes(&b, &[])).unwrap();
         let file = write(&s, 0, &with(&|_| Wave::GoesOn, &[])).unwrap();
         let marks: Vec<u64> = (markers(&midi_events(&file.bytes).1).iter().map(|m| m.0)).collect();
-        assert_eq!(marks, [0, 24]);
+        assert_eq!(marks, [0, 960]);
         // a wave that ends has long been over
         let song_ = ran(&b, &|_| Wave::Ends(1.0), &[]);
         assert_eq!((song_.bytes.end, song_.bytes.looped), (96, None));
@@ -1770,7 +1803,19 @@ mod tests {
         assert!(song_.bytes.acts.last().unwrap().tick >= 1896);
         assert!(song_.notes[0].starts_with("1 note goes on until the game stops it"));
         let (marks, offs) = written(&b, &|_| Wave::GoesOn);
-        assert_eq!((marks, offs), (vec![0, 48], vec![48]));
+        assert_eq!((marks, offs), (vec![0, 960], vec![960]));
+        // however short the round is
+        let b = [0xC7, 0, 60, 100, 0, 0x80, 1, 0x89, 0, 0, 5, 0xFF];
+        let (marks, offs) = written(&b, &|_| Wave::GoesOn);
+        assert_eq!((marks, offs), (vec![0, 960], vec![960]));
+        // one voice alone, which every round takes over: nothing goes on by itself
+        let b = [0xB2, 1, 0xC7, 0, 60, 100, 0, 0x80, 48, 0x89, 0, 0, 4, 0xFF];
+        let song_ = ran(&b, &|_| Wave::GoesOn, &[]);
+        assert!(
+            song_.bytes.looped.is_some() && song_.notes.is_empty(),
+            "{:?}",
+            song_.notes
+        );
         // the track stops at such a note, and another moves on (at 15)
         let other = [
             0x88, 1, 0, 0, 12, 60, 100, 48, 0x89, 0, 0, 5, 62, 100, 0, 0xFF,
@@ -1850,6 +1895,20 @@ mod tests {
         let song_ = ran(&two, &|_| Wave::Unknown, &[]);
         assert_eq!(song_.bytes.looped, Some((0, 6912)));
         assert_eq!(written(&two, &|_| Wave::Unknown).0, [0, 6912]);
+        // 17280 and (at 24) 11520 ticks, 6 minutes together: slower in the last bar only
+        let slows = [
+            0x88, 1, 0, 0, 24, 0xE1, 0, 120, 60, 100, 0x81, 0x85, 0x40, 0xE1, 0, 80, 62, 100, 0x81,
+            0x40, 0x89, 0, 0, 5, 64, 100, 0xDA, 0, 0x89, 0, 0, 24, 0xFF,
+        ];
+        let song_ = ran(&slows, &|_| Wave::Unknown, &[]);
+        assert_eq!(song_.bytes.looped, Some((0, 34_560)));
+        // the first two, faster in the last bar: still too long
+        let hurries = [
+            0x88, 1, 0, 0, 23, 0xE1, 0, 120, 60, 100, 0xB4, 0x40, 0xE1, 0, 200, 62, 100, 0x81,
+            0x40, 0x89, 0, 0, 5, 64, 100, 0xB0, 0, 0x89, 0, 0, 23, 0xFF,
+        ];
+        let song_ = ran(&hurries, &|_| Wave::Unknown, &[]);
+        assert_eq!(song_.bytes.looped, Some((0, 6912)));
     }
 
     #[test]
@@ -2206,9 +2265,9 @@ mod tests {
             ends(&[0xC8, 1, 24, 100, 12, 0x80, 8, 0xC8, 0, 0x80, 8, 0xFF]),
             [20]
         );
-        // over a loop as long as the song is
+        // over a loop without end: ten seconds of it
         let round = [0xC8, 1, 24, 100, 12, 0xD4, 0, 0x80, 30, 0xFC, 0xFF];
-        assert_eq!(ends(&round), [42]);
+        assert_eq!(ends(&round), [12 + 960]);
     }
 
     #[test]
