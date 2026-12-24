@@ -258,8 +258,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// and textures, parameter tables, the streams of Mario Golf. 11: archive fonts (BCFNA) and videos
 /// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
 /// pictures as tables, course layouts (KMP). 14: collision (KCL). 15: 2D
-/// bundles.
-pub const VERDICT_JUDGE: u32 = 15;
+/// bundles. 16: motions of Pokémon games, visibility animations read in every version of BCH.
+pub const VERDICT_JUDGE: u32 = 16;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -542,6 +542,15 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
             let mut k = FileKind::new(Category::Model, "KCL");
             let n = citrustool_model::kcl::triangles(head)?;
             k.detail = counts(&[(n as u32, "triangle", "triangles")]);
+            k
+        }
+        _ if citrustool_model::gfmotion::is_motions(head, len) => {
+            let mut k = FileKind::new(Category::Animation, "GF motions");
+            let (motions, bones) = citrustool_model::gfmotion::counts(head, len)?;
+            k.detail = counts(&[
+                (motions as u32, "motion", "motions"),
+                (bones as u32, "bone", "bones"),
+            ]);
             k
         }
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
@@ -888,10 +897,7 @@ fn bch(head: &[u8], len: u64) -> FileKind {
     // counts are the file's own words: a hostile one must not overflow
     let animations = moving.clone().map(n).fold(0u32, u32::saturating_add);
     let listed = |i: usize, slot: Slot| {
-        moving.contains(&i)
-            && (citrustool_h3d::animation_listing(compat, slot).is_some()
-                || citrustool_h3d::support(compat, slot) == Support::Read
-                || i == 10)
+        moving.contains(&i) && (citrustool_h3d::support(compat, slot) == Support::Read || i == 10)
     };
     let partly = count.iter().enumerate().any(|(i, &(slot, items))| {
         items > 0 && citrustool_h3d::support(compat, slot) != Support::Read && !listed(i, slot)
@@ -966,6 +972,7 @@ pub const FORMATS: &[&str] = &[
     "MOFLEX",
     "BCH",
     "KCL",
+    "GF motions",
     "SHBIN",
     "PTCL",
     "Yaz0",
@@ -1231,6 +1238,13 @@ mod tests {
         detect_bytes(name, head, &[], head.len() as u64)
     }
 
+    /// A pack of one motion of two bones.
+    fn gf_moves() -> Vec<u8> {
+        use citrustool_model::testing::{GfChannel, gf_motion, gf_motions};
+        let motion = gf_motion(4, &vec![GfChannel::Rest; 9]);
+        gf_motions(&[(0, "hips"), (1, "arm")], &[Some(motion)])
+    }
+
     #[test]
     fn gf_text_is_tagged_by_its_header_and_size() {
         let bytes = citrustool_text::testing::gf_text(&["one", "two"]);
@@ -1491,6 +1505,13 @@ mod tests {
             (Category::Model, "KCL, 4 triangles")
         );
         assert_eq!((k.category, k.describe().as_str()), (Category::Text, "KMP"));
+        let moves = gf_moves();
+        let g = kind("a.bin", &moves).unwrap();
+        assert_eq!(
+            (g.category, g.describe().as_str()),
+            (Category::Animation, "GF motions, 1 motion, 2 bones")
+        );
+        assert!(kind("a.bin", &moves[..moves.len() - 4]).is_none());
         let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
         assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
         for (sound, says) in [
@@ -1525,6 +1546,7 @@ mod tests {
         kinds.push(kind("x", &course).unwrap());
         let ground = citrustool_model::testing::kcl_bytes(false);
         kinds.push(kind("x", &ground).unwrap());
+        kinds.push(kind("x", &gf_moves()).unwrap());
         kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
         for codec in [
             citrustool_archive::lz10::compress,
@@ -2027,8 +2049,8 @@ mod tests {
         );
     }
 
-    /// The tag of a BCH follows the gate table of `citrustool-h3d` ([`citrustool_h3d::support`]
-    /// and [`citrustool_h3d::animation_listing`]): a change to the table changes what the kept
+    /// The tag of a BCH follows the gate table of `citrustool-h3d` ([`citrustool_h3d::support`]): a
+    /// change to the table changes what the kept
     /// kinds say, so it must come with a bump of every kind cache.
     #[test]
     fn the_kind_cache_versions_pin_the_bch_gate_table() {
@@ -2047,22 +2069,19 @@ mod tests {
                 if citrustool_h3d::support(compat, slot) == Support::Read {
                     read.push(format!("{compat:02x}:{k}"));
                 }
-                if let Some(l) = citrustool_h3d::animation_listing(compat, slot) {
-                    read.push(format!("{compat:02x}:{k}{l:?}"));
-                }
             }
         }
         let (rules, nested) = crate::front::archives::rule_versions();
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                20,
-                18,
-                15,
-                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
-                 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
-                 20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
-                 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
+                21,
+                19,
+                16,
+                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
+                 07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
+                 20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \
+                 22:3 22:4 22:5 22:7 22:8 22:9 22:10"
             ),
             "the gate table changed: bump RULES, NESTED_RULES and VERDICT_JUDGE"
         );

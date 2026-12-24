@@ -179,6 +179,9 @@ pub struct TextureMap {
     pub mapping: Mapping,
     /// Which of the mesh's UV sets.
     pub uv_set: usize,
+    /// Which of the material's three texture coordinates the unit takes: the transform below is
+    /// that coordinate's, so two units may share one.
+    pub coordinate: usize,
     pub scale: [f32; 2],
     pub rotation: f32,
     pub translation: [f32; 2],

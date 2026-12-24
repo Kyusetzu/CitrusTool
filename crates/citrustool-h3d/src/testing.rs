@@ -81,8 +81,8 @@ pub enum DataPointer {
     PastDataEnd(u32),
 }
 
-/// An animation item (survey §9.1) of slot `slot` (8 to 13): 24 bytes, 40 in slot 11 and 36
-/// in slot 12.
+/// An animation item (survey §9.1) of slot `slot` (8 to 13): 24 bytes, 32 in slot 9, 40 in slot
+/// 11 and 36 in slot 12.
 #[derive(Debug, Clone)]
 pub struct AnimSpec {
     pub slot: u8,
@@ -91,6 +91,8 @@ pub struct AnimSpec {
     pub elements: Vec<ElementSpec>,
     /// More entries of the element table, each naming the first element again.
     pub repeat: usize,
+    /// The texture names of a material animation (slot 9).
+    pub textures: Vec<String>,
 }
 
 /// An element (survey §9.2): its name (none when empty), target code, value type, channel
@@ -121,6 +123,10 @@ pub enum WordSpec {
         end: f32,
         values: Vec<f32>,
     },
+    /// A word as it is, not relocated.
+    Word(u32),
+    /// A kind-0 offset to bytes (type 8).
+    Bytes(Vec<u8>),
 }
 
 /// A curve (survey §9.3). Each key is (frame, value, in-slope, out-slope) as the format stores
@@ -329,6 +335,45 @@ pub struct MaterialSpec {
     pub luts: [Option<(String, String)>; 6],
     /// Whether the list also sets the blend colour (register 0x103).
     pub blend_register: bool,
+    /// Texture coordinates 0 to 2; one of scale 0 is unused.
+    pub coords: [CoordSpec; 3],
+    /// Whether the list holds the coordinates' matrices and sources (uniforms 10 to 19), as
+    /// every file's does.
+    pub uniforms: bool,
+}
+
+/// A texture coordinate record: style, mapping, scale, rotation and translation, and the mesh's
+/// set it comes from (or 3 to 5 for what the game makes).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoordSpec {
+    pub style: u8,
+    pub mapping: u8,
+    pub scale: [f32; 2],
+    pub rotation: f32,
+    pub translation: [f32; 2],
+    pub source: f32,
+}
+
+impl CoordSpec {
+    /// Untouched coordinates of set `source`.
+    pub fn plain(source: f32) -> CoordSpec {
+        CoordSpec {
+            scale: [1.0; 2],
+            source,
+            ..CoordSpec::default()
+        }
+    }
+
+    /// The matrix by the Maya formula, two rows of (x, y, offset): all these specs are style 0.
+    pub fn rows(&self) -> [[f32; 3]; 2] {
+        assert_eq!(self.style, 0);
+        let ([sx, sy], [tx, ty]) = (self.scale, self.translation);
+        let (sin, cos) = self.rotation.sin_cos();
+        [
+            [sx * cos, -sx * sin, sx * (0.5 * sin - 0.5 * cos + 0.5 - tx)],
+            [sy * sin, sy * cos, sy * (-0.5 * sin - 0.5 * cos + 0.5 - ty)],
+        ]
+    }
 }
 
 impl Default for MaterialSpec {
@@ -353,6 +398,8 @@ impl Default for MaterialSpec {
             sampling: 0,
             luts: Default::default(),
             blend_register: false,
+            coords: [CoordSpec::default(); 3],
+            uniforms: false,
         }
     }
 }
@@ -787,6 +834,7 @@ pub fn scene(
                 .enumerate()
             {
                 let size = match slot {
+                    9 => 32,
                     11 => 40,
                     12 => 36,
                     _ => 24,
@@ -927,6 +975,39 @@ fn write_params(o: &mut Out, compat: u8, at: usize, m: &MaterialSpec) {
     ]);
     if m.blend_register {
         cmds.push(cmd(0x103, m.blend_color));
+    }
+    for (i, c) in m.coords.iter().enumerate() {
+        let record = f(12) + 24 * i;
+        o.put(record, u32::from(c.style) << 8 | u32::from(c.mapping) << 16);
+        o.floats(
+            record + 4,
+            &[
+                c.scale[0],
+                c.scale[1],
+                c.rotation,
+                c.translation[0],
+                c.translation[1],
+            ],
+        );
+    }
+    if m.uniforms {
+        // four numbers each, the last one first
+        let words = |v: [f32; 4]| v.map(f32::to_bits).into_iter().rev().collect::<Vec<u32>>();
+        let mut rows = Vec::new();
+        for (i, c) in m.coords.iter().enumerate() {
+            let used = c.scale != [0.0; 2];
+            let [u, v] = if used { c.rows() } else { [[0.0; 3]; 2] };
+            rows.extend(words([u[0], u[1], 0.0, u[2]]));
+            rows.extend(words([v[0], v[1], 0.0, v[2]]));
+            if i < 2 {
+                rows.extend(words([0.0, 0.0, if used { 1.0 } else { 0.0 }, 0.0]));
+            }
+        }
+        cmds.extend(upload(11, &rows));
+        let [a, b] = [m.coords[0].translation, m.coords[1].translation];
+        cmds.extend(upload(19, &words([a[0], a[1], b[0], b[1]])));
+        let [a, b, c] = m.coords.map(|c| c.source);
+        cmds.extend(upload(10, &words([a, b, c, 0.0])));
     }
     o.list(f(200), &cmds);
     if !old {
@@ -1332,6 +1413,23 @@ pub fn model_scene() -> Scene {
     }
 }
 
+/// [`model_scene`] as files have their texture coordinates: 0 at rest, 1 moved, 2 not used, and
+/// their matrices in the command list.
+pub fn placed_scene() -> Scene {
+    let mut s = model_scene();
+    let m = &mut s.models[0].materials[0];
+    m.coords = [
+        CoordSpec::plain(0.0),
+        CoordSpec {
+            translation: [0.5, 0.125],
+            ..CoordSpec::plain(1.0)
+        },
+        CoordSpec::default(),
+    ];
+    m.uniforms = true;
+    s
+}
+
 /// [`model_scene`] as a 0x22 BCH with an 8×8 RGBA8 texture "tex".
 pub fn bch_model() -> Vec<u8> {
     scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &model_scene())
@@ -1429,6 +1527,15 @@ fn write_animation(o: &mut Out, compat: u8, at: usize, a: &AnimSpec) {
     o.floats(at + 8, &[a.frames]);
     let count = a.elements.len() + if a.elements.is_empty() { 0 } else { a.repeat };
     o.put(at + 16, count as u32);
+    if !a.textures.is_empty() {
+        assert_eq!(a.slot, 9, "only a material animation switches textures");
+        let list = o.alloc(4 * a.textures.len());
+        for (i, name) in a.textures.iter().enumerate() {
+            o.name(list + 4 * i, name);
+        }
+        o.offset(at + 24, list);
+        o.put(at + 28, a.textures.len() as u32);
+    }
     if a.elements.is_empty() {
         return;
     }
@@ -1447,6 +1554,12 @@ fn write_animation(o: &mut Out, compat: u8, at: usize, a: &AnimSpec) {
             match word {
                 WordSpec::Zero => {}
                 WordSpec::Value(v) => o.floats(w, &[*v]),
+                WordSpec::Word(v) => o.put(w, *v),
+                WordSpec::Bytes(v) => {
+                    let t = o.alloc(v.len());
+                    o.main[t..t + v.len()].copy_from_slice(v);
+                    o.offset(w, t);
+                }
                 WordSpec::Floats(v) => {
                     let t = o.alloc(4 * v.len());
                     o.floats(t, v);
@@ -1670,8 +1783,8 @@ fn skin(target: u16, kind: u16, flags: u32, words: Vec<WordSpec>) -> ElementSpec
 /// - `glow` (slot 9, 10 frames) on material `skin`: constant colour 0's red channel runs from 0 to
 ///   1 over frames 0 to 10 (target 1, type 5); texture coordinate 0 is scaled by (2, 3) (target
 ///   19, type 2) and turned in steps (target 20, type 0); the blend colour (target 18) and the
-///   texture of unit 0 (target 13, type 6) change too;
-/// - `blink` (slot 10): one visibility element (type 8);
+///   texture of unit 0 (target 13, type 6: the second of `other` and `tex`) change too;
+/// - `blink` (slot 10): group `body` is drawn in frames 0, 1 and 4 of 0 to 4 (type 8);
 /// - `lamp`, `eye` and `haze` in slots 11, 12 and 13, without elements.
 pub fn animated_scene() -> Scene {
     let mut scene = model_scene();
@@ -1695,6 +1808,7 @@ pub fn animated_scene() -> Scene {
             name: "wave".into(),
             frames: 20.0,
             repeat: 0,
+            textures: Vec::new(),
             elements: vec![
                 ElementSpec {
                     name: "arm".into(),
@@ -1737,6 +1851,7 @@ pub fn animated_scene() -> Scene {
             name: "glow".into(),
             frames: 10.0,
             repeat: 0,
+            textures: vec!["other".into(), "tex".into()],
             elements: vec![
                 // red a curve, green, blue and alpha absent
                 skin(
@@ -1771,12 +1886,19 @@ pub fn animated_scene() -> Scene {
             name: "blink".into(),
             frames: 4.0,
             repeat: 0,
+            textures: Vec::new(),
             elements: vec![ElementSpec {
                 name: "body".into(),
                 target: 0x32,
                 kind: 8,
                 flags: 0,
-                words: vec![WordSpec::Zero; 4],
+                // drawn in frames 0, 1 and 4
+                words: vec![
+                    WordSpec::Value(4.0),
+                    WordSpec::Zero,
+                    WordSpec::Bytes(vec![0b1_0011]),
+                    WordSpec::Word(5),
+                ],
             }],
         },
         AnimSpec {
@@ -1784,6 +1906,7 @@ pub fn animated_scene() -> Scene {
             name: "lamp".into(),
             frames: 1.0,
             repeat: 0,
+            textures: Vec::new(),
             elements: vec![],
         },
         AnimSpec {
@@ -1791,6 +1914,7 @@ pub fn animated_scene() -> Scene {
             name: "eye".into(),
             frames: 1.0,
             repeat: 0,
+            textures: Vec::new(),
             elements: vec![],
         },
         AnimSpec {
@@ -1798,6 +1922,7 @@ pub fn animated_scene() -> Scene {
             name: "haze".into(),
             frames: 1.0,
             repeat: 0,
+            textures: Vec::new(),
             elements: vec![],
         },
     ];

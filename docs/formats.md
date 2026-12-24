@@ -116,12 +116,13 @@ CitrusTool itself.
 | CGFX models | `.bcres`, `.bcmdl` | 3D view, skeleton, materials, lights, cameras | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | Colours, texture transforms, visibility, meshes from glTF/GLB |
 | Mario Kart 7 course pieces (`.div`) | Beside a course model | | | Calculated anew after a mesh import into the course |
 | CGFX animations | `.bcres` and animation files | Skeletal, material and visibility animations played | glTF, FBX, COLLADA, SMD, animated PNG | |
-| BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
+| BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and texture transforms (not 0x04), visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
 | Collision (KCL) | Mario Kart 7 and Super Mario 3D Land: `.kcl`, in the archives of courses, stages and objects | 3D view with a colour per surface; what the surfaces are (`.pa` beside it) | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL, a material per surface | |
-| BCH animations | `.bch` | Skeletal and material animations played | Same as CGFX | Animation keys |
+| BCH animations | `.bch` | Skeletal, material (colours, moving and changing textures) and visibility animations played | Same as CGFX | Animation keys |
+| GF motions | Pokémon X, Y, Omega Ruby and Alpha Sapphire, in the packs beside the models | Skeletal animations played on the models they lie beside, a Pokémon's with their names | With the model, as CGFX | |
 | Shaders, emitters | `.bcsdr`, effect files | Names and settings | | |
 
-Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders, BCH texture transforms.
+Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders.
 
 ## Everything else
 

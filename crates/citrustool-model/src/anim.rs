@@ -150,7 +150,7 @@ fn wrap(frame: f32, start: f32, end: f32, before: Repeat, after: Repeat) -> (f32
 }
 
 impl Curve {
-    fn constant(value: f32) -> Curve {
+    pub(crate) fn constant(value: f32) -> Curve {
         Curve {
             segments: vec![Segment {
                 keys: vec![Key {

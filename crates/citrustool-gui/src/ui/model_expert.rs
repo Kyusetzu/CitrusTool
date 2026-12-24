@@ -1121,11 +1121,7 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     let bch = open.bch;
     ui.add_enabled_ui(editable, |ui| colours(ui, i, m, bch, &mut out));
     group(ui, "Texture maps");
-    if open.bch && !open.materials_unread && model.materials[i].maps.iter().any(Option::is_some) {
-        ui.label(RichText::new(crate::model::NO_MAPS).color(roles.on_surface_variant));
-    }
-    let maps_editable = editable && !open.bch;
-    texture_maps(ui, roles, open, model, i, maps_editable, &mut out);
+    texture_maps(ui, roles, open, model, i, editable, &mut out);
     group(ui, "Fragment lighting");
     if open.bch {
         // its tables are read, how a material uses them is not
@@ -4667,12 +4663,8 @@ mod tests {
             // writes: the colour field takes edits and the file's actions are on offer
             let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
             assert!(!node.accesskit_node().is_disabled(), "{theme:?}");
-            // what stays unwritten keeps its own reason
-            assert!(
-                h.query_by_label_contains("texture transforms: not read yet")
-                    .is_some(),
-                "{theme:?}"
-            );
+            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Move U");
+            assert!(!field.accesskit_node().is_disabled(), "{theme:?}");
             h.get_by_label("File").click();
             h.run();
             assert!(
@@ -4694,6 +4686,39 @@ mod tests {
     }
 
     #[test]
+    fn bch_edit_tab_moves_a_texture() {
+        use citrustool_h3d::testing::{placed_scene, scene};
+        use citrustool_model::patch::{Edits, MapEdit};
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let before = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &placed_scene());
+            let (_f, path, mut h) = bch_material(theme, &before);
+            h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Move U")
+                .set_value_accesskit(0.25);
+            h.run();
+            let expect = Edits {
+                maps: vec![MapEdit {
+                    material: "skin".into(),
+                    unit: 0,
+                    scale: [1.0, 1.0],
+                    rotation: 0.0,
+                    translation: [0.25, 0.0],
+                }],
+                ..Edits::default()
+            };
+            assert_eq!(open(&h).edits, expect, "{theme:?}");
+            let map = open(&h).models[0].materials[0].maps[0].clone().unwrap();
+            assert_eq!(map.matrix, map.computed_matrix(), "the view moves with it");
+            h.get_by_label("Save to project").click_accesskit();
+            h.run();
+            assert!(open(&h).edits.is_empty(), "{:?}", open(&h).status);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                citrustool_model::bch_write::edit(&before, "thing", &expect).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn bch_edit_tab_changes_a_colour() {
         use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -4701,11 +4726,6 @@ mod tests {
             let (_f, path, mut h) = bch_material(theme, &before);
             assert_eq!(open(&h).chosen, Some(Part::Material(0)));
             assert_eq!(h.ctx.theme(), theme);
-            // texture transforms are not read yet: their fields stay closed
-            assert!(
-                h.query_by_label_contains("texture transforms: not read yet")
-                    .is_some()
-            );
             let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
             // the word 0xFF804020, R in the low byte
             assert_eq!(node.value().as_deref(), Some("#204080"));

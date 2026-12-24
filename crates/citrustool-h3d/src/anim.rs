@@ -1,6 +1,7 @@
 //! Animations (slots 8–13, survey §9 and §11). An animation item (24 bytes)
 //! holds its name (+0), raw flags (+4), its frame count (+8, f32) and a kind-0 table of
-//! elements with its count (+12, +16); +20 is raw.
+//! elements with its count (+12, +16); +20 is raw. A material animation (slot 9) goes on with a
+//! kind-0 table of the texture names it switches between and their count (+24, +28).
 //!
 //! An element opens with its name (+0), a u16 target code (+4), a u16 value type (+6) and the
 //! channel flags (+8); its payload words follow, a fixed number per type (0: 1, 2: 2, 3: 3,
@@ -16,7 +17,9 @@
 //!   kind-0 offset (+12) to one value per frame (end − start + 1 of them): 3 floats for scale
 //!   and translation, 4 for rotation, a quaternion x, y, z, w (the game's quaternion-to-matrix
 //!   routine takes the fourth float as the scalar);
-//! - type 8 (slot 10) is `raw`.
+//! - type 8 (visibility, slot 10) has no channel flags: +8 is the first frame and +12 the last
+//!   (f32), +16 a raw word, +20 a kind-0 offset to one bit per frame (the lowest bit of the first
+//!   byte is the first frame, set where the part is drawn), +24 their count.
 //!
 //! A curve of 0x21 and 0x22 (36 bytes) holds the start and end frames (+0, +4), the pre- and
 //! post-repeat modes (+8, +9: 0 hold, 1 repeat, 2 mirror), its index (+10), the interpolation
@@ -32,15 +35,15 @@
 //! offset to its keys (+28; the constant's f32 in format 8). Its key frames count from its own
 //! start; the segments touch, and a frame plays in the first one whose end lies past it.
 //!
-//! Slots 8 (skeletal) and 9 (material) are read in every version ([`crate::support`]); slot
-//! 10's payloads and slots 11–13 are `raw`. In 0x07, 0x20 and 0x04 the items of slot 10 are
-//! listed, in 0x08 with their elements' headers ([`animation_items`]).
+//! Slots 8 (skeletal), 9 (material) and 10 (visibility) are read in every version
+//! ([`crate::support`]); slots 11–13 are `raw`. A header of 14 slots leaves one out, and which is
+//! not known: there slot 10 is not read.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::items::{Ctx, gate, raw};
-use crate::{Bch, H3dError, Listing, Slot};
+use crate::{Bch, H3dError, Slot};
 
 /// What one read of a file may decode in all, in elements, keys and track frames: no real file
 /// comes near, and it keeps a file whose tables name one element over and over small.
@@ -53,13 +56,15 @@ pub const MAX_SKELETAL_FRAMES: f32 = 65536.0;
 /// Frames of one type-7 track, whose values are unpacked one per frame.
 pub const MAX_TRACK: f32 = 65536.0;
 
-/// One animation of slot 8 or 9.
+/// One animation of slot 8, 9 or 10.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dAnimation {
     pub name: String,
     /// +8.
     pub frames: f32,
     pub elements: Vec<H3dElement>,
+    /// The textures a material animation switches between: its type-6 elements hold their numbers.
+    pub textures: Vec<String>,
     /// +4 and +20 as (offset, word).
     pub raw: Vec<(u32, u32)>,
 }
@@ -67,8 +72,8 @@ pub struct H3dAnimation {
 /// One element of an animation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dElement {
-    /// A bone's name in slot 8, a material's in slot 9; empty where the element has none (some
-    /// 0x07 material elements), which names nothing to play.
+    /// A bone's name in slot 8, a material's in slot 9, a visibility group's in slot 10; empty
+    /// where the element has none (some 0x07 material elements), which names nothing to play.
     pub name: String,
     pub target: u16,
     /// The value type (+6).
@@ -86,6 +91,19 @@ pub enum H3dValue {
     Transform(Box<[Channel; 9]>),
     /// Type 7.
     Baked(Box<H3dBaked>),
+    /// Type 8.
+    Shown(H3dShown),
+}
+
+/// Type 8: whether a part is drawn, frame by frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3dShown {
+    pub start: f32,
+    pub end: f32,
+    /// +16.
+    pub raw: u32,
+    /// One per frame from `start` on.
+    pub frames: Vec<bool>,
 }
 
 /// One channel of an element.
@@ -177,67 +195,6 @@ pub struct Track {
     pub values: Vec<f32>,
 }
 
-/// An animation item of a compat value whose curves are not read ([`crate::animation_listing`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct H3dAnimationItem {
-    pub name: String,
-    /// +8.
-    pub frames: f32,
-    /// The element count (+16).
-    pub count: u32,
-    /// The elements' headers, where they are read (0x08).
-    pub elements: Option<Vec<H3dElementHead>>,
-    /// +4 and +20 as (offset, word).
-    pub raw: Vec<(u32, u32)>,
-}
-
-/// An element's header (survey §9.2): its name, target code, value type and channel flags.
-#[derive(Debug, Clone, PartialEq)]
-pub struct H3dElementHead {
-    /// None where the word is not a name (as in slots 11–13 of 0x22).
-    pub name: Option<String>,
-    pub target: u16,
-    pub kind: u16,
-    pub flags: u32,
-}
-
-/// One listed item by its name, read or failed by itself.
-pub type NamedItem = (String, Result<H3dAnimationItem, H3dError>);
-
-/// The items of animation slot `slot` where [`crate::animation_listing`] lists them, each read
-/// or failed by itself: their names, frame counts and element counts, and in 0x08 their
-/// elements' headers, whose value type must have a known payload size. Everywhere else the
-/// slot is refused as not read yet.
-pub fn animation_items(bch: &Bch, slot: Slot) -> Result<Vec<NamedItem>, H3dError> {
-    let compat = bch.header().compat;
-    let Some(listing) = crate::animation_listing(compat, slot) else {
-        return Err(H3dError::NotReadYet { compat, slot });
-    };
-    // which slot a 14-slot header leaves out is not known: past 9 nothing is listed there
-    if bch.slot_count() != 15 && matches!(slot, Slot::Raw(10..)) {
-        return Err(H3dError::NotReadYet { compat, slot });
-    }
-    let entries = bch.entries(slot)?;
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut r = Reader {
-        old: bch.header().compat < 0x21,
-        ctx: Ctx::new(bch),
-        budget: MAX_UNPACKED,
-        frames: MAX_FRAMES,
-        curves: HashMap::new(),
-        tracks: HashMap::new(),
-    };
-    Ok(entries
-        .into_iter()
-        .map(|e| {
-            let a = r.item(e.offset, &e.name, listing == Listing::Headers);
-            (e.name, a)
-        })
-        .collect())
-}
-
 /// The payload words of each value type (survey §9.2); type 1 has no known layout.
 fn payload_words(kind: u16) -> Option<u32> {
     Some(match kind {
@@ -261,10 +218,17 @@ const TRANSFORM_ABSENT: [u32; 3] = [0x70000, 0x38_0000, 0x1C0_0000];
 /// One item of an animation slot by its name, read or failed by itself.
 pub type NamedAnimation = (String, Result<H3dAnimation, H3dError>);
 
-/// The animations of slot `slot` (8 or 9) of a BCH, in the order of the slot, each read or
+/// The animations of slot `slot` (8 to 10) of a BCH, in the order of the slot, each read or
 /// failed by itself; slots the gate table does not read are refused as not read yet.
 pub fn animations(bch: &Bch, slot: Slot) -> Result<Vec<NamedAnimation>, H3dError> {
     gate(bch, slot)?;
+    // which slot a 14-slot header leaves out is not known: past 9 nothing is read there
+    if bch.slot_count() != 15 && matches!(slot, Slot::Raw(10..)) {
+        return Err(H3dError::NotReadYet {
+            compat: bch.header().compat,
+            slot,
+        });
+    }
     let entries = bch.entries(slot)?;
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -284,7 +248,7 @@ pub fn animations(bch: &Bch, slot: Slot) -> Result<Vec<NamedAnimation>, H3dError
     Ok(entries
         .into_iter()
         .map(|e| {
-            let a = r.animation(e.offset, &e.name);
+            let a = r.animation(e.offset, &e.name, slot);
             (e.name, a)
         })
         .collect())
@@ -365,7 +329,7 @@ impl Reader<'_> {
             .ok_or_else(|| bad("animation", format!("{name}: element {i} has no offset")))
     }
 
-    fn animation(&mut self, at: u32, name: &str) -> Result<H3dAnimation, H3dError> {
+    fn animation(&mut self, at: u32, name: &str, slot: Slot) -> Result<H3dAnimation, H3dError> {
         let (frames, table) = self.header(at, name)?;
         let mut elements = Vec::new();
         if let Some((table, count)) = table {
@@ -375,58 +339,68 @@ impl Reader<'_> {
                 elements.push(self.element(e)?);
             }
         }
+        let textures = match slot {
+            Slot::Raw(9) => self.textures(at, name)?,
+            _ => Vec::new(),
+        };
         Ok(H3dAnimation {
             name: name.to_string(),
             frames,
             elements,
+            textures,
             raw: raw(&self.ctx, at, &[(4, 8), (20, 24)])?,
         })
     }
 
-    /// A listed item: its header, and with `heads` its elements' headers.
-    fn item(&mut self, at: u32, name: &str, heads: bool) -> Result<H3dAnimationItem, H3dError> {
-        let (frames, table) = self.header(at, name)?;
-        let count = table.map_or(0, |(_, n)| n);
-        let elements = if heads {
-            let mut out = Vec::with_capacity(count as usize);
-            if let Some((table, count)) = table {
-                for i in 0..count {
-                    let e = self.element_at(table, i, name)?;
-                    out.push(self.head(e)?);
-                }
-            }
-            Some(out)
-        } else {
-            None
-        };
-        Ok(H3dAnimationItem {
-            name: name.to_string(),
-            frames,
-            count,
-            elements,
-            raw: raw(&self.ctx, at, &[(4, 8), (20, 24)])?,
-        })
+    /// The texture names of the material animation at `at` (+24, +28).
+    fn textures(&mut self, at: u32, name: &str) -> Result<Vec<String>, H3dError> {
+        let what = "animation";
+        self.ctx.item(at, 32, what)?;
+        let count = self.ctx.word(at + 28)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let list = self
+            .ctx
+            .offset(at + 24)?
+            .ok_or_else(|| bad(what, format!("{name}: its textures have no offset")))?;
+        self.ctx.array(list, count, 4, what)?;
+        self.spend(u64::from(count))?;
+        (0..count)
+            .map(|i| {
+                self.ctx
+                    .name(list + 4 * i)?
+                    .ok_or_else(|| bad(what, format!("{name}: texture {i} has no name")))
+            })
+            .collect()
     }
 
-    /// An element's header, whose value type must have a known payload, all inside main.
-    fn head(&mut self, at: u32) -> Result<H3dElementHead, H3dError> {
+    /// The frames of the type-8 element at `at`, whose name is `name`.
+    fn shown(&mut self, at: u32, name: &str) -> Result<H3dShown, H3dError> {
         let what = "animation element";
-        self.ctx.item(at, 12, what)?;
-        let name = self.ctx.name(at)?;
-        let word = self.ctx.word(at + 4)?;
-        let (target, kind) = (word as u16, (word >> 16) as u16);
-        let words = payload_words(kind).ok_or_else(|| {
-            bad(
-                what,
-                format!("the element at {at:#x}: value type {kind} has no known layout"),
-            )
-        })?;
-        self.ctx.item(at + 12, 4 * words, what)?;
-        Ok(H3dElementHead {
-            name,
-            target,
-            kind,
-            flags: self.ctx.word(at + 8)?,
+        let (start, end) = (self.ctx.float(at + 8)?, self.ctx.float(at + 12)?);
+        if !start.is_finite() || !end.is_finite() {
+            return Err(bad(what, format!("{name}: frames {start} to {end}")));
+        }
+        let count = self.ctx.word(at + 24)?;
+        let mut frames = Vec::new();
+        if count > 0 {
+            let bits = self
+                .ctx
+                .offset(at + 20)?
+                .ok_or_else(|| bad(what, format!("{name}: its frames have no offset")))?;
+            self.ctx.array(bits, count.div_ceil(8), 1, what)?;
+            self.spend(u64::from(count))?;
+            frames.reserve(count as usize);
+            for i in 0..count {
+                frames.push(self.ctx.byte(bits + i / 8)? >> (i % 8) & 1 == 1);
+            }
+        }
+        Ok(H3dShown {
+            start,
+            end,
+            raw: self.ctx.word(at + 16)?,
+            frames,
         })
     }
 
@@ -500,11 +474,9 @@ impl Reader<'_> {
                     translation: parts.next().flatten(),
                 }))
             }
+            8 => H3dValue::Shown(self.shown(at, &name)?),
             _ => {
-                return Err(bad(
-                    what,
-                    format!("{name}: value type {kind} is not read in slots 8 and 9"),
-                ));
+                return Err(bad(what, format!("{name}: value type {kind} is not read")));
             }
         };
         Ok(H3dElement {

@@ -161,9 +161,6 @@ impl Painter {
 /// Why nothing changes while an import waits.
 pub const PENDING: &str = "Save or let go of the mesh import first.";
 
-/// Why a BCH's texture transforms cannot be changed.
-pub const NO_MAPS: &str = "texture transforms: not read yet";
-
 /// Why a BCH other than 0x22 takes no visibility change: what its bits mean is proven for 0x22
 /// alone.
 pub const NO_VISIBILITY: &str = "visibility: not read yet";
@@ -294,8 +291,7 @@ pub struct Loaded {
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
-    /// ([`NO_MAPS`]) do not.
+    /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
     /// Nothing changes: a BCH whose material edits are not written (0x04), or a collision file
     /// ([`OpenModel::fixed`]).
@@ -550,8 +546,7 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
-    /// ([`NO_MAPS`]) do not.
+    /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
     /// Nothing changes: a BCH whose material edits are not written (0x04), or a collision file
     /// ([`OpenModel::fixed`]).
@@ -883,8 +878,11 @@ fn load(
     if list.len() > 1 {
         list.push(Model::joined(ALL_MODELS, &list));
     }
-    let animations: Vec<Vec<AnimationInfo>> =
-        list.iter().map(|m| known.for_model(m, path)).collect();
+    let near = models.animations_near(path);
+    let animations: Vec<Vec<AnimationInfo>> = list
+        .iter()
+        .map(|m| known.for_model(m, path, &near))
+        .collect();
     let texture_files = list
         .iter()
         .map(|m| {
@@ -2375,7 +2373,7 @@ pub(crate) mod tests {
         });
         let open = pane.open.as_ref().unwrap();
         assert!(
-            matches!(&open.status, Some(Status::Error(e)) if e.contains("texture transforms: not read yet")),
+            matches!(&open.status, Some(Status::Error(e)) if e.contains("its coordinate is not used")),
             "{:?}",
             open.status
         );

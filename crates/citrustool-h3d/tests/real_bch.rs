@@ -377,7 +377,7 @@ fn count_unread(bch: &Bch, t: &mut Tally) {
             4 => Slot::Luts,
             n => Slot::Raw(n),
         };
-        if h3d::support(c, slot) == Support::Read || h3d::animation_listing(c, slot).is_some() {
+        if h3d::support(c, slot) == Support::Read {
             continue;
         }
         match bch.entries(slot) {
@@ -1177,7 +1177,7 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     // every skeletal and material animation reads and maps; its keys are sorted and finite
     assert_eq!(t.get("anim read slot 8"), 177_174);
     assert_eq!(t.get("anim read slot 9"), 127_298);
-    assert_eq!(t.get("neutral animations"), 177_174 + 127_298);
+    assert_eq!(t.get("neutral animations"), 177_174 + 127_298 + 14_609);
     assert_eq!(t.get("anim keys sorted false"), 0);
     assert_eq!(t.get("anim keys finite false"), 0);
     assert_eq!(t.get("neutral curve plays false"), 0);
@@ -1185,8 +1185,7 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
     assert_eq!(t.get("anim posed model finite false"), 0);
     // no real track starts past the bound the neutral form pads to
     assert_eq!(t.get("anim track starts past the bound"), 0);
-    // what is listed and not played: slot 10 and slots 11–13 item by item
-    assert_eq!(t.get("neutral listed visibility: not played yet"), 14_609);
+    // what is listed and not played: slots 11–13 item by item
     for (slot, n) in [(11, 1_841), (12, 4_106), (13, 7)] {
         assert_eq!(
             t.get(&format!("neutral listed slot {slot}: not read yet")),
@@ -1270,12 +1269,11 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         ("lights 0x21", 230),
         ("anim read slot 8 0x21", 7_984),
         ("anim read slot 9 0x21", 369_466),
-        ("neutral listed visibility: not played yet 0x21", 174_020),
+        ("anim read slot 10 0x21", 174_020),
     ] {
         assert_eq!(t.get(key), n, "{key}");
     }
-    // the animation items per compat value (table 2): slots 8 and 9 read and play since plan A
-    // (survey §13.1), slot 10 is listed
+    // the animation items per compat value (table 2): all read (survey §13.1)
     for (c, slot, items) in [
         (0x07, 8, 5_650),
         (0x07, 9, 353_845),
@@ -1288,22 +1286,10 @@ fn every_bch_of_the_samples_reads_as_the_survey_says() {
         (0x04, 9, 1_944 + 56),
     ] {
         assert_eq!(t.get(&format!("anim items {c:#04x} slot {slot}")), items);
-        let (read, listed) = if slot == 10 { (0, items) } else { (items, 0) };
         assert_eq!(
             t.get(&format!("anim read slot {slot} {c:#04x}")),
-            read,
+            items,
             "{c:#x} slot {slot}"
-        );
-        assert_eq!(
-            t.get(&format!("anim listed slot {slot} {c:#04x}")),
-            listed,
-            "{c:#x} slot {slot}"
-        );
-        assert_eq!(
-            t.get(&format!(
-                "neutral listed slot {slot}: not played yet {c:#04x}"
-            )),
-            listed
         );
     }
     // every curve of every version reads and plays: segments touch and span their curve,
@@ -1458,43 +1444,13 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
         t.add(format!("anim keys finite {finite}"));
     };
     for slot in [8u8, 9, 10] {
-        if h3d::animation_listing(bch.header().compat, Slot::Raw(slot)).is_none() {
+        if !read_in(bch, Slot::Raw(slot)) {
             continue;
         }
-        // a 14-slot header's slot 10 is not listed: count what it holds
+        // a 14-slot header's slot 10 is not read: count what it holds
         if slot == 10 && bch.slot_count() != 15 {
             let n = bch.entries(Slot::Raw(slot)).map_or(0, |e| e.len());
-            t.add_n("anim unlisted slot 10 of 14-slot files", n);
-            continue;
-        }
-        let list = match h3d::animation_items(bch, Slot::Raw(slot)) {
-            Ok(list) => list,
-            Err(e) => {
-                t.fail(format!("anim listed slot {slot}: {e}"));
-                continue;
-            }
-        };
-        for (_, a) in list {
-            let a = match a {
-                Ok(a) => a,
-                Err(e) => {
-                    t.fail(format!("anim listed slot {slot}: {e}"));
-                    continue;
-                }
-            };
-            t.add(format!("anim listed slot {slot}"));
-            t.add_n(
-                format!("anim listed elements slot {slot}"),
-                a.count as usize,
-            );
-            for e in a.elements.iter().flatten() {
-                t.add(format!("anim head slot {slot} type {}", e.kind));
-                t.add(format!("anim head named {}", e.name.is_some()));
-            }
-        }
-    }
-    for slot in [8u8, 9] {
-        if !read_in(bch, Slot::Raw(slot)) {
+            t.add_n("anim unread slot 10 of 14-slot files", n);
             continue;
         }
         let list = match h3d::animations(bch, Slot::Raw(slot)) {
@@ -1521,6 +1477,11 @@ fn count_animations(b: &[u8], bch: &Bch, t: &mut Tally, once: &mut Tally) {
                 let channels: Vec<&h3d::Channel> = match &e.value {
                     h3d::H3dValue::Transform(c) => c.iter().collect(),
                     h3d::H3dValue::Channels(c) => c.iter().collect(),
+                    h3d::H3dValue::Shown(s) => {
+                        let whole = s.end - s.start + 1.0 == s.frames.len() as f32;
+                        t.add(format!("anim visibility frames as stated {whole}"));
+                        Vec::new()
+                    }
                     h3d::H3dValue::Baked(baked) => {
                         for part in [&baked.scale, &baked.rotation, &baked.translation]
                             .into_iter()

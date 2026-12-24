@@ -42,6 +42,61 @@ pub fn command_words(
     words: usize,
     register: u16,
 ) -> Result<Vec<CommandWord>, H3dError> {
+    // at most one position per word of the list
+    let mut out = Vec::new();
+    walk(bytes, list, words, |target, word| {
+        if word.mask != 0 && target == register {
+            out.push(word);
+        }
+    })?;
+    Ok(out)
+}
+
+/// The file positions of the four words (w, z, y, x) of every write of the vertex program's
+/// number `index` in the command list of `words` words at file position `list`: a list sets the
+/// place (register 0x2C0, bit 31: numbers of 32 bits) and then the words (0x2C1 to 0x2C8), and
+/// the place goes on by one after each four. Numbers of 24 bits and words written in part are
+/// passed over.
+pub fn uniform_words(
+    bytes: &[u8],
+    list: usize,
+    words: usize,
+    index: u8,
+) -> Result<Vec<[usize; 4]>, H3dError> {
+    let mut out = Vec::new();
+    let (mut place, mut row) = (None, Vec::with_capacity(4));
+    walk(bytes, list, words, |target, word| match target {
+        0x2C0 => {
+            let value = u32_at(bytes, word.at).unwrap_or(0);
+            place = (word.whole() && value >> 31 == 1).then_some(value & 0xFF);
+            row.clear();
+        }
+        0x2C1..=0x2C8 => {
+            let Some(at) = place.filter(|_| word.whole()) else {
+                place = None;
+                return;
+            };
+            row.push(word.at);
+            if let [w, z, y, x] = row[..] {
+                if at == u32::from(index) {
+                    out.push([w, z, y, x]);
+                }
+                row.clear();
+                place = Some(at + 1);
+            }
+        }
+        _ => {}
+    })?;
+    Ok(out)
+}
+
+/// Gives `each` every parameter word of a command list with the register it writes, in order.
+fn walk(
+    bytes: &[u8],
+    list: usize,
+    words: usize,
+    mut each: impl FnMut(u16, CommandWord),
+) -> Result<(), H3dError> {
     let bad = |why: &str| H3dError::format("command list", why.to_string());
     if words > MAX_WORDS {
         return Err(bad("it is longer than any list this reader takes"));
@@ -54,8 +109,6 @@ pub fn command_words(
         return Err(bad("it lies outside the command section"));
     }
     let word = |i: usize| u32_at(bytes, list + i * 4).unwrap_or(0);
-    // at most one position per word of the list
-    let mut out = Vec::new();
     let mut i = 0usize;
     while i + 2 <= words {
         let head = word(i + 1);
@@ -72,13 +125,14 @@ pub fn command_words(
             } else {
                 first
             };
-            if mask != 0 && target == register {
-                let at = if k == 0 { i } else { i + 1 + k };
-                out.push(CommandWord {
+            let at = if k == 0 { i } else { i + 1 + k };
+            each(
+                target,
+                CommandWord {
                     at: list + at * 4,
                     mask: mask as u8,
-                });
-            }
+                },
+            );
         }
         // commands are 8-byte aligned
         i += 2 + extra + (extra & 1);
@@ -87,7 +141,7 @@ pub fn command_words(
     if i < words {
         return Err(bad("a command runs past the list"));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

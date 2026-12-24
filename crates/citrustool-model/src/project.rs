@@ -18,7 +18,7 @@ use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
-use crate::{bch, cgfx, div, kcl};
+use crate::{bch, cgfx, div, gfmotion, kcl};
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -163,10 +163,16 @@ impl AnimationIndex {
         self.list.is_empty()
     }
 
-    /// What can play on this model of the file at `file`: its file's own first, then other files'
-    /// by how near they lie. From another file an animation must suit the model: most of what it
-    /// names exists here, and a skeleton's moves more than a bone or two of it.
-    pub fn for_model(&self, model: &Model, file: &str) -> Vec<AnimationInfo> {
+    /// What can play on this model of the file at `file`: its file's own first, then what lies
+    /// `near` ([`ModelProject::animations_near`]), then other files' by how near they lie. From
+    /// another file an animation must suit the model: most of what it names exists here, and a
+    /// skeleton's moves more than a bone or two of it.
+    pub fn for_model(
+        &self,
+        model: &Model,
+        file: &str,
+        near: &[AnimationInfo],
+    ) -> Vec<AnimationInfo> {
         let has_bone = |b: &String| model.bones.iter().any(|x| &x.name == b);
         let has_material = |m: &String| model.materials.iter().any(|x| &x.name == m);
         let mut out: Vec<&AnimationInfo> = self
@@ -194,8 +200,57 @@ impl AnimationIndex {
                 a.name.clone(),
             )
         });
+        let own = out.iter().take_while(|a| a.file == file).count();
+        let suits = |a: &&AnimationInfo| {
+            a.bones.iter().any(has_bone) || a.materials.iter().any(has_material)
+        };
+        out.splice(own..own, near.iter().filter(suits));
         out.into_iter().cloned().collect()
     }
+}
+
+/// `animations` of the file at `path` as what plays together under one name each.
+fn together(path: &str, animations: Vec<Animation>) -> Vec<AnimationInfo> {
+    let names: Vec<String> = animations.iter().map(|a| a.name.clone()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut list: Vec<AnimationInfo> = Vec::new();
+    for a in animations {
+        if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
+            continue;
+        }
+        let base = body_of(&a.name, &names);
+        let at = list.iter().position(|i| i.name == base);
+        let info = match at {
+            Some(at) => &mut list[at],
+            None => {
+                list.push(AnimationInfo {
+                    file: path.to_string(),
+                    name: base.to_string(),
+                    ..AnimationInfo::default()
+                });
+                list.last_mut().expect("just pushed")
+            }
+        };
+        info.frames = info.frames.max(a.frames);
+        info.looping |= a.looping;
+        if !info.kinds.contains(&a.kind) {
+            info.kinds.push(a.kind);
+        }
+        for e in &a.elements {
+            match a.kind {
+                Kind::Skeletal => info.bones.push(e.name.clone()),
+                Kind::Material => {
+                    if let Some((m, _)) = pose::material_path(&e.name)
+                        && !info.materials.iter().any(|x| x == m)
+                    {
+                        info.materials.push(m.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    list
 }
 
 /// One project's models.
@@ -290,7 +345,7 @@ const VERDICT_TOOL: &str = "model";
 /// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
 /// alone is no support file. 9: the gate table of survey C (older versions' animations, 0x21
 /// lights, 0x04 materials). 10: collision files (KCL), [`Facts::kcl`].
-const VERDICT_JUDGE: u32 = 10;
+const VERDICT_JUDGE: u32 = 11;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -454,8 +509,6 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
     for (name, what) in read.listed {
         // only what keeps a whole animation from playing
         let why = match what.as_str() {
-            "visibility: not played yet" => "not played yet",
-            w if w.starts_with("slot ") && w.ends_with(": not played yet") => "not played yet",
             w if w.ends_with(": not read yet") => "not read yet",
             _ => continue,
         };
@@ -463,6 +516,29 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
     }
     out
 }
+
+/// What plays of the plain bytes of a file or member: a model file's animations
+/// ([`animations_of`]), the motions of Pokémon X to Alpha Sapphire, or what lies together in
+/// one of their packs ([`gfmotion`]).
+fn animations_in(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+    if gfmotion::is_motions(bytes, bytes.len() as u64) {
+        return gfmotion::animations(bytes);
+    }
+    gfmotion::in_pack(bytes).map_or_else(|| animations_of(bytes), Ok)
+}
+
+/// The files in the plain bytes of an entry of a Game Freak archive: a pack's members, else the
+/// entry itself.
+fn parts(bytes: &[u8]) -> Vec<&[u8]> {
+    match citrustool_archive::pack::pack(bytes) {
+        Some(p) => p.members.into_iter().map(|r| &bytes[r]).collect(),
+        None => vec![bytes],
+    }
+}
+
+/// How many entries after a model's own are looked through for what belongs to it: a Pokémon's
+/// textures and motions fill eight.
+const NEAR: usize = 16;
 
 /// The models of a model file's plain bytes, CGFX or BCH.
 pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
@@ -949,18 +1025,20 @@ impl ModelProject {
                     return false;
                 };
                 if facts.bch {
-                    // a BCH without models that holds animations it reads or lists; light tables
+                    // a BCH without models that holds animations it reads; light tables
                     // alone make none, as the file view opens such a file in hex
                     let compat = head.get(4).copied().unwrap_or(0);
                     let holds = |slot: h3d::Slot| {
-                        (h3d::support(compat, slot) == h3d::Support::Read
-                            || h3d::animation_listing(compat, slot).is_some())
+                        h3d::support(compat, slot) == h3d::Support::Read
                             && h3d::head_count(&head, slot).is_some_and(|n| n > 0)
                     };
-                    let support = !facts.models
-                        && [h3d::Slot::Raw(8), h3d::Slot::Raw(9)]
-                            .into_iter()
-                            .any(holds);
+                    // which slot a header of 14 leaves out is not known: 10 is not read there
+                    let last = if h3d::head_slots(&head) == Some(15) {
+                        10
+                    } else {
+                        9
+                    };
+                    let support = !facts.models && (8..=last).map(h3d::Slot::Raw).any(holds);
                     self.learn_support(p, &full, support);
                     return support;
                 }
@@ -1026,6 +1104,15 @@ impl ModelProject {
 
     /// What a CGFX file holds for models besides models, by name.
     pub fn support(&self, path: &str) -> Result<Support, ModelError> {
+        if let Some(b) = self.member_bytes(path)?
+            && gfmotion::is_motions(&b, b.len() as u64)
+        {
+            let motions = gfmotion::animations(&b)?;
+            return Ok(Support {
+                animations: motions.into_iter().map(|a| a.name).collect(),
+                ..Support::default()
+            });
+        }
         let bytes = self.read(path)?;
         Ok(Support {
             animations: animation_names(&bytes),
@@ -1644,45 +1731,7 @@ impl ModelProject {
             let Ok(animations) = animations_of(&bytes) else {
                 continue;
             };
-            let first = list.len();
-            let names: Vec<String> = animations.iter().map(|a| a.name.clone()).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            for a in animations {
-                if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
-                    continue;
-                }
-                let base = body_of(&a.name, &names);
-                let at = list[first..].iter().position(|i| i.name == base);
-                let info = match at {
-                    Some(at) => &mut list[first + at],
-                    None => {
-                        list.push(AnimationInfo {
-                            file: path.clone(),
-                            name: base.to_string(),
-                            ..AnimationInfo::default()
-                        });
-                        list.last_mut().expect("just pushed")
-                    }
-                };
-                info.frames = info.frames.max(a.frames);
-                info.looping |= a.looping;
-                if !info.kinds.contains(&a.kind) {
-                    info.kinds.push(a.kind);
-                }
-                for e in &a.elements {
-                    match a.kind {
-                        Kind::Skeletal => info.bones.push(e.name.clone()),
-                        Kind::Material => {
-                            if let Some((m, _)) = pose::material_path(&e.name)
-                                && !info.materials.iter().any(|x| x == m)
-                            {
-                                info.materials.push(m.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            list.extend(together(&path, animations));
         }
         AnimationIndex {
             list,
@@ -1691,10 +1740,72 @@ impl ModelProject {
         }
     }
 
+    /// What belongs to the model at `path` and lies beside it, in the archives of Pokémon games:
+    /// the pack it is a member of, then the entries after its own up to the next model. Each with
+    /// its address and plain bytes.
+    fn near(&self, path: &str) -> Vec<(String, Vec<u8>)> {
+        use citrustool_archive::address;
+        let mut out = Vec::new();
+        if !members::is_member(&self.root, path) {
+            return out;
+        }
+        let Some(place) = address::split(path) else {
+            return out;
+        };
+        let is_pack = |b: &[u8]| citrustool_archive::pack::pack(b).is_some();
+        if place.segments.len() > 1
+            && let Some(up) = address::parent(path)
+            && let Ok(Some(bytes)) = self.member_bytes(up)
+            && is_pack(&bytes)
+        {
+            out.push((up.to_string(), bytes));
+        }
+        let Some((entry, _)) = address::garc_entry(&place.segments[0]) else {
+            return out;
+        };
+        let mut left = MAX_FILE;
+        for next in entry + 1..=entry + NEAR {
+            let at = address::join(&address::Path {
+                file: place.file.clone(),
+                segments: vec![address::garc_segment(next, 0)],
+            });
+            let Ok(Some(bytes)) = self.member_bytes(&at) else {
+                break;
+            };
+            let models = |b: &&[u8]| match SceneKind::of(b) {
+                Some(SceneKind::Cgfx) => cgfx::may_hold_models(b),
+                Some(SceneKind::Bch) => bch::may_hold_models(b),
+                Some(SceneKind::Kcl) => true,
+                None => false,
+            };
+            let Some(rest) = left.checked_sub(bytes.len() as u64) else {
+                break;
+            };
+            if parts(&bytes).iter().any(models) {
+                break;
+            }
+            left = rest;
+            out.push((at, bytes));
+        }
+        out
+    }
+
+    /// The animations that lie beside the model at `path` ([`Self::near`]).
+    pub fn animations_near(&self, path: &str) -> Vec<AnimationInfo> {
+        (self.near(path).into_iter())
+            .flat_map(|(at, bytes)| together(&at, animations_in(&bytes).unwrap_or_default()))
+            .collect()
+    }
+
     /// What plays together under this name in the file at `path`.
     pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
-        let bytes = self.read(path)?;
-        let mut list = animations_of(&bytes)?;
+        let member = self
+            .member_bytes(path)?
+            .filter(|b| SceneKind::of(b).is_none());
+        let mut list = match member.map(|b| animations_in(&b)) {
+            Some(Ok(list)) => list,
+            _ => animations_of(&self.read(path)?)?,
+        };
         let names: Vec<String> = list.iter().map(|a| a.name.clone()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         list.retain(|a| {
@@ -1757,6 +1868,15 @@ impl ModelProject {
         let own = self.read(path)?;
         decode_textures(&own, &names, &mut out);
         decode_tables(&own, &keys, &mut out);
+        // a Pokémon's lie in the entries after its model's; the first are its usual colours
+        if names.iter().any(|n| !out.map.contains_key(n)) {
+            for (_, bytes) in self.near(path) {
+                for part in parts(&bytes) {
+                    decode_textures(part, &names, &mut out);
+                    decode_tables(part, &keys, &mut out);
+                }
+            }
+        }
         // nearby files first: most games keep a model's textures in a folder next to it
         let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
         let missing: Vec<String> = names
@@ -2211,14 +2331,14 @@ mod tests {
         assert_eq!(index.len(), 3);
         let still = p.models("0000/romfs/a/still.bcres").unwrap().remove(0);
         let names: Vec<String> = index
-            .for_model(&still, "0000/romfs/a/still.bcres")
+            .for_model(&still, "0000/romfs/a/still.bcres", &[])
             .into_iter()
             .map(|a| a.name)
             .collect();
         // another file's skeleton and material fit; "Meshes[0]" would fit anything
         assert_eq!(names, ["shine", "wave"]);
         let own: Vec<String> = index
-            .for_model(&still, "0000/romfs/a/thing.bcres")
+            .for_model(&still, "0000/romfs/a/thing.bcres", &[])
             .into_iter()
             .map(|a| a.name)
             .collect();
@@ -2237,7 +2357,7 @@ mod tests {
             ..Model::default()
         };
         assert!(
-            index.for_model(&other, "x").is_empty(),
+            index.for_model(&other, "x", &[]).is_empty(),
             "one bone of forty is no fit"
         );
         let list = p.animations("0000/romfs/a/thing.bcres", "wave").unwrap();
@@ -2245,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_bch_of_animations_alone_plays_slots_8_and_9() {
+    fn an_older_bch_of_animations_alone_plays() {
         use citrustool_h3d::testing::{animated_scene, scene};
         let mut only = animated_scene();
         only.models.clear();
@@ -2262,7 +2382,7 @@ mod tests {
             [
                 "wave",
                 "glow",
-                "blink (not played yet)",
+                "blink",
                 "lamp (not read yet)",
                 "eye (not read yet)",
                 "haze (not read yet)"
@@ -2290,16 +2410,16 @@ mod tests {
             [
                 "wave",
                 "glow",
-                "blink (not played yet)",
+                "blink",
                 "lamp (not read yet)",
                 "eye (not read yet)",
                 "haze (not read yet)"
             ]
         );
         let index = p.animation_index();
-        assert_eq!(index.len(), 2, "visibility is listed, not offered");
+        assert_eq!(index.len(), 3);
         let model = p.models("0000/romfs/m/thing.bch").unwrap().remove(0);
-        let found = index.for_model(&model, "0000/romfs/m/thing.bch");
+        let found = index.for_model(&model, "0000/romfs/m/thing.bch", &[]);
         let names: Vec<(&str, &str)> = found
             .iter()
             .map(|a| (a.file.as_str(), a.name.as_str()))
@@ -2853,19 +2973,16 @@ mod tests {
                 if h3d::support(compat, slot) == Support::Read {
                     read.push(format!("{compat:02x}:{k}"));
                 }
-                if let Some(l) = h3d::animation_listing(compat, slot) {
-                    read.push(format!("{compat:02x}:{k}{l:?}"));
-                }
             }
         }
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                10,
-                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
-                 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
-                 20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
-                 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
+                11,
+                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
+                 07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
+                 20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \
+                 22:3 22:4 22:5 22:7 22:8 22:9 22:10"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );
@@ -3065,6 +3182,94 @@ mod tests {
         assert!(p.read(&format!("{GARC}::0001::0")).is_err(), "no model");
         assert!(p.read(&format!("{GARC}::0002")).is_err());
         assert!(p.read("0000/romfs/../x::0000").is_err());
+    }
+
+    /// An archive as Pokémon X has one of its Pokémon: a model's pack, its textures, its motions
+    /// with a named material animation, then the next model and what is that one's.
+    fn pokemon_project() -> tempfile::TempDir {
+        use crate::testing::{GfChannel, gf_motion, gf_motions};
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_h3d::testing::{animated_scene, bch_model, scene};
+        let turn = |frames| {
+            let mut c = vec![GfChannel::Rest; 7];
+            c.extend([GfChannel::Zero, GfChannel::Zero, GfChannel::Turn(1)]);
+            c.push(GfChannel::Rest);
+            gf_motion(frames, &c)
+        };
+        let moves = |frames: &[u16]| {
+            let motions: Vec<_> = frames.iter().map(|&f| Some(turn(f))).collect();
+            gf_motions(&[(0, "root"), (1, "arm")], &motions)
+        };
+        let mut glow = animated_scene();
+        glow.models.clear();
+        glow.luts.clear();
+        glow.animations.retain(|a| a.name == "glow");
+        let glow = scene(0x22, 15, &[], &glow);
+        let textures = scene(
+            0x22,
+            15,
+            &[("tex", 8, 8, 0, 1)],
+            &citrustool_h3d::testing::Scene::default(),
+        );
+        let model = pack_bytes(b"PC", 4, &[&bch_model()]);
+        let entries: Vec<Vec<u8>> = vec![
+            model.clone(),
+            pack_bytes(b"PT", 4, &[&textures]),
+            pack_bytes(b"PB", 4, &[&moves(&[12, 9]), b"", b"", &glow, b"", b"snd"]),
+            model,
+            pack_bytes(b"PB", 4, &[&moves(&[5])]),
+        ];
+        let entries: Vec<_> = entries.into_iter().map(|b| vec![(0, b, 0)]).collect();
+        project(&BTreeMap::from([(GARC, garc_bytes(0x0400, 4, &entries))]))
+    }
+
+    #[test]
+    fn what_follows_a_pokemons_model_is_its_own() {
+        let dir = pokemon_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000::0");
+        let near = p.animations_near(&path);
+        let said: Vec<(&str, &str, f32)> = near
+            .iter()
+            .map(|a| {
+                (
+                    a.file.rsplit("::").next().unwrap(),
+                    a.name.as_str(),
+                    a.frames,
+                )
+            })
+            .collect();
+        // the next model's motion of 5 frames is not among them
+        assert_eq!(
+            said,
+            [("0002", "glow", 12.0), ("0002", "Motion 2", 9.0)],
+            "the first motion and its material animation play as one"
+        );
+        assert_eq!(near[0].kinds, [Kind::Skeletal, Kind::Material]);
+        let second = p.animations_near(&format!("{GARC}::0003::0"));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].frames, 5.0);
+        // both parts play under the name, and the model's texture comes from the entry between
+        let model = p.models(&path).unwrap().remove(0);
+        let glow = p.animations(&near[0].file, "glow").unwrap();
+        assert_eq!(glow.len(), 2);
+        let clips: Vec<&Animation> = glow.iter().collect();
+        let posed = pose::apply(&model, &clips, 3.0);
+        let arm = posed.bones.iter().find(|b| b.name == "arm").unwrap();
+        assert_eq!(arm.rotation[2], std::f32::consts::FRAC_PI_2);
+        let textures = p.textures(&path, &[&model], None).unwrap();
+        assert!(textures.map.contains_key("tex"));
+        // offered for the model, those beside it first
+        let index = p.animation_index();
+        let list = index.for_model(&model, &path, &near);
+        let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["glow", "Motion 2"]);
+        // the motions' own file names them by their slots
+        let support = p.support(&format!("{GARC}::0002::0")).unwrap();
+        assert_eq!(support.animations, ["Motion 1", "Motion 2"]);
+        assert!(p.support(&format!("{GARC}::0002::5")).is_err());
+        // a loose model has nothing beside it
+        assert!(p.animations_near("0000/romfs/m.bch").is_empty());
     }
 
     #[test]

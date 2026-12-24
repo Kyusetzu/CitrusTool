@@ -16,7 +16,8 @@
 //!   bit set another model's range reaches is refused.
 //! - **Shared lists:** a stage word that another material's command list reaches (the same
 //!   list or an overlapping one, by slot 1) is left as it was and reported.
-//! - **Texture transforms** (§12.2): their meaning is `raw`, so every edit of one is refused.
+//! - **Texture transforms** (§12.2): the coordinate's record and, in the command list, the matrix
+//!   that follows from it; refused where the stored matrix did not follow, or the list is shared.
 //! - **Meshes** from glTF go back in place through [`import`] (§12.3, §12.4).
 
 use citrustool_h3d::{self as h3d, Bch, BchPatch, H3dError, Section, Slot};
@@ -96,9 +97,6 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
     // the writer knows 0x22's places only
     if compat == 0x04 {
         return Err(refuse("BCH 0x04: material edits: not written yet"));
-    }
-    if !edits.maps.is_empty() {
-        return Err(refuse("texture transforms: not read yet"));
     }
     let main = bch.span(Section::Main).offset as usize;
     let commands = bch.span(Section::Commands).offset as usize;
@@ -201,6 +199,21 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
             }
         }
     }
+    for e in &edits.maps {
+        let material = m
+            .materials
+            .iter()
+            .find(|x| x.name == e.material)
+            .ok_or_else(|| refuse(format!("{model} has no material {}", e.material)))?;
+        move_map(
+            &mut patch,
+            (main, commands),
+            &lists,
+            material,
+            e,
+            &mut notes,
+        )?;
+    }
     for (name, shown) in &edits.shown {
         let on: Vec<usize> = (0..m.meshes.len())
             .filter(|&i| mesh_name(m, i) == *name)
@@ -262,6 +275,128 @@ pub fn edit_noted(bytes: &[u8], model: &str, edits: &Edits) -> Result<Edited, Mo
     let new = patch.finish().map_err(h3d_err)?;
     checked(bytes, &new)?;
     Ok(Edited { bytes: new, notes })
+}
+
+/// Moves the texture coordinate the unit of `e` takes (survey §12.2): its record, and in the
+/// command list the matrix that follows from it (numbers 11 to 18) and the copy of the first two
+/// coordinates' translations (number 19). The list's words are what the game draws with, so a list
+/// whose words did not follow from the record, or that another material shares, is left alone.
+fn move_map(
+    patch: &mut BchPatch,
+    (main, commands): (usize, usize),
+    lists: &[(u32, std::ops::Range<usize>)],
+    material: &h3d::H3dMaterial,
+    e: &crate::patch::MapEdit,
+    notes: &mut Vec<String>,
+) -> Result<(), ModelError> {
+    let no = |why: &str| {
+        refuse(format!(
+            "{}: the texture on unit {}: {why}",
+            e.material, e.unit
+        ))
+    };
+    if material.textures.get(e.unit).is_none_or(Option::is_none) {
+        return Err(refuse(format!(
+            "{} has no map on texture unit {}",
+            e.material, e.unit
+        )));
+    }
+    let numbers = [e.scale, [e.rotation, 0.0], e.translation];
+    if !numbers.as_flattened().iter().all(|v| v.is_finite()) {
+        return Err(refuse("a value is not a number"));
+    }
+    if e.scale == [0.0, 0.0] {
+        return Err(no("a scale of 0 means the coordinate is not used"));
+    }
+    let shown = crate::bch::material(material);
+    let (Some(p), Some(map)) = (&material.params, &shown.maps[e.unit]) else {
+        return Err(refuse("materials: not read yet"));
+    };
+    let c = map.coordinate;
+    // the numbers before this change: an earlier one of the same coordinate counts
+    let record = main + p.at as usize + 12 + 24 * c;
+    let number = |patch: &BchPatch, k: usize| -> Result<f32, ModelError> {
+        Ok(f32::from_bits(word_at(patch.bytes(), record + 4 * k)?))
+    };
+    let old = crate::scene::TextureMap {
+        scale: [number(patch, 1)?, number(patch, 2)?],
+        rotation: number(patch, 3)?,
+        translation: [number(patch, 4)?, number(patch, 5)?],
+        ..map.clone()
+    };
+    let new = crate::scene::TextureMap {
+        scale: e.scale,
+        rotation: e.rotation,
+        translation: e.translation,
+        ..map.clone()
+    };
+    if old.scale == [0.0, 0.0] {
+        return Err(no("its coordinate is not used"));
+    }
+    let list = commands + p.list.0 as usize;
+    let end = list + 4 * p.list.1 as usize;
+    if lists
+        .iter()
+        .any(|(item, r)| *item != p.at && r.start < end && list < r.end)
+    {
+        return Err(no("its command list is shared with another material"));
+    }
+    let uniform = |patch: &BchPatch, index: u8| {
+        h3d::uniform_words(patch.bytes(), list, p.list.1 as usize, index).map_err(h3d_err)
+    };
+    let (before, after) = (old.computed_matrix(), new.computed_matrix());
+    let first = crate::bch::matrix_number(c);
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0);
+    for row in 0..2 {
+        let places = uniform(patch, first + row as u8)?;
+        if places.is_empty() {
+            return Err(no("its command list holds no matrix"));
+        }
+        for [w, _, y, x] in places {
+            for (at, k) in [(x, 0), (y, 1), (w, 2)] {
+                if !close(f32::from_bits(word_at(patch.bytes(), at)?), before[row][k]) {
+                    return Err(no("its matrix does not follow from its numbers"));
+                }
+                patch
+                    .put(at, &after[row][k].to_le_bytes())
+                    .map_err(h3d_err)?;
+            }
+        }
+    }
+    // the copy holds the translations of coordinates 0 (x, y) and 1 (z, w)
+    if c < 2 {
+        for [w, z, y, x] in uniform(patch, 19)? {
+            let own = if c == 0 { [x, y] } else { [z, w] };
+            for (k, at) in own.into_iter().enumerate() {
+                if word_at(patch.bytes(), at)? == old.translation[k].to_bits() {
+                    patch
+                        .put(at, &new.translation[k].to_le_bytes())
+                        .map_err(h3d_err)?;
+                }
+            }
+        }
+    }
+    let numbers = [
+        new.scale[0],
+        new.scale[1],
+        new.rotation,
+        new.translation[0],
+        new.translation[1],
+    ];
+    for (k, v) in numbers.into_iter().enumerate() {
+        patch
+            .put(record + 4 * (k + 1), &v.to_le_bytes())
+            .map_err(h3d_err)?;
+    }
+    for (unit, other) in shown.maps.iter().enumerate() {
+        if unit != e.unit && other.as_ref().is_some_and(|o| o.coordinate == c) {
+            notes.push(format!(
+                "{}: the texture on unit {unit} takes the same coordinate and moves too",
+                e.material
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The model `model` as the file changed by `edits` will read: what the save leaves as it was
@@ -515,21 +650,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn map_edits_say_texture_transforms_not_read_yet() {
-        let b = testing::bch_model();
-        let e = Edits {
+    fn moved(unit: usize, scale: [f32; 2], rotation: f32, translation: [f32; 2]) -> Edits {
+        Edits {
             maps: vec![MapEdit {
                 material: "skin".into(),
-                unit: 0,
-                scale: [2.0, 2.0],
-                rotation: 0.0,
-                translation: [0.0, 0.0],
+                unit,
+                scale,
+                rotation,
+                translation,
             }],
             ..Edits::default()
-        };
-        let why = edit(&b, "thing", &e).unwrap_err().to_string();
-        assert!(why.contains("texture transforms: not read yet"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_texture_transform_writes_its_record_and_its_matrix() {
+        for compat in READ {
+            let b = file(compat, &testing::placed_scene());
+            let e = moved(0, [2.0, 0.5], 0.25, [0.125, -1.0]);
+            let new = edit(&b, "thing", &e).unwrap();
+            assert_eq!(new.len(), b.len(), "{compat:#x}");
+            // the file reads as if it had been written with the numbers
+            let mut s = testing::placed_scene();
+            let c = &mut s.models[0].materials[0].coords[0];
+            (c.scale, c.rotation, c.translation) = ([2.0, 0.5], 0.25, [0.125, -1.0]);
+            assert_eq!(new, file(compat, &s), "{compat:#x}");
+            let map = crate::bch::read(&new).unwrap().models[0].materials[0].maps[0]
+                .clone()
+                .unwrap();
+            assert_eq!(map.matrix, map.computed_matrix());
+            assert_eq!(map.translation, [0.125, -1.0]);
+            // back to rest is the file as it was, and two edits of one unit count one after the
+            // other
+            let rest = moved(0, [1.0, 1.0], 0.0, [0.0, 0.0]);
+            assert_eq!(edit(&new, "thing", &rest).unwrap(), b, "{compat:#x}");
+            let mut both = e.clone();
+            both.maps.extend(rest.maps);
+            assert_eq!(edit(&b, "thing", &both).unwrap(), b, "{compat:#x}");
+        }
+    }
+
+    #[test]
+    fn a_texture_transform_that_cannot_follow_is_refused() {
+        let why = |s: &Scene, e: &Edits| edit(&file(0x22, s), "thing", e).unwrap_err().to_string();
+        let turn = moved(0, [1.0, 1.0], 1.0, [0.0, 0.0]);
+        // no matrices in the list
+        let mut s = testing::placed_scene();
+        s.models[0].materials[0].uniforms = false;
+        assert!(why(&s, &turn).contains("holds no matrix"));
+        // a coordinate the game does not use
+        let mut s = testing::placed_scene();
+        s.models[0].materials[0].coords[0] = testing::CoordSpec::default();
+        assert!(why(&s, &turn).contains("is not used"));
+        // a matrix that was given by hand
+        let mut b = file(0x22, &testing::placed_scene());
+        let bch = Bch::parse(&b).unwrap();
+        let p = model_of(&b).materials[0].params.clone().unwrap();
+        let list = bch.span(Section::Commands).offset as usize + p.list.0 as usize;
+        let [.., x] = h3d::uniform_words(&b, list, p.list.1 as usize, 11).unwrap()[0];
+        b[x..x + 4].copy_from_slice(&3.0f32.to_le_bytes());
+        let e = edit(&b, "thing", &turn).unwrap_err().to_string();
+        assert!(e.contains("does not follow"), "{e}");
+        let s = testing::placed_scene();
+        assert!(why(&s, &moved(1, [1.0; 2], 0.0, [0.0; 2])).contains("no map on texture unit 1"));
+        assert!(why(&s, &moved(7, [1.0; 2], 0.0, [0.0; 2])).contains("no map on texture unit 7"));
+        assert!(why(&s, &moved(0, [0.0; 2], 0.0, [0.0; 2])).contains("a scale of 0"));
+        assert!(why(&s, &moved(0, [1.0; 2], f32::NAN, [0.0; 2])).contains("not a number"));
     }
 
     /// The model item's place in main and the place of its first mesh.

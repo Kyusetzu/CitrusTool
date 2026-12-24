@@ -2079,6 +2079,7 @@ mod tests {
             role: MapRole::Base,
             mapping: Mapping::Uv,
             uv_set: 0,
+            coordinate: 0,
             scale: [1.0; 2],
             rotation: 0.0,
             translation: [0.0; 2],

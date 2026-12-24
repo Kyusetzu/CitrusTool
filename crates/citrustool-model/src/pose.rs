@@ -295,25 +295,25 @@ fn animate_materials(out: &mut Model, animation: &Animation, frame: f32) {
         for material in out.materials.iter_mut().filter(|m| m.name == name) {
             if let Some(colour) = rest.strip_prefix("MaterialColor.") {
                 animate_colour(material, colour, &element.value, frame);
-            } else if let Some((unit, what)) = indexed(rest, "TextureCoordinators") {
-                let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut) else {
-                    continue;
-                };
+            } else if let Some((coordinate, what)) = indexed(rest, "TextureCoordinators") {
                 let Value::Numbers(curves) = &element.value else {
                     continue;
                 };
-                let target: &mut [f32] = match what {
-                    "Scale" => &mut map.scale,
-                    "Translate" => &mut map.translation,
-                    "Rotate" => std::slice::from_mut(&mut map.rotation),
-                    _ => continue,
-                };
-                for (curve, slot) in curves.iter().zip(target.iter_mut()) {
-                    if let Some(curve) = curve {
-                        *slot = curve.at(frame);
+                let maps = material.maps.iter_mut().flatten();
+                for map in maps.filter(|m| m.coordinate == coordinate) {
+                    let target: &mut [f32] = match what {
+                        "Scale" => &mut map.scale,
+                        "Translate" => &mut map.translation,
+                        "Rotate" => std::slice::from_mut(&mut map.rotation),
+                        _ => continue,
+                    };
+                    for (curve, slot) in curves.iter().zip(target.iter_mut()) {
+                        if let Some(curve) = curve {
+                            *slot = curve.at(frame);
+                        }
                     }
+                    map.matrix = map.computed_matrix();
                 }
-                map.matrix = map.computed_matrix();
             } else if let Some((unit, "Texture")) = indexed(rest, "TextureMappers")
                 && let Value::Texture { index, names } = &element.value
                 && let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut)

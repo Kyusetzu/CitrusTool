@@ -28,6 +28,7 @@ fn model() -> (Model, Textures) {
         role: MapRole::Base,
         mapping: Mapping::Uv,
         uv_set: 0,
+        coordinate: 0,
         scale: [2.0, 1.0],
         rotation: 0.0,
         translation: [0.0; 2],

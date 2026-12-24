@@ -1164,3 +1164,123 @@ pub fn pa_bytes(rows: &[u32]) -> Vec<u8> {
     out.resize(out.len().next_multiple_of(32), 0x40);
     out
 }
+
+/// A channel of a [`gf_motion`], by the code it is written with.
+#[derive(Debug, Clone)]
+pub enum GfChannel {
+    Zero,
+    /// The whole vector as the model has it: stands for three channels.
+    Rest,
+    /// A quarter, a half, three quarters of a turn (1 to 3).
+    Turn(u8),
+    Is(f32),
+    /// (frame, value) of every key; the first lies at frame 0 and the last at the end.
+    Keys(Vec<(u16, f32)>),
+    /// (frame, value, slope a second).
+    Slopes(Vec<(u16, f32, f32)>),
+}
+
+/// One motion of a Pokémon game of `frames` frames, its channels bone by bone.
+pub fn gf_motion(frames: u16, channels: &[GfChannel]) -> Vec<u8> {
+    let count = channels.len() + 2;
+    let mut out = Vec::new();
+    out.extend((count as u16).to_le_bytes());
+    out.extend(frames.to_le_bytes());
+    let code = |c: &GfChannel| match c {
+        GfChannel::Zero => 0,
+        GfChannel::Rest => 1,
+        GfChannel::Turn(n) => u32::from(*n) + 1,
+        GfChannel::Is(_) => 5,
+        GfChannel::Keys(_) => 6,
+        GfChannel::Slopes(_) => 7,
+    };
+    let codes: Vec<u32> = [0, 0]
+        .into_iter()
+        .chain(channels.iter().map(code))
+        .collect();
+    for eight in codes.chunks(8) {
+        let word = eight
+            .iter()
+            .enumerate()
+            .fold(0, |w, (i, c)| w | c << (3 * i));
+        out.extend(&word.to_le_bytes()[..3]);
+    }
+    let wide = frames > 255;
+    let mut values: Vec<f32> = Vec::new();
+    for c in channels {
+        let keys: Vec<u16> = match c {
+            GfChannel::Is(v) => {
+                values.push(*v);
+                continue;
+            }
+            GfChannel::Keys(k) => {
+                values.extend(k.iter().map(|k| k.1));
+                k.iter().map(|k| k.0).collect()
+            }
+            GfChannel::Slopes(k) => {
+                values.extend(k.iter().flat_map(|k| [k.1, k.2]));
+                k.iter().map(|k| k.0).collect()
+            }
+            _ => continue,
+        };
+        assert_eq!((keys[0], keys[keys.len() - 1]), (0, frames));
+        let inner = &keys[1..keys.len() - 1];
+        if wide && out.len() % 2 != 0 {
+            out.push(0);
+        }
+        for v in [inner.len() as u16].iter().chain(inner) {
+            let v = v.to_le_bytes();
+            out.extend(&v[..if wide { 2 } else { 1 }]);
+        }
+    }
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    out
+}
+
+/// A pack of motions as Pokémon X, Y, Omega Ruby and Alpha Sapphire have them: a skeleton of
+/// `bones` (parent, name; parent 0 is the nameless origin, 1 the first of these) and its motions,
+/// `None` for an empty slot.
+pub fn gf_motions(bones: &[(u8, &str)], motions: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut skeleton = vec![bones.len() as u8 + 1, 0];
+    for (i, (parent, _)) in bones.iter().enumerate() {
+        // whether a bone hangs on bone `i`, over any number of others
+        let on = |mut b: usize| {
+            while b > i {
+                b = match bones[b].0 {
+                    0 => return false,
+                    p => usize::from(p) - 1,
+                };
+            }
+            b == i
+        };
+        let with_it = (i..bones.len()).filter(|&b| on(b)).count();
+        skeleton.extend([*parent, 0, with_it as u8]);
+    }
+    for (_, name) in bones {
+        skeleton.extend(name.as_bytes());
+        skeleton.push(0);
+    }
+    while skeleton.len() % 4 != 0 {
+        skeleton.push(0);
+    }
+    skeleton.resize(skeleton.len() + 36 * (bones.len() + 1), 0);
+    let count = motions.len() + 1;
+    let mut out = (count as u32).to_le_bytes().to_vec();
+    out.resize(4 * (count + 2), 0);
+    let mut body: Vec<u8> = Vec::new();
+    let table = out.len();
+    let slots = std::iter::once(Some(&skeleton)).chain(motions.iter().map(Option::as_ref));
+    for (i, slot) in slots.enumerate() {
+        let Some(slot) = slot else { continue };
+        let at = (table + body.len()) as u32;
+        out[4 + 4 * i..8 + 4 * i].copy_from_slice(&at.to_le_bytes());
+        body.extend(slot);
+    }
+    let end = (table + body.len()) as u32;
+    out[4 + 4 * count..].copy_from_slice(&end.to_le_bytes());
+    out.extend(body);
+    out
+}

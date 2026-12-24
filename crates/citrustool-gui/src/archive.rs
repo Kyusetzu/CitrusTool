@@ -248,6 +248,9 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
         "KCL" => {
             view.model_files.insert(path);
         }
+        "GF motions" => {
+            view.support_files.insert(path);
+        }
         "CGFX" | "BCH" => match kind.category {
             Category::Model => {
                 if citrustool::front::kinds::holds_textures(kind) {

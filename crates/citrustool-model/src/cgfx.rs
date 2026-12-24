@@ -1095,20 +1095,14 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
             continue;
         };
         let m = r.mat3x4(coord + 0x28)?;
-        let mapping = match r.u32(coord + 4)? {
-            1 => Mapping::CubeEnvironment,
-            2 => Mapping::SphereEnvironment,
-            3 => Mapping::Projection,
-            4 => Mapping::Shadow,
-            5 => Mapping::ShadowBox,
-            _ => Mapping::Uv,
-        };
+        let mapping = mapping(r.u32(coord + 4)?);
         let mut map = TextureMap {
             texture,
             role: MapRole::Base,
             mapping,
             transform_style: r.u32(coord + 0xC)?,
             uv_set: usize::try_from(r.i32(coord)?).unwrap_or(0).min(2),
+            coordinate: unit,
             scale: [r.f32(coord + 0x10)?, r.f32(coord + 0x14)?],
             rotation: r.f32(coord + 0x18)?,
             translation: [r.f32(coord + 0x1C)?, r.f32(coord + 0x20)?],
@@ -1264,6 +1258,18 @@ fn constant_slot(constant: usize) -> usize {
 /// The first register of a stage's five.
 fn env_register(stage: usize) -> u16 {
     [0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8][stage]
+}
+
+/// How a coordinate is made, by its number in a file.
+pub(crate) fn mapping(kind: u32) -> Mapping {
+    match kind {
+        1 => Mapping::CubeEnvironment,
+        2 => Mapping::SphereEnvironment,
+        3 => Mapping::Projection,
+        4 => Mapping::Shadow,
+        5 => Mapping::ShadowBox,
+        _ => Mapping::Uv,
+    }
 }
 
 /// Says what each map is for, from its mapping, the bump setting and how the stages use it.
@@ -1545,8 +1551,6 @@ mod tests {
     #[test]
     fn broken_files_never_panic() {
         let bytes = cgfx_model();
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         let mut panics = Vec::new();
         for at in (0..bytes.len().saturating_sub(4)).step_by(2) {
             for v in [0xFFFF_FFFFu32, 0x8000_0001, 0x7FFF_FFF0, 0x40, 0] {
@@ -1563,7 +1567,6 @@ mod tests {
                 }
             }
         }
-        std::panic::set_hook(hook);
         assert!(
             panics.is_empty(),
             "{}: {:?}",

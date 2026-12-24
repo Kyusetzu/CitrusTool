@@ -223,6 +223,11 @@ pub fn export_models(
     } else {
         project.animation_index()
     };
+    let near = if animation.names.is_empty() {
+        Vec::new()
+    } else {
+        project.animations_near(file)
+    };
     for model in &models {
         let textures = project.textures(file, &[model], Some(&index))?;
         let folder = if several {
@@ -232,7 +237,7 @@ pub fn export_models(
         };
         let mut chosen_ones = Vec::new();
         if !animation.names.is_empty() {
-            let choices = everything.for_model(model, file);
+            let choices = everything.for_model(model, file, &near);
             for wanted in &animation.names {
                 if wanted == "all" {
                     chosen_ones.extend(choices.iter().cloned());
@@ -289,7 +294,7 @@ fn chosen_animation(
     file: &str,
     name: &str,
 ) -> Result<(AnimationInfo, Vec<Animation>)> {
-    let choices = index.for_model(model, file);
+    let choices = index.for_model(model, file, &project.animations_near(file));
     let info = choices
         .iter()
         .find(|c| c.name == name)
@@ -624,9 +629,10 @@ pub fn run_set_key(dir: &Path, file: &str, flags: &KeyFlags) -> Result<()> {
 pub fn list_animations(dir: &Path, file: &str, name: Option<&str>) -> Result<String> {
     let project = ModelProject::open(dir)?;
     let index = project.animation_index();
+    let near = project.animations_near(file);
     let mut out = String::new();
     for model in chosen(&project, file, name)? {
-        let choices = index.for_model(&model, file);
+        let choices = index.for_model(&model, file, &near);
         out.push_str(&format!(
             "{}: {}\n",
             model.name,
@@ -1108,7 +1114,8 @@ mod tests {
 
     #[test]
     fn model_edit_changes_a_bch_colour() {
-        use citrustool_h3d::testing::bch_model;
+        use citrustool_h3d::testing::{placed_scene, scene};
+        let bch_model = || scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &placed_scene());
         let file = "0000/romfs/a/m.bch";
         let dir = project(&BTreeMap::from([(file, bch_model())]));
         let edits = Edits {
@@ -1124,21 +1131,19 @@ mod tests {
         let model = project.models(file).unwrap().remove(0);
         let want = [0xFFu8, 0x80, 0x00, 0x40].map(|b| f32::from(b) / 255.0);
         assert_eq!(model.materials[0].diffuse, want);
-        // a stale stage constant is reported, a texture transform refused
         let blend = Edits {
             colors: vec![parse_color_edit("skin.blend=00FF00FF").unwrap()],
             ..Edits::default()
         };
         edit_model(dir.path(), file, None, &blend, false).unwrap();
         let maps = Edits {
-            maps: vec![parse_map_edit("skin.0=1,1,0,0,0").unwrap()],
+            maps: vec![parse_map_edit("skin.0=2,1,0,0.5,0").unwrap()],
             ..Edits::default()
         };
-        let err = edit_model(dir.path(), file, None, &maps, false).unwrap_err();
-        assert!(
-            err.to_string().contains("texture transforms: not read yet"),
-            "{err:#}"
-        );
+        edit_model(dir.path(), file, None, &maps, false).unwrap();
+        let model = project.models(file).unwrap().remove(0);
+        let map = model.materials[0].maps[0].as_ref().unwrap();
+        assert_eq!((map.scale, map.translation), ([2.0, 1.0], [0.5, 0.0]));
         assert!(project.restore(file).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
     }

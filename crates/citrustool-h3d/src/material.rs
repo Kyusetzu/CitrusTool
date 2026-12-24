@@ -57,6 +57,19 @@ pub struct H3dMaterial {
 }
 
 /// Material parameters (slot 1).
+/// How a texture coordinate is made (+12, +36, +60): the four bytes and five numbers of its record.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct H3dCoord {
+    /// The tool whose formula makes the matrix: 0 Maya, 1 Softimage, 2 3ds Max.
+    pub style: u8,
+    /// 0 from the mesh, 1 a reflection cube, 2 a reflection sphere, 3 a projection, 4 a shadow.
+    pub mapping: u8,
+    pub scale: [f32; 2],
+    /// In radians.
+    pub rotation: f32,
+    pub translation: [f32; 2],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dParams {
     /// Their own name (+264).
@@ -78,6 +91,7 @@ pub struct H3dParams {
     /// The LUT-set (slot-4 item) names; which hardware table each feeds is `raw`.
     pub lut_sets: [Option<String>; 6],
     pub lut_samplers: [Option<String>; 6],
+    pub coords: [H3dCoord; 3],
     /// Parameter fields the survey leaves `raw` or `bounds-only` (+0, +4, the texture-coordinate
     /// records +12–+84, the light-set and fog indices +84, +136–+168, +196, the shader name's
     /// offset +260, +268; in 0x04 +0–+104 with the colours, +132–+164, +192, +252, +260), as
@@ -89,6 +103,36 @@ impl H3dParams {
     /// The last value the parameters' list writes to `register`.
     pub fn register(&self, register: u16) -> Option<u32> {
         last(&self.registers, register)
+    }
+
+    /// The vertex program's number `index` (x, y, z, w) as the parameters' list leaves it: what the
+    /// tool that wrote the file worked out, such as the matrices of the texture coordinates (11
+    /// to 18) and which of the mesh's sets each takes (10).
+    pub fn uniform(&self, index: u8) -> Option<[f32; 4]> {
+        let mut out = None;
+        let (mut place, mut words) = (None, Vec::with_capacity(4));
+        for &(register, value) in &self.registers {
+            match register {
+                // only numbers of 32 bits are read, as every file stores them
+                0x2C0 => {
+                    place = (value >> 31 == 1).then_some(value & 0xFF);
+                    words.clear();
+                }
+                0x2C1..=0x2C8 => {
+                    let Some(at) = place else { continue };
+                    words.push(f32::from_bits(value));
+                    if let [w, z, y, x] = words[..] {
+                        if at == u32::from(index) {
+                            out = Some([x, y, z, w]);
+                        }
+                        words.clear();
+                        place = Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }
 
@@ -218,6 +262,7 @@ struct Place {
     lut_sets: u32,
     lut_samplers: u32,
     name: u32,
+    coords: u32,
     raw: &'static [(u32, u32)],
 }
 
@@ -231,6 +276,7 @@ const PLACE: Place = Place {
     lut_sets: 212,
     lut_samplers: 236,
     name: 264,
+    coords: 12,
     raw: &[
         (0, 8),
         (12, 88),
@@ -252,6 +298,7 @@ const PLACE_04: Place = Place {
     lut_sets: 204,
     lut_samplers: 228,
     name: 256,
+    coords: 8,
     raw: &[(0, 104), (132, 164), (192, 196), (252, 256), (260, 264)],
 };
 
@@ -293,6 +340,19 @@ fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> 
         lut_sets[i as usize] = ctx.name(p + f.lut_sets + 4 * i)?;
         lut_samplers[i as usize] = ctx.name(p + f.lut_samplers + 4 * i)?;
     }
+    let mut coords = [H3dCoord::default(); 3];
+    for (i, coord) in coords.iter_mut().enumerate() {
+        let at = p + f.coords + 24 * i as u32;
+        let [_, style, mapping, _] = ctx.word(at)?.to_le_bytes();
+        let number = |k: u32| ctx.float(at + 4 * k);
+        *coord = H3dCoord {
+            style,
+            mapping,
+            scale: [number(1)?, number(2)?],
+            rotation: number(3)?,
+            translation: [number(4)?, number(5)?],
+        };
+    }
     let name = ctx
         .name(p + f.name)?
         .ok_or_else(|| bad("its parameters have no name"))?;
@@ -308,6 +368,7 @@ fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> 
         registers,
         lut_sets,
         lut_samplers,
+        coords,
         raw: items::raw(ctx, p, f.raw)?,
     })
 }
