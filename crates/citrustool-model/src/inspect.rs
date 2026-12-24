@@ -4,6 +4,7 @@
 use crate::anim::{Animation, Curve, Flags, Kind, Value};
 use crate::bin::Reader;
 use crate::cgfx::data_block;
+use crate::kcl;
 use crate::scene::Model;
 
 /// A stretch of a file's bytes.
@@ -53,7 +54,7 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     };
     let r = Reader::new(bytes);
     let Ok(data) = data_block(&r) else {
-        return whole();
+        return kcl::places(bytes).map_or_else(whole, |p| collision(p, bytes.len()));
     };
     // a size the file states, if it stays inside the file
     let within = |offset: usize, size: Option<u32>| {
@@ -107,6 +108,24 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         });
     }
     out
+}
+
+/// The lists of a collision file.
+fn collision(p: kcl::Places, len: usize) -> Vec<Section> {
+    let list = |name: &str, from: usize, to: usize, row: usize| Section {
+        name: name.into(),
+        offset: from,
+        size: Some(to.saturating_sub(from)),
+        count: (row > 0).then(|| to.saturating_sub(from) / row),
+        kinds: Vec::new(),
+    };
+    vec![
+        list("KCL header", 0, p.vertices, 0),
+        list("Vertices", p.vertices, p.normals, 12),
+        list("Normals", p.normals, p.prisms, 12),
+        list("Triangles", p.prisms, p.octree, 16),
+        list("Octree", p.octree, len, 0),
+    ]
 }
 
 /// The most kinds a dictionary's entries are named with: a file whose entries are all different

@@ -232,7 +232,7 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
         let waiting = open.pending.is_some();
         let editable = !joined && !waiting && !open.materials_unread && !open.visibility_unread;
         let why = if open.materials_unread {
-            crate::model::NO_MATERIALS
+            open.fixed()
         } else if open.visibility_unread {
             crate::model::NO_VISIBILITY
         } else if joined {
@@ -1112,7 +1112,7 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     }
     let editable = !joined && !waiting && !open.materials_unread;
     if open.materials_unread {
-        ui.label(RichText::new(crate::model::NO_MATERIALS).color(roles.on_surface_variant));
+        ui.label(RichText::new(open.fixed()).color(roles.on_surface_variant));
     }
     group(ui, &format!("Texture combiner, {}", m.name));
     let cache = material_cache(open, model, i);
@@ -2999,6 +2999,10 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     group(ui, "Mesh from an editor");
     if model.name == ALL_MODELS {
         ui.label("All models is only a view: choose one model to change it.");
+        return out;
+    }
+    if open.materials_unread && !open.bch {
+        ui.label(RichText::new(open.fixed()).color(roles.on_surface_variant));
         return out;
     }
     if let Some(pending) = open.pending.as_mut() {

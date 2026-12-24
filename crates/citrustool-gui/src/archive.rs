@@ -245,6 +245,9 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
             if citrustool::front::kinds::bch_unreadable(kind)
                 || kind.category == Category::Model
                     && !citrustool::front::kinds::holds_models(kind) => {}
+        "KCL" => {
+            view.model_files.insert(path);
+        }
         "CGFX" | "BCH" => match kind.category {
             Category::Model => {
                 if citrustool::front::kinds::holds_textures(kind) {

@@ -10,6 +10,7 @@ use citrustool_model::bch_write;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::gltf_in;
 use citrustool_model::import::{ImportOptions, import};
+use citrustool_model::kcl::ONLY_READ;
 use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
@@ -388,6 +389,7 @@ pub fn edit_model(
             let done = bch_write::edit_noted(&bytes, &name, edits)?;
             (done.bytes, done.notes)
         }
+        Some(SceneKind::Kcl) => bail!("{file}: {ONLY_READ}"),
         _ => (patch::edit(&bytes, &name, edits)?, Vec::new()),
     };
     let mut what = format!(
@@ -463,6 +465,7 @@ pub fn import_model(
     };
     let done = match SceneKind::of(&bytes) {
         Some(SceneKind::Bch) => bch_write::import(&bytes, &name, &read, &options)?,
+        Some(SceneKind::Kcl) => bail!("{file}: {ONLY_READ}"),
         _ => import(&bytes, &name, &read, &options)?,
     };
     let mut text = import_summary(&done.report);
@@ -980,6 +983,22 @@ mod tests {
 
     fn fixture() -> tempfile::TempDir {
         project(&BTreeMap::from([(FILE, cgfx_model())]))
+    }
+
+    #[test]
+    fn a_collision_file_is_listed_and_not_changed() {
+        let path = "0000/romfs/Boo.kcl";
+        let ground = citrustool_model::testing::kcl_bytes(true);
+        let files = std::collections::BTreeMap::from([(path, ground)]);
+        let dir = citrustool_model::testing::project(&files);
+        let list = list_models(dir.path(), None).unwrap();
+        assert!(list.contains("Boo.kcl: Collision"), "{list}");
+        let edits = Edits {
+            shown: vec![("Ground 0x0100".to_string(), false)],
+            ..Edits::default()
+        };
+        let why = edit_model(dir.path(), path, None, &edits, true).unwrap_err();
+        assert!(why.to_string().contains(ONLY_READ), "{why}");
     }
 
     #[test]

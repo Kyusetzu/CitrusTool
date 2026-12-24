@@ -18,7 +18,7 @@ use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
-use crate::{bch, cgfx, div};
+use crate::{bch, cgfx, div, kcl};
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -236,6 +236,7 @@ type KeptHead = (
 struct Facts {
     cgfx: bool,
     bch: bool,
+    kcl: bool,
     models: bool,
     support: Option<bool>,
 }
@@ -244,7 +245,10 @@ impl Facts {
     /// The two bytes a kept verdict holds of them.
     fn encode(self) -> Vec<u8> {
         vec![
-            u8::from(self.cgfx) | u8::from(self.models) << 1 | u8::from(self.bch) << 2,
+            u8::from(self.cgfx)
+                | u8::from(self.models) << 1
+                | u8::from(self.bch) << 2
+                | u8::from(self.kcl) << 3,
             self.support.map_or(2, u8::from),
         ]
     }
@@ -260,11 +264,12 @@ impl Facts {
             2 => None,
             _ => return None,
         };
-        let (cgfx, models, bch) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
-        let scene = cgfx || bch;
-        (flags < 8 && !(cgfx && bch) && (scene || !models && support.is_none())).then_some(Facts {
+        let [cgfx, models, bch, kcl] = [1, 2, 4, 8].map(|bit| flags & bit != 0);
+        let kinds = [cgfx, bch, kcl].into_iter().filter(|&k| k).count();
+        (flags < 16 && kinds < 2 && (kinds == 1 || !models && support.is_none())).then_some(Facts {
             cgfx,
             bch,
+            kcl,
             models,
             support,
         })
@@ -284,8 +289,8 @@ const VERDICT_TOOL: &str = "model";
 /// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
 /// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
 /// alone is no support file. 9: the gate table of survey C (older versions' animations, 0x21
-/// lights, 0x04 materials).
-const VERDICT_JUDGE: u32 = 9;
+/// lights, 0x04 materials). 10: collision files (KCL), [`Facts::kcl`].
+const VERDICT_JUDGE: u32 = 10;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -341,11 +346,13 @@ struct LastTop {
 const BANNER: &str = "exefs/banner.bin";
 const BANNER_HEAD: usize = 0x88;
 
-/// The two kinds of model files: CGFX and BCH.
+/// The kinds of model files: CGFX, BCH, and the collision a game keeps beside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
     Cgfx,
     Bch,
+    /// Only read ([`crate::kcl`]).
+    Kcl,
 }
 
 impl SceneKind {
@@ -355,6 +362,8 @@ impl SceneKind {
             Some(SceneKind::Cgfx)
         } else if h3d::is_bch(bytes) {
             Some(SceneKind::Bch)
+        } else if kcl::places(bytes).is_some() {
+            Some(SceneKind::Kcl)
         } else {
             None
         }
@@ -370,7 +379,9 @@ fn scene_magic(b: &[u8]) -> bool {
 /// header: a CGFX that states `len` as its size, or a BCH all of whose sections lie in `b` (and
 /// within the raw prefix of a BLZ footer, if it ends in one). Such a file is no BLZ.
 fn plain_scene(b: &[u8], len: u64) -> bool {
-    wrap::plain_sound(b, len) || (b.len() as u64 == len && texture_bch::plain_sound(b))
+    wrap::plain_sound(b, len)
+        || (b.len() as u64 == len && texture_bch::plain_sound(b))
+        || kcl::is_kcl(b, len)
 }
 
 /// A model file's kind and plain bytes: CGFX or BCH as it is, unpacked from LZ10 or LZ11
@@ -421,6 +432,7 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
 pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::animations(bytes),
+        Some(SceneKind::Kcl) => Ok(Vec::new()),
         _ => anim::animations(bytes),
     }
 }
@@ -456,6 +468,7 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
 pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::models(bytes),
+        Some(SceneKind::Kcl) => Ok(vec![kcl::read(bytes)?.model(None)]),
         _ => cgfx::models(bytes),
     }
 }
@@ -464,6 +477,7 @@ pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
 pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::model_names(bytes),
+        Some(SceneKind::Kcl) => Ok(vec![kcl::NAME.to_string()]),
         _ => cgfx::model_names(bytes),
     }
 }
@@ -472,6 +486,7 @@ pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
 pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::luts(bytes),
+        Some(SceneKind::Kcl) => Ok(Vec::new()),
         _ => cgfx::luts(bytes),
     }
 }
@@ -480,6 +495,7 @@ pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
 pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::lights(bytes),
+        Some(SceneKind::Kcl) => Ok(Vec::new()),
         _ => light::lights(bytes),
     }
 }
@@ -488,6 +504,7 @@ pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
 pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::cameras(bytes),
+        Some(SceneKind::Kcl) => Ok(Vec::new()),
         _ => light::cameras(bytes),
     }
 }
@@ -497,6 +514,7 @@ pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError
 pub fn shaders_of(bytes: &[u8]) -> usize {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::shaders(bytes).map_or(0, |s| s.len()),
+        Some(SceneKind::Kcl) => 0,
         _ => crate::shader::programs(bytes).len(),
     }
 }
@@ -505,6 +523,7 @@ pub fn shaders_of(bytes: &[u8]) -> usize {
 fn textures_of(bytes: &[u8]) -> Option<Vec<texture_cgfx::CgfxTexture>> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => texture_bch::textures(bytes).ok(),
+        Some(SceneKind::Kcl) => None,
         _ => texture_cgfx::textures(bytes).ok(),
     }
 }
@@ -773,8 +792,10 @@ impl ModelProject {
                 let facts = Facts {
                     cgfx: kind == Some(SceneKind::Cgfx),
                     bch: kind == Some(SceneKind::Bch),
+                    kcl: kind == Some(SceneKind::Kcl),
                     models: head.as_ref().is_some_and(|h| match kind {
                         Some(SceneKind::Bch) => bch::may_hold_models(h),
+                        Some(SceneKind::Kcl) => true,
                         _ => cgfx::may_hold_models(h),
                     }),
                     support: None,
@@ -1082,6 +1103,7 @@ impl ModelProject {
             }
             return match scene_bytes("", bytes).ok_or_else(refuse)? {
                 (SceneKind::Bch, _) => Err(read_only()),
+                (SceneKind::Kcl, _) => Err(refuse()),
                 (_, b) => Ok(b),
             };
         }
@@ -1093,10 +1115,11 @@ impl ModelProject {
             }
         }
         let bytes = self.read(path)?;
-        if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
-            return Err(read_only());
+        match SceneKind::of(&bytes) {
+            Some(SceneKind::Bch) => Err(read_only()),
+            Some(SceneKind::Kcl) => Err(refuse()),
+            _ => Ok(bytes),
         }
-        Ok(bytes)
     }
 
     /// Writes what `shader_bytes` gave, changed. False when nothing changes.
@@ -1169,6 +1192,7 @@ impl ModelProject {
                 let known = match kind {
                     SceneKind::Cgfx => cgfx::models_known(m.head).is_some(),
                     SceneKind::Bch => bch::models_known(m.head).is_some(),
+                    SceneKind::Kcl => true,
                 };
                 if m.short && !m.whole && !known {
                     return members::Step::More;
@@ -1177,6 +1201,7 @@ impl ModelProject {
                 let models = match kind {
                     SceneKind::Cgfx => cgfx::may_hold_models(m.head),
                     SceneKind::Bch => bch::may_hold_models(m.head),
+                    SceneKind::Kcl => true,
                 };
                 if models {
                     found.push(m.address.to_string());
@@ -1203,7 +1228,29 @@ impl ModelProject {
 
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
-        models_of(&self.read(path)?)
+        self.models_in(path, &self.read(path)?)
+    }
+
+    /// [`models_of`] the file at `path`, whose plain bytes are `bytes`: a collision file's
+    /// surfaces are named by the table beside it.
+    pub fn models_in(&self, path: &str, bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
+        if SceneKind::of(bytes) != Some(SceneKind::Kcl) {
+            return models_of(bytes);
+        }
+        let rows = path
+            .strip_suffix(".kcl")
+            .and_then(|stem| self.beside(&format!("{stem}.pa")))
+            .and_then(|b| kcl::Rows::read(&b));
+        Ok(vec![kcl::read(bytes)?.model(rows.as_ref())])
+    }
+
+    /// The bytes of a small file or member that need not be there.
+    fn beside(&self, path: &str) -> Option<Vec<u8>> {
+        if members::is_member(&self.root, path) {
+            return self.member_bytes(path).ok()?;
+        }
+        let full = self.inside(&self.root.join(path), path).ok()?;
+        full.is_file().then(|| read_bounded(&full).ok())?
     }
 
     /// What of the BCH at `path` does not read, item by item with why ([`bch::unread`]); none
@@ -1412,7 +1459,11 @@ impl ModelProject {
         if now == cgfx {
             return Ok(None);
         }
-        let bch = SceneKind::of(&now) == Some(SceneKind::Bch);
+        let kind = SceneKind::of(&now);
+        if [kind, SceneKind::of(cgfx)].contains(&Some(SceneKind::Kcl)) {
+            return Err(ModelError::Export(kcl::ONLY_READ.into()));
+        }
+        let bch = kind == Some(SceneKind::Bch);
         if members::is_member(&self.root, path) {
             return self.save_member(path, cgfx);
         }
@@ -2810,7 +2861,7 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                9,
+                10,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
@@ -3470,5 +3521,86 @@ mod tests {
             "{err}"
         );
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), lit);
+    }
+}
+
+#[cfg(test)]
+mod kcl_tests {
+    use super::*;
+    use crate::testing::kcl_bytes;
+
+    #[test]
+    fn collision_lists_and_reads_and_is_not_written() {
+        let ground = kcl_bytes(true);
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("course.kcl", &ground[..]), ("other.bin", b"plain bytes")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("0000/romfs")).unwrap();
+        std::fs::write(root.join("citrus.toml"), "[[content]]\nfolder = \"0000\"\n").unwrap();
+        std::fs::write(root.join("0000/romfs/Boo.kcl"), &ground).unwrap();
+        std::fs::write(root.join("0000/romfs/race.szs"), &sarc).unwrap();
+        let project = ModelProject::open(root).unwrap();
+        let paths = ["0000/romfs/Boo.kcl", "0000/romfs/race.szs::course.kcl"];
+        // read, then from the kept verdicts
+        for _ in 0..2 {
+            assert_eq!(project.files(), paths);
+            assert!(project.support_files().is_empty());
+        }
+        for path in paths {
+            assert_eq!(project.model_names(path).unwrap(), [kcl::NAME]);
+            let models = project.models(path).unwrap();
+            assert_eq!(models[0].meshes.len(), 3);
+            assert!(project.unread(path).unwrap().is_empty());
+            let why = project.save(path, b"CGFX").unwrap_err().to_string();
+            assert_eq!(why, kcl::ONLY_READ);
+        }
+        // nor does a model become one
+        let bytes = project.read(paths[0]).unwrap();
+        assert!(animations_of(&bytes).unwrap().is_empty());
+        assert!(luts_of(&bytes).unwrap().is_empty() && lights_of(&bytes).unwrap().is_empty());
+        assert_eq!(shaders_of(&bytes), 0);
+        assert_eq!(crate::inspect::sections(&bytes)[3].count, Some(4));
+        assert!(root.join("0000/romfs/Boo.kcl").metadata().unwrap().len() == ground.len() as u64);
+        assert!(!root.join(ORIGINALS).exists());
+    }
+
+    #[test]
+    fn the_table_beside_a_collision_file_is_found() {
+        let ground = kcl_bytes(false);
+        let table = crate::testing::pa_bytes(&[3; 300]);
+        let files = [("a.kcl", &ground[..]), ("a.pa", &table[..])];
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x80, &files);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("0000/romfs")).unwrap();
+        std::fs::write(root.join("citrus.toml"), "[[content]]\nfolder = \"0000\"\n").unwrap();
+        for (name, b) in files {
+            std::fs::write(root.join("0000/romfs").join(name), b).unwrap();
+        }
+        std::fs::write(root.join("0000/romfs/race.szs"), &sarc).unwrap();
+        let project = ModelProject::open(root).unwrap();
+        for path in ["0000/romfs/a.kcl", "0000/romfs/race.szs::a.kcl"] {
+            let model = project.models(path).unwrap().remove(0);
+            assert_eq!(model.meshes[0].name, "sound 3");
+        }
+        std::fs::remove_file(root.join("0000/romfs/a.pa")).unwrap();
+        let model = project.models("0000/romfs/a.kcl").unwrap().remove(0);
+        assert_eq!(model.meshes[0].name, "Ground");
+    }
+
+    #[test]
+    fn collision_exports_with_a_material_per_surface() {
+        let model = kcl::read(&kcl_bytes(true)).unwrap().model(None);
+        let out = tempfile::tempdir().unwrap();
+        let options = Options::default();
+        let report = export(&model, &Textures::default(), &options, &[], out.path()).unwrap();
+        let text = std::fs::read(&report.written[0]).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains("Ground_0x0100") || text.contains("Ground 0x0100"));
+        assert!(text.contains("baseColorFactor"));
     }
 }

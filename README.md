@@ -81,7 +81,7 @@ command line previews what it would do until you add `--apply`.
 | CitrusTool-Text | MSBT and UMSBT, Game Freak text (Pokémon, Gen 6/7), also inside archives: messages, tags, search, length limits, CSV out and in | `citrustool text` |
 | CitrusTool-Texture | CGFX, BCH, BCLIM/BFLIM, CTPK, Pokémon and archive images, packed or not: PNG out and in, every mip level and cube face. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
 | CitrusTool-Audio | BCSTM, BCSAR, and CRI audio (HCA, ADX, AWB, ACB): listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop. What sequences play and banks hold; the sound of videos (MOFLEX) | `citrustool audio` |
-| CitrusTool-Model | CGFX and BCH models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours, meshes and animation keys back in | `citrustool model` |
+| CitrusTool-Model | CGFX and BCH models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours, meshes and animation keys back in. The collision (KCL) of Mario Kart 7 and Super Mario 3D Land: view and export | `citrustool model` |
 | Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK and more, nested and packed (LZ10/LZ11, Yaz0, BLZ, CRILAYLA, …): browse, read and write entries in place | `citrustool archive` |
 
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
@@ -103,7 +103,7 @@ puts back, is in **[docs/formats.md](docs/formats.md)**.
 | Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text, Mario Kart 7 tables and courses (KMP), BYML parameters; CSV and YAML out and in |
 | Textures | CGFX, BCH, BCLIM, BFLIM, CTPK, GF textures (Pokémon Gen 7), BCFNT, BCFNA (read only), layouts (BCLYT, BCLAN); PNG out and in |
 | Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in; BCSEQ and BCBNK listed; the sound of MOFLEX videos out |
-| Models | CGFX and BCH models and animations; glTF, FBX, COLLADA, OBJ and more out, glTF in |
+| Models | CGFX and BCH models and animations; glTF, FBX, COLLADA, OBJ and more out, glTF in; KCL collision (view and export) |
 | Code | Game code and CRO modules as ARM ELF for Ghidra; homebrew ELF to CIA |
 
 Anything else opens in the hex editor. Missing a file type? Ask for it with the

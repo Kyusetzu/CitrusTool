@@ -256,8 +256,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// of their own (BCLYT, BCLAN, BFLYT, BFLAN), a CTPK's count of textures. 10: LCPK, GF model packs
 /// and textures, parameter tables, the streams of Mario Golf. 11: archive fonts (BCFNA) and videos
 /// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
-/// pictures as tables, course layouts (KMP).
-pub const VERDICT_JUDGE: u32 = 13;
+/// pictures as tables, course layouts (KMP). 14: collision (KCL).
+pub const VERDICT_JUDGE: u32 = 14;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -536,6 +536,12 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"CGRP" => FileKind::new(Category::Sound, "BCGRP"),
         b"CWSD" => FileKind::new(Category::Sound, "BCWSD"),
         b"BCH\0" => bch(head, len),
+        _ if citrustool_model::kcl::is_kcl(head, len) => {
+            let mut k = FileKind::new(Category::Model, "KCL");
+            let n = citrustool_model::kcl::triangles(head)?;
+            k.detail = counts(&[(n as u32, "triangle", "triangles")]);
+            k
+        }
         b"DVLB" => FileKind::new(Category::Shader, "SHBIN"),
         b"SPBD" => FileKind::new(Category::Effect, "PTCL"),
         b"Yaz0" => FileKind::new(Category::Compressed, "Yaz0"),
@@ -951,6 +957,7 @@ pub const FORMATS: &[&str] = &[
     "BCWSD",
     "MOFLEX",
     "BCH",
+    "KCL",
     "SHBIN",
     "PTCL",
     "Yaz0",
@@ -1468,6 +1475,12 @@ mod tests {
         );
         let course = citrustool_text::testing::course_bytes(3100);
         let k = kind("a.kmp", &course).unwrap();
+        let ground = citrustool_model::testing::kcl_bytes(true);
+        let g = kind("a.kcl", &ground).unwrap();
+        assert_eq!(
+            (g.category, g.describe().as_str()),
+            (Category::Model, "KCL, 4 triangles")
+        );
         assert_eq!((k.category, k.describe().as_str()), (Category::Text, "KMP"));
         let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
         assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
@@ -1501,6 +1514,8 @@ mod tests {
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
         let course = citrustool_text::testing::course_bytes(3100);
         kinds.push(kind("x", &course).unwrap());
+        let ground = citrustool_model::testing::kcl_bytes(false);
+        kinds.push(kind("x", &ground).unwrap());
         kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
         for codec in [
             citrustool_archive::lz10::compress,
@@ -2030,9 +2045,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                18,
-                16,
-                13,
+                19,
+                17,
+                14,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \

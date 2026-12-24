@@ -14,6 +14,7 @@ pub mod gltf_in;
 pub mod image;
 pub mod import;
 pub mod inspect;
+pub mod kcl;
 pub mod light;
 pub mod patch;
 pub mod pose;

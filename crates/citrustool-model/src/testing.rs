@@ -1054,3 +1054,113 @@ pub fn cgfx_stage_on_constant(constant: u32) -> Vec<u8> {
     f.dict(0x14 + 8, &[("plain", model)]);
     f.b
 }
+
+/// A small collision file (KCL) of four triangles: ground, two walls, and one without an area.
+/// Mario Kart 7's header with `radius`, else Super Mario 3D Land's.
+pub fn kcl_bytes(radius: bool) -> Vec<u8> {
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let less = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let unit = |a: [f32; 3]| a.map(|v| v / dot(a, a).sqrt());
+    let shapes = [
+        (
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 40.0], [30.0, 0.0, 0.0]],
+            0x0100u16,
+        ),
+        (
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 40.0]],
+            0x0110,
+        ),
+        (
+            [[0.0, 0.0, 40.0], [0.0, 20.0, 0.0], [0.0, 20.0, 40.0]],
+            0x0110,
+        ),
+    ];
+    let (mut vertices, mut normals, mut prisms) = (Vec::new(), Vec::new(), Vec::new());
+    for ([v1, v2, v3], attribute) in shapes {
+        let n = unit(cross(less(v2, v1), less(v3, v1)));
+        let a = unit(cross(n, less(v3, v1)));
+        let b = unit(cross(less(v2, v1), n));
+        let c = unit(cross(less(v3, v2), n));
+        let first = (normals.len() / 12) as u16;
+        prisms.extend(dot(less(v2, v1), c).to_le_bytes());
+        prisms.extend(((vertices.len() / 12) as u16).to_le_bytes());
+        prisms.extend((first..first + 4).flat_map(u16::to_le_bytes));
+        prisms.extend(attribute.to_le_bytes());
+        vertices.extend(v1.into_iter().flat_map(f32::to_le_bytes));
+        normals.extend(
+            [n, a, b, c]
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    // both edges along one normal: its corners lie nowhere
+    prisms.extend(1.0f32.to_le_bytes());
+    prisms.extend(
+        [0u16, 0, 0, 0, 0, 0x0119]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    let head = if radius { 0x3C } else { 0x38 };
+    let normals_at = head + vertices.len();
+    let prisms_at = normals_at + normals.len();
+    let octree = prisms_at + prisms.len();
+    let mut out = Vec::new();
+    for v in [head, normals_at, prisms_at - 0x10, octree] {
+        out.extend((v as u32).to_le_bytes());
+    }
+    out.extend(
+        [30.0f32, -8.0, -8.0, -8.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    for v in [!63u32, !63, !127, 6, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    if radius {
+        out.extend(25.0f32.to_le_bytes());
+    }
+    out.extend([vertices, normals, prisms].concat());
+    // two cubes that share one list of all four
+    out.extend(
+        [0x8000_0006u32, 0x8000_0006]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    out.extend([1u16, 2, 3, 4, 0].into_iter().flat_map(u16::to_le_bytes));
+    out
+}
+
+/// The table beside Super Mario 3D Land's collision files (`.pa`), one packed word a row: sound in
+/// bits 0 to 6, floor in 7 to 12, floor 2 in 13 to 18, wall in 19 to 22, camera in 23.
+pub fn pa_bytes(rows: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in [rows.len() as u32, 5, 0x4C, 4] {
+        out.extend(v.to_le_bytes());
+    }
+    let fields = [
+        ("Sound_code", 0u32, 7u32),
+        ("Floor_code", 7, 6),
+        ("Floor2_code", 13, 6),
+        ("Wall_code", 19, 4),
+        ("Camera_through", 23, 1),
+    ];
+    for (name, shift, bits) in fields {
+        let hash = name
+            .bytes()
+            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
+        out.extend(hash.to_le_bytes());
+        out.extend((((1u32 << bits) - 1) << shift).to_le_bytes());
+        out.extend([0, 0, shift as u8, 0]);
+    }
+    out.extend(rows.iter().flat_map(|r| r.to_le_bytes()));
+    out.resize(out.len().next_multiple_of(32), 0x40);
+    out
+}
