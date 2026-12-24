@@ -209,19 +209,23 @@ impl Near {
 }
 
 /// What the model files of one archive hold.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Around {
     textures: TextureIndex,
     animations: AnimationIndex,
 }
 
-/// See [`ModelProject::around`]: the archive or member looked through, the archive's size and
-/// time then, and what was found.
-type KeptAround = (
-    String,
-    (u64, Option<std::time::SystemTime>),
-    std::sync::Arc<Around>,
-);
+/// See [`ModelProject::around`]: what was found last.
+#[derive(Debug)]
+struct KeptAround {
+    /// The archive or member looked through.
+    key: String,
+    /// The archive's size and time then.
+    state: (u64, Option<std::time::SystemTime>),
+    /// The files looked at, where the archive holds more than was looked through.
+    part: Option<HashSet<String>>,
+    found: std::sync::Arc<Around>,
+}
 
 fn by_nearness<T>(lists: [&[T]; 2], file: impl Fn(&T) -> &str, near: &str) -> Vec<T>
 where
@@ -408,6 +412,8 @@ pub struct ModelProject {
     gf: std::sync::Mutex<gf::Entries>,
     /// What the files of the archive hold that was looked through last ([`Self::around`]).
     last_around: std::sync::Mutex<Option<KeptAround>>,
+    /// [`AROUND`], less in tests.
+    around_limit: u64,
     /// How often a top file was unpacked for its members.
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
@@ -744,8 +750,8 @@ fn ground(path: &str) -> String {
 const NEAR: usize = 16;
 
 /// How many plain bytes of the files around a model in its archive are looked through
-/// ([`ModelProject::around`]).
-const AROUND: u64 = 512 << 20;
+/// ([`ModelProject::around`]). The largest archives, the fields of Mario & Luigi, hold 800 MiB.
+const AROUND: u64 = 1 << 30;
 
 /// The models of a model file's plain bytes, CGFX or BCH.
 pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
@@ -1043,6 +1049,7 @@ impl ModelProject {
             verdicts: std::sync::Mutex::default(),
             gf: std::sync::Mutex::default(),
             last_around: std::sync::Mutex::default(),
+            around_limit: AROUND,
             #[cfg(test)]
             unpacks: Default::default(),
         })
@@ -1949,10 +1956,20 @@ impl ModelProject {
         let stat = std::fs::metadata(self.root.join(&place.file));
         let state = stat.map_or((0, None), |s| (s.len(), s.modified().ok()));
         let mut last = self.last_around.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, found)) = last.as_ref().filter(|l| l.0 == key && l.1 == state) {
-            return found.clone();
-        }
         let mut found = Around::default();
+        let mut looked_at = HashSet::from([path.to_string()]);
+        let mut walk = !numbered;
+        if let Some(kept) = last.as_ref().filter(|l| l.key == key && l.state == state) {
+            match &kept.part {
+                // only its own is to be added to what is there
+                Some(part) if !part.contains(path) => {
+                    found = Around::clone(&kept.found);
+                    looked_at.extend(part.iter().cloned());
+                    walk = false;
+                }
+                _ => return kept.found.clone(),
+            }
+        }
         let mut take = |at: &str, bytes: &[u8]| {
             found.textures.add(at, bytes);
             found.animations.add(at, bytes);
@@ -1961,8 +1978,9 @@ impl ModelProject {
         if let Ok(own) = self.read(path) {
             take(path, &own);
         }
-        let mut left = AROUND;
-        if !numbered {
+        let mut left = self.around_limit;
+        let mut cut = !walk && !numbered;
+        if walk {
             let _ = members::walk(&self.root, &place.file, &mut |m| {
                 if m.address == path
                     || !matches!(
@@ -1974,17 +1992,24 @@ impl ModelProject {
                 }
                 if !m.whole {
                     let Some(rest) = left.checked_sub(m.len) else {
+                        cut = true;
                         return members::Step::Skip;
                     };
                     left = rest;
                     return members::Step::Whole;
                 }
+                looked_at.insert(m.address.to_string());
                 take(m.address, m.head);
                 members::Step::Skip
             });
         }
         let found = std::sync::Arc::new(found);
-        *last = Some((key.to_string(), state, found.clone()));
+        *last = Some(KeptAround {
+            key: key.to_string(),
+            state,
+            part: cut.then_some(looked_at),
+            found: found.clone(),
+        });
         found
     }
 
@@ -3594,10 +3619,22 @@ mod tests {
         assert!(offered("0000/romfs/loose.bcres").0.is_empty());
         assert_eq!(offered(&format!("{GARC}::0000")).0.len(), 3);
         assert!(offered(&format!("{GARC}::0001")).0.is_empty());
+        // of an archive with more than is looked through, each model has its own file's all the same
+        let mut p = ModelProject::open(dir.path()).unwrap();
+        p.around_limit = 0;
+        let offered = |path: &str| {
+            let near = p.animations_near(path);
+            index
+                .for_model(&p.models(path).unwrap()[0], path, &near)
+                .len()
+        };
+        assert_eq!(offered(&still), 0);
+        assert_eq!(offered(&format!("{FILE}::animated.bcres")), 3);
+        assert_eq!(offered(&still), 2, "what is there is kept");
         // a changed archive is looked through again
         let one: [(&str, &[u8]); 1] = [("still.bcres", files[2].1)];
         std::fs::write(dir.path().join(FILE), narc_bytes(false, true, 0x80, &one)).unwrap();
-        assert!(offered(&still).0.is_empty());
+        assert_eq!(offered(&still), 0);
     }
 
     #[test]
