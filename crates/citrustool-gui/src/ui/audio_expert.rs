@@ -11,7 +11,6 @@ use super::audio::{
 };
 use super::expert::tab_bar;
 use super::expert::{bytes_text, hex_lines};
-use super::not_yet_inline;
 use super::texture_expert::{facts, heading};
 use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
 use crate::icons::Icon;
@@ -400,14 +399,17 @@ fn archive_tabs(
                     tree_column(ui, roles, pane, player);
                 } else {
                     scroll_card(ui, "audio-sound-detail", |ui| {
-                        sound_detail(ui, roles, pane, player, changed)
+                        sound_detail(ui, roles, pane, player, changed, threads)
                     });
                 }
             });
         }
-        ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| {
-            archive_file_tab(ui, roles, pane, threads)
-        }),
+        ArchiveTab::File => {
+            pane.leave_song(player);
+            one_card(ui, "audio-archive-file", |ui| {
+                archive_file_tab(ui, roles, pane, threads)
+            })
+        }
     }
 }
 
@@ -567,6 +569,7 @@ fn tree_column(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Pl
     };
     tree.chosen = Some(c);
     let item = tree.detail(&open.items).and_then(|d| d.item);
+    pane.leave_song(player);
     match item {
         Some(i) => choose_item(pane, player, i),
         // nothing on screen would stop what played
@@ -582,6 +585,7 @@ fn sound_detail(
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
+    threads: bool,
 ) {
     let Some(open) = pane.open.as_mut() else {
         return;
@@ -614,6 +618,12 @@ fn sound_detail(
         .truncate(),
     );
     ui.add_space(4.0);
+    if let Some((_, Ok(listing))) = &d.listing
+        && !listing.bank
+    {
+        super::audio::song(ui, roles, pane, player, &name, threads);
+        ui.add_space(10.0);
+    }
     if ui.available_width() > 640.0 {
         ui.columns(2, |c| {
             sound_facts(&mut c[0], roles, &d);
@@ -713,7 +723,7 @@ fn sound_detail(
     }
 }
 
-/// A chosen row's facts, the pan as not read yet, and its note.
+/// A chosen row's facts and its note.
 fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
     egui::Grid::new("audio-sound-facts")
         .num_columns(2)
@@ -723,11 +733,6 @@ fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
                 ui.label(RichText::new(*key).color(roles.on_surface_variant));
                 ui.label(value);
                 ui.end_row();
-                if *key == "Volume" && d.pan {
-                    ui.label(RichText::new("Pan").color(roles.on_surface_variant));
-                    not_yet_inline(ui, "Not read yet");
-                    ui.end_row();
-                }
             }
         });
     if let Some(note) = d.note {
@@ -2102,25 +2107,9 @@ mod tests {
     }
 
     #[test]
-    fn a_note_inside_a_row_is_compact() {
+    fn the_tree_stands_beside_its_bar() {
         let f = fixture();
-        let mut h = archive_expert(&f, 0);
-        h.get_all_by_label("SE_WAVE").next().unwrap().click();
-        h.run();
-        let note = h.get_by_label("Not read yet").rect();
-        let shapes = &h.output().shapes;
-        let secondary = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).secondary_container;
-        let card = super::super::tests::painted_rects(shapes)
-            .into_iter()
-            .find(|(rect, c)| *c == secondary && rect.contains_rect(note))
-            .expect("its container");
-        assert!(card.0.height() <= 22.0, "{:?}", card.0);
-    }
-
-    #[test]
-    fn not_read_yet_stands_on_its_line_and_the_tree_beside_its_bar() {
-        let f = fixture();
-        let mut h = archive_expert(&f, 0);
+        let h = archive_expert(&f, 0);
         let filter = h.get_by_label("Filter").rect();
         let row = h.get_by_label("STRM_X").rect();
         let gutter = crate::theme::SCROLL_GUTTER;
@@ -2128,11 +2117,6 @@ mod tests {
             row.right() <= filter.right() - gutter + 0.5,
             "{row:?} {filter:?}"
         );
-        h.get_all_by_label("SE_WAVE").next().unwrap().click();
-        h.run();
-        let off = h.get_by_label("Not read yet").rect().center().y
-            - h.get_by_label("Pan").rect().center().y;
-        assert!(off.abs() < 1.5, "{off}");
     }
 
     #[test]
@@ -2805,6 +2789,101 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_plays_and_is_saved_as_wav() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        assert!(h.query_by_label("Waveform of the sequence").is_none());
+        let playing = |h: &H| h.state().player.playing().map(|(k, _)| k);
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some_and(|k| k.starts_with("song ") && k.ends_with("#SE_SEQ")));
+        h.get_by_label("Waveform of the sequence");
+        // Pause keeps the place
+        h.get_by_label("Pause").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
+        assert!(
+            h.state().audio_panes[0]
+                .song("SE_SEQ")
+                .unwrap()
+                .cursor
+                .is_some()
+        );
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some());
+        // another row: nothing on screen would stop it
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
+        assert!(h.query_by_label("Waveform of the sequence").is_none());
+
+        let out = f.dir.path().join("mine.wav");
+        let state = h.state_mut();
+        state.audio_panes[0].save_song("SE_SEQ", &out, &mut state.player, false);
+        let wav = std::fs::read(&out).unwrap();
+        let wav = citrustool_audio::wav::read(&wav).unwrap();
+        assert_eq!(wav.channels.len(), 2);
+        assert!(wav.channels[0].iter().any(|v| *v != 0.0));
+        // saving does not play it
+        assert!(playing(&h).is_none());
+        assert_eq!(
+            h.state().audio_panes[0].status,
+            Some(crate::state::Status::Info(
+                "Saved SE_SEQ as mine.wav".into()
+            ))
+        );
+        // the File tab and the simple view have no control for it
+        for leave in [0, 1] {
+            let state = h.state_mut();
+            state.audio_panes[0].toggle_song("SE_SEQ", &mut state.player, false);
+            assert!(playing(&h).is_some());
+            match leave {
+                0 => h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File,
+                _ => h.state_mut().audio_panes[0].expert = false,
+            }
+            h.run_steps(3);
+            assert!(playing(&h).is_none());
+        }
+        h.get_by_label("Its 1 sequence plays under Expert, Sounds.");
+    }
+
+    #[test]
+    fn a_sequence_being_worked_out_shows_and_stops() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ");
+        h.run_steps(3);
+        h.get_by_label("Working out how it sounds…");
+        assert!(h.query_by_label("Play").is_none());
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(slot.0.is_cancelled());
+        h.get_by_label("Play");
+        // one that cannot be played says why
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ");
+        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+        h.run_steps(3);
+        h.get_by_label("Cannot play: it plays no note");
+        assert!(h.state().player.playing().is_none());
+        // off the UI thread
+        h.state_mut().audio_panes[0].song = None;
+        h.state_mut().model_threads = true;
+        h.run_steps(3);
+        h.get_by_label("Play").click();
+        let start = std::time::Instant::now();
+        while h.state().player.playing().is_none() {
+            assert!(start.elapsed().as_secs() < 60, "it hangs");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn a_running_midi_export_shows_and_stops() {
         let f = fixture();
         let mut h = archive_expert(&f, 0);
@@ -2845,7 +2924,7 @@ mod tests {
         }
         h.get_by_label("Priority");
         h.get_by_label("Pan");
-        h.get_by_label("Not read yet");
+        h.get_by_label("as a balance, the middle at -3 dB");
         // Play, Replace and Save act on the wave the sound plays
         assert_eq!(chosen_item(&h).wave, Some((1, 0)));
         h.get_by_label("Replace the wave");
@@ -3162,6 +3241,11 @@ mod tests {
                     continue;
                 };
                 node.click();
+                if row == "SE_SEQ" {
+                    h.run_steps(4);
+                    let state = h.state_mut();
+                    state.audio_panes[0].toggle_song(row, &mut state.player, false);
+                }
                 save(&mut h, &format!("archive-{}", row.to_lowercase()));
             }
         }

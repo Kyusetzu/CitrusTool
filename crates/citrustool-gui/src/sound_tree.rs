@@ -89,8 +89,6 @@ pub enum TreeLine {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Detail {
     pub facts: Vec<(&'static str, String)>,
-    /// A sound: its pan is not read yet.
-    pub pan: bool,
     /// The groups holding it: (name, "embedded" or "link").
     pub groups: Vec<(String, &'static str)>,
     /// The archive goes on in loose group files that are not there: one may hold it too.
@@ -636,8 +634,8 @@ impl SoundTree {
                     "Volume",
                     s.volume.map_or("unknown".into(), |v| format!("{v} / 127")),
                 ));
+                d.facts.push(("Pan", pan_words(s.pan)));
                 d.facts.push(("Actor player", or_unset(s.actor)));
-                d.pan = true;
                 match s.kind {
                     SoundKind::Wave => {
                         d.same_title = "Uses the same wave";
@@ -690,9 +688,7 @@ impl SoundTree {
                             .collect();
                         d.facts.push(("Banks", list_or_none(&banks)));
                         d.groups = self.groups_of(s.file);
-                        d.note = Some(
-                            "A sequence plays notes through its banks; it is not played here.",
-                        );
+                        d.note = Some("A sequence plays notes with the instruments of its banks.");
                         d.listing = Some((
                             "What it plays",
                             self.score(a, s.file)
@@ -884,9 +880,25 @@ fn list_or_none(list: &[String]) -> String {
     }
 }
 
+/// How a sound takes its place between left and right.
+fn pan_words([mode, curve]: [u8; 2]) -> String {
+    let sides = match mode {
+        0 => "both sides of a stereo wave move",
+        1 => "as a balance",
+        n => return format!("mode {n}, curve {curve}"),
+    };
+    let middle = match curve {
+        0 | 3 => "-3 dB",
+        6 => "-6 dB",
+        1 | 2 | 4 | 5 | 7 | 8 => "0 dB",
+        n => return format!("{sides}, curve {n}"),
+    };
+    format!("{sides}, the middle at {middle}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Source, merge_groups, sound_tree};
+    use super::{Source, merge_groups, pan_words, sound_tree};
     use citrustool_audio::project::Holder;
     use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes};
 
@@ -903,6 +915,17 @@ mod tests {
             wave_archives: vec![warc.clone(), warc.clone(), warc],
             extra_sounds: 0,
         })
+    }
+
+    #[test]
+    fn pans_are_said_in_words() {
+        assert_eq!(
+            pan_words([0, 1]),
+            "both sides of a stereo wave move, the middle at 0 dB"
+        );
+        assert_eq!(pan_words([1, 6]), "as a balance, the middle at -6 dB");
+        assert_eq!(pan_words([1, 9]), "as a balance, curve 9");
+        assert_eq!(pan_words([2, 0]), "mode 2, curve 0");
     }
 
     #[test]

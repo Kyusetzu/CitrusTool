@@ -1140,6 +1140,24 @@ enum AudioCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Play a sequence with its instruments and write what sounds as a WAV file; a song that
+    /// goes round is there twice, with the second round marked as the loop
+    Render {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A sequence in a sound archive as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The WAV file to write
+        #[arg(short, long, value_name = "WAV")]
+        output: PathBuf,
+        /// A variable the game sets before it plays, as `audio show` lists them (can be repeated)
+        #[arg(long, value_name = "N=VALUE", value_parser = parse_variable)]
+        set: Vec<(u8, i16)>,
+        /// Overwrite the WAV file if it exists
+        #[arg(long)]
+        force: bool,
+    },
     /// Export music and effects as WAV files with an audio.toml for importing them back
     Export {
         #[arg(value_name = "PROJECT")]
@@ -1726,6 +1744,15 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
             set,
             force,
         } => audio_cmd::run_midi(&project, &file, &output, &set, force),
+        AudioCommand::Render {
+            project,
+            file,
+            output,
+            set,
+            force,
+        } => video_cmd::run(|cancel| {
+            audio_cmd::render_audio(&project, &file, &output, &set, force, cancel)
+        }),
         AudioCommand::Export {
             project,
             output,

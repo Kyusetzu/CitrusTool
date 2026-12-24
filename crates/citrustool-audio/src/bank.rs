@@ -33,6 +33,8 @@ pub struct Region {
     pub whole: bool,
     /// Notes of one group (not 0) cut each other off.
     pub group: u8,
+    /// How it is read between samples: 0 smoothly, 1 in a line, 2 not at all.
+    pub interpolation: u8,
     /// Attack, decay, sustain, hold, release.
     pub envelope: Option<[u8; 5]>,
 }
@@ -195,6 +197,7 @@ fn region(
             .transpose()?,
         whole: play.is_some_and(|p| p[0] != 0),
         group: play.map_or(0, |p| p[1]),
+        interpolation: play.map_or(0, |p| p[2]),
         envelope,
     })
 }

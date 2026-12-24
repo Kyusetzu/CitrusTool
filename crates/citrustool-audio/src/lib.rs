@@ -31,6 +31,7 @@ pub mod score;
 pub mod seq;
 pub mod sf2;
 pub mod spectrum;
+pub mod synth;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod wav;

@@ -257,6 +257,8 @@ pub struct AudioPane {
     score: Option<Score>,
     /// A running [`AudioPane::export_midi`].
     midi: Option<MidiRun>,
+    /// The sequence asked for last.
+    pub(crate) song: Option<crate::song::Song>,
     /// A running [`AudioPane::save_film`].
     pub(crate) saving: Option<crate::video::SaveRun>,
 }
@@ -292,6 +294,7 @@ impl AudioPane {
             decoder: decode,
             score: None,
             midi: None,
+            song: None,
             saving: None,
         })
     }
@@ -333,6 +336,7 @@ impl AudioPane {
         {
             return;
         }
+        self.song = None;
         let kept = self.open.take().filter(|o| o.path == path);
         // the file is read once for its items, facts, sections and tree
         match self.audio.read_items(path) {

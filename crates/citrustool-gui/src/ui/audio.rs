@@ -749,6 +749,119 @@ pub(super) fn save_midi(
     }
 }
 
+/// The height of a sequence's waveform.
+const SONG: f32 = 72.0;
+
+/// Play and Save as WAV for the sequence `name` of the open archive, and once it is worked out
+/// its waveform and where it is.
+pub(super) fn song(
+    ui: &mut Ui,
+    roles: &Roles,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    name: &str,
+    threads: bool,
+) {
+    let t = crate::look::of(ui);
+    let runs = pane.step_song(player) && pane.song(name).is_some();
+    let quiet = |text: String| RichText::new(text).small().color(roles.on_surface_variant);
+    let song = pane.song(name);
+    let at = song.and_then(|s| {
+        let (_, at) = player.playing().filter(|(key, _)| *key == s.key())?;
+        Some(at)
+    });
+    let playing = at.is_some();
+    let mut seek = None;
+    if let Some((song, Ok(sung))) = song.and_then(|s| Some((s, s.done()?))) {
+        let now = at.flatten().or(song.cursor);
+        let marks = Marks {
+            looping: sung.looped,
+            playhead: now,
+            played: true,
+            ..Marks::default()
+        };
+        let label = "Waveform of the sequence";
+        (_, seek) = waveform(
+            ui,
+            roles,
+            &sung.peaks,
+            sung.len(),
+            None,
+            SONG,
+            marks,
+            None,
+            label,
+        );
+        ui.add_space(4.0);
+        let rate = citrustool_audio::synth::RATE;
+        let mut text = format!(
+            "{} of {}",
+            time(now.unwrap_or(0), rate),
+            time(sung.len(), rate)
+        );
+        if sung.looped.is_some() {
+            text.push_str("; it goes round: played twice, then the second round again");
+        }
+        ui.add(egui::Label::new(quiet(text)).wrap());
+        for note in &sung.notes {
+            ui.add(egui::Label::new(quiet(note.clone())).wrap());
+        }
+        ui.add_space(6.0);
+    }
+    if let Some(Err(why)) = song.and_then(|s| s.done()) {
+        ui.label(RichText::new(format!("Cannot play: {why}")).color(roles.warning));
+        return;
+    }
+    let (mut play, mut save, mut cancel) = (false, false, false);
+    ui.horizontal_wrapped(|ui| {
+        if runs {
+            ui.label(RichText::new("Working out how it sounds…").color(roles.on_surface_variant));
+            cancel = ui.add(widgets::text(&t, "Cancel")).clicked();
+            return;
+        }
+        play = ui
+            .add(if playing {
+                widgets::tonal(&t, "Pause").icon(Icon::Pause)
+            } else {
+                widgets::tonal(&t, "Play").icon(Icon::PlayArrow)
+            })
+            .on_hover_text(
+                "Hear it with its instruments, close to how the console plays it; the echo a game adds is not there",
+            )
+            .clicked();
+        save = ui
+            .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
+            .on_hover_text("Write it as it sounds as a WAV file of your choice")
+            .clicked();
+    });
+    if let Some(at) = seek {
+        pane.seek_song(at, player);
+    }
+    if play {
+        pane.toggle_song(name, player, threads);
+    }
+    if cancel {
+        pane.cancel_song();
+    }
+    if save {
+        let stem = name.rsplit(['/', ':']).next().unwrap_or(name);
+        if let Some(out) = rfd::FileDialog::new()
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{stem}.wav"))
+            .save_file()
+        {
+            pane.save_song(name, &out, player, threads);
+        }
+    }
+    if let Some(err) = &player.error {
+        ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
+    }
+    if runs || playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+    }
+}
+
 /// The simple view of an audio file in the Files view: for a file of several items their list
 /// on the left; the chosen item with a large play button, its waveform and time, Replace with
 /// my sound, Save as WAV and Restore original. False when it shows nothing.
@@ -766,6 +879,8 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     // the simple view shows no spectrum: one still running is dropped
     pane.cancel_spectrum();
     let player = &mut state.player;
+    // nor sequences
+    pane.leave_song(player);
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
@@ -785,8 +900,19 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
         });
         return true;
     }
+    let sequences = pane
+        .open
+        .as_ref()
+        .and_then(|o| o.tree.as_ref())
+        .map_or(0, |t| t.sequences());
+    // a line that says where they are
+    let sequences = (sequences > 0).then(|| {
+        let what = count(sequences, "sequence plays", "sequences play");
+        format!("Its {what} under Expert, Sounds.")
+    });
     if total == 0 {
-        ui.label(RichText::new("This file has no audio.").color(roles.on_surface_variant));
+        let text = sequences.as_deref().unwrap_or("This file has no audio.");
+        ui.label(RichText::new(text).color(roles.on_surface_variant));
         return true;
     }
     let (outside, cut) = pane
@@ -809,6 +935,10 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
             ))
             .color(roles.on_surface_variant),
         );
+        if let Some(text) = &sequences {
+            let text = RichText::new(text).small().color(roles.on_surface_variant);
+            ui.add(egui::Label::new(text).wrap());
+        }
         // the click shows its item in this very frame
         if let Some(i) = item_list(ui, pane, rows) {
             choose_item(pane, player, i);

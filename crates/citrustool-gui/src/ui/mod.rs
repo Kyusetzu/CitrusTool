@@ -83,29 +83,6 @@ fn not_yet(ui: &mut Ui, text: &str) -> egui::Response {
         .inner
 }
 
-/// [`not_yet`] on one line of a table: small, its rounded ground as high as the line.
-fn not_yet_inline(ui: &mut Ui, text: &str) -> egui::Response {
-    let t = crate::look::of(ui);
-    // centred on its line, which a frame in a row is not
-    let size = egui::vec2(ui.available_width().max(60.0), ui.spacing().interact_size.y);
-    let line = ui.fonts_mut(|f| f.row_height(&t.type_scale.body_small.font()));
-    let layout = egui::Layout::top_down(egui::Align::Min);
-    ui.allocate_ui_with_layout(size, layout, |ui| {
-        ui.add_space(((size.y - line - 2.0) / 2.0).max(0.0));
-        egui::Frame::new()
-            .fill(t.roles.secondary_container)
-            .corner_radius(t.radius.chip)
-            .inner_margin(Margin::symmetric(6, 1))
-            .show(ui, |ui| {
-                let font = t.type_scale.body_small.font();
-                let icon = (crate::icons::Icon::Info, font.size + 2.0);
-                crate::widgets::icon_text(ui, icon, t.roles.on_secondary_container, font, text)
-            })
-            .inner
-    })
-    .inner
-}
-
 /// A column of a tool: a card `size` big on `fill`, which its content never leaves.
 pub(super) fn tool_card<R>(
     ui: &mut Ui,

@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::Cancel;
-use citrustool_audio::AudioError;
 use citrustool_audio::folder::{ExportReport, ImportReport};
 use citrustool_audio::inspect::StreamFacts;
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others};
 use citrustool_audio::score::{self, Written};
+use citrustool_audio::synth::{self, Heard};
+use citrustool_audio::{AudioError, wav};
 
 use crate::front::text::count;
 
@@ -261,6 +262,41 @@ pub fn midi_files(
             vec![song]
         }
     })
+}
+
+/// The sequence `name` of the sound archive `b` as the console plays it; `set`: the variables
+/// the game sets before.
+pub fn heard(
+    b: &[u8],
+    name: &str,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+) -> Result<Heard, AudioError> {
+    if !b.starts_with(b"CSAR") {
+        return Err(AudioError::Audio(
+            "only a sound archive says which instruments a sequence plays with".into(),
+        ));
+    }
+    score::Writer::new(b)?.heard(name, set, &|| cancel.is_cancelled())
+}
+
+/// The samples of a [`heard`] song as a WAV file, its loop marked.
+pub fn song_wav(channels: &[Vec<i16>], looped: Option<(usize, usize)>) -> Vec<u8> {
+    wav::write(synth::RATE, channels, looped)
+}
+
+/// "2:03.500, goes round from 0:06.100 on".
+pub fn song_facts(song: &Heard) -> String {
+    let len = song.channels.first().map_or(0, Vec::len);
+    match song.looped {
+        // the first round ends where the second starts
+        Some((from, to)) => format!(
+            "{}, goes round from {} on",
+            time(from, synth::RATE),
+            time((2 * from).saturating_sub(to), synth::RATE)
+        ),
+        None => time(len, synth::RATE),
+    }
 }
 
 /// "0=1" as a variable's number and its value; the numbers are those a listing shows, up to 31.

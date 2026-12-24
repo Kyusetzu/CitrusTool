@@ -55,7 +55,7 @@ pub struct Font {
 }
 
 /// The length of the attack `v` in seconds, from silence to full.
-fn attack(v: u8) -> f64 {
+pub(crate) fn attack(v: u8) -> f64 {
     let ms = |v: f64| 13_148.0 / (v + 1.0) - 25.0;
     let ms = match v {
         0..=108 => ms(f64::from(v)),
@@ -69,19 +69,27 @@ fn hold(v: u8) -> f64 {
     (f64::from(v) + 1.0).powi(2) / 4000.0
 }
 
-/// How long a decay or a release `v` takes for the 100 dB a SoundFont states it for, in seconds.
-fn fall(v: u8) -> f64 {
-    let per_ms = match v {
-        127.. => return 0.0,
+/// How many decibels a decay or a release `v` falls in a millisecond.
+pub(crate) fn fall_per_ms(v: u8) -> f64 {
+    match v {
+        // to nothing at once
+        127.. => 6553.5,
         126 => 2.4,
         50..=125 => 1.2 / f64::from(126 - v),
         _ => f64::from(2 * u32::from(v) + 1) / 6400.0,
-    };
-    0.1 / per_ms
+    }
+}
+
+/// How long a decay or a release `v` takes for the 100 dB a SoundFont states it for, in seconds.
+fn fall(v: u8) -> f64 {
+    match v {
+        127.. => 0.0,
+        _ => 0.1 / fall_per_ms(v),
+    }
 }
 
 /// How far under full a sustain `v` lies, in hundredths of a bel.
-fn sustain(v: u8) -> i16 {
+pub(crate) fn sustain(v: u8) -> i16 {
     match v {
         0 => 723,
         1 => 722,

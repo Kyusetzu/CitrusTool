@@ -101,7 +101,7 @@ A whole folder of textures can be exported to PNGs and imported back in one go, 
 | BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop, the IMA-ADPCM songs of Mario Golf: World Tour and Mario Tennis Open included (not into streams with regions) |
 | BCWAV, BCWAR | `.bcwav`, `.bcwar` | Play | WAV | Same import as above |
 | BCSAR (sound archive) | `.bcsar`, with loose `.bcgrp` groups | Sounds, groups, play each | WAV | Same import as above; loose group files (`.bcgrp`), as beside Mario Kart 7's archive, are read and written with it |
-| Sequences and instruments (BCSEQ, BCBNK) | `.bcseq`, `.bcbnk`, usually inside a BCSAR | What a sequence plays, command by command; the waves, keys and envelopes of a bank | Sequence to MIDI, its banks to SoundFont (SF2), one sound or the whole archive | |
+| Sequences and instruments (BCSEQ, BCBNK) | `.bcseq`, `.bcbnk`, usually inside a BCSAR | Play a sequence with its instruments (close to the console, without the reverb a game adds); what it plays, command by command; the waves, keys and envelopes of a bank | Sequence to WAV as it sounds; sequence to MIDI, its banks to SoundFont (SF2), one sound or the whole archive | |
 | Videos (MOFLEX) | `.moflex`, Mario Sports Superstars `fs1.dat` and so on | Played with its sound (FastAudio and IMA-ADPCM), either eye of a 3D video, both screens of a video for two | AVI (Motion JPEG and PCM), a picture or all of them as PNG, the sound as WAV | |
 | CRI HCA, ADX | `.hca`, `.adx` | Play | WAV | Same import as above |
 | CRI AWB, ACB | `.awb`, `.acb` (usually inside CPK) | Wave banks and cue sheets with cue names | WAV | Same import; the cue sheet is updated with its bank |

@@ -41,15 +41,53 @@ pub fn place(slot: u8, program: u32) -> (u8, u8) {
     (bank.min(127) as u8, (program % 128) as u8)
 }
 
-/// A sequence written as MIDI.
+/// A sequence that ran: written as MIDI, or as what its tracks did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Song {
-    pub bytes: Vec<u8>,
+pub struct Song<T = Vec<u8>> {
+    pub bytes: T,
     pub notes: Vec<String>,
     /// How many notes it plays.
     pub played: usize,
     /// The variables it compared before anything set them, and what with.
     asked: BTreeMap<u8, BTreeSet<i16>>,
+}
+
+/// What a track does to the voices that play it, its values worked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// It starts, with everything as at first.
+    Start,
+    /// It ends.
+    End,
+    Note {
+        /// With the transposition, and as far off the keys as that leads.
+        key: i32,
+        velocity: u8,
+        /// In ticks; 0 or less until its wave ends.
+        length: i32,
+        /// Whether it takes over the voice of the note before.
+        tie: bool,
+    },
+    /// Any other command that has to do with the sound: its opcode, its value, and over how many
+    /// ticks it gets there.
+    Set { code: u16, value: i32, over: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Act {
+    pub tick: u64,
+    pub track: u8,
+    pub what: What,
+}
+
+/// All that the tracks of a sequence did, in its order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Run {
+    pub acts: Vec<Act>,
+    /// The tick the song ends at.
+    pub end: u64,
+    /// The ticks it goes round between. What it does a second time is there too.
+    pub looped: Option<(u64, u64)>,
 }
 
 /// How long a note lasts that ends with its wave, in seconds, where that is known.
@@ -320,6 +358,9 @@ struct Player<'a> {
     asked: BTreeMap<u8, BTreeSet<i16>>,
     guessed: usize,
     left_out: BTreeSet<&'static str>,
+    /// What the tracks did, where that is asked for, and the state its random values come from.
+    acts: Option<Vec<Act>>,
+    seed: u32,
 }
 
 /// Where the engine stops counting for us.
@@ -329,19 +370,59 @@ fn too_much() -> AudioError {
 
 /// The sequence from `start` on as MIDI.
 pub fn write(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioError> {
-    let song = play(seq, start, with)?;
+    chosen(with, &|with| {
+        let mut p = player(seq, start, with)?;
+        let end = p.run()?;
+        Ok(p.file(with.name, end))
+    })
+}
+
+/// What the tracks of the sequence do from `start` on. Where a value is random, it is.
+pub fn run(seq: &Sequence, start: u32, with: &Setup) -> Result<Song<Run>, AudioError> {
+    chosen(with, &|with| {
+        let mut p = player(seq, start, with)?;
+        p.acts = Some(vec![Act {
+            tick: 0,
+            track: 0,
+            what: What::Start,
+        }]);
+        let end = p.run()?;
+        let looped = p.looped();
+        if let Some((from, to)) = looped {
+            p.run_on(2 * to - from);
+        }
+        Ok(Song {
+            notes: p.remarks(),
+            played: p.parts.iter().map(|p| p.notes.len()).sum(),
+            asked: p.asked,
+            bytes: Run {
+                acts: p.acts.unwrap_or_default(),
+                end,
+                looped,
+            },
+        })
+    })
+}
+
+/// What `play` makes of the sequence, or, where nothing plays with the variables unset, of the
+/// value that lets it play the most.
+fn chosen<T>(
+    with: &Setup,
+    play: &dyn Fn(&Setup) -> Result<Song<T>, AudioError>,
+) -> Result<Song<T>, AudioError> {
+    let song = play(with)?;
     if song.played > 0 || !with.set.is_empty() {
         return Ok(song);
     }
     // it waits for the game to say what it plays
-    let mut best: Option<((u8, i16), Song)> = None;
+    let mut best: Option<((u8, i16), Song<T>)> = None;
     let values = song
         .asked
         .iter()
         .flat_map(|(&n, v)| v.iter().map(move |&v| (n, v)));
     for one in values.take(MAX_VALUES) {
         let set = &[one][..];
-        let Ok(new) = play(seq, start, &Setup { set, ..*with }) else {
+        let Ok(new) = play(&Setup { set, ..*with }) else {
             continue;
         };
         if new.played > best.as_ref().map_or(0, |b| b.1.played) {
@@ -366,7 +447,8 @@ pub fn write(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioErro
     Ok(best)
 }
 
-fn play(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioError> {
+/// A player about to run the sequence from `start` on.
+fn player<'a>(seq: &'a Sequence, start: u32, with: &Setup<'a>) -> Result<Player<'a>, AudioError> {
     let first = seq
         .find(start)
         .ok_or_else(|| AudioError::Audio("it starts where its sequence has no command".into()))?;
@@ -405,10 +487,11 @@ fn play(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioError> {
         asked: BTreeMap::new(),
         guessed: 0,
         left_out: BTreeSet::new(),
+        acts: None,
+        seed: 0x2545_F491,
     };
     p.start(0, first, 0);
-    let end = p.run()?;
-    Ok(p.file(with.name, end))
+    Ok(p)
 }
 
 impl Player<'_> {
@@ -422,25 +505,56 @@ impl Player<'_> {
         }
     }
 
+    /// The track whose turn it is.
+    fn next(&self) -> Option<usize> {
+        (0..TRACKS)
+            .filter(|&i| self.tracks[i].as_ref().is_some_and(|t| !t.done))
+            .min_by_key(|&i| self.tracks[i].as_ref().map(|t| t.tick))
+    }
+
+    /// Runs one command of track `i`.
+    fn turn_of(&mut self, i: usize) -> Result<(), AudioError> {
+        let mut track = self.tracks[i].take().expect("a track that runs");
+        let result = self.step(i, &mut track);
+        if track.done && self.tracks[i].is_none() {
+            self.release(i, track.tick);
+            self.act(i, track.tick, What::End);
+        }
+        // unless the track started itself anew
+        self.tracks[i].get_or_insert(track);
+        result
+    }
+
+    /// Runs on until tick `to`, as far as that is not too much.
+    fn run_on(&mut self, to: u64) {
+        while let Some(i) = self.next()
+            && self.tracks[i].as_ref().is_some_and(|t| t.tick < to)
+            && self.turn_of(i).is_ok()
+        {}
+    }
+
+    fn act(&mut self, i: usize, tick: u64, what: What) {
+        if let Some(acts) = &mut self.acts {
+            let track = i as u8;
+            acts.push(Act { tick, track, what });
+        }
+    }
+
+    /// The ticks between which the track goes round that starts over last.
+    fn looped(&self) -> Option<(u64, u64)> {
+        (self.tracks.iter().flatten())
+            .filter_map(|t| t.looped)
+            .max_by_key(|l| (l.1, std::cmp::Reverse(l.0)))
+    }
+
     /// Runs every track to its end or to where it starts over; returns when the song ends.
     fn run(&mut self) -> Result<u64, AudioError> {
-        loop {
-            let next = (0..TRACKS)
-                .filter(|&i| self.tracks[i].as_ref().is_some_and(|t| !t.done))
-                .min_by_key(|&i| self.tracks[i].as_ref().map(|t| t.tick));
-            let live = |t: &Track| !t.done && t.looped.is_none();
-            // once every track has ended or started over, that is the song
-            let Some(i) = next.filter(|_| self.tracks.iter().flatten().any(live)) else {
-                break;
-            };
-            let mut track = self.tracks[i].take().expect("chosen above");
-            let result = self.step(i, &mut track);
-            if track.done && self.tracks[i].is_none() {
-                self.release(i, track.tick);
-            }
-            // unless the track started itself anew
-            self.tracks[i].get_or_insert(track);
-            result?;
+        let live = |t: &Track| !t.done && t.looped.is_none();
+        // once every track has ended or started over, that is the song
+        while let Some(i) = self.next()
+            && self.tracks.iter().flatten().any(live)
+        {
+            self.turn_of(i)?;
         }
         let tracks = || self.tracks.iter().flatten();
         let mut end = tracks()
@@ -458,7 +572,15 @@ impl Player<'_> {
             Value::Is(v) => v,
             Value::Random(a, b) => {
                 self.random += 1;
-                (i32::from(a) + i32::from(b)) / 2
+                let (a, b) = (i32::from(a), i32::from(b));
+                if self.acts.is_none() {
+                    return (a + b) / 2;
+                }
+                self.seed ^= self.seed << 13;
+                self.seed ^= self.seed >> 17;
+                self.seed ^= self.seed << 5;
+                let wide = (b - a).unsigned_abs() + 1;
+                a.min(b) + (self.seed >> 8).rem_euclid(wide) as i32
             }
             Value::Variable(n) => i32::from(match usize::from(n) {
                 n @ 0..32 => self.globals[n],
@@ -590,8 +712,15 @@ impl Player<'_> {
                 t.asked[usize::from(n)].ask(self.time);
             }
         }
-        let value = c.value.map(|v| self.value(t, v));
-        let v = value.unwrap_or(0);
+        let v = match c.value {
+            // what a variable holds decides how a song goes on: the same each time round
+            Some(Value::Random(a, b)) if c.code >= 0xF080 => {
+                self.random += 1;
+                (i32::from(a) + i32::from(b)) / 2
+            }
+            Some(v) => self.value(t, v),
+            None => 0,
+        };
         match c.code {
             0..=0x7F => self.note(i, t, c.code as u8, c.first, v),
             0x80 => {
@@ -603,16 +732,19 @@ impl Player<'_> {
             0x81 => {
                 t.program = v.max(0) as u32;
                 self.program(i, t);
+                self.set(i, t.tick, c.code, v, 0);
             }
             0xB6 => {
                 t.slot = v.clamp(0, 3) as u8;
                 self.program(i, t);
+                self.set(i, t.tick, c.code, v, 0);
             }
             0x88 => {
                 let to = c.target().and_then(|to| self.seq.find(to));
                 let n = usize::from(c.first);
                 if let Some(to) = to.filter(|_| n < TRACKS && n != i) {
                     self.start(n, to, t.tick);
+                    self.act(n, t.tick, What::Start);
                     // started by a track that goes round again, it is not the song's any more
                     if let Some(track) = &mut self.tracks[n] {
                         track.looped = t.looped;
@@ -663,12 +795,17 @@ impl Player<'_> {
             0xC8 => {
                 t.tie = v != 0;
                 self.release(i, t.tick);
+                self.set(i, t.tick, c.code, v, 0);
             }
-            0xDD => t.muted = v != 0,
+            0xDD => {
+                t.muted = v != 0;
+                self.set(i, t.tick, c.code, v, 0);
+            }
             0xC9 => {
                 let key = (v + t.transpose).clamp(0, 127) as u8;
                 self.send(i, t.tick, vec![0xB0, 84, key]);
                 self.dial(i, t.tick, Dial::Portamento, 1, 0);
+                self.set(i, t.tick, c.code, v + t.transpose, 0);
             }
             0xF080..=0xF08B => self.set_variable(t, c.code, c.first, v),
             0xF090..=0xF095 => {
@@ -692,6 +829,7 @@ impl Player<'_> {
             }
             code => {
                 let over = c.over.map_or(0, |o| self.value(t, o));
+                self.set(i, t.tick, code, v, over);
                 if let Some(dial) = Dial::of(code) {
                     self.dial(i, t.tick, dial, v, over);
                 } else if let Some((_, what)) = LEFT_OUT.iter().find(|l| l.0 == code) {
@@ -707,6 +845,10 @@ impl Player<'_> {
             }
         }
         Ok(())
+    }
+
+    fn set(&mut self, i: usize, tick: u64, code: u16, value: i32, over: i32) {
+        self.act(i, tick, What::Set { code, value, over });
     }
 
     fn set_variable(&mut self, t: &mut Track, code: u16, n: u8, v: i32) {
@@ -790,6 +932,13 @@ impl Player<'_> {
             t.still = 0;
         }
         self.release(i, at);
+        let what = What::Note {
+            key: sounding,
+            velocity,
+            length,
+            tie: t.tie,
+        };
+        self.act(i, at, what);
         let (Ok(key @ 0..=127), 1..=127) = (u8::try_from(sounding), velocity) else {
             return;
         };
@@ -993,10 +1142,7 @@ impl Player<'_> {
             song.push((*at, RUNS, *order, message));
         }
         // the track that starts over last tells where
-        let looped = (self.tracks.iter().flatten())
-            .filter_map(|t| t.looped)
-            .max_by_key(|l| (l.1, std::cmp::Reverse(l.0)));
-        if let Some((from, to)) = looped {
+        if let Some((from, to)) = self.looped() {
             song.push((from, RUNS, usize::MAX, meta(6, b"loopStart")));
             song.push((to, RUNS, usize::MAX, meta(6, b"loopEnd")));
         }
@@ -1038,12 +1184,31 @@ impl Player<'_> {
             chunk(&mut out, events, end);
         }
 
+        let mut notes = self.remarks();
+        if dropped > 0 {
+            notes.push(format!(
+                "{} together with another on the same key of a track, which MIDI plays once",
+                count(dropped, "note starts", "notes start")
+            ));
+        }
+        for what in &self.left_out {
+            notes.push(format!("not in MIDI: {what}"));
+        }
+        if used.len() == TRACKS {
+            notes.push("16 tracks: the last plays on the channel for drums".into());
+        }
+        Song {
+            bytes: out,
+            notes,
+            played,
+            asked: self.asked,
+        }
+    }
+
+    /// Where what ran may not be what the game plays.
+    fn remarks(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        let count = |n: usize, one: &str, more: &str| match n {
-            1 => format!("1 {one}"),
-            n => format!("{n} {more}"),
-        };
-        if self.random > 0 {
+        if self.random > 0 && self.acts.is_none() {
             notes.push(format!(
                 "{} the game picks at random: the middle is taken",
                 count(self.random, "value", "values")
@@ -1075,24 +1240,14 @@ impl Player<'_> {
                 count(endless, "loop", "loops")
             ));
         }
-        if dropped > 0 {
-            notes.push(format!(
-                "{} together with another on the same key of a track, which MIDI plays once",
-                count(dropped, "note starts", "notes start")
-            ));
-        }
-        for what in &self.left_out {
-            notes.push(format!("not in MIDI: {what}"));
-        }
-        if used.len() == TRACKS {
-            notes.push("16 tracks: the last plays on the channel for drums".into());
-        }
-        Song {
-            bytes: out,
-            notes,
-            played,
-            asked: self.asked,
-        }
+        notes
+    }
+}
+
+fn count(n: usize, one: &str, more: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {more}"),
     }
 }
 

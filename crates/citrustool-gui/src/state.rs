@@ -1443,6 +1443,9 @@ impl GuiState {
             .map(|o| (o.project.clone(), o.path.clone(), shown));
         if now != self.heard_in {
             self.player.stop();
+            for pane in &mut self.audio_panes {
+                pane.cancel_song();
+            }
             self.heard_in = now;
         }
     }

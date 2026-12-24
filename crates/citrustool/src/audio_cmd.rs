@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use citrus_core::output::{Cancel, lies_inside};
+use citrus_core::output::{Cancel, WriteOptions, lies_inside, write_file_atomic};
 use citrustool_audio::csar;
 use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
@@ -15,8 +15,8 @@ use citrustool_audio::project::{Holder, Others, Placement, Target, VIDEO_ONLY_RE
 use citrustool_audio::score;
 
 use crate::front::audio::{
-    export_summary, holder_word, import_summary, midi_files, midi_folder, open, parse_range,
-    tracks_line,
+    export_summary, heard, holder_word, import_summary, midi_files, midi_folder, open, parse_range,
+    song_facts, song_wav, tracks_line,
 };
 use crate::front::text::count;
 
@@ -182,6 +182,41 @@ pub fn run_midi(
     force: bool,
 ) -> Result<()> {
     print(midi_audio(dir, target, out, set, force)?)
+}
+
+/// Writes the sequence `target` (`PATH#NAME`) as it sounds to the WAV file `out`.
+pub fn render_audio(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<String> {
+    let project = open(dir)?;
+    let Some((path, name)) = target.split_once('#') else {
+        bail!("{target} names no sequence: name one in a sound archive as PATH#NAME");
+    };
+    // a build would take it into the game
+    if lies_inside(dir, out)? {
+        bail!(
+            "{} lies inside the project: write it elsewhere",
+            out.display()
+        );
+    }
+    let song = heard(&project.bytes(path)?, name, set, cancel)?;
+    let options = WriteOptions {
+        force,
+        ..WriteOptions::default()
+    };
+    write_file_atomic(out, &[], options, |f| {
+        f.write_all(&song_wav(&song.channels, song.looped))
+    })?;
+    let mut text = format!("{name}: {}\nwrote {}\n", song_facts(&song), out.display());
+    for note in &song.notes {
+        text.push_str(&format!("  {note}\n"));
+    }
+    Ok(text)
 }
 
 /// Whether an export may write into `out`: a new or an empty folder, any with `force`.
@@ -512,6 +547,41 @@ mod tests {
         for wrong in [STREAM.to_string(), format!("{ARCHIVE}#NOTHING")] {
             assert!(midi_audio(dir.path(), &wrong, &to("no"), &[], false).is_err());
         }
+    }
+
+    #[test]
+    fn render_writes_a_sequence_as_it_sounds() {
+        let dir = sample_project();
+        let out = tempfile::tempdir().unwrap();
+        let wav = out.path().join("song.wav");
+        let go = Cancel::default();
+        let render = |target: &str, to: &Path, force: bool| {
+            render_audio(dir.path(), target, to, &[], force, &go)
+        };
+        let song = format!("{ARCHIVE}#SE_SEQ");
+        let said = render(&song, &wav, false).unwrap();
+        assert!(said.starts_with("SE_SEQ: 0:0"), "{said}");
+        let samples = citrustool_audio::wav::read(&std::fs::read(&wav).unwrap()).unwrap();
+        assert_eq!(samples.rate, citrustool_audio::synth::RATE);
+        assert!(samples.channels[1].iter().any(|v| *v != 0.0));
+        // only over a file that is there where asked to
+        assert!(render(&song, &wav, false).is_err());
+        render(&song, &wav, true).unwrap();
+        // not into the project, and only sequences
+        let refused = render(&song, &dir.path().join("0000/romfs/song.wav"), false).unwrap_err();
+        assert!(refused.to_string().contains("lies inside"), "{refused}");
+        let no = out.path().join("no.wav");
+        for wrong in [
+            ARCHIVE.to_string(),
+            format!("{ARCHIVE}#BANK_A"),
+            format!("{STREAM}#SE_SEQ"),
+        ] {
+            assert!(render(&wrong, &no, false).is_err());
+        }
+        let stop = Cancel::default();
+        stop.cancel();
+        assert!(render_audio(dir.path(), &song, &no, &[], false, &stop).is_err());
+        assert!(!no.exists());
     }
 
     #[test]

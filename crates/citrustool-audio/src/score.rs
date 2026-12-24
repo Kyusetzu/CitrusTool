@@ -3,9 +3,12 @@
 //! of a sound archive.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::csar::{self, Archive, Sound, SoundKind, index};
 use crate::folder::safe;
+use crate::midi::Played;
+use crate::synth::{self, Heard, Pcm, Tone};
 use crate::{AudioError, bank, cwar, cwav, midi, seq, sf2};
 
 /// A listing as front ends show it.
@@ -244,6 +247,40 @@ pub struct Writer<'a> {
     archives: HashMap<usize, Option<Table<'a>>>,
 }
 
+/// The most samples of waves decoded for one song (the largest real one needs far less).
+const MAX_DECODED: usize = 1 << 26;
+
+/// A sequence sound and what it plays with.
+struct Piece {
+    sound: Sound,
+    sequence: seq::Sequence,
+    /// As far as they read.
+    banks: Vec<Option<bank::Bank>>,
+    /// How long each wave plays as recorded, and nothing for one that goes round.
+    seconds: HashMap<(u32, u32), Option<f64>>,
+}
+
+impl Piece {
+    fn region(&self, p: Played) -> Option<(&bank::Bank, &bank::Region)> {
+        let bank = self.banks.get(usize::from(p.slot))?.as_ref()?;
+        let regions = bank.instruments.get(p.program as usize)?.as_ref()?;
+        let within = |r: (u8, u8), v: u8| (r.0..=r.1).contains(&v);
+        let region = regions
+            .iter()
+            .find(|r| within(r.keys, p.key) && within(r.velocities, p.velocity))?;
+        Some((bank, region))
+    }
+
+    /// How long a note plays that ends with its wave, in seconds.
+    fn lasts(&self, p: Played) -> Option<f64> {
+        let (bank, region) = self.region(p)?;
+        let recorded = (*self.seconds.get(bank.waves.get(region.wave as usize)?)?)?;
+        let keys = f64::from(p.key) - f64::from(region.original_key.unwrap_or(60));
+        let faster = f64::from(region.pitch.unwrap_or(1.0)) * (keys / 12.0).exp2();
+        Some(recorded / faster).filter(|s| s.is_finite())
+    }
+}
+
 /// A wave archive and where its waves lie.
 type Table<'a> = (&'a [u8], Vec<(usize, usize)>);
 
@@ -293,40 +330,38 @@ impl<'a> Writer<'a> {
         s.banks.iter().take(4).map(one).collect()
     }
 
-    /// The sequence sound `name` as MIDI; `set` as for [`file_as_midi`].
-    pub fn midi(&mut self, name: &str, set: &[(u8, i16)]) -> Result<Written, AudioError> {
+    /// The sequence sound `name` with what it plays with.
+    fn piece(&mut self, name: &str) -> Result<Piece, AudioError> {
         let sounds = self.a.sounds.iter().enumerate();
         let sound = sounds
             .filter(|(_, s)| s.kind == SoundKind::Sequence)
             .find(|(n, s)| named(&s.name, "sound", *n) == name)
             .map(|(_, s)| s.clone())
             .ok_or_else(|| AudioError::Audio(format!("no sequence sound called {name}")))?;
-        let s = seq::read(bytes(&self.a, self.b, sound.file)?)?;
+        let sequence = seq::read(bytes(&self.a, self.b, sound.file)?)?;
         let banks = self.banks(&sound);
-        // how long each wave plays as recorded, and nothing for one that goes round
-        let mut seconds: HashMap<(u32, u32), Option<f64>> = HashMap::new();
+        let mut seconds = HashMap::new();
         for w in banks.iter().flatten().flat_map(|b| &b.waves) {
             seconds.entry(*w).or_insert_with(|| {
                 let w = cwav::read(self.wave(w.0, w.1)?).ok()?;
                 (!w.looping).then(|| f64::from(w.samples) / f64::from(w.rate))
             });
         }
-        let lasts = |p: midi::Played| {
-            let bank = banks.get(usize::from(p.slot))?.as_ref()?;
-            let regions = bank.instruments.get(p.program as usize)?.as_ref()?;
-            let within = |r: (u8, u8), v: u8| (r.0..=r.1).contains(&v);
-            let region = regions
-                .iter()
-                .find(|r| within(r.keys, p.key) && within(r.velocities, p.velocity))?;
-            let recorded = (*seconds.get(bank.waves.get(region.wave as usize)?)?)?;
-            let keys = f64::from(p.key) - f64::from(region.original_key.unwrap_or(60));
-            let faster = f64::from(region.pitch.unwrap_or(1.0)) * (keys / 12.0).exp2();
-            Some(recorded / faster).filter(|s| s.is_finite())
-        };
-        let lasts = &lasts;
+        Ok(Piece {
+            sound,
+            sequence,
+            banks,
+            seconds,
+        })
+    }
+
+    /// The sequence sound `name` as MIDI; `set` as for [`file_as_midi`].
+    pub fn midi(&mut self, name: &str, set: &[(u8, i16)]) -> Result<Written, AudioError> {
+        let piece = self.piece(name)?;
+        let lasts = &|p| piece.lasts(p);
         let song = midi::write(
-            &s,
-            sound.start.unwrap_or(0),
+            &piece.sequence,
+            piece.sound.start.unwrap_or(0),
             &midi::Setup { name, lasts, set },
         )?;
         Ok(Written {
@@ -334,6 +369,68 @@ impl<'a> Writer<'a> {
             bytes: song.bytes,
             notes: song.notes,
         })
+    }
+
+    /// The sequence sound `name` as the console plays it; `set` as for [`file_as_midi`], `stop`
+    /// asked now and then whether to give up.
+    pub fn heard(
+        &mut self,
+        name: &str,
+        set: &[(u8, i16)],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Heard, AudioError> {
+        let piece = self.piece(name)?;
+        if piece.banks.iter().all(Option::is_none) {
+            return Err(AudioError::Audio(
+                "the archive does not have the instruments it plays with".into(),
+            ));
+        }
+        let lasts = &|p| piece.lasts(p);
+        let song = midi::run(
+            &piece.sequence,
+            piece.sound.start.unwrap_or(0),
+            &midi::Setup { name, lasts, set },
+        )?;
+        if song.played == 0 {
+            return Err(AudioError::Audio(match song.notes.first() {
+                Some(why) => format!("it plays no note: {why}"),
+                None => "it plays no note".into(),
+            }));
+        }
+        let mut room = MAX_DECODED;
+        let mut waves: HashMap<(u32, u32), Option<Arc<Pcm>>> = HashMap::new();
+        let mut tone = |p: Played| {
+            let (bank, region) = piece.region(p)?;
+            let at = *bank.waves.get(region.wave as usize)?;
+            let wave = waves.entry(at).or_insert_with(|| {
+                let b = self.wave(at.0, at.1)?;
+                room = room.checked_sub(cwav::read(b).ok()?.samples as usize)?;
+                let (w, channels) = cwav::decode(b).ok()?;
+                let looping = w.looping.then_some(w.loop_start as usize);
+                Some(Arc::new(Pcm::new(w.rate, &channels, looping)))
+            });
+            Some(Tone {
+                region: region.clone(),
+                wave: wave.clone()?,
+            })
+        };
+        // some are at 0 there, and only the game turns them up
+        let own = piece.sound.volume.unwrap_or(127);
+        let mut heard = synth::play(
+            &song.bytes,
+            synth::Setup {
+                tone: &mut tone,
+                volume: if own == 0 { 127 } else { own },
+                pan: piece.sound.pan,
+                stop,
+            },
+        )?;
+        if own == 0 {
+            let note = "its volume in the archive is 0: here it plays at full volume";
+            heard.notes.insert(0, note.into());
+        }
+        heard.notes.splice(0..0, song.notes);
+        Ok(heard)
     }
 
     /// The banks the sequence sound `name` plays with, as [`Writer::font`] takes them.
@@ -418,6 +515,30 @@ mod tests {
             wave_archives: vec![warc.clone(), warc],
             extra_sounds: 0,
         })
+    }
+
+    #[test]
+    fn a_sequence_sounds_like_its_wave() {
+        let b = archive();
+        let heard = Writer::new(&b)
+            .unwrap()
+            .heard("SE_SEQ", &[], &|| false)
+            .unwrap();
+        // two notes of 48 ticks at 120 beats a minute, the first at the key of the wave: 200 Hz,
+        // as long as its 300 samples last
+        assert!(heard.notes.is_empty(), "{:?}", heard.notes);
+        let left = &heard.channels[0];
+        let loud = |from: usize| left[from..from + 200].iter().any(|v| v.abs() > 500);
+        let second = synth::RATE as usize / 2;
+        assert!(loud(100) && !loud(second / 2) && loud(second + 400));
+        let mut w = Writer::new(&b).unwrap();
+        for wrong in ["BANK_A", "SE_WAVE", "none"] {
+            assert!(w.heard(wrong, &[], &|| false).is_err());
+        }
+        assert!(matches!(
+            w.heard("SE_SEQ", &[], &|| true),
+            Err(AudioError::Cancelled)
+        ));
     }
 
     #[test]
