@@ -231,7 +231,7 @@ impl Edit {
             [cx * sy * cz + sx * sz, cx * cy]
         };
         let long = x.hypot(z);
-        (long.is_finite() && long > 0.05).then(|| [x / long, z / long])
+        (long.is_finite() && long > 0.05).then_some([x / long, z / long])
     }
 
     /// The number in the column `name` of the entry `n`.

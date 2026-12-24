@@ -387,7 +387,7 @@ impl Stream {
         let (first, last) = (self.frames.first()?.time, self.frames.last()?.time);
         let steps = self.frames.windows(2).filter(|w| w[0].time != w[1].time);
         let n = steps.count();
-        (n > 0 && last > first).then(|| (last as f64 - first as f64) / n as f64)
+        (n > 0 && last > first).then_some((last as f64 - first as f64) / n as f64)
     }
 
     /// Pictures a second, each eye for itself.
