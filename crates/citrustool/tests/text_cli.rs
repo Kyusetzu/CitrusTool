@@ -509,3 +509,47 @@ fn hex_shows_writes_with_apply_and_restores() {
     run(&["restore", file]).assert().success();
     assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"ABCDEFGH");
 }
+
+#[test]
+fn a_course_layout_is_drawn_as_a_map() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    let file = "0000/romfs/a.kmp";
+    std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+    let course = citrustool_text::testing::course_bytes(3100);
+    std::fs::write(dir.path().join(file), &course).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let png = out.path().join("map.png");
+    let run = |to: &std::path::Path, more: &[&str]| {
+        let mut c = assert_cmd::Command::cargo_bin("citrustool").unwrap();
+        c.args(["text", "plain", "map"])
+            .arg(dir.path())
+            .args([file, "--size", "64", "-o"])
+            .arg(to)
+            .args(more);
+        c
+    };
+    run(&png, &[])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Driver route: 2"))
+        .stdout(predicates::str::contains("no ground"));
+    let first = std::fs::read(&png).unwrap();
+    assert!(first.starts_with(b"\x89PNG"));
+    run(&png, &[]).assert().failure();
+    run(&png, &["--force", "--light", "--layers", "cameras,areas"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Cameras: 1"));
+    assert_ne!(std::fs::read(&png).unwrap(), first);
+    run(&png, &["--layers", "roads"]).assert().failure();
+    run(&dir.path().join("0000/romfs/map.png"), &[])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("lies inside the project"));
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), course);
+}

@@ -416,6 +416,7 @@ fn rail_name(view: citrustool::front::path::View) -> &'static str {
         View::Audio | View::Score => "Audio",
         View::Video => "Video",
         View::Model => "Model",
+        View::Course => "Map",
         View::Bytes => "Bytes",
         View::Code => "Code",
     }

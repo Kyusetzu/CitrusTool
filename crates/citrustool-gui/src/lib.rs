@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod audio;
+pub mod course;
 pub mod icon;
 pub mod icons;
 pub mod layout;

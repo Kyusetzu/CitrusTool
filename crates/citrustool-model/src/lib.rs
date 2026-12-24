@@ -15,6 +15,7 @@ pub mod gfanim;
 pub mod gfmodel;
 pub mod gfmotion;
 pub mod gltf_in;
+pub mod ground;
 pub mod image;
 pub mod import;
 pub mod inspect;

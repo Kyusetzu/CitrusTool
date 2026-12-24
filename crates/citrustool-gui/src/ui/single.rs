@@ -241,7 +241,11 @@ fn simple(
                     .as_ref()
                     .is_some_and(|v| v.plain_files.contains(&node.path)) =>
         {
+            let threads = state.model_threads;
             match state.text_pane() {
+                Some(pane) if is_course(node) => {
+                    super::course::pane(ui, p, pane, &node.path, threads)
+                }
                 Some(pane) => super::flow::plain(ui, p, pane, &node.path),
                 None => false,
             }
@@ -384,6 +388,11 @@ fn is_score(node: &FileNode) -> bool {
         .is_some_and(|k| matches!(k.format, "BCSEQ" | "BCBNK"))
 }
 
+/// Whether the file is a course layout: a map shows it.
+fn is_course(node: &FileNode) -> bool {
+    node.kind.as_ref().is_some_and(|k| k.format == "KMP")
+}
+
 /// Whether the file is a video: its simple view is all there is.
 fn is_video(node: &FileNode) -> bool {
     node.kind.as_ref().is_some_and(|k| k.format == "MOFLEX")
@@ -412,7 +421,11 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
     } else if view.support_files.contains(path) && !texture {
         View::Model
     } else if view.plain_files.contains(path) {
-        View::Plain
+        if is_course(node) {
+            View::Course
+        } else {
+            View::Plain
+        }
     } else if path.ends_with("/exefs/icon.bin") {
         View::Texture
     } else if path.ends_with("/exefs/banner.bin") && audio {
@@ -517,6 +530,7 @@ pub(super) fn mode_of(
             }
         }
         View::Audio => Some(View::Audio),
+        View::Course => Some(View::Course),
         View::Score | View::Video | View::Plain | View::Bytes | View::Code => None,
     };
     // a file its tool cannot read shows why in the simple view
@@ -553,6 +567,10 @@ fn unreadable(state: &GuiState, project: &std::path::Path, tool: View, path: &st
             .model_panes
             .iter()
             .any(|t| ours(&t.project) && failed(&t.load_error, path)),
+        View::Course => state
+            .texts
+            .iter()
+            .any(|t| ours(&t.project) && failed(&t.plain_error, path)),
         View::Score | View::Video | View::Plain | View::Bytes | View::Code => true,
     }
 }
@@ -574,6 +592,12 @@ pub(super) fn flagged(state: &GuiState, project: &std::path::Path) -> Option<Vie
     let ours = |p: &std::path::Path| p == project;
     if state.texts.iter().any(|t| ours(&t.project) && t.expert) {
         Some(View::Text)
+    } else if state
+        .texts
+        .iter()
+        .any(|t| ours(&t.project) && t.course_tables)
+    {
+        Some(View::Course)
     } else if state
         .layout_panes
         .iter()
@@ -605,7 +629,9 @@ pub(super) fn flagged(state: &GuiState, project: &std::path::Path) -> Option<Vie
 
 /// Clears every tool's expert flag.
 fn clear_flags(state: &mut GuiState) {
-    state.texts.iter_mut().for_each(|t| t.expert = false);
+    for pane in &mut state.texts {
+        (pane.expert, pane.course_tables) = (false, false);
+    }
     state.layout_panes.iter_mut().for_each(|t| t.expert = false);
     state
         .texture_panes
@@ -679,6 +705,11 @@ fn set_flag(state: &mut GuiState, tool: View) {
         View::Model => {
             if let Some(pane) = state.model_pane() {
                 pane.expert = true;
+            }
+        }
+        View::Course => {
+            if let Some(pane) = state.text_pane() {
+                pane.course_tables = true;
             }
         }
         View::Score | View::Video | View::Plain | View::Bytes | View::Code => {}
@@ -767,7 +798,17 @@ fn inline(
             }
             super::model_expert::expert(ui, p, pane, threads);
         }
-        View::Score | View::Video | View::Plain | View::Bytes | View::Code => return false,
+        View::Course => {
+            let Some(pane) = state.text_pane() else {
+                return false;
+            };
+            if !super::flow::plain(ui, p, pane, path) {
+                return false;
+            }
+        }
+        View::Score | View::Video | View::Plain | View::Bytes | View::Code => {
+            return false;
+        }
     }
     true
 }

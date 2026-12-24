@@ -11,6 +11,8 @@
 use crate::TextError;
 use crate::table::cells;
 
+pub mod edit;
+
 const WHAT: &str = "course layout";
 const MAGIC: &[u8; 4] = b"DMDC";
 const SECTIONS: usize = 18;
@@ -364,6 +366,19 @@ enum Value {
     List(Vec<i16>),
 }
 
+impl Value {
+    fn text(&self) -> String {
+        match self {
+            Value::Whole(v) => v.to_string(),
+            Value::Float(v) => v.to_string(),
+            Value::List(v) => {
+                let v: Vec<String> = v.iter().map(i16::to_string).collect();
+                v.join(" ")
+            }
+        }
+    }
+}
+
 type Row = Vec<Value>;
 
 /// A course: the shown values of each entry, by section; the points of the routes.
@@ -673,14 +688,7 @@ pub fn to_text(b: &[u8]) -> Result<String, TextError> {
             out.push_str(&n.to_string());
             for v in row {
                 out.push(',');
-                match v {
-                    Value::Whole(v) => out.push_str(&v.to_string()),
-                    Value::Float(v) => out.push_str(&v.to_string()),
-                    Value::List(v) => {
-                        let v: Vec<String> = v.iter().map(i16::to_string).collect();
-                        out.push_str(&v.join(" "));
-                    }
-                }
+                out.push_str(&v.text());
             }
             out.push('\n');
         }

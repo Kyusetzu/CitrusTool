@@ -88,7 +88,7 @@ command line previews what it would do until you add `--apply`.
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
 banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
 (Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. Plain text files, packed XML and
-speech rule sets open in Text (Shift_JIS kept), Mario Kart 7's parameter tables, object list and course layouts (KMP) too, as tables, and the parameters (BYML) of Super Mario 3D Land and Super Mario Maker, as YAML; Animal Crossing's patterns in Texture with the game's own colours.
+speech rule sets open in Text (Shift_JIS kept), Mario Kart 7's parameter tables, object list and course layouts (KMP) too, as tables (a course layout also as a map with points to drag), and the parameters (BYML) of Super Mario 3D Land and Super Mario Maker, as YAML; Animal Crossing's patterns in Texture with the game's own colours.
 Everything else, such as other games' parameter files, opens in the hex editor (`citrustool hex`), with the same
 original and restore.
 

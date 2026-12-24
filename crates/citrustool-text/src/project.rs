@@ -1037,6 +1037,25 @@ impl TextProject {
         Ok((text, encoding, packed))
     }
 
+    /// The course layout (KMP) at `path`, to change entry by entry.
+    pub fn course(&self, path: &str) -> Result<crate::course::edit::Edit, TextError> {
+        let (_, encoding, _, bytes) = self.plain_raw(path)?;
+        if encoding != Encoding::Course {
+            return Err(TextError::format("course layout", "this file is none"));
+        }
+        crate::course::edit::Edit::read(&bytes)
+    }
+
+    /// The course layout at `path` with the tables of `text` ([`crate::course::from_text`]).
+    pub fn course_with(
+        &self,
+        path: &str,
+        text: &str,
+    ) -> Result<crate::course::edit::Edit, TextError> {
+        let (_, _, _, bytes) = self.plain_raw(path)?;
+        crate::course::edit::Edit::read(&crate::course::from_text(&bytes, text)?)
+    }
+
     /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst`, a packed file of XML, a table or a
     /// tree of parameters is plain text.
     fn plain_raw(&self, path: &str) -> Result<(String, Encoding, bool, Vec<u8>), TextError> {

@@ -5,6 +5,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
+use citrus_core::output::{WriteOptions, lies_inside, write_file_atomic};
+use citrustool_model::ground::Window;
+use citrustool_text::course::edit::Layer;
 use citrustool_text::csv_io::{self, Scope};
 use citrustool_text::flow;
 use citrustool_text::lms::TextFile;
@@ -13,8 +16,8 @@ use citrustool_text::measure::measure;
 use citrustool_text::project::TextProject;
 use citrustool_text::search::{self, Query};
 
-use crate::front::restore_line;
 use crate::front::text::{class_word, count, fit_problems, fit_summary, open, save_summary};
+use crate::front::{course, restore_line};
 
 /// Which message of a file a command works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -775,6 +778,63 @@ pub fn run_plain_list(dir: &Path) -> Result<()> {
 pub fn run_plain_show(dir: &Path, file: &str) -> Result<()> {
     let (text, ..) = open(dir)?.plain(file)?;
     print(text)
+}
+
+/// Draws the course layout `file` as a map into the PNG `out`; without `layers`, those a map
+/// shows at first.
+pub fn draw_map(
+    dir: &Path,
+    file: &str,
+    out: &Path,
+    layers: &[Layer],
+    size: u32,
+    light: bool,
+    force: bool,
+) -> Result<String> {
+    // a build would take it into the game
+    if lies_inside(dir, out)? {
+        bail!(
+            "{} lies inside the project: write it elsewhere",
+            out.display()
+        );
+    }
+    let edit = open(dir)?.course(file)?;
+    let ground = course::ground_of(dir, file);
+    let (low, high) = course::extent(&edit, ground.as_ref());
+    let window = Window::around(low, high, size as usize, size as usize);
+    let layers = if layers.is_empty() {
+        &course::AT_FIRST[..]
+    } else {
+        layers
+    };
+    let image = course::picture(&edit, ground.as_ref(), window, !light, layers);
+    let png = image.png()?;
+    let options = WriteOptions {
+        force,
+        ..WriteOptions::default()
+    };
+    write_file_atomic(out, &[], options, |f| f.write_all(&png))?;
+    let mut text = format!("{file}: drawn to {}\n", out.display());
+    for &layer in layers {
+        let n = edit.count(layer);
+        text.push_str(&format!("  {}: {n}\n", course::word(layer)));
+    }
+    if ground.is_none() {
+        text.push_str("  its collision file was not found: no ground\n");
+    }
+    Ok(text)
+}
+
+pub fn run_plain_map(
+    dir: &Path,
+    file: &str,
+    out: &Path,
+    layers: &[Layer],
+    size: u32,
+    light: bool,
+    force: bool,
+) -> Result<()> {
+    print(draw_map(dir, file, out, layers, size, light, force)?)
 }
 
 pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result<()> {

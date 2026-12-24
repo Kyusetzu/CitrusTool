@@ -617,6 +617,37 @@ enum PlainCommand {
         #[arg(long)]
         apply: bool,
     },
+    /// Draw a course layout (KMP) as a map from above, over the ground of its course, as a PNG
+    Map {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The PNG to write
+        #[arg(short, long, value_name = "PNG")]
+        output: PathBuf,
+        /// What to draw, with commas between: starts, drivers, items, gliders, checkpoints,
+        /// respawns, objects, routes, areas, cameras
+        #[arg(long, value_delimiter = ',', value_parser = parse_layer)]
+        layers: Vec<citrustool_text::course::edit::Layer>,
+        /// How many pixels wide and high
+        #[arg(long, default_value_t = 1600, value_parser = clap::value_parser!(u32).range(64..=4096))]
+        size: u32,
+        /// On light ground instead of dark
+        #[arg(long)]
+        light: bool,
+        /// Overwrite the PNG if it is there
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn parse_layer(text: &str) -> Result<citrustool_text::course::edit::Layer, String> {
+    use citrustool::front::course;
+    course::parse_layer(text).ok_or_else(|| {
+        let all = citrustool_text::course::edit::Layer::ALL.map(course::key);
+        format!("one of {}", all.join(", "))
+    })
 }
 
 #[derive(Subcommand)]
@@ -1989,6 +2020,15 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
         TextCommand::Plain(command) => match command {
             PlainCommand::List { project } => text_cmd::run_plain_list(&project),
             PlainCommand::Show { project, file } => text_cmd::run_plain_show(&project, &file),
+            PlainCommand::Map {
+                project,
+                file,
+                output,
+                layers,
+                size,
+                light,
+                force,
+            } => text_cmd::run_plain_map(&project, &file, &output, &layers, size, light, force),
             PlainCommand::Set {
                 project,
                 file,

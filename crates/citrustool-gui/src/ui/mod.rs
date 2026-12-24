@@ -6,6 +6,7 @@
 mod archive;
 mod audio;
 mod audio_expert;
+mod course;
 mod editor;
 mod expert;
 mod explain;
@@ -1034,7 +1035,13 @@ pub(crate) mod tests {
 
     /// The colour literals the sources may hold outside their tests: what is on the line, how
     /// often, and why it is not a role.
-    const COLOUR_LITERALS: [(&str, &str, usize, &str); 29] = [
+    const COLOUR_LITERALS: [(&str, &str, usize, &str); 30] = [
+        (
+            "ui/course.rs",
+            "Color32::from_rgb(r, g, b)",
+            1,
+            "a layer's colour, the same as in saved maps",
+        ),
         (
             "ui/audio_expert.rs",
             "Color32::WHITE,",

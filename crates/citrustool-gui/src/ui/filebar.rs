@@ -288,6 +288,7 @@ pub(super) fn tool_name(view: View) -> &'static str {
         View::Video => "Video",
         View::Model => "Model",
         View::Plain => "Plain text",
+        View::Course => "Map",
         View::Bytes => "Bytes",
         View::Code => "Code",
     }

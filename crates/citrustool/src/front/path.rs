@@ -315,6 +315,8 @@ pub enum View {
     Model,
     /// Plain text.
     Plain,
+    /// A course layout: its map, or its tables.
+    Course,
     /// The hex editor: no tool reads this file.
     Bytes,
     /// ExeFS code and CRO: the Ghidra exports.
@@ -383,6 +385,14 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         (View::Plain, _) => (
             "Plain text",
             "This view shows the file as text that you can edit. Save to project writes the text into the project, and Restore original brings the first version back. Nothing changes in the game until you build.",
+        ),
+        (View::Course, false) => (
+            "Course map",
+            "This view shows the course from above, with its routes, checkpoints, objects and cameras. Click a point to choose it and drag it to move it. Its values stand beside the map, where points are added and deleted too; what refers to a point by its number follows. Save to project writes the layout, and Restore original brings the first version back. Whether the game takes a layout with more points only the emulator shows.",
+        ),
+        (View::Course, true) => (
+            "Course map, expert",
+            "The expert view shows the same layout as tables, one for each kind of entry. Rows can be changed, added and removed; the [sections] and the column names stay. The map follows once the tables are right.",
         ),
         (View::Bytes, _) => (
             "Bytes",

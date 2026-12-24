@@ -329,6 +329,10 @@ pub struct OpenPlain {
 pub struct TextPane {
     /// The plain text file open in the Files view.
     pub plain: Option<OpenPlain>,
+    /// The map of the open file, where it is a course layout, and whether the expert view
+    /// shows its tables instead.
+    pub map: Option<crate::course::CourseMap>,
+    pub course_tables: bool,
     /// Plain texts not saved, by path: leaving keeps them.
     pub plain_drafts: std::collections::BTreeMap<String, String>,
     /// A plain file that could not be read, and why: read again only when another was chosen.
@@ -788,6 +792,8 @@ impl TextPane {
             flow: None,
             flow_drafts: Default::default(),
             plain: None,
+            map: None,
+            course_tables: false,
             plain_drafts: Default::default(),
             plain_error: None,
             colors: None,
