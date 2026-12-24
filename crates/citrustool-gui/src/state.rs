@@ -1877,7 +1877,15 @@ impl GuiState {
                 .remember_folder(&self.listing.dir, self.settings_file.as_deref());
         }
         // also those whose view is not on the screen
-        self.audio_panes.iter_mut().for_each(|p| p.step_saves());
+        for pane in &mut self.audio_panes {
+            let shown = self.open.as_ref().is_some_and(|o| {
+                let path = pane.open.as_ref().map(|a| &a.path);
+                o.project == pane.project && path.is_some() && o.path.as_ref() == path
+            });
+            if let Some(said) = pane.step_saves(shown) {
+                self.status = Some(said);
+            }
+        }
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;

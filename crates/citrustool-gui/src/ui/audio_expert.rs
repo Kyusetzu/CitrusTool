@@ -2896,9 +2896,9 @@ mod tests {
             // the window goes on counting, whatever it shows
             crate::close_step(h.state_mut(), false);
             assert!(out.is_file() && !h.state().is_busy(), "{i}");
-            let said = h.state().audio_panes[0].status.clone();
-            let text = format!("Saved SE_SEQ as left{i}.wav");
-            assert_eq!(said, Some(crate::state::Status::Info(text)));
+            // and says what came of it
+            h.run_steps(2);
+            h.get_by_label(&format!("Saved SE_SEQ as left{i}.wav"));
             // nor does it begin to play then
             assert!(h.state().player.playing().is_none());
         }
@@ -2919,14 +2919,22 @@ mod tests {
         h.run_steps(3);
         assert!(slot.0.is_cancelled() && !h.state().is_busy());
         assert!(!out.exists());
-        // one that cannot be saved says so
-        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out));
-        h.get_all_by_label("BANK_A").next().unwrap().click();
-        h.run_steps(3);
-        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
-        crate::close_step(h.state_mut(), false);
-        h.run_steps(3);
-        h.get_by_label("Not saved: it plays no note");
+        // one that cannot be saved says so, wherever one is
+        for leave in leaves {
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.state_mut().status = None;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+            leave(&mut h);
+            h.run_steps(3);
+            *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+            crate::close_step(h.state_mut(), false);
+            h.run_steps(3);
+            h.get_by_label("Not saved: it plays no note");
+        }
     }
 
     #[test]

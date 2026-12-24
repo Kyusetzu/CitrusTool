@@ -981,6 +981,9 @@ impl TextPane {
         let Some(open) = self.plain.as_mut() else {
             return;
         };
+        // a value the map refused is not in what is saved
+        let refused = self.map.as_mut().filter(|m| m.path == open.path);
+        let refused = refused.and_then(|m| m.status.take());
         // of the file before it is written; what is wrong with the text shows when saving
         let note = (self.text.plain_note(&open.path, &open.text)).unwrap_or_default();
         open.status = Some(match self.text.save_plain(&open.path, &open.text) {
@@ -992,7 +995,12 @@ impl TextPane {
                 if let Some(note) = note {
                     said = format!("{said}. {note}");
                 }
-                crate::state::Status::Info(said)
+                match refused {
+                    Some(crate::state::Status::Error(why)) => {
+                        crate::state::Status::Error(format!("{said}. Not taken over: {why}"))
+                    }
+                    _ => crate::state::Status::Info(said),
+                }
             }
             Err(err) => crate::state::Status::Error(format!("Not saved: {err}")),
         });

@@ -448,6 +448,7 @@ impl TextPane {
             }
         };
         if result.is_some() {
+            map.status = None;
             self.course_changed();
         }
         result
@@ -455,8 +456,11 @@ impl TextPane {
 
     /// Takes over what is typed in a field beside the map, before its place is left.
     pub fn settle_course(&mut self) {
-        let typed = self.map.as_mut().and_then(|m| m.typed.take());
-        if let Some((s, name, text)) = typed {
+        let Some(map) = self.map.as_mut() else { return };
+        // never into entries older than the text
+        let current =
+            (self.plain.as_ref()).is_some_and(|p| p.path == map.path && p.text == map.text);
+        if let Some((s, name, text)) = map.typed.take().filter(|_| current) {
             self.change_course(|e| e.set(s.layer, s.n, name, &text));
         }
     }

@@ -137,6 +137,8 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
         ui.label(RichText::new(format!("This text cannot be read: {why}")).color(roles.warning));
         return false;
     }
+    // what was typed beside the map of a course is in its tables
+    pane.settle_course();
     let Some(open) = pane.plain.as_mut() else {
         return false;
     };

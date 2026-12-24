@@ -242,9 +242,10 @@ fn simple(
                     .is_some_and(|v| v.plain_files.contains(&node.path)) =>
         {
             let threads = state.model_threads;
+            let menu = state.menu_open;
             match state.text_pane() {
                 Some(pane) if is_course(node) => {
-                    super::course::pane(ui, p, pane, &node.path, threads)
+                    super::course::pane(ui, p, pane, &node.path, (threads, menu))
                 }
                 Some(pane) => super::flow::plain(ui, p, pane, &node.path),
                 None => false,

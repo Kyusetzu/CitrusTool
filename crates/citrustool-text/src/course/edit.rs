@@ -211,6 +211,10 @@ impl Edit {
     pub fn heading(&self, layer: Layer, n: usize) -> Option<[f32; 2]> {
         let [x, z] = if layer == Layer::Cameras {
             let (from, to) = (self.place(layer, n, 0)?, self.place(layer, n, 1)?);
+            // most that look at something else have no place here
+            if (to.x, to.y, to.z) == (0.0, Some(0.0), 0.0) {
+                return None;
+            }
             [to.x - from.x, to.z - from.z]
         } else {
             let turn = |name| {
@@ -673,6 +677,12 @@ mod tests {
         assert!(is(&e, Layer::Cameras, Some([0.6, 0.8])));
         e.move_to(Layer::Cameras, 0, 1, from);
         assert!(is(&e, Layer::Cameras, None));
+        // and one that has no place to look at has no direction
+        let (x, z) = (0.0, 0.0);
+        e.move_to(Layer::Cameras, 0, 1, Place { x, z, y: Some(0.0) });
+        assert!(is(&e, Layer::Cameras, None));
+        e.move_to(Layer::Cameras, 0, 1, Place { x, z, y: Some(5.0) });
+        assert!(e.heading(Layer::Cameras, 0).is_some());
         assert!(is(&e, Layer::Checkpoints, None));
         assert_eq!(e.heading(Layer::Objects, 999), None);
     }

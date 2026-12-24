@@ -7,7 +7,7 @@
 //! that plays nothing that way is written as it plays for the value that gives it the most notes.
 //! [`Song::notes`] says where that, or a command MIDI has nothing for, may change how it sounds.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::AudioError;
@@ -34,6 +34,8 @@ const UNSET: i16 = -1;
 const HELD: f64 = 10.0;
 /// A note held longer than this goes on as far as a round is concerned, in seconds.
 const LONG: f64 = 60.0;
+/// The longest a song is played, in seconds.
+pub(crate) const MOST: f64 = 15.0 * 60.0;
 /// The fewest ticks a round has to be heard as one: at any tempo more than a frame of the engine.
 const SHORT: u64 = 48;
 /// Tracks whose rounds are not as long as each other's go round together after this many of the
@@ -220,10 +222,21 @@ const LEFT_OUT: &[(u16, &str)] = &[
     (0xE3, "pitch sweeps"),
 ];
 
+/// What keeps a note sounding for as long as nothing in the sequence ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// A tie, until the next note.
+    Tie,
+    /// Its wave, which goes round: it has no length.
+    Wave,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Note {
     at: u64,
+    /// Where nothing in the sequence ends it: when it does here.
     end: u64,
+    hold: Option<Hold>,
     /// When its wave is over, if that is before its end.
     over: u64,
     /// Its wave goes round, and it is held for [`LONG`].
@@ -379,11 +392,35 @@ struct Part {
     ways: BTreeMap<Dial, VecDeque<(u64, i32)>>,
     bank: u8,
     vibrato: u8,
-    /// The note that a tie holds.
-    held: Option<usize>,
+    /// The notes that may still sound, and how many they may be before that is looked at again.
+    live: Vec<usize>,
+    crowd: usize,
+    /// Whether the next note takes over the one before.
+    mono: bool,
 }
 
 impl Part {
+    fn push(&mut self, note: Note) {
+        if self.live.len() >= self.crowd {
+            let notes = &self.notes;
+            self.live
+                .retain(|&n| notes[n].hold.is_some() || notes[n].end > note.at);
+            self.crowd = 2 * self.live.len() + 32;
+        }
+        self.live.push(self.notes.len());
+        self.notes.push(note);
+    }
+
+    /// Ends all that sounds: the track lets go of it.
+    fn let_go(&mut self, tick: u64) {
+        for n in self.live.drain(..) {
+            let note = &mut self.notes[n];
+            if note.hold.take().is_some() || note.end > tick {
+                note.end = tick.max(note.at + 1);
+            }
+        }
+    }
+
     /// Its notes up to tick `end` as MIDI has them, how many those are, and how many start
     /// together with another on their key.
     fn sounding(&self, end: u64) -> (Vec<Note>, (usize, usize)) {
@@ -428,13 +465,21 @@ struct Player<'a> {
     middles: usize,
     unset: usize,
     asked: BTreeMap<u8, BTreeSet<i16>>,
-    /// Notes without a length: of waves nobody knows, and of those that go round.
+    /// Notes without a length of waves nobody knows.
     guessed: usize,
-    held: usize,
     left_out: BTreeSet<&'static str>,
     /// What the tracks did, where that is asked for, and the state its random values come from.
     acts: Option<Vec<Act>>,
     seed: u32,
+}
+
+/// What a track keeps of the value of a command: mostly its lowest byte, some with a sign.
+pub(crate) fn kept(code: u16, v: i32) -> i32 {
+    match code {
+        0xB3 | 0xC1 | 0xC2 | 0xD5 | 0xDB | 0xDD | 0xDF => i32::from(v as u8),
+        0xC0 | 0xC4 => i32::from(v as i8),
+        _ => v,
+    }
 }
 
 /// Where the engine stops counting for us.
@@ -570,7 +615,6 @@ fn player<'a>(seq: &'a Sequence, start: u32, with: &Setup<'a>) -> Result<Player<
         unset: 0,
         asked: BTreeMap::new(),
         guessed: 0,
-        held: 0,
         left_out: BTreeSet::new(),
         acts: None,
         seed: 0x2545_F491,
@@ -581,7 +625,7 @@ fn player<'a>(seq: &'a Sequence, start: u32, with: &Setup<'a>) -> Result<Player<
 
 impl Player<'_> {
     fn start(&mut self, track: usize, pc: usize, tick: u64) {
-        self.release(track, tick);
+        self.parts[track].let_go(tick);
         match &mut self.tracks[track] {
             Some(t) => t.again(pc, tick),
             none => *none = Some(Track::new(pc, tick)),
@@ -605,7 +649,7 @@ impl Player<'_> {
         let mut track = self.tracks[i].take().expect("a track that runs");
         let result = self.step(i, &mut track);
         if track.done && self.tracks[i].is_none() {
-            self.release(i, track.tick);
+            self.parts[i].let_go(track.tick);
             self.act(i, track.tick, What::End);
         }
         // unless the track started itself anew
@@ -671,6 +715,8 @@ impl Player<'_> {
             // nothing plays in it: the song is over
             None => self.last(ended).min(MAX_TICKS),
         };
+        // the tracks go on for as long as something sounds that they change
+        self.run_on(whole.end);
         Ok(whole)
     }
 
@@ -685,14 +731,28 @@ impl Player<'_> {
     fn round(&mut self, loops: &[(u64, u64)], ended: u64, heard: bool) -> Option<(u64, u64)> {
         let from = loops.iter().map(|l| l.0).max()?;
         let longest = loops.iter().map(|l| l.1 - l.0).max()?;
-        let all = loops.iter().try_fold(1, |all: u64, l| {
+        let together = loops.iter().try_fold(1, |all: u64, l| {
             let (mut a, mut b) = (all, l.1 - l.0);
             while b != 0 {
                 (a, b) = (b, a % b);
             }
             Some(all / a * (l.1 - l.0)).filter(|&all| all <= longest * MAX_JOINED)
         });
-        let mut len = all.unwrap_or(longest);
+        let mut round = None;
+        for len in together.into_iter().chain([longest]) {
+            round = self.round_of(len, from, ended, heard);
+            // one that nobody would hear to its end is none
+            let most = self.ticks(MOST);
+            if round.is_none_or(|(from, to)| 2 * to - from <= most) {
+                break;
+            }
+        }
+        round
+    }
+
+    /// [`Self::round`] for tracks that go round together every `len` ticks, all of them `from`
+    /// there on.
+    fn round_of(&mut self, mut len: u64, from: u64, ended: u64, heard: bool) -> Option<(u64, u64)> {
         // from here on there is only what goes round
         let base = from + ended.saturating_sub(from).div_ceil(len) * len;
         if !self.run_on(base + 2 * len) {
@@ -700,13 +760,20 @@ impl Player<'_> {
         }
         let round = base + len..base + 2 * len;
         let silent = !(self.parts.iter()).any(|p| p.notes.iter().any(|n| round.contains(&n.at)));
-        // the round does not wait for the end of these
+        let mut again = HashSet::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let held = p.notes.iter().filter(|n| n.hold == Some(Hold::Wave));
+            again.extend(held.map(|n| (i, n.at, n.key)));
+        }
+        // the round does not wait for the end of these: what is held and does not start anew
         let far = base + self.ticks(LONG);
-        let goes_on = |p: &Part, (i, n): (usize, &Note)| {
-            p.held == Some(i) || n.long && n.at < base + len && n.end > far
+        let goes_on = |i: usize, n: &Note| match n.hold {
+            Some(Hold::Tie) => true,
+            Some(Hold::Wave) => n.at < base + len && !again.contains(&(i, n.at + len, n.key)),
+            None => n.long && n.at < base + len && n.end > far,
         };
-        let sounds = |p: &Part| p.notes.iter().enumerate().any(|n| goes_on(p, n));
-        if silent && !self.parts.iter().any(sounds) {
+        let mut parts = self.parts.iter().enumerate();
+        if silent && !parts.any(|(i, p)| p.notes.iter().any(|n| goes_on(i, n))) {
             return None;
         }
         if !heard {
@@ -714,9 +781,9 @@ impl Player<'_> {
         }
         // the round starts once what began before it, and does not begin again, is over
         let mut over = base + 1;
-        for p in &self.parts {
-            let others = p.notes.iter().enumerate().filter(|n| !goes_on(p, *n));
-            for (_, n) in others.filter(|(_, n)| n.at < base + len) {
+        for (i, p) in self.parts.iter().enumerate() {
+            let others = p.notes.iter().filter(|n| !goes_on(i, n));
+            for n in others.filter(|n| n.at < base + len) {
                 let again = if n.at <= base { 0 } else { len };
                 over = over.max(n.end.min(n.over).saturating_sub(again));
             }
@@ -969,13 +1036,23 @@ impl Player<'_> {
             0xC3 => t.transpose = v,
             0xC8 => {
                 t.tie = v != 0;
-                self.release(i, t.tick);
+                self.parts[i].let_go(t.tick);
                 self.set(i, t.tick, c.code, v, 0);
             }
             0xDD => {
                 // anything else is no command of its own
-                if let m @ 0..=3 = v & 0xFF {
+                if let m @ 0..=3 = kept(c.code, v) {
                     t.muted = m != 0;
+                    if m >= 2 {
+                        self.parts[i].let_go(t.tick);
+                    }
+                }
+                self.set(i, t.tick, c.code, v, 0);
+            }
+            0xB2 => {
+                self.parts[i].mono = v != 0;
+                if v != 0 {
+                    self.parts[i].let_go(t.tick);
                 }
                 self.set(i, t.tick, c.code, v, 0);
             }
@@ -1009,7 +1086,7 @@ impl Player<'_> {
                 let over = c.over.map_or(0, |o| self.value(t, o));
                 self.set(i, t.tick, code, v, over);
                 if let Some(dial) = Dial::of(code) {
-                    self.dial(i, t.tick, dial, v, over);
+                    self.dial(i, t.tick, dial, kept(code, v), over);
                 } else if let Some((_, what)) = LEFT_OUT.iter().find(|l| l.0 == code) {
                     // an envelope past 127 is the bank's own; filter and sweep are off at 0
                     let set = match code {
@@ -1072,15 +1149,6 @@ impl Player<'_> {
         }
     }
 
-    /// Ends the note a tie holds.
-    fn release(&mut self, i: usize, tick: u64) {
-        let part = &mut self.parts[i];
-        if let Some(n) = part.held.take() {
-            let note = &mut part.notes[n];
-            note.end = tick.max(note.at + 1);
-        }
-    }
-
     fn note(&mut self, i: usize, t: &mut Track, key: u8, velocity: u8, length: i32) {
         let at = t.tick;
         let sounding = i32::from(key) + t.transpose;
@@ -1094,6 +1162,7 @@ impl Player<'_> {
             })
         };
         let (mut over, mut long) = (u64::MAX, false);
+        let mut hold = t.tie.then_some(Hold::Tie);
         let ticks = match u64::try_from(length) {
             Ok(n) if n > 0 => {
                 self.advance(i, Dial::Tempo, at);
@@ -1114,7 +1183,7 @@ impl Player<'_> {
                     Wave::Nothing => self.parts[i].until.max(at + 1) - at,
                     Wave::Ends(s) => self.ticks(s),
                     Wave::GoesOn => {
-                        self.held += 1;
+                        hold = Some(Hold::Wave);
                         // it waits for the note to end, which it never does
                         t.stuck = t.notes_wait;
                         self.ticks(HELD)
@@ -1130,7 +1199,6 @@ impl Player<'_> {
             t.tick += ticks;
             t.still = 0;
         }
-        self.release(i, at);
         let what = What::Note {
             key: sounding,
             velocity,
@@ -1138,23 +1206,25 @@ impl Player<'_> {
             tie: t.tie,
         };
         self.act(i, at, what);
-        let (Ok(key @ 0..=127), 1..=127) = (u8::try_from(sounding), velocity) else {
-            return;
-        };
         if t.muted {
             return;
         }
+        // it takes over what sounds
+        if t.tie || self.parts[i].mono {
+            self.parts[i].let_go(at);
+        }
+        let (Ok(key @ 0..=127), 1..=127) = (u8::try_from(sounding), velocity) else {
+            return;
+        };
         self.events += 1;
         self.order += 1;
         let order = self.order;
         let part = &mut self.parts[i];
-        if t.tie || t.stuck {
-            part.held = Some(part.notes.len());
-        }
         part.until = part.until.max(at + ticks);
-        part.notes.push(Note {
+        part.push(Note {
             at,
             end: at + ticks,
+            hold,
             over,
             long,
             key,
@@ -1308,8 +1378,12 @@ impl Player<'_> {
             for dial in self.parts[i].ways.keys().copied().collect::<Vec<_>>() {
                 self.advance(i, dial, end);
             }
-            // a tie that nothing ends holds its note
-            self.release(i, end);
+            // what nothing ends goes on
+            for n in &mut self.parts[i].notes {
+                if n.hold.is_some() && n.at < end {
+                    n.end = end;
+                }
+            }
         }
         for dial in self.song.ways.keys().copied().collect::<Vec<_>>() {
             self.advance(0, dial, end);
@@ -1423,10 +1497,15 @@ impl Player<'_> {
                 count(self.guessed, "note plays", "notes play")
             ));
         }
-        if self.held > 0 {
+        let notes_of = |p: &Part| {
+            let held = p.notes.iter().filter(|n| n.hold == Some(Hold::Wave));
+            held.count()
+        };
+        let held: usize = self.parts.iter().map(notes_of).sum();
+        if held > 0 {
             notes.push(format!(
                 "{} until the game stops it: here for {HELD} seconds, or as long as the rest plays",
-                count(self.held, "note goes on", "notes go on, each")
+                count(held, "note goes on", "notes go on, each")
             ));
         }
         let endless = self.tracks.iter().flatten().filter(|t| t.endless).count();
@@ -1677,6 +1756,118 @@ mod tests {
         let b = [0xC7, 0, 60, 100, 0x96, 0x40, 0x80, 12, 0x89, 0, 0, 6, 0xFF];
         let song_ = ran(&b, &|_| Wave::GoesOn, &[]);
         assert_eq!((song_.bytes.end, song_.bytes.looped), (2880, None));
+    }
+
+    #[test]
+    fn what_moves_under_a_note_without_a_length_makes_the_round() {
+        // notes that nothing waits for: one until its wave ends, which goes round, and the pitch
+        // goes up and down under it
+        let b = [
+            0xC7, 0, 60, 100, 0, 0xC4, 8, 0x80, 24, 0xC4, 0, 0x80, 24, 0x89, 0, 0, 5, 0xFF,
+        ];
+        let song_ = ran(&b, &|_| Wave::GoesOn, &[]);
+        assert_eq!(song_.bytes.looped, Some((0, 960)));
+        assert!(song_.bytes.acts.last().unwrap().tick >= 1896);
+        assert!(song_.notes[0].starts_with("1 note goes on until the game stops it"));
+        let (marks, offs) = written(&b, &|_| Wave::GoesOn);
+        assert_eq!((marks, offs), (vec![0, 48], vec![48]));
+        // the track stops at such a note, and another moves on (at 15)
+        let other = [
+            0x88, 1, 0, 0, 12, 60, 100, 48, 0x89, 0, 0, 5, 62, 100, 0, 0xFF,
+        ];
+        let song_ = ran(&other, &|_| Wave::GoesOn, &[]);
+        assert_eq!(song_.bytes.looped, Some((0, 48)));
+        // a new one in every round is waited for as long as each is held
+        let every = [0xC7, 0, 60, 100, 0, 0x80, 48, 0x89, 0, 0, 2, 0xFF];
+        let song_ = ran(&every, &|_| Wave::GoesOn, &[]);
+        assert_eq!(song_.bytes.looped, Some((912, 960)));
+        // one of 480 ticks: it ends, and the pitch moves until then
+        let long = [
+            0xC7, 0, 60, 100, 0x83, 0x60, 0xC4, 8, 0x80, 12, 0xC4, 0, 0x80, 12, 0x89, 0, 0, 6, 0xFF,
+        ];
+        let song_ = ran(&long, &|_| Wave::GoesOn, &[]);
+        assert_eq!((song_.bytes.end, song_.bytes.looped), (480, None));
+        assert!(song_.bytes.acts.last().unwrap().tick >= 468);
+    }
+
+    /// Where the markers of the written song are, and where its notes end.
+    fn written(stream: &[u8], lasts: Lasts) -> (Vec<u64>, Vec<u64>) {
+        let s = seq::read(&cseq_bytes(stream, &[])).unwrap();
+        let file = write(&s, 0, &with(lasts, &[])).unwrap();
+        let (_, events) = midi_events(&file.bytes);
+        let offs = events.iter().filter(|e| e.2[0] & 0xF0 == 0x80);
+        (
+            markers(&events).iter().map(|m| m.0).collect(),
+            offs.map(|e| e.1).collect(),
+        )
+    }
+
+    #[test]
+    fn a_track_lets_go_of_what_it_plays() {
+        // a note until its wave ends, which goes round; after 24 ticks `what`, and 24 more
+        let after = |what: &[u8]| {
+            let b = [&[0xC7, 0, 60, 100, 0, 0x80, 24], what, &[0x80, 24, 0xFF]].concat();
+            let song_ = ran(&b, &|_| Wave::GoesOn, &[]);
+            assert!(song_.notes.is_empty(), "{:?}", song_.notes);
+            assert_eq!((song_.bytes.end, song_.bytes.looped), (48, None));
+            written(&b, &|_| Wave::GoesOn).1
+        };
+        assert_eq!(after(&[]), [48]);
+        for lets_go in [[0xC8, 1], [0xC8, 0], [0xB2, 1], [0xDD, 2], [0xDD, 3]] {
+            assert_eq!(after(&lets_go), [24], "{lets_go:?}");
+        }
+        for goes_on in [[0xB2, 0], [0xDD, 1], [0xC1, 0]] {
+            assert_eq!(after(&goes_on), [48], "{goes_on:?}");
+        }
+        // one with a length too; the song is over with its track
+        let b = [0xC7, 0, 60, 100, 100, 0x80, 24, 0xFF];
+        assert_eq!(ran(&b, &|_| Wave::Unknown, &[]).bytes.end, 24);
+        assert_eq!(written(&b, &|_| Wave::Unknown).1, [24]);
+        // a track started anew (at 15) lets go as well
+        let b = [
+            0x88, 1, 0, 0, 15, 0x80, 24, 0x88, 1, 0, 0, 20, 0x80, 24, 0xFF, 0xC7, 0, 60, 100, 0,
+            0x80, 48, 0xFF,
+        ];
+        assert_eq!(written(&b, &|_| Wave::GoesOn).1, [24]);
+        // one voice alone: the next note takes it over
+        let b = [
+            0xB2, 1, 0xC7, 0, 60, 100, 0, 0x80, 12, 62, 100, 48, 0x80, 12, 64, 100, 12, 0x80, 24,
+            0xFF,
+        ];
+        assert_eq!(written(&b, &|_| Wave::GoesOn).1, [12, 24, 36]);
+        // muted, it takes over nothing
+        let b = [0xC8, 1, 60, 100, 12, 0xDD, 1, 62, 100, 12, 0xFF];
+        assert_eq!(written(&b, &|_| Wave::Unknown).1, [24]);
+    }
+
+    #[test]
+    fn rounds_go_together_only_where_that_can_be_heard() {
+        // 6912 and (at 14) 6144 ticks: together only after 9 minutes and a half
+        let two = [
+            0x88, 1, 0, 0, 14, 60, 100, 0xB6, 0, 0x89, 0, 0, 5, 0xFF, 62, 100, 0xB0, 0, 0x89, 0, 0,
+            14, 0xFF,
+        ];
+        let song_ = ran(&two, &|_| Wave::Unknown, &[]);
+        assert_eq!(song_.bytes.looped, Some((0, 6912)));
+        assert_eq!(written(&two, &|_| Wave::Unknown).0, [0, 6912]);
+    }
+
+    #[test]
+    fn a_value_past_a_byte_is_what_the_track_keeps_of_it() {
+        // the volume and the pitch by variable 0, which nothing sets
+        let (song, events) = song(&[0xA1, 0xC1, 0, 0xA1, 0xC4, 0, 60, 100, 48, 0xFF]);
+        assert_eq!(song.played, 1);
+        let last = |kind: u8, n: Option<u8>| {
+            let is = |m: &[u8]| m[0] & 0xF0 == kind && n.is_none_or(|n| m[1] == n);
+            events.iter().rfind(|e| is(&e.2)).unwrap().2.clone()
+        };
+        assert_eq!(last(0xB0, Some(7))[2], 127);
+        // -1 of 128 down
+        assert_eq!(last(0xE0, None)[1..], [64, 63]);
+        assert_eq!(
+            [kept(0xC1, 256), kept(0xC4, 255), kept(0xC5, 300)],
+            [0, -1, 300]
+        );
     }
 
     #[test]

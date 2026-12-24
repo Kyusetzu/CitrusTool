@@ -22,13 +22,14 @@ const WIDE: f32 = 640.0;
 const REACH: f32 = 9.0;
 const DOT: f32 = 3.5;
 
-/// The map of the course layout at `path`; false when it does not read at all.
+/// The map of the course layout at `path`; false when it does not read at all. With `threads` its
+/// pictures come from off the UI thread; under an open `menu` it takes no keys.
 pub(super) fn pane(
     ui: &mut Ui,
     roles: &Roles,
     pane: &mut TextPane,
     path: &str,
-    threads: bool,
+    (threads, menu): (bool, bool),
 ) -> bool {
     if pane.choose_plain(path).is_err() {
         return super::flow::plain(ui, roles, pane, path);
@@ -37,12 +38,12 @@ pub(super) fn pane(
     let wide = ui.available_width() >= WIDE;
     let min = vec2(300.0, if wide { 380.0 } else { 640.0 });
     super::at_least(ui, "course-map", min, |ui| {
-        map_pane(ui, roles, pane, threads)
+        map_pane(ui, roles, pane, threads, menu)
     });
     true
 }
 
-fn map_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, threads: bool) {
+fn map_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, threads: bool, menu: bool) {
     let wake = threads.then(|| ui.ctx().clone());
     let Some(map) = pane.course_map(wake) else {
         return;
@@ -50,13 +51,13 @@ fn map_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, threads: bool) {
     if let Err(why) = &map.edit {
         let text = format!("The tables in the expert view have to be right first: {why}");
         ui.add(egui::Label::new(RichText::new(text).color(roles.warning)).wrap());
-        keys(ui, pane);
+        keys(ui, pane, menu);
         foot(ui, roles, pane);
         return;
     }
     layers(ui, map);
     ui.add_space(4.0);
-    keys(ui, pane);
+    keys(ui, pane, menu);
     let foot_height = 84.0;
     let height = (ui.available_height() - foot_height).max(140.0);
     let wide = ui.available_width() >= WIDE;
@@ -120,9 +121,12 @@ fn layers(ui: &mut Ui, map: &mut CourseMap) {
 }
 
 /// Ctrl Z and Ctrl Shift Z take steps back and forth, Delete takes the chosen entry away, unless
-/// something is typed in, a point is being dragged, or a sheet or question lies over the map.
-fn keys(ui: &mut Ui, pane: &mut TextPane) {
-    let covered = ui.ctx().memory(|m| m.top_modal_layer().is_some());
+/// something is typed in, a point is being dragged, or a sheet, question or menu lies over the
+/// map.
+fn keys(ui: &mut Ui, pane: &mut TextPane, menu: bool) {
+    let covered = menu
+        || ui.ctx().memory(|m| m.top_modal_layer().is_some())
+        || egui::Popup::is_any_open(ui.ctx());
     let drags = pane.map.as_ref().is_some_and(CourseMap::drags);
     if covered || drags || ui.ctx().egui_wants_keyboard_input() {
         return;
@@ -222,6 +226,14 @@ fn map_view(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, size: egui::Vec2, t
         window: map.window(pixels),
         scale,
     };
+    if response.clicked() || response.is_pointer_button_down_on() {
+        // work on the map gives it the keys
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
     let pointer = response.interact_pointer_pos();
     let primary = egui::PointerButton::Primary;
     if response.drag_started_by(primary)
@@ -595,7 +607,7 @@ fn foot(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         }
         None => {}
     }
-    if let Some(map) = pane.map.as_mut().filter(|_| save || restore) {
+    if let Some(map) = pane.map.as_mut().filter(|_| restore) {
         map.status = None;
     }
     if save {
@@ -615,7 +627,7 @@ fn foot(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::super::tests::{fixture, gpu_sized, harness, looks, state_at};
     use super::*;
@@ -924,16 +936,99 @@ mod tests {
         h.state_mut().open_files(Some(COURSE.into()));
         h.run_steps(6);
         assert_eq!(object(&mut h), Some(104));
-        // and with one click it is saved
+        // with one click it is saved, also where nothing else is to be
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        assert_eq!(saved_object(&f), Some(104));
+        assert!(!can_save(&h));
         choose(&mut h, Layer::Objects, 0);
         type_in(&mut h, "object", "105");
+        assert!(can_save(&h));
         h.get_by_label("Save to project").click();
         h.run_steps(3);
         h.get_by_label_contains("Saved to the project");
+        assert_eq!(saved_object(&f), Some(105));
+    }
+
+    fn saved_object(f: &super::super::tests::Fixture) -> Option<i64> {
         let project = f.dir.path().join("project");
         let b = citrustool_archive::members::read(&project, COURSE).unwrap();
-        let there = Edit::read(&b).unwrap().number(Layer::Objects, 0, "object");
-        assert_eq!(there, Some(105));
+        (Edit::read(&b).unwrap()).number(Layer::Objects, 0, "object")
+    }
+
+    fn can_save(h: &Harness<'static, GuiState>) -> bool {
+        let button = h.get_by_label("Save to project");
+        !button.accesskit_node().is_disabled()
+    }
+
+    #[test]
+    fn a_value_typed_beside_the_map_replaces_nothing_in_the_tables() {
+        let (f, mut h) = open();
+        choose(&mut h, Layer::Objects, 0);
+        type_in(&mut h, "object", "103");
+        // the press and the release within one frame
+        let at = h.get_by_label("Expert").rect().center();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Map of the course").is_none());
+        assert!(text(&h).contains("\n0,103,"));
+        let plain = h.state_mut().texts[0].plain.as_mut().unwrap();
+        plain.text = plain.text.replace("\n0,103,", "\n0,107,");
+        h.run_steps(2);
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        assert_eq!(saved_object(&f), Some(107));
+        h.get_by_label("Simple").click();
+        h.run_steps(3);
+        assert_eq!(object(&mut h), Some(107));
+        // nor does one that is older than the text
+        let pane = &mut h.state_mut().texts[0];
+        let spot = Spot {
+            layer: Layer::Objects,
+            n: 0,
+            place: 0,
+        };
+        pane.map.as_mut().unwrap().typed = Some((spot, "object", "108".into()));
+        let plain = pane.plain.as_mut().unwrap();
+        plain.text = plain.text.replace("\n0,107,", "\n0,109,");
+        pane.save_plain();
+        assert_eq!(saved_object(&f), Some(109));
+        // what was typed goes with everything else that is put back
+        h.run_steps(2);
+        let pane = &mut h.state_mut().texts[0];
+        pane.map.as_mut().unwrap().typed = Some((spot, "object", "110".into()));
+        pane.restore_plain();
+        h.run_steps(3);
+        assert_eq!(object(&mut h), Some(101));
+        assert!(text(&h).contains("\n0,101,"));
+    }
+
+    #[test]
+    fn a_value_that_is_refused_is_said_with_what_is_saved() {
+        let (f, mut h) = open();
+        let from = on_screen(&mut h, Layer::Drivers, 0, 0);
+        drag(&mut h, from, from + vec2(30.0, 20.0));
+        choose(&mut h, Layer::Objects, 0);
+        type_in(&mut h, "object", "99999999");
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Saved to the project");
+        h.get_by_label_contains("Not taken over: course layout: object: a whole number");
+        assert_eq!(saved_object(&f), Some(101));
+        // a value that is taken over puts it away
+        type_in(&mut h, "object", "102");
+        h.get_by_label("Save to project").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Saved to the project");
+        assert!(h.query_by_label_contains("Not taken over").is_none());
+        assert_eq!(saved_object(&f), Some(102));
     }
 
     #[test]
@@ -955,6 +1050,18 @@ mod tests {
         h.run_steps(2);
         let left = map(&mut h).edit.as_ref().unwrap().count(Layer::Drivers);
         assert_eq!(left, 1);
+        // from the search as well, and from what Tab went to
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.focused()).is_some());
+        let before = text(&h);
+        let from = on_screen(&mut h, Layer::Drivers, 0, 0);
+        drag(&mut h, from, from + vec2(30.0, 20.0));
+        assert_ne!(text(&h), before);
+        assert_eq!(h.ctx.memory(|m| m.focused()), None);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(text(&h), before);
     }
 
     #[test]
@@ -997,6 +1104,21 @@ mod tests {
         h.run_steps(3);
         h.get_by_label("Take the chosen point of the course map away");
         h.key_press(egui::Key::Delete);
+        h.run_steps(2);
+        assert_eq!(text(&h), dragged);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(text(&h), dragged);
+        h.state_mut().sheet = None;
+        h.run_steps(3);
+        // and under the menu
+        h.get_by_label("CitrusTool menu").click();
+        h.run_steps(3);
+        assert!(h.state().menu_open);
+        assert!(map(&mut h).chosen.is_some());
+        h.key_press(egui::Key::Delete);
+        h.run_steps(2);
+        assert_eq!(text(&h), dragged);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
         h.run_steps(2);
         assert_eq!(text(&h), dragged);

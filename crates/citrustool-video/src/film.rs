@@ -136,20 +136,35 @@ impl Film {
         let Some(longest) = screens.iter().max_by_key(|s| s.times.len()) else {
             return Err(VideoError::Damaged("no pictures".into()));
         };
-        let (step, count) = (step(&longest.times), longest.times.len());
-        let last = |s: &Screen| (s.times[s.times.len() - 1] / step).round();
+        let (own, count) = (step(&longest.times), longest.times.len());
+        let last = |s: &Screen| s.times[s.times.len() - 1];
         let end = screens.iter().map(last).fold(0.0, f64::max);
         let sorted = screens.iter().all(|s| s.times.is_sorted());
-        let sense = 2.0 * end + 2.0 > count as f64 && end < (8 * count + 1000) as f64;
-        // times that make no sense: the pictures one after the other
-        let moments = if sorted && sense {
-            end as usize + 1
-        } else {
-            for screen in &mut screens {
-                let times = screen.times.iter_mut().enumerate();
-                times.for_each(|(i, t)| *t = i as f64 * step);
+        let moments = |step: f64| {
+            let end = (end / step).round();
+            let sense = 2.0 * end + 2.0 > count as f64 && end < (8 * count + 1000) as f64;
+            (sorted && sense).then_some((step, end as usize + 1))
+        };
+        // a screen with more pictures a second than the longest one shows them all; steps that
+        // are nearly the same are the same
+        let steady = |s: &Screen| {
+            let (step, more) = (step(&s.times), s.times.len() - 1);
+            // most of its pictures have a time of their own
+            let own = more > 0 && step * more as f64 <= 1.5 * (last(s) - s.times[0]);
+            own.then_some(step)
+        };
+        let least = screens.iter().filter_map(steady).fold(own, f64::min);
+        let faster = Some(least).filter(|s| *s < 0.95 * own);
+        let (step, moments) = match faster.and_then(moments).or_else(|| moments(own)) {
+            Some(found) => found,
+            // times that make no sense: the pictures one after the other
+            None => {
+                for screen in &mut screens {
+                    let times = screen.times.iter_mut().enumerate();
+                    times.for_each(|(i, t)| *t = i as f64 * own);
+                }
+                (own, count)
             }
-            count
         };
         Ok(Film {
             bytes,
@@ -467,6 +482,19 @@ mod tests {
         let mut p = timed(&[&[0, 33, 67, 100], &[67, 100, 133]]);
         let late = [None, None, Some(0), Some(1), Some(2)];
         assert_eq!(shown(&mut p), [some(&[0, 1, 2, 3, 3]), late.to_vec()]);
+        // the slower one goes on for longer and has more of them
+        let mut p = timed(&[&[0, 33, 67, 100], &[0, 67, 133, 200, 267, 333]]);
+        assert_eq!(
+            shown(&mut p),
+            [
+                some(&[0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3]),
+                some(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5])
+            ]
+        );
+        // unless its steps make no sense
+        let mut p = timed(&[&[0, 33, 67, 100, 133], &[0, 0, 0, 1]]);
+        assert_eq!(p.film().moments(), 5);
+        assert_eq!(shown(&mut p)[0], some(&[0, 1, 2, 3, 4]));
         // a pause
         let mut p = timed(&[&[0, 33, 67, 200, 233]]);
         assert_eq!(shown(&mut p), [some(&[0, 1, 2, 2, 2, 2, 3, 4])]);

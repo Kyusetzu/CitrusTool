@@ -345,11 +345,15 @@ impl AudioPane {
         self.writes() || !self.song_saves.is_empty()
     }
 
-    /// Takes over what was saved off the UI thread, whatever is on the screen.
-    pub fn step_saves(&mut self) {
+    /// Takes over what was saved off the UI thread, whatever is on the screen. What came of it is
+    /// for the window to say where nothing here does: the file it is from is not `shown`.
+    pub fn step_saves(&mut self, shown: bool) -> Option<Status> {
+        let before = (self.saving.is_some(), self.writes_midi());
         self.film_saves();
         self.midi_runs();
-        self.step_song_saves();
+        let ended = before != (self.saving.is_some(), self.writes_midi());
+        let said = self.status.clone().filter(|_| ended && !shown);
+        self.step_song_saves().or(said)
     }
 
     /// Stops all that is being saved; what is being written still needs a moment to clean up.

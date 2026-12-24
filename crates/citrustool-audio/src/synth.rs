@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::AudioError;
 use crate::bank::Region;
-use crate::midi::{Played, Run, What};
+use crate::midi::{self, Played, Run, What};
 use crate::sf2::{attack, fall_per_ms, sustain};
 
 /// The rate the console mixes at.
@@ -25,7 +25,7 @@ const VOICES: usize = 24;
 /// Silence, in decibels.
 const SILENCE: f64 = -90.4;
 /// The most frames played (15 minutes), and the most after a song's end for what still sounds.
-const MAX_FRAMES: usize = 15 * 60 * RATE as usize / FRAME;
+const MAX_FRAMES: usize = midi::MOST as usize * RATE as usize / FRAME;
 const MAX_TAIL: usize = 10 * RATE as usize / FRAME;
 /// How long a song that is cut fades out, in samples.
 const FADE: usize = RATE as usize / 2;
@@ -817,8 +817,7 @@ impl Synth {
     fn set(&mut self, track: usize, code: u16, v: i32, over: i32) {
         let t = &mut self.tracks[track];
         let byte = |v: i32| u8::try_from(v).ok().filter(|v| *v <= 127);
-        // most keep the lowest byte of their value, some with a sign
-        let (low, signed) = (i32::from(v as u8), i32::from(v as i8));
+        let v = midi::kept(code, v);
         match code {
             0x81 => {
                 if let Ok(program @ 0..=0xFFFF) = u32::try_from(v) {
@@ -828,18 +827,18 @@ impl Synth {
             0xB6 => t.slot = v as u8,
             0xE1 => self.tempo = v,
             0xB0 => self.quarter = v,
-            0xC2 => self.master.turn(low, over),
-            0xC1 => t.volume.turn(low, over),
-            0xD5 => t.expression.turn(low, over),
-            0xC0 => t.pan.turn(signed, over),
-            0xC4 => t.bend.turn(signed, over),
+            0xC2 => self.master.turn(v, over),
+            0xC1 => t.volume.turn(v, over),
+            0xD5 => t.expression.turn(v, over),
+            0xC0 => t.pan.turn(v, over),
+            0xC4 => t.bend.turn(v, over),
             0xC5 => t.bend_range = v,
             0xDC => t.initial_pan = v,
             0xD8 => t.low_pass = v,
             0xB4 => t.filter.0 = v,
             0xB5 => t.filter.1 = v,
-            0xDB => t.main_send = low,
-            0xB3 => t.velocity_range = low,
+            0xDB => t.main_send = v,
+            0xB3 => t.velocity_range = v,
             0xC6 => t.priority = v,
             0xCA => t.depth = v,
             0xCB => t.speed = v,
@@ -858,7 +857,7 @@ impl Synth {
             0xC9 => (t.slide, t.slide_key) = (true, v),
             0xCE => t.slide = v != 0,
             0xCF => t.slide_time = v,
-            0xDF => t.damper = low >= 64,
+            0xDF => t.damper = v >= 64,
             0xC8 => {
                 t.tie = v != 0;
                 self.let_go(track);
@@ -870,12 +869,12 @@ impl Synth {
                 }
             }
             0xDD => {
-                match low {
-                    0..=3 => t.mute = low,
+                match v {
+                    0..=3 => t.mute = v,
                     // it knows no others
                     _ => return,
                 }
-                match low {
+                match v {
                     2 => self.let_go(track),
                     3 => self.of(track).for_each(|v| v.cut = true),
                     _ => {}

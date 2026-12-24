@@ -277,8 +277,8 @@ impl AudioPane {
     }
 
     /// Writes the sequences that were left while they were worked out to be saved, once they are;
-    /// what that did is in [`AudioPane::status`]. Whether some still are.
-    pub fn step_song_saves(&mut self) -> bool {
+    /// what that did is for the window to say: their controls are gone.
+    pub fn step_song_saves(&mut self) -> Option<Status> {
         let mut said = None;
         self.song_saves.retain_mut(|song| {
             let done = song.step();
@@ -287,10 +287,7 @@ impl AudioPane {
             }
             !done
         });
-        if said.is_some() {
-            self.status = said;
-        }
-        !self.song_saves.is_empty()
+        said
     }
 
     /// A sequence that is worked out until its slot is filled.

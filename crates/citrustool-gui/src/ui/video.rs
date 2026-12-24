@@ -83,8 +83,15 @@ pub(super) fn simple(
     ui.data_mut(|d| d.insert_temp(below, ui.cursor().top() - foot));
 }
 
+/// How many samples the video plays: its sound, or as many as its pictures last.
+fn lasts(pane: &mut AudioPane, item: &AudioItem) -> usize {
+    let own = (pane.pcm()).map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));
+    pane.with_pictures(own, item.rate)
+}
+
 /// Where the video stands, in seconds: its sound leads, or its own clock.
 fn position(pane: &mut AudioPane, player: &Player, item: Option<&AudioItem>, now: f64) -> f64 {
+    let long = item.map_or(0, |i| lasts(pane, i));
     let Some(open) = pane.open.as_mut() else {
         return 0.0;
     };
@@ -98,12 +105,15 @@ fn position(pane: &mut AudioPane, player: &Player, item: Option<&AudioItem>, now
         if s.silent_runs() {
             // nothing can be heard; the sound's place follows
             let at = s.silent_at(now);
-            open.cursor = Some((at * rate).round() as usize);
+            let cursor = at * rate;
+            // at its end no sample is left to play
+            let end = !s.silent_runs();
+            open.cursor = Some(if end { cursor.ceil() } else { cursor.round() } as usize);
             return at;
         }
         if s.sound_ended(playing.is_some()) {
             // it stays at its end
-            open.cursor = Some((s.film.length() * rate).ceil() as usize);
+            open.cursor = Some(long);
         }
     }
     let sample = playing.and_then(|(_, at)| at).or(open.cursor).unwrap_or(0);
@@ -123,9 +133,13 @@ fn play_or_pause(
             s.silent_toggle(now);
         }
     };
-    if item.is_none() {
+    let Some(item) = item else {
         return clock(pane, player);
-    }
+    };
+    let rate = f64::from(item.rate.max(1));
+    let ends = lasts(pane, item) as f64 / rate;
+    // less than a sample from its end it is there
+    let over = |at: f64, end: f64| at + 0.5 / rate >= end;
     let mut from = at;
     if let Some(open) = pane.open.as_mut()
         && let Some(s) = open.screening.as_mut()
@@ -135,7 +149,7 @@ fn play_or_pause(
         }
         // a pause is no end
         s.sound_ended(false);
-        if player.playing().is_none() && at >= s.film.length() {
+        if player.playing().is_none() && over(at, ends) {
             open.cursor = Some(0);
             from = 0.0;
         }
@@ -144,6 +158,12 @@ fn play_or_pause(
     // nothing to hear it with: the pictures go by their own clock
     if player.error.is_some() {
         if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+            // its own clock ends with the pictures
+            let from = if over(from, s.film.length()) {
+                0.0
+            } else {
+                from
+            };
             s.silent_seek(from, now);
         }
         clock(pane, player);
@@ -252,10 +272,7 @@ fn transport(
             let key = item.key();
             let playing = runs || player.playing().is_some_and(|(k, _)| k == key);
             let peaks = pane.peaks().unwrap_or_default();
-            let len = pane
-                .pcm()
-                .map_or(item.samples as usize, |c| c.first().map_or(0, Vec::len));
-            let len = pane.with_pictures(len, item.rate);
+            let len = lasts(pane, item);
             let marks = Marks {
                 playhead: Some((at * f64::from(item.rate)).round() as usize),
                 played: true,
@@ -562,6 +579,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_longer_than_the_pictures_is_heard_to_its_end() {
+        // 0.313 s of sound over four pictures, 0.134 s
+        let pictures = vec![key_picture(4, &[[90, 128, 128]; 12]); 4];
+        let film = moflex_of((64, 48), false, &pictures, Some(1));
+        let (_f, mut h) = with(&[(VIDEO, film)]);
+        open(&mut h, VIDEO);
+        h.get_by_label("0:00.000 / 0:00.313");
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        h.state_mut().player.end();
+        h.run_steps(3);
+        h.get_by_label("0:00.313 / 0:00.313");
+        // from after the last picture on it plays what is left
+        let mut plays_from = |at: usize| {
+            let pane = &mut h.state_mut().audio_panes[0];
+            pane.open.as_mut().unwrap().cursor = Some(at);
+            h.run_steps(1);
+            h.key_press(egui::Key::Space);
+            h.run_steps(1);
+            let place = h.state().player.place().unwrap();
+            h.key_press(egui::Key::Space);
+            h.run_steps(2);
+            place
+        };
+        let place = plays_from(8_000);
+        assert!((8_000..10_240).contains(&place), "{place}");
+        // and from its end it starts again
+        let place = plays_from(10_240);
+        assert!(place < 5_000, "{place}");
+    }
+
+    #[test]
     fn a_video_whose_sound_cannot_be_heard_plays_by_its_own_clock() {
         // its one frame of sound is damaged
         let list = [
@@ -582,6 +631,11 @@ mod tests {
         open(&mut h, SILENT_VIDEO);
         open(&mut h, VIDEO);
         assert!(!screening(&mut h).silent_runs());
+        h.key_press(egui::Key::Space);
+        h.run_steps(1);
+        assert!(screening(&mut h).silent_runs());
+        open(&mut h, "citrus.toml");
+        assert!(!screening(&mut h).silent_runs());
 
         // a sound that is fine, on a computer that has nothing to play it with
         open(&mut h, SILENT_VIDEO);
@@ -599,6 +653,11 @@ mod tests {
         // it went on from where it was to its end
         h.get_by_label("0:00.334 / 0:00.334");
         h.get_by_label("Play");
+        // and starts again from there
+        h.key_press(egui::Key::Space);
+        h.run_steps(1);
+        assert!(screening(&mut h).silent_runs());
+        until(&mut h, "it stands still", |h| !screening(h).silent_runs());
         // with an output again it is heard
         h.state_mut().player.no_output = false;
         h.key_press(egui::Key::Space);
