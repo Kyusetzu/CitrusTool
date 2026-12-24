@@ -2899,8 +2899,7 @@ mod tests {
             assert!(out.is_file() && !h.state().is_busy(), "{i}");
             // and says what came of it
             h.run_steps(2);
-            let said = format!("Saved SE_SEQ as left{i}.wav");
-            assert!(h.query_all_by_label(&said).count() > 0);
+            h.get_by_label(&format!("Saved SE_SEQ as left{i}.wav"));
             // nor does it begin to play then
             assert!(h.state().player.playing().is_none());
         }
@@ -2935,7 +2934,7 @@ mod tests {
             *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
             crate::close_step(h.state_mut(), false);
             h.run_steps(3);
-            assert!(h.query_all_by_label("Not saved: it plays no note").count() > 0);
+            h.get_by_label("Not saved as never.wav: it plays no note");
             // also for whoever comes back when the window has long said something else
             h.state_mut().status = None;
             h.state_mut().open_files(Some(ARCHIVE.into()));
@@ -2943,8 +2942,29 @@ mod tests {
             h.run_steps(3);
             h.get_all_by_label("SE_SEQ").next().unwrap().click();
             h.run_steps(3);
-            h.get_by_label("Not saved: it plays no note");
+            h.get_by_label("Not saved as never.wav: it plays no note");
+            // under no other row, and gone once it is played
+            h.get_all_by_label("BANK_A").next().unwrap().click();
+            h.run_steps(3);
+            assert!(h.query_by_label_contains("Not saved").is_none());
+            let state = h.state_mut();
+            state.audio_panes[0].toggle_song("SE_SEQ", &mut state.player, false);
+            state.player.stop();
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            assert!(h.query_by_label_contains("Not saved").is_none());
         }
+        // it takes the place of nothing else that is said there
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        let other = crate::state::Status::Error("Not exported: no room".into());
+        h.state_mut().audio_panes[0].status = Some(other.clone());
+        *slot.1.lock().unwrap() = Some(Ok(sung()));
+        crate::close_step(h.state_mut(), false);
+        assert_eq!(h.state().audio_panes[0].status, Some(other));
+        h.state_mut().audio_panes[0].status = None;
+        std::fs::remove_file(&out).unwrap();
         // while an action runs it waits for its end
         h.state_mut().open_files(Some(ARCHIVE.into()));
         h.run_steps(3);
@@ -2972,7 +2992,7 @@ mod tests {
             h.state_mut().tick();
         }
         h.run_steps(2);
-        h.get_by_label("Not saved: it plays no note. verify: failed");
+        h.get_by_label("verify: failed. Not saved as never.wav: it plays no note");
     }
 
     #[test]

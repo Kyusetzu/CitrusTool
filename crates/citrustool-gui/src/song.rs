@@ -95,17 +95,17 @@ impl Song {
     fn write(&mut self) -> Option<Status> {
         let done = self.done.as_ref()?;
         let out = self.save.take()?;
-        let sung = match done {
-            Ok(sung) => sung,
-            Err(why) => return Some(Status::Error(format!("Not saved: {why}"))),
-        };
         let file = out
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let sung = match done {
+            Ok(sung) => sung,
+            Err(why) => return Some(Status::Error(format!("Not saved as {file}: {why}"))),
+        };
         Some(
             match std::fs::write(&out, song_wav(&sung.pcm, sung.looped)) {
                 Ok(()) => Status::Info(format!("Saved {} as {file}", self.name)),
-                Err(err) => Status::Error(format!("Not saved: {err}")),
+                Err(err) => Status::Error(format!("Not saved as {file}: {err}")),
             },
         )
     }
@@ -126,8 +126,21 @@ impl AudioPane {
         (self.song.as_ref()).filter(|s| s.is(&open.path, name, open.stamp))
     }
 
+    /// What saving the sequence `name` of the open archive did, also where that went on after it
+    /// was left.
+    pub fn song_status(&self, name: &str) -> Option<&Status> {
+        let path = &self.open.as_ref()?.path;
+        let own = self.song(name).and_then(|s| s.status.as_ref());
+        let left = || self.songs_left.iter().find(|s| s.0 == *path && s.1 == name);
+        own.or_else(|| left().map(|s| &s.2))
+    }
+
     /// Asks for the sequence `name` of the open archive. With `threads`, off the UI thread.
     fn ask_song(&mut self, name: &str, threads: bool) -> Option<&mut Song> {
+        // what became of an earlier save counts no longer
+        if let Some(open) = &self.open {
+            (self.songs_left).retain(|s| s.0 != open.path || s.1 != name);
+        }
         if self.song(name).is_none() {
             self.put_song_away();
             let open = self.open.as_ref()?;
@@ -277,20 +290,22 @@ impl AudioPane {
     }
 
     /// Writes the sequences that were left while they were worked out to be saved, once they are;
-    /// what that did is for the window to say too: their controls are gone.
+    /// what that did is for the window to say too: their controls are gone. It also stands there
+    /// for whoever comes back (see [`AudioPane::song_status`]).
     pub fn step_song_saves(&mut self) -> Option<Status> {
-        let mut said = None;
+        let mut said: Option<Status> = None;
+        let left = &mut self.songs_left;
         self.song_saves.retain_mut(|song| {
-            let done = song.step();
-            if done {
-                said = song.write().or(said.take());
+            if !song.step() {
+                return true;
             }
-            !done
+            if let Some(new) = song.write() {
+                left.retain(|s| s.0 != song.path || s.1 != song.name);
+                left.push((song.path.clone(), song.name.clone(), new.clone()));
+                said = Some(Status::both(said.take(), new));
+            }
+            false
         });
-        if said.is_some() {
-            // and for whoever comes back to them
-            self.status = said.clone();
-        }
         said
     }
 

@@ -150,17 +150,15 @@ pub enum Status {
 }
 
 impl Status {
-    /// This one and then `other`; an error where one of them is.
-    fn and(self, other: Status) -> Status {
-        let wrong = matches!(self, Status::Error(_)) || matches!(other, Status::Error(_));
-        let text = |s| match s {
-            Status::Info(text) | Status::Error(text) => text,
-        };
-        let both = format!("{}. {}", text(self), text(other));
-        if wrong {
-            Status::Error(both)
-        } else {
-            Status::Info(both)
+    /// What was said `first`, if anything, and then `other` in one line; an error comes before
+    /// what went well, since a long line is cut.
+    pub(crate) fn both(first: Option<Status>, other: Status) -> Status {
+        use Status::{Error, Info};
+        match (first, other) {
+            (None, other) => other,
+            (Some(Info(a)), Info(b)) => Info(format!("{a}. {b}")),
+            (Some(Info(a)), Error(b)) => Error(format!("{b}. {a}")),
+            (Some(Error(a)), Info(b) | Error(b)) => Error(format!("{a}. {b}")),
         }
     }
 }
@@ -1902,10 +1900,7 @@ impl GuiState {
                 o.project == pane.project && path.is_some() && o.path.as_ref() == path
             });
             if let Some(new) = pane.step_saves(shown) {
-                self.said = Some(match self.said.take() {
-                    Some(said) => said.and(new),
-                    None => new,
-                });
+                self.said = Some(Status::both(self.said.take(), new));
             }
         }
         let ran = self.job.is_some();
@@ -1913,10 +1908,8 @@ impl GuiState {
         if self.job.is_none()
             && let Some(said) = self.said.take()
         {
-            self.status = Some(match self.status.take().filter(|_| ran) {
-                Some(result) => said.and(result),
-                None => said,
-            });
+            let result = self.status.take().filter(|_| ran);
+            self.status = Some(Status::both(result, said));
         }
     }
 

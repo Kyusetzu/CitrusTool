@@ -261,6 +261,8 @@ pub struct AudioPane {
     pub(crate) song: Option<crate::song::Song>,
     /// Sequences left while they were worked out to be saved.
     pub(crate) song_saves: Vec<crate::song::Song>,
+    /// What became of those: archive, sequence, what it said.
+    pub(crate) songs_left: Vec<(String, String, Status)>,
     /// A running [`AudioPane::save_film`].
     pub(crate) saving: Option<crate::video::SaveRun>,
 }
@@ -298,6 +300,7 @@ impl AudioPane {
             midi: None,
             song: None,
             song_saves: Vec::new(),
+            songs_left: Vec::new(),
             saving: None,
         })
     }

@@ -204,6 +204,12 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
         }
         None => {}
     }
+    // what the map of a course refused on the way here
+    if let Some(map) = pane.map.as_ref().filter(|m| m.path == open.path)
+        && let Some(why) = map.refused(&open.text)
+    {
+        ui.label(RichText::new(format!("Not taken over: {why}")).color(roles.warning));
+    }
     if save {
         pane.save_plain();
     }

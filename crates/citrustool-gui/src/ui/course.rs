@@ -1024,10 +1024,22 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
         h.get_by_label_contains("a whole number from 0 to 65535");
+        // another file that is put back does not take it away
+        h.state_mut().open_files(Some("0000/romfs/a.txt".into()));
+        h.run_steps(3);
+        h.get_by_label("Restore original").click();
+        h.run_steps(3);
+        h.state_mut().open_files(Some(COURSE.into()));
+        h.run_steps(6);
+        h.get_by_label_contains("a whole number from 0 to 65535");
+        // and the tables show it until something is changed in them
         h.get_by_label("Expert").click();
         h.run_steps(3);
+        h.get_by_label_contains("Not taken over: course layout: object: a whole number");
         let plain = h.state_mut().texts[0].plain.as_mut().unwrap();
         plain.text = plain.text.replace("\n0,101,", "\n0,107,");
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("Not taken over").is_none());
         h.run_steps(2);
         h.get_by_label("Save to project").click();
         h.run_steps(3);

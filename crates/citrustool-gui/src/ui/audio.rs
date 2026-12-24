@@ -857,7 +857,7 @@ pub(super) fn song(
     if let Some(err) = &player.error {
         ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
-    status_line(ui, roles, &pane.song(name).and_then(|s| s.status.clone()));
+    status_line(ui, roles, &pane.song_status(name).cloned());
     if runs || playing {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(40));

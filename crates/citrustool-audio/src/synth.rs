@@ -24,6 +24,8 @@ const TRACKS: usize = 16;
 const VOICES: usize = 24;
 /// Silence, in decibels.
 const SILENCE: f64 = -90.4;
+/// As far as a note that is held can fall, near enough.
+const FADED: f64 = -72.0;
 /// The most frames played (15 minutes), and the most after a song's end for what still sounds.
 const MAX_FRAMES: usize = midi::MOST as usize * RATE as usize / FRAME;
 const MAX_TAIL: usize = 10 * RATE as usize / FRAME;
@@ -31,8 +33,9 @@ const MAX_TAIL: usize = 10 * RATE as usize / FRAME;
 const FADE: usize = RATE as usize / 2;
 /// Over how many samples the end of a round goes over into its start.
 const SEAM: usize = 512;
-/// Up to which value of its samples nobody hears a song.
-const FAINT: u16 = 4;
+/// Up to which value of its samples nobody hears a song: that of a note whose level has fallen as
+/// far as one that is held can.
+const FAINT: u16 = 8;
 /// Samples before and after a wave that reading between samples needs.
 const BEFORE: usize = 1;
 const AFTER: usize = 2;
@@ -109,7 +112,7 @@ pub struct Heard {
     /// The samples it goes round between: its second round, which has what the first left behind.
     pub looped: Option<(usize, usize)>,
     pub notes: Vec<String>,
-    /// It is over sooner than its commands are: all that was held has faded away.
+    /// It is over sooner than its commands are: nothing is heard any more of what is held.
     pub faded: bool,
 }
 
@@ -605,6 +608,11 @@ impl Voice {
     /// Whether nothing the song does ends it any more, once its tracks are through.
     fn stays(&self) -> bool {
         self.kept && !self.releasing() && self.length < 0 && self.tone.wave.looping.is_some()
+    }
+
+    /// Whether its level has fallen to nothing: it is only still held.
+    fn faded(&self) -> bool {
+        !matches!(self.envelope.stage, Stage::Attack) && self.envelope.level <= FADED
     }
 
     /// Lets go, as fast as `at` says or as its own release does.
@@ -1126,16 +1134,20 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
     }
     let looped = second.map(|at| (at, len));
     let mut looped = looped.filter(|(from, to)| from < to && !cut && !stands);
-    // a note that is only held and has faded away long ago is no sound: neither does it go round
-    // nor go on
+    // what is held and not heard any more is no sound: neither does it go round nor go on
     let loud = |v: &i16| v.unsigned_abs() > FAINT;
     let idle = looped.filter(|&(from, to)| !channels.iter().any(|c| c[from..to].iter().any(loud)));
     // (what is silent from the start only waits for the game to turn it up)
     let last = channels.iter().filter_map(|c| c.iter().rposition(loud));
-    let faded = (last.max()).filter(|last| idle.is_some() || stays && len - last > FADE);
-    if let Some(last) = faded {
+    let mut held = s.voices.iter().filter(|v| v.stays());
+    let gone = held.all(Voice::faded);
+    let over = (last.max()).filter(|last| idle.is_some() || stays && gone && len - last > FADE);
+    if let Some(last) = over {
         channels.iter_mut().for_each(|c| c.truncate(last + 1));
         looped = None;
+        if !gone {
+            notes.push("a note is held on without a sound: only the game turns it up".to_string());
+        }
     }
     if let Some((from, to)) = looped {
         // what the first round left sounding does not lie as what the second leaves does: the
@@ -1175,7 +1187,7 @@ pub fn play(run: &Run, mut with: Setup) -> Result<Heard, AudioError> {
         looped,
         channels: channels.into(),
         notes,
-        faded: faded.is_some(),
+        faded: over.is_some(),
     })
 }
 
@@ -1721,6 +1733,42 @@ mod tests {
             assert!(h.looped.is_some() && !h.faded);
             near(h.channels[0].len() as f64, 20.0 * f64::from(RATE), 500.0);
         }
+    }
+
+    #[test]
+    fn a_held_note_that_is_only_quiet_now_is_not_over() {
+        // half a second of a tone in every 2.6: the ten seconds end in its pause
+        let mut samples = vec![0; 83_200];
+        for (n, v) in samples.iter_mut().take(16_000).enumerate() {
+            *v = ((n as f64 / 10.0).sin() * 9000.0) as i16;
+        }
+        let pauses = Arc::new(Pcm::new(32_000, &[samples], Some(0)));
+        let h = with(
+            &song(vec![note(0, 60, 127, 0)], 10 * SECOND),
+            &region(),
+            &pauses,
+        );
+        assert!(!h.faded);
+        near(h.channels[0].len() as f64, 10.0 * f64::from(RATE), 500.0);
+        // a short note, and beside it one at volume 0 that the game turns up
+        let beside = |act: Act| Act { track: 1, ..act };
+        let acts = vec![
+            note(0, 60, 127, 12),
+            beside(set(0, 0xC1, 0, 0)),
+            beside(note(0, 60, 127, 0)),
+            set(20 * SECOND, 0xC4, 0, 0),
+        ];
+        let run = Run {
+            looped: Some((0, 10 * SECOND)),
+            ..song(acts, 10 * SECOND)
+        };
+        let h = with(&run, &region(), &wave(440.0, None));
+        assert!(h.faded && h.looped.is_none());
+        assert!(h.channels[0].len() < RATE as usize);
+        assert_eq!(
+            h.notes,
+            ["a note is held on without a sound: only the game turns it up"]
+        );
     }
 
     #[test]

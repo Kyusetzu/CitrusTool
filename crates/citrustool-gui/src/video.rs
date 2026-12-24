@@ -353,7 +353,10 @@ impl AudioPane {
         self.midi_runs();
         let ended = before != (self.saving.is_some(), self.writes_midi());
         let said = self.status.clone().filter(|_| ended && !shown);
-        self.step_song_saves().or(said)
+        match (said, self.step_song_saves()) {
+            (said, Some(song)) => Some(Status::both(said, song)),
+            (said, None) => said,
+        }
     }
 
     /// Stops all that is being saved; what is being written still needs a moment to clean up.

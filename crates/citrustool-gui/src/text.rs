@@ -1014,7 +1014,7 @@ impl TextPane {
         if matches!(result, Ok(true)) {
             self.wrote = Some(path.clone());
         }
-        if let Some(map) = &mut self.map {
+        if let Some(map) = self.map.as_mut().filter(|m| m.path == path) {
             map.take_refused("");
         }
         self.plain = None;

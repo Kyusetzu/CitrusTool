@@ -1542,9 +1542,15 @@ impl Player<'_> {
 
     /// What there is to say of the notes up to the tick `until` that nothing has ended.
     fn endless_notes(&self, until: u64) -> Option<String> {
-        let notes = self.parts.iter().flat_map(|p| &p.notes);
-        let held = notes.filter(|n| n.hold == Some(Hold::Wave) && n.at < until);
-        match held.count() {
+        let held = |(part, track): (&Part, &Option<Track>)| {
+            // a track that stands still does so at the note it holds
+            let stands = track.as_ref().is_some_and(|t| t.stuck);
+            let until = until + u64::from(stands);
+            let notes = part.notes.iter();
+            let held = notes.filter(|n| n.hold == Some(Hold::Wave) && n.at < until);
+            held.count()
+        };
+        match self.parts.iter().zip(&self.tracks).map(held).sum() {
             0 => None,
             n => Some(format!(
                 "{} {GOES_ON}: here for {HELD} seconds, or as long as the rest plays",
@@ -1828,6 +1834,25 @@ mod tests {
         let every = [0xC7, 0, 60, 100, 0, 0x80, 48, 0x89, 0, 0, 2, 0xFF];
         let song_ = ran(&every, &|_| Wave::GoesOn, &[]);
         assert_eq!(song_.bytes.looped, Some((912, 960)));
+        // one that a track comes to when the others have gone round already is said too
+        let late = [
+            0x88, 1, 0, 0, 13, 60, 100, 0x60, 62, 100, 0, 0xFF, 0xFF, 64, 100, 48, 0x89, 0, 0, 13,
+            0xFF,
+        ];
+        let song_ = ran(
+            &late,
+            &|p| {
+                if p.key == 62 {
+                    Wave::GoesOn
+                } else {
+                    Wave::Unknown
+                }
+            },
+            &[],
+        );
+        assert_eq!(song_.bytes.looped, Some((96, 144)));
+        assert_eq!(song_.notes.len(), 1);
+        assert!(song_.notes[0].starts_with("1 note goes on"));
         // one of 480 ticks: it ends, and the pitch moves until then
         let long = [
             0xC7, 0, 60, 100, 0x83, 0x60, 0xC4, 8, 0x80, 12, 0xC4, 0, 0x80, 12, 0x89, 0, 0, 6, 0xFF,

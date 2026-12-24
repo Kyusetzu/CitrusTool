@@ -181,6 +181,11 @@ impl CourseMap {
         }
     }
 
+    /// Why what was typed last is not in `text`, if nothing else has changed since.
+    pub fn refused(&self, text: &str) -> Option<&str> {
+        self.refused.as_deref().filter(|_| self.text == text)
+    }
+
     /// The file is written with `text`, or put back: why what was typed last is not in it, if the
     /// course has not changed since. Nothing else that went wrong before counts any more.
     pub fn take_refused(&mut self, text: &str) -> Option<String> {
