@@ -171,6 +171,10 @@ pub struct OpenAudio {
     pub file: Option<FileFacts>,
     /// A video's pictures, one line for each of its streams.
     pub pictures: Vec<String>,
+    /// A video's pictures as shown.
+    pub screening: Option<crate::video::Screening>,
+    /// Why a video's pictures cannot be shown.
+    pub no_pictures: Option<String>,
     /// The expert's "Snap to block": a loop start moved by hand lands on a block.
     pub snap: bool,
     /// The spectrogram of the selected item, running or done.
@@ -253,6 +257,8 @@ pub struct AudioPane {
     score: Option<Score>,
     /// A running [`AudioPane::export_midi`].
     midi: Option<MidiRun>,
+    /// A running [`AudioPane::save_film`].
+    pub(crate) saving: Option<crate::video::SaveRun>,
 }
 
 type Score = (
@@ -286,6 +292,7 @@ impl AudioPane {
             decoder: decode,
             score: None,
             midi: None,
+            saving: None,
         })
     }
 
@@ -343,6 +350,13 @@ impl AudioPane {
                     .filter(|_| holder == Holder::Video)
                     .and_then(|b| citrustool_audio::moflex::read(b).ok())
                     .map_or_else(Vec::new, |m| m.pictures());
+                let film = (bytes.filter(|_| holder == Holder::Video))
+                    .map(citrustool_video::film::Film::read);
+                let (screening, no_pictures) = match film {
+                    Some(Ok(film)) => (Some(crate::video::Screening::new(film)), None),
+                    Some(Err(e)) => (None, Some(e.to_string())),
+                    None => (None, None),
+                };
                 let mut open = OpenAudio {
                     path: path.to_string(),
                     holder,
@@ -369,6 +383,8 @@ impl AudioPane {
                     facts,
                     file,
                     pictures,
+                    screening,
+                    no_pictures,
                     snap: false,
                     spectrum: None,
                     played: None,

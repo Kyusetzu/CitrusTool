@@ -22,6 +22,28 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// With `CITRUSTOOL_FFMPEG=1`: how far below the sound its difference from FFmpeg's lies, in
+/// decibels. FFmpeg decodes FastAudio in fractions, the games in whole numbers.
+fn far_from_ffmpeg(path: &Path, pcm: &[Vec<i16>]) -> Option<f64> {
+    std::env::var_os("CITRUSTOOL_FFMPEG")?;
+    let run = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    let (mut signal, mut noise) = (0.0, 0.0);
+    let theirs = run.stdout.chunks_exact(4);
+    assert_eq!(theirs.len(), pcm.len() * pcm[0].len());
+    for (i, v) in theirs.enumerate() {
+        let theirs = f64::from(f32::from_le_bytes(v.try_into().unwrap()));
+        let ours = f64::from(pcm[i % pcm.len()][i / pcm.len()]) / 32_768.0;
+        signal += ours * ours;
+        noise += (theirs.clamp(-1.0, 1.0) - ours).powi(2);
+    }
+    Some(10.0 * (signal / noise.max(1e-12)).log10())
+}
+
 #[test]
 fn every_video_reads() {
     let Some(dir) = std::env::var_os("CITRUSTOOL_PROJECTS_DIR") else {
@@ -103,21 +125,26 @@ fn every_video_reads() {
                     break;
                 }
             }
+            let pcm = movie.decode(&b, s).unwrap();
+            assert!(pcm.iter().all(|c| c.len() == s.samples()));
+            samples += s.samples();
             if codec == Codec::Ima {
                 ima += 1;
-                let pcm = movie.decode(&b, s).unwrap();
-                assert!(pcm.iter().all(|c| c.len() == s.samples()));
-                samples += s.samples();
                 let (r, a) = moflex::states_that_hold(&b, &movie, s);
                 (right, all) = (right + r, all + a);
             } else {
                 fast += 1;
-                assert!(movie.decode(&b, s).is_err());
+                if let Some(far) = far_from_ffmpeg(&path, &pcm) {
+                    println!("FAR {far:.1} dB below {}", path.display());
+                    if far < 20.0 {
+                        wrong(format!("other sound than FFmpeg's, {far:.1} dB"));
+                    }
+                }
             }
         }
     }
     println!(
-        "RESULT {videos} videos ({unnamed} under other names), {pictures} picture streams, {packets} packets, {other} other bytes, {ima} IMA ({samples} samples, states {right} of {all}), {fast} FastAudio, {} problems",
+        "RESULT {videos} videos ({unnamed} under other names), {pictures} picture streams, {packets} packets, {other} other bytes, {ima} IMA (states {right} of {all}), {fast} FastAudio, {samples} samples, {} problems",
         problems.len()
     );
     assert_eq!(right, all);

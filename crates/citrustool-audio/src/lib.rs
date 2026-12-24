@@ -16,6 +16,7 @@ pub mod cwav;
 pub mod decode;
 pub mod dsp;
 pub mod edit;
+pub mod fast;
 pub mod folder;
 pub mod golf;
 pub mod hca;

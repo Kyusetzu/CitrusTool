@@ -238,10 +238,10 @@ impl AudioItem {
         parts
     }
 
-    /// Whether its samples can be decoded: not a video's sound in a codec that is only named.
+    /// Whether its samples can be decoded: not a video's sound in a codec no game seen has.
     pub fn plays(&self) -> bool {
         self.codec
-            .is_none_or(|c| c != moflex::Codec::Fast.name() && c != moflex::Codec::Other(0).name())
+            .is_none_or(|c| c != moflex::Codec::Other(0).name())
     }
 
     /// The channel layout an import is converted to.
@@ -1746,12 +1746,20 @@ pub(crate) mod tests {
         assert_eq!(err.to_string(), VIDEO_ONLY_READ);
         assert_eq!(std::fs::read(dir.path().join(VIDEO)).unwrap(), before);
         assert!(p.source(&item).is_none(), "nothing is kept of it");
-        // sound in the codec that is only named
+        // the other codec, and one that no game has
         std::fs::write(dir.path().join(VIDEO), moflex_with(Some(0))).unwrap();
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert_eq!(item.facts_list(), "FastAudio, 2 channels, 32728 Hz, 0.3 s");
+        assert!(item.plays());
+        let pcm = p.pcm(&item).unwrap();
+        assert_eq!((pcm.len(), pcm[0].len()), (2, 10_240));
+        assert_eq!(pcm[0], pcm[1]);
+        assert!(pcm[0][5000..].iter().any(|s| s.abs() > 40));
+        std::fs::write(dir.path().join(VIDEO), moflex_with(Some(7))).unwrap();
         let item = p.items(VIDEO).unwrap().remove(0);
         assert!(!item.plays());
         let err = p.pcm(&item).unwrap_err().to_string();
-        assert!(err.contains("FastAudio is not supported"), "{err}");
+        assert!(err.contains("an unknown codec is not supported"), "{err}");
     }
 
     fn walkdir(dir: &Path) -> Vec<PathBuf> {

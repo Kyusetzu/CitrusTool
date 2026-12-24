@@ -7,7 +7,7 @@ use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, hex_cmd,
     info_cmd, is_cancelled, is_stdout_closed, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd,
-    new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd,
+    new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd, video_cmd,
 };
 
 #[derive(Parser)]
@@ -231,6 +231,9 @@ enum Command {
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
     #[command(subcommand)]
     Audio(AudioCommand),
+    /// Videos (CitrusTool-Video): list, save as AVI, as pictures or as sound
+    #[command(subcommand)]
+    Video(VideoCommand),
     /// 3D models (CitrusTool-Model): list, look into, change, bring meshes back, draw, export for model editors
     #[command(subcommand)]
     Model(ModelCommand),
@@ -1011,6 +1014,65 @@ fn parse_anim_kind(s: &str) -> Result<citrustool_model::anim::Kind, String> {
     }
 }
 
+/// What to show of a video with several screens or in 3D.
+#[derive(clap::Args)]
+struct LookChoice {
+    /// One of its screens, counted from 1 (else all, one above the other)
+    #[arg(long, value_name = "N")]
+    screen: Option<usize>,
+    /// Which eye's pictures of a 3D video; both stand side by side
+    #[arg(long, value_name = "left|right|both", value_parser = parse_eye, default_value = "left")]
+    eye: citrustool_video::film::Eye,
+}
+
+#[derive(Subcommand)]
+enum VideoCommand {
+    /// List the project's videos, or with FILE its screens and its sound
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A video (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+    },
+    /// Save a video for other programs
+    Save {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A video (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The file to write: .avi plays anywhere, .png is one picture, .wav its sound; without an
+        /// ending, a new folder with every picture and the sound
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+        #[command(flatten)]
+        choice: LookChoice,
+        /// The time of the one picture: seconds (12.5) or m:ss.mmm
+        #[arg(long, value_name = "TIME", value_parser = parse_seconds)]
+        at: Option<f64>,
+        /// Write over a file that is there
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save every video as an AVI file into a folder
+    Export {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The folder to write
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// Only files whose project-relative path starts with this
+        #[arg(long, value_name = "PATH")]
+        only: Option<String>,
+        #[command(flatten)]
+        choice: LookChoice,
+        /// Write over files that are there
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum AudioCommand {
     /// List the project's music streams and sound archives, or with FILE its items
@@ -1302,6 +1364,15 @@ enum BuildAs {
     Cci,
 }
 
+fn parse_eye(text: &str) -> Result<citrustool_video::film::Eye, String> {
+    citrustool::front::video::parse_eye(text).ok_or_else(|| "give left, right or both".into())
+}
+
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    citrustool::front::video::parse_seconds(text)
+        .ok_or_else(|| "give seconds (12.5) or m:ss.mmm (1:02.250)".into())
+}
+
 fn parse_others(text: &str) -> Result<citrustool_audio::project::Others, String> {
     citrustool::front::audio::parse_others(text).ok_or_else(|| "mute or keep".to_string())
 }
@@ -1580,6 +1651,36 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 camera,
             },
         ),
+    }
+}
+
+fn run_video(command: VideoCommand) -> anyhow::Result<()> {
+    let look = |choice: LookChoice| citrustool_video::film::Look {
+        screen: choice.screen,
+        eye: choice.eye,
+    };
+    match command {
+        VideoCommand::List { project, file } => video_cmd::run_list(&project, file.as_deref()),
+        VideoCommand::Save {
+            project,
+            file,
+            output,
+            choice,
+            at,
+            force,
+        } => video_cmd::run(|cancel| {
+            video_cmd::save_video(&project, &file, &output, look(choice), at, force, cancel)
+        }),
+        VideoCommand::Export {
+            project,
+            output,
+            only,
+            choice,
+            force,
+        } => video_cmd::run(|cancel| {
+            let only = only.as_deref();
+            video_cmd::export_videos(&project, &output, only, look(choice), force, cancel)
+        }),
     }
 }
 
@@ -2055,6 +2156,7 @@ fn main() -> ExitCode {
         Command::Archive(command) => run_archive(command),
         Command::Texture(command) => run_texture(command),
         Command::Audio(command) => run_audio(command),
+        Command::Video(command) => run_video(command),
         Command::Model(command) => run_model(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),

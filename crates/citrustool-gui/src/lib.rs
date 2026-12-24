@@ -16,6 +16,7 @@ pub mod text;
 pub mod texture;
 pub mod theme;
 pub mod ui;
+pub mod video;
 pub mod widgets;
 
 /// The eframe application: the state, advanced in `logic` (which eframe also runs while the

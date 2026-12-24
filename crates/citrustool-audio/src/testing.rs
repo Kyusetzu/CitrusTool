@@ -1306,24 +1306,56 @@ pub fn moflex_bytes(sound: bool) -> Vec<u8> {
     moflex_with(sound.then_some(1))
 }
 
-/// [`moflex_bytes`] with sound in `codec` (the bytes stay IMA-ADPCM), or without.
+/// [`moflex_bytes`] with sound in `codec` (0 has the same pulses again and again, any but it the
+/// bytes of IMA-ADPCM), or without.
 pub fn moflex_with(codec: Option<u8>) -> Vec<u8> {
+    let pictures: Vec<_> = (0..20u8).map(|i| vec![i; 5000 + usize::from(i)]).collect();
+    moflex_of((400, 240), true, &pictures, codec)
+}
+
+/// A MOFLEX of `pictures`, the first and all that start with a set bit key pictures, and sound as in
+/// [`moflex_with`]. With two `eyes` each pair of pictures has one time.
+pub fn moflex_of(
+    (width, height): (u16, u16),
+    eyes: bool,
+    pictures: &[Vec<u8>],
+    codec: Option<u8>,
+) -> Vec<u8> {
     use crate::ima::State;
     const PACKET: usize = 4096;
     let sound = codec.is_some();
-    let mut list = vec![3, 13, 0, 0, 0, 60, 0, 1, 1, 0x90, 0, 240, 1, 1, 0];
+    let ([w, x], [h, y]) = (width.to_be_bytes(), height.to_be_bytes());
+    let mut list = match eyes {
+        true => vec![3, 13, 0, 0, 0, 60, 0, 1, w, x, h, y, 1, 1, 0],
+        false => vec![1, 12, 0, 0, 0, 30, 0, 1, w, x, h, y, 1, 1],
+    };
     if let Some(codec) = codec {
         list.extend_from_slice(&[2, 6, 1, codec, 0, 0x7F, 0xD7, 1]);
     }
     list.extend_from_slice(&[0, 0]);
     // the frames in the order of their times: stream, key frame, time, bytes
-    let mut frames: Vec<(u8, bool, i64, Vec<u8>)> = (0..20u8)
-        .map(|i| {
-            let bytes = vec![i; 5000 + usize::from(i)];
-            (0, i < 1, 33_400 * i64::from(i / 2), bytes)
+    let mut frames: Vec<(u8, bool, i64, Vec<u8>)> = (pictures.iter().enumerate())
+        .map(|(i, bytes)| {
+            let pair = if eyes { i / 2 } else { i };
+            // words of 16 bits, read from the top
+            let key = i < 1 || bytes.get(1).is_some_and(|b| b & 0x80 != 0);
+            (0, key, 33_400 * pair as i64, bytes.clone())
         })
         .collect();
-    if sound {
+    if codec == Some(0) {
+        // coefficients near none, loud pulses that go up and down
+        let words = [
+            32u32 << 26 | 32 << 20 | 20 << 15 | 11 << 10 | 8 << 6 | 3 << 3 | 2,
+            20 << 8 | 20 << 14 | 20 << 20 | 20 << 26,
+        ];
+        let mut block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        block.extend([0x1C, 0xC7, 0x71, 0x1C].repeat(8));
+        for f in 0..10 {
+            let time = f * 1024 * 1_000_000 / 32_728;
+            frames.push((1, true, time, block.repeat(8)));
+        }
+        frames.sort_by_key(|f| f.2);
+    } else if sound {
         let channels = [tone(10_240, 32_728, 440.0, 9000.0), vec![0; 10_240]];
         let mut states = [State::default(); 2];
         for f in 0..10 {

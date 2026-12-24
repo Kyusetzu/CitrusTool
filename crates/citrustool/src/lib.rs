@@ -26,6 +26,7 @@ pub mod signals;
 pub mod text_cmd;
 pub mod texture_cmd;
 pub mod verify_cmd;
+pub mod video_cmd;
 
 /// Standard output closed early (EPIPE, as `citrustool files | head` does): the command stops
 /// there and the CLI exits quietly with status 0.

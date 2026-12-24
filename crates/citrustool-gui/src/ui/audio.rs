@@ -753,6 +753,7 @@ pub(super) fn save_midi(
 /// on the left; the chosen item with a large play button, its waveform and time, Replace with
 /// my sound, Save as WAV and Restore original. False when it shows nothing.
 pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
+    let threads = state.model_threads;
     let Some(pane) = state.audio_pane() else {
         return false;
     };
@@ -774,20 +775,13 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     let Some((holder, total)) = pane.open.as_ref().map(|o| (o.holder, o.items.len())) else {
         return true;
     };
-    if total == 0 && holder == Holder::Video {
-        let t = crate::look::of(ui);
-        super::section_card(ui, t.roles.surface_container_lowest, |ui| {
-            ui.label(
-                RichText::new("Video")
-                    .small()
-                    .color(roles.on_surface_variant),
-            );
-            ui.add(
-                egui::Label::new(RichText::new(&name).font(t.type_scale.headline_small.font()))
-                    .truncate(),
-            );
-            picture_lines(ui, roles, pane);
-            ui.label(RichText::new("It has no sound.").color(roles.on_surface_variant));
+    if holder == Holder::Video {
+        let room = ui.available_height() - 2.0 * super::TOOL_CARD_MARGIN;
+        let r = crate::look::of(ui).roles;
+        item_area(ui, |ui| {
+            super::section_card(ui, r.surface_container_lowest, |ui| {
+                super::video::simple(ui, roles, pane, player, room, threads);
+            });
         });
         return true;
     }
@@ -872,15 +866,6 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     true
 }
 
-/// What a video shows, a line for each of its streams, and that its pictures are not drawn.
-fn picture_lines(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
-    let quiet = |text: String| RichText::new(text).color(roles.on_surface_variant);
-    for line in pane.open.iter().flat_map(|o| &o.pictures) {
-        ui.add(egui::Label::new(quiet(format!("Pictures: {line}"))).wrap());
-    }
-    ui.label(quiet("The pictures are not shown here yet.".into()));
-}
-
 /// Shows item `i`; what played of another item stops (nothing on screen would stop it).
 pub(super) fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
     if pane.open.as_ref().is_some_and(|o| o.selected != i) {
@@ -937,15 +922,11 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
         return;
     };
     let stream = holder == Holder::Stream;
-    let video = holder == Holder::Video;
     ui.label(
         // one loop for the kind, the markers and the words: the item's
-        RichText::new(match video {
-            true => "Video, its sound",
-            false => kind_word(stream, item.looping.is_some()),
-        })
-        .small()
-        .color(roles.on_surface_variant),
+        RichText::new(kind_word(stream, item.looping.is_some()))
+            .small()
+            .color(roles.on_surface_variant),
     );
     let t = crate::look::of(ui);
     ui.add(
@@ -961,15 +942,6 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
                 .truncate(),
         )
         .on_hover_text(item.used_by.join(", "));
-    }
-    if video {
-        picture_lines(ui, roles, pane);
-    }
-    if !item.plays() {
-        let codec = item.codec.unwrap_or_default();
-        let why = format!("Its sound is stored as {codec}, which is not decoded yet.");
-        ui.label(RichText::new(why).color(roles.on_surface_variant));
-        return;
     }
     ui.add_space(8.0);
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
@@ -1072,7 +1044,7 @@ pub(super) fn only_read(pane: &AudioPane) -> Option<String> {
     let open = pane.open.as_ref()?;
     if open.holder == Holder::Video {
         return Some(format!(
-            "It plays and goes out as a WAV; {VIDEO_ONLY_READ}."
+            "It plays and goes out for other programs; {VIDEO_ONLY_READ}."
         ));
     }
     if let Some(tree) = open.tree.as_ref().filter(|t| t.cut()) {
@@ -1305,43 +1277,6 @@ pub(super) mod tests {
         h.run_steps(8);
         off(&h, "Apply edits");
         off(&h, "Import file…");
-    }
-
-    #[test]
-    fn a_video_plays_its_sound_and_is_only_read() {
-        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos, moflex_with};
-        let f = fixture();
-        with_audio(&f);
-        let root = f.dir.path().join("project");
-        add_videos(&root);
-        let mut h = harness(state_at(&f, "project/"));
-        h.get_by_label("Files (F)").click();
-        h.run();
-        let open = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>, path: &str| {
-            h.state_mut().open_files(Some(path.into()));
-            h.run_steps(4);
-        };
-        open(&mut h, VIDEO);
-        h.get_by_label("Video, its sound");
-        h.get_by_label_contains("Pictures: 400 x 240");
-        assert!(
-            h.get_by_label_contains("Replace with my sound")
-                .accesskit_node()
-                .is_disabled()
-        );
-        assert!(
-            !h.get_by_label_contains("Save as WAV")
-                .accesskit_node()
-                .is_disabled()
-        );
-        let expert = h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert");
-        assert!(expert.accesskit_node().is_disabled(), "it has no such view");
-        open(&mut h, SILENT_VIDEO);
-        h.get_by_label("It has no sound.");
-        std::fs::write(root.join(VIDEO), moflex_with(Some(0))).unwrap();
-        open(&mut h, VIDEO);
-        h.get_by_label("Its sound is stored as FastAudio, which is not decoded yet.");
-        assert!(h.query_by_label_contains("Save as WAV").is_none());
     }
 
     #[test]

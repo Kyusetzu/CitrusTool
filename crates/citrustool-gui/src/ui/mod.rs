@@ -33,6 +33,7 @@ mod text_tabs;
 mod texture;
 mod texture_expert;
 mod topbar;
+mod video;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 

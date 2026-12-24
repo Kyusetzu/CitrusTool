@@ -89,6 +89,7 @@ pub mod texture;
 pub mod title;
 pub mod tone;
 pub mod undo;
+pub mod video;
 
 /// A sample folder for the front ends' tests (feature `test-support`).
 #[cfg(any(test, feature = "test-support"))]

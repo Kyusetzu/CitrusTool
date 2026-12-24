@@ -1,19 +1,18 @@
 //! MOFLEX: the video files of 3DS games. The file is a run of packets without a header or an
 //! index: a sync header (time, packet size, the list of streams) comes back every now and then,
 //! and each packet carries pieces of the streams' frames. This reads the container, every
-//! frame's time and size, and decodes IMA-ADPCM sound; the pictures are not decoded.
+//! frame's time and size, and decodes the sound. The pictures are for CitrusTool-Video.
 
 use std::ops::Range;
 
 use crate::AudioError;
+use crate::fast;
 use crate::ima::State;
 
 /// The most frames and pieces of frames read (the longest video seen has some 20,000).
 const MAX_PIECES: usize = 4 << 20;
 /// Bytes of one channel in a turn of IMA-ADPCM sound, two samples each.
 const TURN: usize = 128;
-/// A FastAudio block: this many bytes hold 256 samples of a channel.
-const FAST_BLOCK: usize = 40;
 
 fn bad(why: impl Into<String>) -> AudioError {
     AudioError::format("MOFLEX", why)
@@ -472,7 +471,7 @@ impl Stream {
 fn frame_samples(codec: Codec, channels: usize, size: usize) -> usize {
     match codec {
         Codec::Ima => size.saturating_sub(4 * channels) / channels * 2,
-        Codec::Fast => size / (FAST_BLOCK * channels) * 256,
+        Codec::Fast => size / (fast::BLOCK * channels) * fast::SAMPLES,
         Codec::Other(_) => 0,
     }
 }
@@ -511,15 +510,30 @@ impl Movie {
         else {
             return Err(bad("not a sound stream"));
         };
-        if codec != Codec::Ima {
-            return Err(AudioError::Unsupported(format!(
-                "playing a video's sound in {}",
-                codec.name()
-            )));
-        }
         let mut out = vec![Vec::with_capacity(sound.samples()); channels];
+        let mut fast = vec![fast::Decoder::default(); channels];
         for f in &sound.frames {
-            ima_frame(&self.frame(b, f), &mut out)?;
+            let bytes = self.frame(b, f);
+            match codec {
+                Codec::Ima => {
+                    ima_frame(&bytes, &mut out)?;
+                }
+                Codec::Fast => {
+                    if bytes.len() % (fast::BLOCK * channels) != 0 {
+                        return Err(bad(format!("a frame of sound of {} bytes", bytes.len())));
+                    }
+                    for (i, block) in bytes.chunks_exact(fast::BLOCK).enumerate() {
+                        let block = block.try_into().expect("a whole block");
+                        fast[i % channels].block(block, &mut out[i % channels]);
+                    }
+                }
+                Codec::Other(_) => {
+                    return Err(AudioError::Unsupported(format!(
+                        "playing a video's sound in {}",
+                        codec.name()
+                    )));
+                }
+            }
         }
         Ok(out)
     }

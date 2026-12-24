@@ -803,6 +803,7 @@ dependencies = [
  "citrustool-model",
  "citrustool-text",
  "citrustool-texture",
+ "citrustool-video",
  "clap",
  "ctrlc",
  "libc",
@@ -858,6 +859,7 @@ dependencies = [
  "citrustool-model",
  "citrustool-text",
  "citrustool-texture",
+ "citrustool-video",
  "clap",
  "cpal",
  "eframe",
@@ -928,6 +930,18 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+]
+
+[[package]]
+name = "citrustool-video"
+version = "0.0.1"
+dependencies = [
+ "citrus-core",
+ "citrustool-audio",
+ "citrustool-video",
+ "png",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

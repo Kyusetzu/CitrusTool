@@ -1,0 +1,25 @@
+[package]
+name = "citrustool-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "CitrusTool-Video: the pictures of videos (MOFLEX) for CitrusTool"
+
+[features]
+# synthetic videos for other crates' tests
+test-support = ["citrustool-audio/test-support"]
+
+[dependencies]
+citrus-core.workspace = true
+citrustool-audio.workspace = true
+png.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+citrustool-video = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -414,6 +414,7 @@ fn rail_name(view: citrustool::front::path::View) -> &'static str {
         View::Texture => "Image",
         View::Layout => "Layout",
         View::Audio | View::Score => "Audio",
+        View::Video => "Video",
         View::Model => "Model",
         View::Bytes => "Bytes",
         View::Code => "Code",
@@ -1404,6 +1405,10 @@ mod tests {
     #[test]
     fn rail_label_audio() {
         rail_label_fits(citrustool::front::path::View::Audio, "Audio");
+    }
+    #[test]
+    fn rail_label_video() {
+        rail_label_fits(citrustool::front::path::View::Video, "Video");
     }
     #[test]
     fn rail_label_model() {
