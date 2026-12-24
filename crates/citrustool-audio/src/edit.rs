@@ -144,7 +144,8 @@ pub fn apply(audio: &Audio, edit: &Edit) -> Result<Prepared, AudioError> {
             .map(|(s, e)| (s.saturating_sub(start), e.saturating_sub(start))),
     };
     let looping = looping
-        // waves round the start to a frame when written, streams move it to a block
+        // the writers move the start up, to 896 samples in a wave and to a block in a stream, and
+        // add as much of the loop at the end
         .map(|(s, e)| (s, e.min(new_len)))
         .filter(|(s, e)| s < e);
     for c in channels.iter_mut() {

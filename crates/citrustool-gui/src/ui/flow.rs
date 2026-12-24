@@ -143,8 +143,13 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
         ui.label(
-            RichText::new(format!("Plain text, {}", open.encoding.name()))
-                .color(roles.on_surface_variant),
+            RichText::new(match open.encoding {
+                citrustool_text::plain::Encoding::Table => {
+                    "Table as CSV: change the cells; rows, columns and names stay".into()
+                }
+                encoding => format!("Plain text, {}", encoding.name()),
+            })
+            .color(roles.on_surface_variant),
         );
     });
     let height = (ui.available_height() - 70.0).max(120.0);
@@ -169,7 +174,7 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
                 unsaved,
                 widgets::filled(&t, "Save to project").icon(Icon::Save),
             )
-            .on_hover_text("Write it in the file's own encoding; its original is kept")
+            .on_hover_text("Write it in the file's own form; its original is kept")
             .clicked()
         {
             save = true;

@@ -124,6 +124,36 @@ pub fn cstm_bytes(
     cstm::write(&shell(pcm.len(), rate, tracks), pcm, loop_start).expect("a valid synthetic stream")
 }
 
+/// A stream of `pcm` in IMA-ADPCM, as two games keep their songs: the head of a DSP-ADPCM stream
+/// whose SEEK and DATA entries point at nothing, INFO, then the samples.
+pub fn cstm_ima_bytes(pcm: &[Vec<i16>], rate: u32, loop_start: Option<u32>) -> Vec<u8> {
+    const BLOCK: usize = 0x2000;
+    let mut b = cstm_bytes(pcm, rate, None, None);
+    let info = 0x40 + u32::from_le_bytes(b[0x1C..0x20].try_into().expect("four bytes")) as usize;
+    b.truncate(info);
+    let samples = pcm[0].len();
+    let blocks = samples.div_ceil(2 * BLOCK);
+    let last = samples - (blocks - 1) * 2 * BLOCK;
+    let si = 0x40 + 8 + 0x18;
+    b[si + 1] = u8::from(loop_start.is_some());
+    for (i, v) in [
+        (1, loop_start.unwrap_or(0) as usize),
+        (2, samples),
+        (3, blocks),
+        (4, BLOCK),
+        (5, 2 * BLOCK),
+        (6, last.div_ceil(2)),
+        (7, last),
+        (8, last.div_ceil(2)),
+    ] {
+        b[si + 4 + 4 * i..si + 8 + 4 * i].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    b.extend(crate::ima::encode(pcm));
+    let len = b.len() as u32;
+    b[0x0C..0x10].copy_from_slice(&len.to_le_bytes());
+    b
+}
+
 /// A wave archive of `waves` (CWAV bytes), as [`crate::cwar::replace`] writes one.
 pub fn cwar_bytes(waves: &[Vec<u8>]) -> Vec<u8> {
     let mut shell = b"CWAR".to_vec();

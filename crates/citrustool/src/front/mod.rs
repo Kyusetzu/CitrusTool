@@ -80,6 +80,7 @@ pub mod listing;
 pub mod model;
 pub mod path;
 pub mod requests;
+pub mod sarc_names;
 pub mod settings;
 pub mod setup;
 pub mod summary;

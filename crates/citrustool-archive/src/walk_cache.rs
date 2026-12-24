@@ -20,8 +20,8 @@ pub const WALKS: &str = ".citrus/archive-walk";
 
 /// The first bytes of a cache file: its format and version. Version 7: a member whose plain
 /// bytes are an LZ chain holds a container, and its members are kept. Version 8: a BCH's head
-/// is kept to [`SHORT_BCH`].
-const MAGIC: &[u8; 8] = b"CTWALK\x00\x08";
+/// is kept to [`SHORT_BCH`]. Version 9: LCPKs and GF model packs are containers.
+const MAGIC: &[u8; 8] = b"CTWALK\x00\x09";
 
 /// How many first and last plain bytes a record keeps of a member: its magic and the header
 /// fields the tools tell kinds by; a tool that needs more asks the walk for the whole member.

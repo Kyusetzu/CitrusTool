@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::edit::{self, Edit, Layout, Prepared};
 use crate::wav::{self, Audio};
-use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav};
+use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav, golf};
 use citrustool_archive::members;
 use citrustool_texture::cbmd;
 
@@ -51,6 +51,7 @@ impl Holder {
             b"CWAR" => Some(Holder::WaveArchive),
             b"CSTM" => Some(Holder::Stream),
             b"CSAR" => Some(Holder::Archive),
+            _ if golf::is(head) => Some(Holder::Stream),
             _ => None,
         }
     }
@@ -336,7 +337,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
 
 fn head(path: &Path) -> Vec<u8> {
     use std::io::Read;
-    let mut buf = [0u8; 4];
+    let mut buf = [0u8; 16];
     std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut buf))
         .map_or_else(|_| Vec::new(), |n| buf[..n].to_vec())
@@ -358,6 +359,7 @@ fn member_holder(bytes: &[u8]) -> Option<Holder> {
         Some(b"CWAR") => "member.bcwar",
         Some(b"CSTM") => "member.bcstm",
         Some(b"CSAR") => "member.bcsar",
+        _ if golf::is(bytes) => "member.bcstm",
         _ => "",
     };
     Holder::of(name, bytes)

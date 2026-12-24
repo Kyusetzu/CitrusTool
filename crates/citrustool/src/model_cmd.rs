@@ -476,7 +476,9 @@ pub fn import_model(
     if done.report.done.is_empty() {
         bail!("{text}Nothing to write");
     }
-    project.save(file, &done.bytes)?;
+    if let Some(div) = project.save(file, &done.bytes)? {
+        text.push_str(&format!("{}\n", citrustool_model::div::followed(&div)));
+    }
     text.push_str(&format!("Changed {file}; `model restore` puts it back.\n"));
     Ok(text)
 }

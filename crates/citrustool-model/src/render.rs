@@ -980,10 +980,12 @@ impl Frame<'_> {
         let t = &material.tables;
         let d0 = read(&t.distribution0);
         let d1 = read(&t.distribution1);
+        // green and blue without a table of their own take the red one's value
+        let red = read(&t.reflection[0]);
         let reflection = [
-            read(&t.reflection[0]),
-            read(&t.reflection[1]),
-            read(&t.reflection[2]),
+            red,
+            read(&t.reflection[1]).or(red),
+            read(&t.reflection[2]).or(red),
         ];
         let fresnel = read(&t.fresnel);
         let lit = nl.max(0.0) * s.light_strength;
@@ -1006,7 +1008,9 @@ impl Frame<'_> {
                 + material.diffuse[i] * lit * s.light_color[i])
                 .clamp(0.0, 1.0);
             let first = material.specular[i] * d0.unwrap_or(1.0);
-            let second = material.specular2[i] * d1.unwrap_or(1.0) * reflection[i].unwrap_or(1.0);
+            // a reflection takes the light's own colour, not the material's second highlight
+            let own = reflection[i].unwrap_or(material.specular2[i]);
+            let second = own * d1.unwrap_or(1.0);
             let shine = if s.specular { s.highlight } else { 0.0 };
             secondary[i] =
                 ((first + second) * highlight * shine * s.light_strength * s.light_color[i])
@@ -2260,6 +2264,38 @@ mod tests {
         let middle = |s: &Settings| render(&m, &t, &c, s, 32, 32).pixels[16 * 32 + 16];
         assert!(middle(&on)[0] > 0);
         assert_eq!(middle(&off)[0], 0);
+    }
+
+    /// With a reflection table the light's own colour shines, not the material's second one:
+    /// the games leave that black on such materials.
+    #[test]
+    fn a_reflection_shines_on_a_material_without_a_second_highlight() {
+        let mut m = square();
+        let material = &mut m.materials[0];
+        material.specular = [0.0; 4];
+        material.specular2 = [0.0; 4];
+        material.fragment_lighting = true;
+        material.stages[0].color_sources = [Source::FragmentSecondary; 3];
+        let table = LightTable {
+            key: "set/red".into(),
+            input: 2,
+            scale: 1.0,
+        };
+        let s = Settings {
+            highlight: 1.0,
+            ..flat()
+        };
+        let mut t = Textures::default();
+        let lut = Lut {
+            absolute: true,
+            values: vec![1.0; 256],
+        };
+        t.luts.insert(table.key.clone(), lut);
+        let middle = |m: &Model| render(m, &t, &front(m), &s, 32, 32).pixels[16 * 32 + 16];
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
+        m.materials[0].tables.reflection[0] = Some(table);
+        let lit = middle(&m);
+        assert!(lit[0] > 0, "{lit:?}");
     }
 
     #[test]

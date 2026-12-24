@@ -83,23 +83,40 @@ pub(crate) fn may_be_blz(b: &[u8]) -> bool {
             .is_some_and(|k| container::states_len(k, b, len))
 }
 
-/// Whether `plain`, the first unpacked bytes (at least 16) of a packed file of `len` plain bytes,
-/// may be the kind its magic names: a CGFX or CFNT header must state `len` as its file size (at
-/// 0x0C). BLZ leaves the start of a file raw, so a magic alone shows through data of any kind.
+/// Whether `plain`, the first unpacked bytes (at least 16) of a file of `len` plain bytes packed
+/// with `codec`, may be the kind its magic names: a CGFX or CFNT header must state `len` as its
+/// file size (at 0x0C), a CTPK's data (its start at 0x08, its length at 0x0C) must end there or a
+/// padding before. BLZ leaves the start of a file raw, so a magic alone shows through data of any
+/// kind, and a padding could be a plain file's own: there a CTPK must end at `len`.
 /// Other magics are not checked here.
-pub fn inner_sound(plain: &[u8], len: u64) -> bool {
+pub fn inner_sound(codec: Wrap, plain: &[u8], len: u64) -> bool {
+    let padding = if codec == Wrap::Blz { 0 } else { 0x7F };
     match plain.get(..4) {
-        Some(b"CGFX" | b"CFNT" | b"CFNU") => plain
-            .get(12..16)
-            .is_some_and(|s| u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])) == len),
+        Some(b"CTPK") => {
+            stated(plain).is_some_and(|n| len.checked_sub(n).is_some_and(|rest| rest <= padding))
+        }
+        Some(b"CGFX" | b"CFNT" | b"CFNU") => stated(plain) == Some(len),
         _ => true,
     }
 }
 
-/// Whether `b`, a file of `len` bytes, is a plain CGFX or CFNT by its own header: its magic and
-/// `len` as its file size. Such a file is no BLZ, whatever its last bytes look like.
+/// Where a CGFX, CFNT or CTPK of the first bytes `b` ends by its own header.
+fn stated(b: &[u8]) -> Option<u64> {
+    let word = |at: usize| {
+        let s = b.get(at..at + 4)?;
+        Some(u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])))
+    };
+    match b.get(..4)? {
+        b"CGFX" | b"CFNT" | b"CFNU" => word(12),
+        b"CTPK" => Some(word(8)? + word(12)?),
+        _ => None,
+    }
+}
+
+/// Whether `b`, a file of `len` bytes, is a plain CGFX, CFNT or CTPK by its own header: its magic
+/// and `len` as its file size. Such a file is no BLZ, whatever its last bytes look like.
 pub fn plain_sound(b: &[u8], len: u64) -> bool {
-    matches!(b.get(..4), Some(b"CGFX" | b"CFNT" | b"CFNU")) && inner_sound(b, len)
+    stated(b) == Some(len)
 }
 
 /// The codec of `b`, a whole file already judged packed (by its unpacked start): what [`detect`]
@@ -695,6 +712,21 @@ pub fn again(original: &[u8], plain: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ctpk_whose_data_ends_with_the_file_is_plain() {
+        let mut b = b"CTPK\x01\x00\x01\x00".to_vec();
+        b.extend(0x80u32.to_le_bytes());
+        b.extend(0x40u32.to_le_bytes());
+        for w in [Wrap::Lz11, Wrap::Blz] {
+            assert!(plain_sound(&b, 0xC0) && inner_sound(w, &b, 0xC0));
+            assert!(!inner_sound(w, &b, 0x140) && !inner_sound(w, &b, 0xBF));
+        }
+        // padded: as what a packed file holds, but not where the start may be a plain file's
+        assert!(!plain_sound(&b, 0xC8) && inner_sound(Wrap::Lz11, &b, 0xC8));
+        assert!(!inner_sound(Wrap::Blz, &b, 0xC8));
+        assert!(!plain_sound(&b[..12], 0xC0), "too short to say");
+    }
 
     #[test]
     fn rounds_give_what_head_gives_and_parse_lh_trees_once() {

@@ -104,22 +104,18 @@ pub(super) fn repack_kinds(
 }
 
 /// The formats of the containers the kind pass goes into.
-fn is_container_kind(kind: &FileKind) -> bool {
-    matches!(
-        kind.format,
-        "GARC"
-            | "SARC"
-            | "NARC"
-            | "DARC"
-            | "OBT"
-            | "BG4"
-            | "Pack"
-            | "RZPK"
-            | "FARC"
-            | "CPK"
-            | "LZ10 chain"
-            | "LZ11 chain"
-    )
+pub fn is_container_kind(kind: &FileKind) -> bool {
+    kind_of_format(kind.format).is_some()
+}
+
+/// The container kind a detected `format` names ("Pack", "LZ10 chain" and "LZ11 chain" are
+/// spelled as the kinds' own names are not).
+fn kind_of_format(format: &str) -> Option<Kind> {
+    match format {
+        "Pack" => Some(Kind::Pack),
+        "LZ10 chain" | "LZ11 chain" => Some(Kind::LzChain),
+        _ => Kind::ALL.into_iter().find(|k| k.name() == format),
+    }
 }
 
 /// The addresses below the GARC `path` (with `kinds`) whose nested record `nested` lacks, by the
@@ -250,19 +246,9 @@ pub(super) fn garc_nested(
 
 /// A record without members for a container whose members could not be read.
 fn empty_record(kind: Option<&FileKind>) -> ContainerKinds {
-    let kind = match kind.map(|k| k.format) {
-        Some("GARC") => Kind::Garc,
-        Some("SARC") => Kind::Sarc,
-        Some("NARC") => Kind::Narc,
-        Some("DARC") => Kind::Darc,
-        Some("OBT") => Kind::Obt,
-        Some("BG4") => Kind::Bg4,
-        Some("RZPK") => Kind::Rzpk,
-        Some("FARC") => Kind::Farc,
-        Some("LZ10 chain" | "LZ11 chain") => Kind::LzChain,
-        Some("CPK") => Kind::Cpk,
-        _ => Kind::Pack,
-    };
+    let kind = kind
+        .and_then(|k| kind_of_format(k.format))
+        .unwrap_or(Kind::Pack);
     ContainerKinds::new(kind, Vec::new())
 }
 
@@ -858,9 +844,16 @@ fn judged(
         let kind = match (inner, chain) {
             (Kind::Pack, _) => pack_head(plain, len).map(|p| pack_file_kind(&p)),
             (Kind::LzChain, Some(c)) => Some(chain_kind(c.codec, Some(c.streams.len()))),
-            (Kind::Obt | Kind::Bg4 | Kind::Rzpk | Kind::Farc | Kind::Cpk, _) => {
-                container_kind(inner, plain, len as u64)
-            }
+            (
+                Kind::Obt
+                | Kind::Bg4
+                | Kind::Rzpk
+                | Kind::Lcpk
+                | Kind::GfModel
+                | Kind::Farc
+                | Kind::Cpk,
+                _,
+            ) => container_kind(inner, plain, len as u64),
             _ => detect_bytes("", head, tail, len as u64),
         }
         .unwrap_or(FileKind {
@@ -873,8 +866,13 @@ fn judged(
     let kind = if holder == Kind::Pack && wrap.is_none() {
         let last = &plain[len.saturating_sub(padding + TAIL)..];
         member_kind(head, last, len, padding)
-    } else if wrap.is_some() {
-        sound_inside(detect_bytes("", head, tail, len as u64), head, len as u64)
+    } else if let Some(w) = wrap {
+        sound_inside(
+            w,
+            detect_bytes("", head, tail, len as u64),
+            head,
+            len as u64,
+        )
     } else {
         detect_bytes("", head, tail, len as u64)
     };
@@ -911,18 +909,15 @@ enum Got {
 }
 
 /// Whether a member of `len` bytes in a `holder` container, whose first stored bytes are `head`,
-/// may hold a container: its head says so, starts a BG4, OBT, RZPK, FARC or CPK whose table runs
-/// past it, or starts an LZ chain by the head probe ([`citrustool_archive::wrap::chain_by_head`]).
+/// may hold a container: its head says so, starts a BG4, OBT, RZPK, LCPK, GF model pack, FARC or CPK
+/// whose table runs past it, or starts an LZ chain by the head probe ([`citrustool_archive::wrap::chain_by_head`]).
 fn holds_container(head: &[u8], len: u64, holder: Kind) -> bool {
-    use citrustool_archive::{bg4, cpk, farc, obt, rzpk, wrap};
+    use citrustool_archive::{obt, wrap};
     let past = |t: usize| t > head.len() && t as u64 <= len;
     container::detect_at(head, len, None, Some(holder)).is_some()
         || wrap::chain_by_head(head, len).is_some()
-        || bg4::head_len(head).is_some_and(past)
         || obt::head_len(head).is_some_and(past)
-        || rzpk::head_len(head).is_some_and(past)
-        || farc::head_len(head).is_some_and(past)
-        || cpk::head_len(head).is_some_and(past)
+        || container::table_len(head).is_some_and(past)
 }
 
 /// A walk of the kind pass into containers held in memory.
@@ -1129,21 +1124,7 @@ pub(super) fn decode_nested(cache: &Cache, key: Key) -> Option<NestedRead> {
     }
     let mut containers = Nested::new();
     for c in &cache.nested {
-        let kind = [
-            Kind::Garc,
-            Kind::Pack,
-            Kind::Sarc,
-            Kind::Narc,
-            Kind::Darc,
-            Kind::Obt,
-            Kind::Bg4,
-            Kind::Rzpk,
-            Kind::Farc,
-            Kind::LzChain,
-            Kind::Cpk,
-        ]
-        .into_iter()
-        .find(|k| k.name() == c.container)?;
+        let kind = Kind::ALL.into_iter().find(|k| k.name() == c.container)?;
         let n = c.segment.len();
         if c.member.len() != n || ![0, n].contains(&c.name.len()) || ![0, n].contains(&c.hash.len())
         {

@@ -149,24 +149,31 @@ pub fn detect(path: &Path) -> Option<FileKind> {
         (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
     }
     let name = path.file_name()?.to_str()?;
-    // a BG4's names, an RZPK's, FARC's or CPK's tables may run past the head: they are read in
-    // full, never the data
-    use citrustool_archive::{bg4, cpk, farc, rzpk};
-    if let Some(h) = bg4::head_len(&head)
-        .or_else(|| rzpk::head_len(&head))
-        .or_else(|| farc::head_len(&head))
-        .or_else(|| cpk::head_len(&head))
+    // a BG4's or GF model pack's names, an RZPK's, LCPK's, FARC's or CPK's tables may run past
+    // the head: they are read in full, never the data
+    while let Some(h) = citrustool_archive::container::table_len(&head)
         .filter(|&h| h as u64 <= len && h > head.len())
     {
+        let had = head.len();
         file.seek(SeekFrom::Start(head.len() as u64)).ok()?;
         (&mut file)
             .take((h - head.len()) as u64)
             .read_to_end(&mut head)
             .ok()?;
+        if head.len() == had {
+            break;
+        }
     }
     use citrustool_archive::Kind;
-    if let Some(kind @ (Kind::Obt | Kind::Bg4 | Kind::Rzpk | Kind::Farc | Kind::Cpk)) =
-        citrustool_archive::container::detect_file(&head, len, Some(name), None, &tail)
+    if let Some(
+        kind @ (Kind::Obt
+        | Kind::Bg4
+        | Kind::Rzpk
+        | Kind::Lcpk
+        | Kind::GfModel
+        | Kind::Farc
+        | Kind::Cpk),
+    ) = citrustool_archive::container::detect_file(&head, len, Some(name), None, &tail)
     {
         return container_kind(kind, &head, len);
     }
@@ -241,8 +248,10 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// 4: a chain past the probe by its full check, a loose CRILAYLA file only "CRILAYLA". 5: a
 /// BCH by its counts of models, textures and animations. 6: a BCH that ends before its counts
 /// is not readable. 7: Game Freak text by its header and size. 8: the BCH gate table of survey
-/// C (older versions' animations, 0x21 lights, 0x04 materials).
-pub const VERDICT_JUDGE: u32 = 8;
+/// C (older versions' animations, 0x21 lights, 0x04 materials). 9: layouts and layout animations
+/// of their own (BCLYT, BCLAN, BFLYT, BFLAN), a CTPK's count of textures. 10: LCPK, GF model packs
+/// and textures, parameter tables, the streams of Mario Golf.
+pub const VERDICT_JUDGE: u32 = 10;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -377,6 +386,7 @@ fn loose_packed(head: &[u8], len: u64) -> Option<FileKind> {
         &[]
     };
     match sound_inside(
+        wrap,
         detect_bytes("", &plain, tail, u64::from(size)),
         &plain,
         size.into(),
@@ -402,7 +412,12 @@ pub(crate) fn crilayla_kind(head: &[u8], tail: &[u8], len: u64) -> Option<FileKi
     let plain_len = crilayla::plain_len(head)?;
     let prefix = crilayla::prefix_of(tail)?;
     Some(
-        match sound_inside(detect_bytes("", prefix, &[], plain_len), prefix, plain_len) {
+        match sound_inside(
+            Wrap::Crilayla,
+            detect_bytes("", prefix, &[], plain_len),
+            prefix,
+            plain_len,
+        ) {
             Some(kind) => packed(kind, Wrap::Crilayla),
             None => FileKind::new(Category::Compressed, Wrap::Crilayla.name()),
         },
@@ -440,11 +455,16 @@ fn staged_head(
     rounds.head(need.min(limit))
 }
 
-/// `kind`, what the first plain bytes `plain` of a packed file of `len` plain bytes are, only when
-/// a CGFX or CFNT header states that length ([`citrustool_archive::wrap::inner_sound`]): BLZ
+/// `kind`, what the first plain bytes `plain` of a file of `len` plain bytes packed with `codec`
+/// are, only when a CGFX, CFNT or CTPK header states that length ([`citrustool_archive::wrap::inner_sound`]): BLZ
 /// leaves a start raw, so a magic alone shows through data of any kind.
-pub(crate) fn sound_inside(kind: Option<FileKind>, plain: &[u8], len: u64) -> Option<FileKind> {
-    kind.filter(|_| citrustool_archive::wrap::inner_sound(plain, len))
+pub(crate) fn sound_inside(
+    codec: citrustool_archive::wrap::Wrap,
+    kind: Option<FileKind>,
+    plain: &[u8],
+    len: u64,
+) -> Option<FileKind> {
+    kind.filter(|_| citrustool_archive::wrap::inner_sound(codec, plain, len))
 }
 
 /// `kind` marked as stored packed with `wrap`.
@@ -465,12 +485,35 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
     let magic = head.get(..4).unwrap_or_default();
     let kind = match magic {
         b"CGFX" => cgfx(head),
+        _ if citrustool_texture::gftex::is_texture(head) == Some(true) => {
+            let mut k = FileKind::new(Category::Texture, "GF texture");
+            k.detail = counts(&[(1, TEXTURE.0, TEXTURE.1)]);
+            k
+        }
+        _ if citrustool_text::table::is_table(head, len) => {
+            let mut k = FileKind::new(Category::Text, "Table");
+            let (rows, columns) = citrustool_text::table::size(head, len)?;
+            k.detail = counts(&[
+                (rows as u32, "row", "rows"),
+                (columns as u32, "column", "columns"),
+            ]);
+            k
+        }
         b"darc" if citrustool_archive::darc::is_darc(head) => darc(head),
         b"SARC" => sarc(head)?,
         b"NARC" if citrustool_archive::narc::is_narc(head, len) => {
             FileKind::new(Category::Archive, "NARC")
         }
-        b"CTPK" => FileKind::new(Category::Texture, "CTPK"),
+        b"CTPK" => {
+            let mut k = FileKind::new(Category::Texture, "CTPK");
+            k.detail =
+                u16_at(head, 6).and_then(|n| counts(&[(u32::from(n), TEXTURE.0, TEXTURE.1)]));
+            k
+        }
+        b"CLYT" => FileKind::new(Category::Layout, "BCLYT"),
+        b"CLAN" => FileKind::new(Category::Layout, "BCLAN"),
+        b"FLYT" => FileKind::new(Category::Layout, "BFLYT"),
+        b"FLAN" => FileKind::new(Category::Layout, "BFLAN"),
         b"MsgS" => FileKind::new(Category::Text, "MSBT"),
         b"MsgF" => FileKind::new(Category::Text, "MSBF"),
         b"CFNT" | b"CFNU" => FileKind::new(Category::Font, "BCFNT"),
@@ -491,6 +534,8 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"BG4\0" if citrustool_archive::bg4::is_bg4(head, len) => {
             container_kind(citrustool_archive::Kind::Bg4, head, len)?
         }
+        // Mario Golf's streams start with a checksum
+        _ if citrustool_audio::golf::is(head) => FileKind::new(Category::Sound, "BCSTM"),
         _ if citrustool_text::gftext::head_says_gf(head, len) => {
             FileKind::new(Category::Text, "GF text")
         }
@@ -604,8 +649,8 @@ pub fn rzpk_note(kind: &FileKind) -> Option<String> {
 const HASH_DIFFERS: &str = " name hash differs";
 const HASHES_DIFFER: &str = " name hashes differ";
 
-/// The kind of an OBT, BG4, RZPK, FARC or CPK container (`kind`) whose first bytes are `head` (holding its
-/// table, a BG4's names too) and whose length is `len`: its member count, for a BG4 also how
+/// The kind of an OBT, BG4, RZPK, LCPK, GF model pack, FARC or CPK container (`kind`) whose first
+/// bytes are `head` (holding its table, a BG4's names too) and whose length is `len`: its member count, for a BG4 also how
 /// many name hashes do not match; a BG4 index (version 0x0004, its data in another file) is no
 /// container to open but a "BG4 index". None for any other kind, or a table that does not read.
 pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> Option<FileKind> {
@@ -647,6 +692,16 @@ pub fn container_kind(kind: citrustool_archive::Kind, head: &[u8], len: u64) -> 
                 .entries
                 .len();
             Some(members_kind("RZPK", n))
+        }
+        Kind::Lcpk => {
+            let n = citrustool_archive::lcpk::read_head(head, len).ok()?.len();
+            Some(members_kind("LCPK", n))
+        }
+        Kind::GfModel => {
+            let n = citrustool_archive::gfmodel::read_head(head, len)
+                .ok()?
+                .len();
+            Some(members_kind("GF model pack", n))
         }
         Kind::Farc => {
             let n = citrustool_archive::farc::read_head(head, len)
@@ -842,6 +897,10 @@ pub const FORMATS: &[&str] = &[
     "MSBF",
     "BCFNT",
     "BFFNT",
+    "BCLYT",
+    "BCLAN",
+    "BFLYT",
+    "BFLAN",
     "BCSTM",
     "BCWAV",
     "BCSAR",
@@ -863,6 +922,8 @@ pub const FORMATS: &[&str] = &[
     "BFLIM",
     "UMSBT",
     "CTPK",
+    "GF texture",
+    "Table",
     "CRO",
     "CRS",
     "CRR",
@@ -878,6 +939,8 @@ pub const FORMATS: &[&str] = &[
     "BG4",
     "BG4 index",
     "RZPK",
+    "LCPK",
+    "GF model pack",
     "FARC",
     "CPK",
     "CRI audio",
@@ -936,9 +999,9 @@ pub fn holds_models(kind: &FileKind) -> bool {
         })
 }
 
-/// Whether a CGFX or BCH kind holds textures, as its detail counts them.
+/// Whether a CGFX, BCH, CTPK or GF texture kind holds textures, as its detail counts them.
 pub fn holds_textures(kind: &FileKind) -> bool {
-    matches!(kind.format, "CGFX" | "BCH")
+    matches!(kind.format, "CGFX" | "BCH" | "CTPK" | "GF texture")
         && kind.detail.as_deref().is_some_and(|d| {
             d.split(", ").any(|part| {
                 part.ends_with(&format!(" {}", TEXTURE.0))
@@ -1301,7 +1364,7 @@ mod tests {
 
     #[test]
     fn known_formats_cover_detection() {
-        let heads: [&[u8]; 22] = [
+        let heads: [&[u8]; 26] = [
             b"CGFX",
             b"darc\xff\xfe\x1c\x00",
             b"MsgStdBn",
@@ -1323,8 +1386,30 @@ mod tests {
             b"Yaz0",
             b"CRAG",
             b"CTPK",
+            b"CLYT",
+            b"CLAN",
+            b"FLYT",
+            b"FLAN",
             b"\x11\x00\x00\x00",
         ];
+        let gf = citrustool_texture::testing::gftex_bytes(
+            "a",
+            8,
+            8,
+            citrustool_texture::pica::Format::Etc1,
+            1,
+        );
+        assert_eq!(
+            kind("a.bin", &gf).unwrap().describe(),
+            "GF texture, 1 texture"
+        );
+        let table = citrustool_text::testing::table_bytes(0, &["a"], &["x"], &[vec![1, 0, 0, 0]]);
+        assert_eq!(
+            kind("a.bin", &table).unwrap().describe(),
+            "Table, 1 row, 1 column"
+        );
+        let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
+        assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
         let mut kinds: Vec<FileKind> = heads
             .iter()
             .map(|head| kind("x_LZ.bin", head).unwrap())
@@ -1339,6 +1424,8 @@ mod tests {
         let narc = citrustool_archive::testing::narc_bytes(false, false, 4, &[]);
         kinds.push(kind("x", &narc).unwrap());
         kinds.push(cri_audio());
+        kinds.push(kind("x", &gf).unwrap());
+        kinds.push(kind("x", &table).unwrap());
         kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
@@ -1359,8 +1446,12 @@ mod tests {
         index[4..6].copy_from_slice(&0x0004u16.to_le_bytes());
         index.truncate(u32::from_le_bytes(index[8..12].try_into().unwrap()) as usize);
         use citrustool_archive::Kind;
-        use citrustool_archive::testing::{cpk_bytes, farc_bytes, rzpk_bytes};
+        use citrustool_archive::testing::{
+            cpk_bytes, farc_bytes, gf_model_bytes, lcpk_bytes, rzpk_bytes,
+        };
         let rzpk = rzpk_bytes(true, (0, 0), &[("a", b"ab")]);
+        let lcpk = lcpk_bytes(&[("a", b"ab")]);
+        let gf = gf_model_bytes([&[("a", b"ab")], &[("b", b"cd")], &[], &[], &[]]);
         let farc = farc_bytes(1, false, &[("a", b"ab")]);
         let cpk = cpk_bytes(0x20, &[(b"ab", 2)]);
         for (k, b) in [
@@ -1368,6 +1459,8 @@ mod tests {
             (Kind::Obt, &obt),
             (Kind::Bg4, &index),
             (Kind::Rzpk, &rzpk),
+            (Kind::Lcpk, &lcpk),
+            (Kind::GfModel, &gf),
             (Kind::Farc, &farc),
             (Kind::Cpk, &cpk),
         ] {
@@ -1453,6 +1546,21 @@ mod tests {
         b.extend(table);
         b.extend(names);
         b
+    }
+
+    #[test]
+    fn layouts_and_their_animations_are_tagged_by_their_magic() {
+        for (magic, format) in [
+            (b"CLYT", "BCLYT"),
+            (b"CLAN", "BCLAN"),
+            (b"FLYT", "BFLYT"),
+            (b"FLAN", "BFLAN"),
+        ] {
+            // a SARC without names shows them by their hash
+            let k = kind("#1234abcd", magic).unwrap();
+            assert_eq!((k.category, k.format), (Category::Layout, format));
+            assert_eq!(known_format(format), Some(format));
+        }
     }
 
     #[test]
@@ -1624,6 +1732,12 @@ mod tests {
     fn ctpk_only_by_magic() {
         let k = kind("tex.bin", b"CTPK\x01\x00").unwrap();
         assert_eq!((k.category, k.format), (Category::Texture, "CTPK"));
+        assert!(k.detail.is_none() && !holds_textures(&k), "too short");
+        let k = kind("tex.bin", b"CTPK\x01\x00\x03\x00").unwrap();
+        assert_eq!(k.describe(), "CTPK, 3 textures");
+        assert!(holds_textures(&k));
+        let k = kind("tex.bin", b"CTPK\x01\x00\x00\x00").unwrap();
+        assert!(!holds_textures(&k), "an empty package");
         // a .ctpk that is a NARC
         let narc =
             citrustool_archive::testing::narc_bytes(false, false, 4, &[("t", b"x".as_slice())]);
@@ -1844,9 +1958,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
+                15,
                 13,
-                11,
-                8,
+                10,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
@@ -2062,6 +2176,8 @@ mod tests {
         assert_eq!(cri_audio().describe(), "CRI audio");
         for format in [
             "RZPK",
+            "LCPK",
+            "GF model pack",
             "FARC",
             "CPK",
             "CRI audio",

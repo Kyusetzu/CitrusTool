@@ -766,7 +766,7 @@ impl TexturePane {
         let textures = &self.textures;
         let said =
             citrustool::front::restore_said_by(&textures.root, &path, "CitrusTool-Texture", || {
-                textures.restore(&path)
+                citrustool::front::texture::restore(textures, &path)
             });
         self.exported = Some(match said {
             Ok(line) => Status::Info(line.trim().to_string()),
@@ -1112,6 +1112,10 @@ impl GuiState {
                     " ({} could not be read)",
                     count(report.skipped.len(), "file", "files")
                 ));
+            }
+            if report.garcs_left > 0 {
+                let left = citrustool::front::texture::garcs_left(report.garcs_left);
+                line.push_str(&format!("; {left}"));
             }
             Ok(TextureDone::Exported(project, line))
         });

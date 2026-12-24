@@ -23,13 +23,14 @@ use crate::front::files::{FileNode, FileState};
 
 mod nested;
 use crate::front::kinds::{
-    Category, FileKind, count_empty, detect_bytes, known_format, packed, settled, sound_inside,
+    Category, FileKind, container_kind, count_empty, detect_bytes, known_format, packed, settled,
+    sound_inside,
 };
 use nested::{
     CachedContainer, NestedRead, decode_nested, garc_nested, missing_nested, records, repack_kinds,
     stored_kind, top_pass,
 };
-pub use nested::{ContainerKinds, Nested, Slot};
+pub use nested::{ContainerKinds, Nested, Slot, is_container_kind};
 
 /// The version of the kind rules: a cache made with other rules (or none) is read again. 1: kinds
 /// by content (footer sizes, SARC/NARC/CTPK/CIA), Empty slots, the BCH note. 2: LZ10. 3: loose
@@ -40,14 +41,17 @@ pub use nested::{ContainerKinds, Nested, Slot};
 /// unpacked per archive ([`Limits::decoded`]). 10: a BCH by its counts of models, textures and
 /// animations, the note only where it is not read. 11: a BCH that ends before its counts is
 /// not readable. 12: Game Freak text by its header and size. 13: the BCH gate table of survey C
-/// (older versions' animations, 0x21 lights, 0x04 materials).
-const RULES: u32 = 13;
+/// (older versions' animations, 0x21 lights, 0x04 materials). 14: layouts and layout animations of
+/// their own, a CTPK's count of textures. 15: LCPK, GF model packs and textures, parameter tables,
+/// the streams of Mario Golf.
+const RULES: u32 = 15;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
 /// Camelot members unpacked, members' names and hashes. 6: as `RULES` 8. 7: as `RULES` 9. 8: as
-/// `RULES` 10. 9: as `RULES` 11. 10: as `RULES` 12. 11: as `RULES` 13.
-const NESTED_RULES: u32 = 11;
+/// `RULES` 10. 9: as `RULES` 11. 10: as `RULES` 12. 11: as `RULES` 13. 12: as
+/// `RULES` 14. 13: as `RULES` 15.
+const NESTED_RULES: u32 = 13;
 
 /// [`RULES`] and [`NESTED_RULES`], for the test that pins them to the BCH gate table.
 #[cfg(test)]
@@ -104,7 +108,7 @@ fn decoded_for(n: u64) -> u64 {
 
 impl Limits {
     /// The limits for the container `file` that is no GARC: 256 MiB or twice its length,
-    /// whichever is more, as for a GARC ([`Limits::of`]); a BG4 reaches 276 MB.
+    /// whichever is more; a BG4 reaches 276 MB.
     pub fn for_file(file: &Path) -> Limits {
         let len = std::fs::metadata(file).map_or(0, |m| m.len());
         let l = Limits::default();
@@ -115,8 +119,8 @@ impl Limits {
         }
     }
 
-    /// The limits for `g`: 256 MiB or twice its data, whichever is more (a pack's members are
-    /// told by unpacking it, so an archive of packs is read about once over).
+    /// The limits for `g`: 256 MiB or three times its data, whichever is more (an archive of
+    /// packs is read once to tell what they are and once more for what lies in them).
     pub fn of(g: &Garc) -> Limits {
         let data = g
             .entries
@@ -127,7 +131,7 @@ impl Limits {
             .unwrap_or(0);
         let l = Limits::default();
         Limits {
-            read: l.read.max(data.saturating_mul(2)),
+            read: l.read.max(data.saturating_mul(3)),
             decoded: decoded_for(data),
             ..l
         }
@@ -859,14 +863,37 @@ fn wanted(b: &[u8]) -> usize {
     want.clamp(PROBE, HEAD)
 }
 
-/// `head` (the first bytes of a plain file of `len` at `at`) grown to what [`wanted`] asks for.
+/// `head` (the first bytes of a plain file of `len` at `at`) grown to what [`wanted`] asks for,
+/// and to the whole table of a container told by one ([`more_table`]).
 fn grow(r: &mut Reader, at: u64, len: usize, head: Vec<u8>) -> std::io::Result<Vec<u8>> {
     let want = wanted(&head).min(len);
-    if want > head.len() {
-        r.read(at, want)
+    let mut head = if want > head.len() {
+        r.read(at, want)?
     } else {
-        Ok(head)
+        head
+    };
+    while let Some(want) = more_table(&head, len) {
+        head = r.read(at, want)?;
     }
+    Ok(head)
+}
+
+/// How many first bytes a file of `len` starting as `head` takes to tell a container by its table
+/// ([`container::table_len`]), when that is more than `head`.
+fn more_table(head: &[u8], len: usize) -> Option<usize> {
+    container::table_len(head).filter(|&want| want > head.len() && want <= len)
+}
+
+/// [`detect_bytes`] for an entry or a member without a name, and the containers a table tells
+/// (`head` holding it, [`more_table`]).
+fn told(head: &[u8], tail: &[u8], len: u64) -> Option<FileKind> {
+    if container::table_len(head).is_some_and(|n| n <= head.len())
+        && let Some(kind) = container::detect_file(head, len, None, None, tail)
+        && let Some(kind) = container_kind(kind, head, len)
+    {
+        return Some(kind);
+    }
+    detect_bytes("", head, tail, len)
 }
 
 fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
@@ -897,7 +924,7 @@ fn sub_kind(r: &mut Reader, base: u64, sub: &Sub) -> std::io::Result<SubKind> {
     } else {
         r.read(at + (len - TAIL) as u64, TAIL)?
     };
-    Ok(detect_bytes("", &head, &tail, len as u64)
+    Ok(told(&head, &tail, len as u64)
         .map(known)
         .unwrap_or_default())
 }
@@ -925,9 +952,15 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, claim: Claim) -> std::io::Result
             plain => plain,
         }
     };
-    let Some(plain) = plain else {
+    let Some(mut plain) = plain else {
         return Ok(None);
     };
+    while let Some(want) = more_table(&plain, size) {
+        match unpacked(r, at, len, &claim, want)? {
+            Some(more) if more.len() > plain.len() => plain = more,
+            _ => break,
+        }
+    }
     if let Some(p) = pack_head(&plain, size) {
         let view = unpacked(r, at, len, &claim, PACK_VIEW)?.unwrap_or(plain);
         let padding = container::padding_of(p.members.iter().map(|m| m.start as u64));
@@ -960,11 +993,7 @@ fn lz_kind(r: &mut Reader, at: u64, len: usize, claim: Claim) -> std::io::Result
     } else {
         &[]
     };
-    let kind = match sound_inside(
-        detect_bytes("", &plain, tail, size as u64),
-        &plain,
-        size as u64,
-    ) {
+    let kind = match sound_inside(wrap, told(&plain, tail, size as u64), &plain, size as u64) {
         Some(kind) => packed(kind, wrap),
         // only its head was looked at: a false LZ10 stays unknown, never a wrong kind
         None if wrap == Wrap::Lz10 && !whole => return Ok(None),
@@ -1060,7 +1089,7 @@ fn member_kind(head: &[u8], last: &[u8], size: usize, align: usize) -> Option<Fi
             (named && length == size - pad).then_some((bytes, length))
         });
     let (tail, len) = footer.unwrap_or((&last[last.len().saturating_sub(TAIL)..], size));
-    detect_bytes("", head, tail, len as u64)
+    told(head, tail, len as u64)
 }
 
 /// A pack's kind and its members' (each told by `member`), unless the members would pass the
@@ -2015,6 +2044,48 @@ mod tests {
             .unwrap()
             .kinds;
         assert_eq!(k.entries[0][0].members[0].kind, None);
+    }
+
+    /// The Pokémon games keep their models' packs as entries of their own, raw or packed.
+    #[test]
+    fn gf_model_packs_open_wherever_they_lie_in_a_garc() {
+        use citrustool_archive::testing::gf_model_bytes;
+        let texture = b"\x13\x12\x04\x15\x01\0\0\0texture\0".to_vec();
+        let big = vec![7u8; 0x4_0000];
+        let small = gf_model_bytes([&[("m", &[7; 9])], &[("cup", &texture)], &[], &[], &[]]);
+        let large = gf_model_bytes([&[("m", &big)], &[("cup", &texture)], &[], &[], &[]]);
+        // a table longer than a head: many textures, their names last
+        let names: Vec<String> = (0..600)
+            .map(|i| format!("a_texture_{i:04}_of_many"))
+            .collect();
+        let list: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &[1u8, 2][..])).collect();
+        let many = gf_model_bytes([&[("m", &[7; 9])], &list, &[], &[], &[]]);
+        for (pack, n) in [(small, 2), (large, 2), (many, 601)] {
+            let inside = pack_bytes(b"PC", 0x80, &[&pack, &cstm()]);
+            let garc = garc_bytes(
+                0x0400,
+                4,
+                &[
+                    one(pack.clone()),
+                    one(lz11::compress(&pack)),
+                    one(inside.clone()),
+                    one(lz11::compress(&inside)),
+                ],
+            );
+            let (_f, project) = project_with(&garc);
+            archive_kinds(&project, GARC, &Cancel::default()).unwrap();
+            let tree = tree(&project);
+            let says = format!("GF model pack, {n} members");
+            for at in ["::0000", "::0001", "::0002::0", "::0003::0"] {
+                let path = format!("{GARC}{at}");
+                let node = find(&tree, &path).unwrap_or_else(|| panic!("no {path}"));
+                let kind = node.kind.as_ref().map(FileKind::describe);
+                let kind = kind.unwrap_or_else(|| panic!("{path} has no kind"));
+                assert!(kind.starts_with(&says), "{path}: {kind}");
+                let found = crate::front::files::flatten(&node.children).len();
+                assert!(found >= n, "{path}: {found} members");
+            }
+        }
     }
 
     #[test]

@@ -451,3 +451,24 @@ pub fn gf_text(lines: &[&str]) -> Vec<u8> {
     out.extend(data);
     out
 }
+
+/// A parameter table of `rows` and `columns` (names) whose cells of kind `kind` are `cells`, row by
+/// row; the smallest and largest values are 0 and 9.
+pub fn table_bytes(kind: u32, rows: &[&str], columns: &[&str], cells: &[Vec<u8>]) -> Vec<u8> {
+    assert_eq!(cells.len(), rows.len() * columns.len());
+    let mut b = Vec::new();
+    for v in [kind, rows.len() as u32, columns.len() as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    for name in rows.iter().chain(columns) {
+        let at = b.len();
+        b.extend(name.as_bytes());
+        b.resize(at + 32, 0);
+    }
+    for _ in columns {
+        b.extend(0f32.to_le_bytes());
+        b.extend(9f32.to_le_bytes());
+    }
+    b.extend(cells.concat());
+    b
+}

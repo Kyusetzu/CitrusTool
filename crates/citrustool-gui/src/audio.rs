@@ -385,13 +385,13 @@ impl AudioPane {
         }
     }
 
-    /// Samples per block of the open stream, as its header says (`None` for anything else).
-    pub fn block_samples(&self) -> Option<u32> {
+    /// Samples between the places the open stream's loop may start at (`None` for anything else).
+    pub fn loop_step(&self) -> Option<u32> {
         self.open
             .as_ref()?
             .facts
             .as_ref()
-            .and_then(citrustool::front::audio::block_samples)
+            .and_then(citrustool::front::audio::loop_step)
     }
 
     /// Whether track `t` of the selected item is listened to.

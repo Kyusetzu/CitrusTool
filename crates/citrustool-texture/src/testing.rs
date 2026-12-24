@@ -96,6 +96,116 @@ pub fn cgfx_bytes(textures: &[(&str, usize, usize, Format, u32)], refs: &[&str])
     b
 }
 
+/// A GF texture `name` whose pixels count up.
+pub fn gftex_bytes(
+    name: &str,
+    width: usize,
+    height: usize,
+    format: Format,
+    levels: u32,
+) -> Vec<u8> {
+    const CODES: [(u16, Format); 14] = [
+        (0x02, Format::Rgb565),
+        (0x03, Format::Rgb8),
+        (0x04, Format::Rgba8),
+        (0x16, Format::Rgba4),
+        (0x17, Format::Rgba5551),
+        (0x23, Format::La8),
+        (0x24, Format::Hilo8),
+        (0x25, Format::L8),
+        (0x26, Format::A8),
+        (0x27, Format::La4),
+        (0x28, Format::L4),
+        (0x29, Format::A4),
+        (0x2A, Format::Etc1),
+        (0x2B, Format::Etc1A4),
+    ];
+    let code = CODES.iter().find(|c| c.1 == format).unwrap().0;
+    let size = crate::pica::data_size(format, width, height, levels);
+    let mut b = Vec::new();
+    for v in [0x1504_1213, 1] {
+        b.extend(u32::to_le_bytes(v));
+    }
+    b.extend(b"texture\0");
+    for v in [size as u32 + 0x68, u32::MAX, size as u32, 0, 0, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(name.as_bytes());
+    b.resize(0x68, 0);
+    for v in [width as u16, height as u16, code, levels as u16] {
+        b.extend(v.to_le_bytes());
+    }
+    b.resize(0x80, 0xFF);
+    b.extend((0..size).map(|k| k as u8));
+    b
+}
+
+/// A CTPK of textures (source path, width, height, format, levels) whose pixels count up, laid out
+/// by the packing tool's rules.
+pub fn ctpk_bytes(textures: &[(&str, usize, usize, Format, u32)]) -> Vec<u8> {
+    let crc = |name: &str| {
+        !name.bytes().fold(!0u32, |c, b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())
+            })
+        })
+    };
+    let n = textures.len();
+    let levels: usize = textures.iter().map(|t| t.4 as usize).sum();
+    let names_at = 0x20 * (n + 1) + 4 * levels;
+    let mut names = Vec::new();
+    let mut hashes = Vec::new();
+    let (mut entries, mut sizes, mut options, mut data) = (vec![], vec![], vec![], vec![]);
+    for (i, (name, width, height, format, count)) in textures.iter().enumerate() {
+        while data.len() % 0x80 != 0 {
+            data.push(0);
+        }
+        let size = crate::pica::data_size(*format, *width, *height, *count);
+        let code = (0..14)
+            .find(|&c| Format::from_pica(c) == Some(*format))
+            .unwrap();
+        for v in [names_at + names.len(), size, data.len(), code as usize] {
+            entries.extend((v as u32).to_le_bytes());
+        }
+        entries.extend((*width as u16).to_le_bytes());
+        entries.extend((*height as u16).to_le_bytes());
+        entries.extend([*count as u8, 2, 0, 0]);
+        let at = (0x20 * (n + 1) + sizes.len()) / 4;
+        entries.extend((at as u32).to_le_bytes());
+        entries.extend(0u32.to_le_bytes());
+        for level in 0..*count {
+            let (w, h) = crate::pica::level_size(*width, *height, level);
+            sizes.extend(((w * h * format.bits() / 8) as u32).to_le_bytes());
+        }
+        names.extend(name.bytes().chain([0]));
+        hashes.push((crc(name), i as u32));
+        options.extend([code as u8, *count as u8, 1, 8]);
+        data.extend((0..size).map(|k| k as u8));
+    }
+    while names.len() % 4 != 0 {
+        names.push(0);
+    }
+    hashes.sort_unstable();
+    let hash_at = names_at + names.len();
+    let start = (hash_at + 12 * n).next_multiple_of(0x80);
+    let mut b = b"CTPK\x01\x00".to_vec();
+    b.extend((n as u16).to_le_bytes());
+    for v in [start, data.len(), hash_at, hash_at + 8 * n, 0, 0] {
+        b.extend((v as u32).to_le_bytes());
+    }
+    b.extend(entries);
+    b.extend(sizes);
+    b.extend(names);
+    for (crc, i) in hashes {
+        b.extend(crc.to_le_bytes());
+        b.extend(i.to_le_bytes());
+    }
+    b.extend(options);
+    b.resize(start, 0);
+    b.extend(data);
+    b
+}
+
 /// A BCLIM of `width`×`height` (stored padded to powers of two) whose pixels count up.
 pub fn clim_bytes(width: u16, height: u16, format: Format) -> Vec<u8> {
     let pad = |v: u16| (v.max(8) as usize).next_power_of_two();

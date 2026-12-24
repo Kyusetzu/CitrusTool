@@ -349,7 +349,7 @@ enum TextureCommand {
         /// The folder to write (new or empty)
         #[arg(short, long, value_name = "FOLDER")]
         output: PathBuf,
-        /// Only files whose project-relative path starts with this
+        /// Only this file, folder or container (project-relative; GARC archives only when named here)
         #[arg(long, value_name = "PATH")]
         only: Option<String>,
         /// Only files changed since unpacking
@@ -440,11 +440,12 @@ enum FontCommand {
 
 #[derive(Subcommand)]
 enum LayoutCommand {
-    /// The archives with layouts, or with ARCHIVE the layouts in it
+    /// The archives with layouts (`citrustool files` tells what lies in a GARC), or with ARCHIVE the
+    /// layouts in it
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// An archive (project-relative path)
+        /// An archive (project-relative path), or one inside it: file::inner
         #[arg(value_name = "ARCHIVE")]
         archive: Option<String>,
     },
@@ -452,7 +453,7 @@ enum LayoutCommand {
     Panes {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// A layout: archive::path/in/it.bclyt
+        /// A layout: archive::path/in/it.bclyt, as `list` shows it
         #[arg(value_name = "LAYOUT")]
         layout: String,
     },
@@ -571,7 +572,7 @@ enum HexCommand {
 
 #[derive(Subcommand)]
 enum PlainCommand {
-    /// The plain text files
+    /// The plain text files, and the parameter tables (shown and set as CSV)
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
@@ -1080,7 +1081,7 @@ enum TextCommand {
     /// Conversation flows (MSBF): their nodes and where they go
     #[command(subcommand)]
     Flow(FlowCommand),
-    /// Plain text files: loose `.txt` and packed XML
+    /// Plain text files: loose `.txt`, packed XML, and parameter tables as CSV
     #[command(subcommand)]
     Plain(PlainCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply

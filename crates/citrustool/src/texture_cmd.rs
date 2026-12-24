@@ -111,7 +111,7 @@ pub fn restore_texture(dir: &Path, file: &str) -> Result<String> {
         dir,
         file,
         "CitrusTool-Texture",
-        || project.restore(file),
+        || crate::front::texture::restore(&project, file),
     )?)
 }
 

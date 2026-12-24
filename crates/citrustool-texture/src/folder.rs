@@ -4,10 +4,11 @@
 //! whose pixels differ from that hash. A BCH cube texture is six PNGs, `<name>.+x.png` …
 //! `<name>.-z.png` in register order 0x085–0x08A, each imported by itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
+use citrustool_archive::address;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -19,9 +20,9 @@ use crate::project::{TextureEntry, TextureProject};
 pub const MANIFEST: &str = "textures.toml";
 
 /// Which textures an export takes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
-    /// Only files whose project-relative path starts with this.
+    /// Only this file or the files below this folder or container (project-relative).
     pub prefix: Option<String>,
     /// Only files changed since unpacking.
     pub only_changed: bool,
@@ -36,6 +37,9 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inner: Option<String>,
     name: String,
+    /// The texture's place in its file, where another one has its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
     width: usize,
     height: usize,
     format: Format,
@@ -58,6 +62,10 @@ pub struct ExportReport {
     pub textures: usize,
     /// Files that could not be read, and why.
     pub skipped: Vec<(String, String)>,
+    /// GARCs an export without a filter left out: it goes into one only when its filter names it,
+    /// a folder around it or a member of it, or asks for what changed (a game may keep all its
+    /// files in them).
+    pub garcs_left: usize,
 }
 
 /// What an import found, or did.
@@ -215,10 +223,26 @@ fn manifest_path(folder: &Path) -> PathBuf {
     folder.join(MANIFEST)
 }
 
-/// Whether `path` is `prefix` or below it, whole path parts only.
+/// Whether `path` is `prefix` or below it (in that folder or that container), whole path parts
+/// only. A GARC's entry (the first segment behind the file) reads as in every address: `::1` and
+/// `::0001.0` are `::0001`.
 fn below(path: &str, prefix: &str) -> bool {
-    let prefix = prefix.trim_end_matches('/');
-    path == prefix || path.starts_with(&format!("{prefix}/"))
+    let prefix = prefix.trim_end_matches(['/', ':']);
+    let mut path = path.split(address::JOIN);
+    let mut wanted = prefix.split(address::JOIN).enumerate().peekable();
+    while let Some((i, want)) = wanted.next() {
+        let Some(part) = path.next() else {
+            return false;
+        };
+        let last = wanted.peek().is_none();
+        let entry = |s: &str| address::garc_entry(s).filter(|_| i == 1);
+        let same = part == want || entry(want).is_some_and(|e| entry(part) == Some(e));
+        let under = || last && part.strip_prefix(want).is_some_and(|r| r.starts_with('/'));
+        if !same && !under() {
+            return false;
+        }
+    }
+    true
 }
 
 impl Filter {
@@ -227,6 +251,18 @@ impl Filter {
         self.prefix.as_ref().is_none_or(|p| below(&file.path, p))
             && self.romfs.as_ref().is_none_or(|r| below(romfs, r))
             && (!self.only_changed || file.changed)
+    }
+
+    /// Whether the export goes into the GARC `path` (`changed` when it was): the filter names it,
+    /// a folder around it or a member of it, or asks for what changed.
+    fn enters(&self, path: &str, changed: impl FnOnce() -> bool) -> bool {
+        let romfs = path.split_once("/romfs/").map_or("", |(_, r)| r);
+        let near = |path: &str, want: &String| below(path, want) || below(want, path);
+        let named = self.prefix.is_some() || self.romfs.is_some();
+        (named || self.only_changed)
+            && self.prefix.as_ref().is_none_or(|p| near(path, p))
+            && self.romfs.as_ref().is_none_or(|r| near(romfs, r))
+            && (!self.only_changed || changed())
     }
 }
 
@@ -256,7 +292,12 @@ pub fn export(
     let mut report = ExportReport::default();
     let mut manifest = Manifest::default();
     let mut used = std::collections::HashSet::new();
-    for file in project.files() {
+    let (inside, left) =
+        project.garc_files(&|path, changed| filter.enters(path, changed), cancel)?;
+    if *filter == Filter::default() {
+        report.garcs_left = left;
+    }
+    for file in project.files_until(cancel)?.into_iter().chain(inside) {
         if cancel.is_cancelled() {
             return Err(TextureError::Cancelled);
         }
@@ -283,7 +324,12 @@ pub fn export(
             .map(|(entry, _)| all.get_mut(entry.index).and_then(Option::take))
             .collect();
         report.files += 1;
+        let mut names = BTreeMap::new();
+        for (e, _) in &images {
+            *names.entry((e.inner.clone(), e.name.clone())).or_insert(0) += 1;
+        }
         for ((entry, image), faces) in images.into_iter().zip(cubes) {
+            let twin = names[&(entry.inner.clone(), entry.name.clone())] > 1;
             // a cube texture is six PNGs, one per face; a plain one is one
             let parts: Vec<(Option<usize>, Rgba)> = match faces {
                 Some(faces) => faces
@@ -322,6 +368,7 @@ pub fn export(
                     file: entry.file.clone(),
                     inner: entry.inner.clone(),
                     name: entry.name.clone(),
+                    index: twin.then_some(entry.index),
                     width: entry.width,
                     height: entry.height,
                     format: entry.format,
@@ -406,15 +453,33 @@ pub fn import(
         let list = entries
             .entry(record.file.clone())
             .or_insert_with(|| project.entries(&record.file).map_err(|e| e.to_string()));
-        let entry = match list {
+        let named = match list {
             Ok(list) => list
                 .iter()
-                .find(|e| e.name == record.name && e.inner == record.inner)
-                .cloned(),
+                .filter(|e| e.name == record.name && e.inner == record.inner),
             Err(err) => {
                 report.refused.push((record.png.clone(), err.clone()));
                 continue;
             }
+        };
+        let twins: Vec<_> = named.collect();
+        let entry = match (twins.as_slice(), record.index) {
+            ([one], _) => Some((*one).clone()),
+            ([_, _, ..], None) => {
+                let why = format!(
+                    "{} has {} textures {}, and this folder does not say which it is: export again",
+                    record.file,
+                    twins.len(),
+                    record.name
+                );
+                report.refused.push((record.png.clone(), why));
+                continue;
+            }
+            (all, index) => all
+                .iter()
+                .find(|e| Some(e.index) == index)
+                .copied()
+                .cloned(),
         };
         let Some(entry) = entry else {
             report.refused.push((
@@ -441,27 +506,75 @@ pub fn import(
             .push((k, entry, record.face, image));
     }
     if apply {
-        for (file, list) in changes {
+        let mut queue = VecDeque::from(batches(changes));
+        while let Some(mut list) = queue.pop_front() {
             if cancel.is_cancelled() {
+                save_manifest(folder, &manifest)?;
                 return Err(TextureError::Cancelled);
             }
-            let parts: Vec<(TextureEntry, Option<usize>, Rgba)> = list
+            let parts: Vec<_> = list
                 .iter()
-                .map(|(_, e, f, i)| (e.clone(), *f, i.clone()))
+                .map(|(file, list)| {
+                    let parts = list.iter().map(|(_, e, f, i)| (e.clone(), *f, i.clone()));
+                    (file.clone(), parts.collect::<Vec<_>>())
+                })
                 .collect();
-            if let Err(err) = project.replace_faces(&file, &parts) {
-                // what was written stays recorded, so the next import does not count it again
-                save_manifest(folder, &manifest)?;
-                return Err(err);
+            let written = match parts.as_slice() {
+                [(file, parts)] => project.replace_faces(file, parts).map(|_| 1),
+                several => project.replace_in(several, cancel),
+            };
+            let done = match written {
+                Ok(done) => done,
+                Err(err) => {
+                    // what was written stays recorded, so the next import does not count it again
+                    save_manifest(folder, &manifest)?;
+                    return Err(err);
+                }
+            };
+            let rest = list.split_off(done);
+            if !rest.is_empty() {
+                queue.push_front(rest);
             }
-            for (k, _, _, image) in &list {
-                manifest.textures[*k].hash = hash(image);
+            for (file, list) in list {
+                for (k, _, _, image) in &list {
+                    manifest.textures[*k].hash = hash(image);
+                }
+                report.written.push(file);
             }
-            report.written.push(file);
         }
         save_manifest(folder, &manifest)?;
     }
     Ok(report)
+}
+
+/// The pixels of one batch of an import, at most (a file with more is one of its own).
+const BATCH: usize = 1 << 26;
+
+/// `changes` by what is written at once: the files inside one archive together, so it is written
+/// once, and any other file alone.
+fn batches(changes: BTreeMap<String, Vec<Change>>) -> Vec<Vec<(String, Vec<Change>)>> {
+    let mut out: Vec<Vec<(String, Vec<Change>)>> = Vec::new();
+    let mut held = 0;
+    for (file, list) in changes {
+        let pixels: usize = list.iter().map(|c| c.3.pixels.len()).sum();
+        let last = out.last_mut().filter(|batch| {
+            let top = address::top(&file);
+            // an archive with images of its own is a file too, and written alone
+            let first = &batch[0].0;
+            top != file && first != top && address::top(first) == top && held + pixels <= BATCH
+        });
+        match last {
+            Some(batch) => {
+                batch.push((file, list));
+                held += pixels;
+            }
+            None => {
+                out.push(vec![(file, list)]);
+                held = pixels;
+            }
+        }
+    }
+    out
 }
 
 fn save_manifest(folder: &Path, manifest: &Manifest) -> Result<(), TextureError> {
@@ -668,6 +781,259 @@ mod tests {
         };
         let report = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
         assert_eq!(report.files, 1);
+    }
+
+    /// A game's GARCs hold thousands of textures: an export goes into one it is asked about.
+    #[test]
+    fn a_garc_is_exported_when_the_filter_names_it() {
+        use citrustool_archive::testing::{garc_bytes, gf_model_bytes};
+        let tex = |name| crate::testing::gftex_bytes(name, 8, 8, Format::Rgba8, 1);
+        let (cup, ball) = (tex("cup.tga"), tex("ball.tga"));
+        let pack = gf_model_bytes([&[("m", &[7; 9])], &[("cup", &cup)], &[], &[], &[]]);
+        let garc = garc_bytes(0x0400, 4, &[vec![(0, pack, 0)], vec![(0, ball, 0)]]);
+        let dir = crate::testing::project_with(&[
+            ("0000/romfs/a/0/0/1", garc.clone()),
+            ("0000/romfs/a/0/0/2", garc),
+        ]);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let run = |filter: Filter| {
+            let out = tempfile::tempdir().unwrap();
+            let report = export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+            assert!(report.skipped.is_empty(), "{report:?}");
+            ((report.textures, report.garcs_left), out)
+        };
+        let prefix = |p: &str| Filter {
+            prefix: Some(p.into()),
+            ..Filter::default()
+        };
+        assert_eq!(run(Filter::default()).0, (0, 2));
+        assert_eq!(run(prefix("0000/romfs/a/0/0/1")).0, (2, 0));
+        assert_eq!(run(prefix("0000/romfs/a")).0, (4, 0));
+        assert_eq!(run(prefix("0000/romfs/a/0/0/1::0001")).0, (1, 0));
+        assert_eq!(run(prefix("0000/romfs/a/0/0/1::0000")).0, (1, 0));
+        for spelt in ["::1", "::0001.0", "::0001::"] {
+            let filter = prefix(&format!("0000/romfs/a/0/0/1{spelt}"));
+            assert_eq!(run(filter).0, (1, 0), "{spelt}");
+        }
+        // stopped before anything is unpacked
+        let stop = Cancel::default();
+        stop.cancel();
+        let all = prefix("0000/romfs/a");
+        let out = tempfile::tempdir().unwrap();
+        let stopped = export(&project, &all, out.path(), &stop);
+        assert!(matches!(stopped, Err(TextureError::Cancelled)));
+        assert!(matches!(
+            project.files_until(&stop),
+            Err(TextureError::Cancelled)
+        ));
+        let folder = Filter {
+            romfs: Some("a/0/0/2".into()),
+            ..Filter::default()
+        };
+        assert_eq!(run(folder).0, (2, 0));
+        let changed = || Filter {
+            only_changed: true,
+            ..Filter::default()
+        };
+        assert_eq!(run(changed()).0, (0, 0));
+        // one PNG changed: imported, and now what changed
+        let (_, out) = run(prefix("0000/romfs/a/0/0/1"));
+        let png = out
+            .path()
+            .join("0000/romfs/a/0/0/1__0000__textures/cup/cup.png");
+        let mut red = Rgba::new(8, 8);
+        red.pixels.fill([255, 0, 0, 255]);
+        write_png(&png, &red).unwrap();
+        let done = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!((done.changes.len(), done.unchanged), (1, 1), "{done:?}");
+        assert_eq!(run(changed()).0, (1, 0));
+    }
+
+    /// Several textures of one archive go back in one write of it, and each file alone.
+    #[test]
+    fn textures_of_one_archive_are_written_together() {
+        use citrustool_archive::testing::garc_bytes;
+        let tex = |name| crate::testing::gftex_bytes(name, 8, 8, Format::Rgba8, 1);
+        let garc = garc_bytes(
+            0x0400,
+            4,
+            &[
+                vec![(0, tex("a.tga"), 0)],
+                vec![(0, tex("b.tga"), 0)],
+                vec![(0, tex("c.tga"), 0)],
+            ],
+        );
+        let (one, two) = ("0000/romfs/a/0/0/1", "0000/romfs/a/0/0/2");
+        let dir = crate::testing::project_with(&[(one, garc.clone()), (two, garc)]);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let filter = Filter {
+            prefix: Some("0000/romfs/a".into()),
+            ..Filter::default()
+        };
+        export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        let mut red = Rgba::new(8, 8);
+        red.pixels.fill([255, 0, 0, 255]);
+        let text = std::fs::read_to_string(out.path().join(MANIFEST)).unwrap();
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+        let mut list = BTreeMap::new();
+        for (k, r) in manifest.textures.iter().enumerate() {
+            if !r.name.starts_with('b') {
+                write_png(&out.path().join(&r.png), &red).unwrap();
+                let entry = project.entries(&r.file).unwrap().remove(0);
+                list.insert(r.file.clone(), vec![(k, entry, None, red.clone())]);
+            }
+        }
+        let batches: Vec<usize> = batches(list).iter().map(Vec::len).collect();
+        assert_eq!(batches, [2, 2]);
+        let done = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!((done.written.len(), done.unchanged), (4, 2), "{done:?}");
+        for garc in [one, two] {
+            for (k, new) in [(0, true), (1, false), (2, true)] {
+                let at = format!("{garc}::{k:04}");
+                let (_, image) = project.images(&at).unwrap().remove(0);
+                assert_eq!(image == red, new, "{at}");
+                assert_eq!(project.changed(&at), new, "{at}");
+            }
+        }
+        let again = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!((again.changes.len(), again.unchanged), (0, 6));
+    }
+
+    fn red() -> Rgba {
+        let mut red = Rgba::new(8, 8);
+        red.pixels.fill([255, 0, 0, 255]);
+        red
+    }
+
+    /// Paints every exported picture red, imports the folder and says how much that wrote.
+    fn all_red(files: &[(&str, Vec<u8>)], only: Option<&str>) -> (tempfile::TempDir, ImportReport) {
+        let dir = crate::testing::project_with(files);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let filter = Filter {
+            prefix: only.map(str::to_string),
+            ..Filter::default()
+        };
+        export(&project, &filter, out.path(), &Cancel::default()).unwrap();
+        let text = std::fs::read_to_string(out.path().join(MANIFEST)).unwrap();
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+        for r in &manifest.textures {
+            write_png(&out.path().join(&r.png), &red()).unwrap();
+        }
+        let done = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert!(done.refused.is_empty(), "{done:?}");
+        for r in &manifest.textures {
+            let images = project.images(&r.file).unwrap();
+            assert!(images.iter().all(|(_, i)| *i == red()), "{}", r.file);
+        }
+        // the folder knows what it wrote
+        let again = import(&project, out.path(), false, &Cancel::default()).unwrap();
+        assert_eq!((again.changes.len(), again.refused.len()), (0, 0));
+        (dir, done)
+    }
+
+    /// An archive with pictures of its own beside texture files is written as a file, then once
+    /// for its members.
+    #[test]
+    fn an_archive_with_its_own_pictures_and_its_members_go_in() {
+        let model = crate::testing::cgfx_bytes(&[("t", 8, 8, Format::Rgba8, 1)], &[]);
+        let darc = crate::testing::darc_bytes(&[
+            (
+                "timg/a.bclim",
+                crate::testing::clim_bytes(8, 8, Format::Rgba8),
+            ),
+            ("m.bcres", model.clone()),
+            ("n.bcres", model.clone()),
+        ]);
+        let (_dir, done) = all_red(
+            &[("0000/romfs/ui.arc", darc), ("0000/romfs/z.bcres", model)],
+            None,
+        );
+        assert_eq!(done.written.len(), 4, "{done:?}");
+    }
+
+    /// What does not fit in memory together goes in one after the other: 44 MiB in a container
+    /// inside another.
+    #[test]
+    fn a_big_container_inside_another_takes_its_changes_one_by_one() {
+        use citrustool_archive::testing::sarc_bytes;
+        let mut model = crate::testing::cgfx_bytes(&[("t", 8, 8, Format::Rgba8, 1)], &[]);
+        model.resize(4 << 20, 0);
+        let names: Vec<String> = (0..11).map(|i| format!("{i:02}.bcres")).collect();
+        let list: Vec<(&str, &[u8])> = names.iter().map(|n| (&n[..], &model[..])).collect();
+        let inner = sarc_bytes(false, 0x80, &list);
+        let outer = sarc_bytes(false, 0x80, &[("in.sarc", &inner)]);
+        let (_dir, done) = all_red(&[("0000/romfs/x.sarc", outer)], None);
+        assert_eq!(done.written.len(), 11, "{done:?}");
+    }
+
+    /// Only so much is held in memory at a time: 68 MiB of changed files take two writes.
+    #[test]
+    fn many_big_files_of_one_archive_go_in_by_parts() {
+        use citrustool_archive::testing::garc_bytes;
+        let mut model = crate::testing::cgfx_bytes(&[("t", 8, 8, Format::Rgba8, 1)], &[]);
+        model.resize(4 << 20, 0);
+        let garc = garc_bytes(0x0400, 4, &vec![vec![(0, model, 0)]; 17]);
+        let path = "0000/romfs/a/0/0/1";
+        let (dir, done) = all_red(&[(path, garc)], Some(path));
+        assert_eq!(done.written.len(), 17, "{done:?}");
+        // asked for all of them, a write says how many it took
+        let project = TextureProject::open(dir.path()).unwrap();
+        let mut blue = red();
+        blue.pixels.fill([0, 0, 255, 255]);
+        let change = |f: &String| {
+            let entry = project.entries(f).unwrap().remove(0);
+            (f.clone(), vec![(entry, None, blue.clone())])
+        };
+        let files: Vec<_> = done.written.iter().map(change).collect();
+        assert_eq!(project.replace_in(&files, &Cancel::default()).unwrap(), 16);
+        let is_blue = |f: &str| project.images(f).unwrap()[0].1 == blue;
+        assert!(is_blue(&files[15].0) && !is_blue(&files[16].0));
+    }
+
+    #[test]
+    fn of_two_textures_of_one_name_in_a_banner_the_right_one_changes() {
+        let twins = [("dup", 8, 8, Format::Rgba8, 1); 2];
+        let part = crate::lz11::compress(&crate::testing::cgfx_bytes(&twins, &[]));
+        let path = "0000/exefs/banner.bin";
+        let banner = crate::testing::cbmd_bytes(&[(0, part)], &[9; 32]);
+        let dir = crate::testing::project_with(&[(path, banner)]);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        export(&project, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        let text = std::fs::read_to_string(out.path().join(MANIFEST)).unwrap();
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+        write_png(&out.path().join(&manifest.textures[1].png), &red()).unwrap();
+        import(&project, out.path(), true, &Cancel::default()).unwrap();
+        let images = project.images(path).unwrap();
+        assert!(images[0].1 != red() && images[1].1 == red());
+    }
+
+    #[test]
+    fn of_two_textures_of_one_name_the_right_one_changes() {
+        let twins = [("dup", 8, 8, Format::Rgba8, 1); 2];
+        let path = "0000/romfs/m.bcres";
+        let dir =
+            crate::project::tests::project_with(&[(path, crate::testing::cgfx_bytes(&twins, &[]))]);
+        let project = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        export(&project, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        let mut red = Rgba::new(8, 8);
+        red.pixels.fill([255, 0, 0, 255]);
+        write_png(&out.path().join(path).join("dup~2.png"), &red).unwrap();
+        // a folder of an older version does not say which of the two it means
+        let manifest = manifest_path(out.path());
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("index = 1"), "{text}");
+        std::fs::write(&manifest, text.replace("index = ", "was = ")).unwrap();
+        let old = import(&project, out.path(), true, &Cancel::default()).unwrap();
+        assert_eq!((old.changes.len(), old.refused.len()), (0, 1));
+        assert!(old.refused[0].1.contains("2 textures dup"), "{old:?}");
+        std::fs::write(&manifest, text).unwrap();
+        import(&project, out.path(), true, &Cancel::default()).unwrap();
+        let images = project.images(path).unwrap();
+        assert!(images[0].1 != red && images[1].1 == red);
     }
 
     #[test]

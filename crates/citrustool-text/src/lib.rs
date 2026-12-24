@@ -19,6 +19,7 @@ pub mod profile;
 pub mod project;
 pub mod search;
 pub mod section;
+pub mod table;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::AudioError;
 use crate::edit::Edit;
 use crate::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
-use crate::wav;
+use crate::{cstm, wav};
 
 /// The manifest's file name in an export folder.
 pub const MANIFEST: &str = "audio.toml";
@@ -332,7 +332,9 @@ pub fn import(
     let mut report = ImportReport::default();
     type Change = (usize, AudioItem, crate::wav::Audio, String, Placement);
     let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
-    let mut items: BTreeMap<String, Result<Vec<AudioItem>, String>> = BTreeMap::new();
+    // each file's items, and why no new stream like it can be written, if it is one
+    type Read = (Vec<AudioItem>, Option<String>);
+    let mut items: BTreeMap<String, Result<Read, String>> = BTreeMap::new();
     for (k, record) in manifest.items.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(AudioError::Cancelled);
@@ -369,11 +371,21 @@ pub fn import(
             report.unchanged += 1;
             continue;
         }
-        let list = items
-            .entry(record.file.clone())
-            .or_insert_with(|| project.items(&record.file).map_err(|e| e.to_string()));
+        let list = items.entry(record.file.clone()).or_insert_with(|| {
+            let (holder, bytes, list) = project
+                .read_items(&record.file)
+                .map_err(|e| e.to_string())?;
+            let why = (holder == Holder::Stream)
+                .then(|| cstm::writable(&bytes).err())
+                .flatten();
+            Ok((list, why.map(|e| e.to_string())))
+        });
         let item = match list {
-            Ok(list) => list
+            Ok((_, Some(why))) => {
+                report.refused.push((shown, why.clone()));
+                continue;
+            }
+            Ok((list, None)) => list
                 .iter()
                 .find(|i| match &record.wave {
                     Some(name) => i.wave.is_some() && &i.name == name,
@@ -622,6 +634,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A stream that is only read is refused by name, in the dry run too, and the rest goes in.
+    #[test]
+    fn a_stream_that_is_only_read_does_not_stop_an_import() {
+        let (dir, out, project) = exported();
+        let file = dir.path().join(STREAM);
+        let mut b = std::fs::read(&file).unwrap();
+        // it marks regions
+        b[0x10] = 4;
+        b[0x38..0x3A].copy_from_slice(&0x4003u16.to_le_bytes());
+        std::fs::write(&file, &b).unwrap();
+        let c = tone(4410, 44_100, 880.0, 8000.0);
+        for wav in ["stream/town.wav", "game/SE_WAVE/000.wav"] {
+            let to = out.path().join("0000/romfs/Sound").join(wav);
+            std::fs::write(&to, wav::write(44_100, std::slice::from_ref(&c), None)).unwrap();
+        }
+        for apply in [false, true] {
+            let r = import(&project, out.path(), apply, None, &Cancel::default()).unwrap();
+            assert_eq!((r.changes.len(), r.refused.len()), (1, 1), "{r:?}");
+            assert!(r.refused[0].0.ends_with("town.wav") && r.refused[0].1.contains("regions"));
+        }
+        assert!(project.changed(ARCHIVE));
+        assert_eq!(std::fs::read(&file).unwrap(), b);
     }
 
     #[test]

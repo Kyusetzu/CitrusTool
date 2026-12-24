@@ -8,6 +8,7 @@ pub mod bch;
 pub mod bch_write;
 pub mod bin;
 pub mod cgfx;
+pub mod div;
 pub mod export;
 pub mod gltf_in;
 pub mod image;

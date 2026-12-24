@@ -508,10 +508,9 @@ pub fn restore_text(
 ) -> Result<String> {
     let project = open(dir)?;
     // plain text files (.txt, packed XML) are no message files, so `find` does not know them
-    let plain = project
-        .plain_files()
-        .into_iter()
-        .find(|p| p == file.trim_start_matches("./"));
+    let plain = Some(file.trim_start_matches("./"))
+        .filter(|p| which.is_none() && (project.is_plain(p) || project.was_text(p)))
+        .map(str::to_string);
     // an archive whose messages Text changed is kept whole by Text: it goes back whole
     let kept_archive = which.is_none()
         && dir
@@ -781,12 +780,11 @@ pub fn run_plain_show(dir: &Path, file: &str) -> Result<()> {
 pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result<()> {
     let project = open(dir)?;
     let new = std::fs::read_to_string(text).map_err(|e| anyhow!("{}: {e}", text.display()))?;
-    let (now, encoding, _) = project.plain(file)?;
-    if now == new {
+    let (_, encoding, _) = project.plain(file)?;
+    // what the file cannot hold is refused before writing comes up
+    if !project.check_plain(file, &new)? {
         return print(format!("{file}: nothing changes\n"));
     }
-    // what the encoding cannot hold is refused before writing comes up
-    citrustool_text::plain::encode(&new, encoding)?;
     if !apply {
         return print(format!(
             "{file}: would change ({}). Nothing written; --apply writes it\n",

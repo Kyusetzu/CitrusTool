@@ -7,7 +7,9 @@ use crate::pica::{self, Format, Rgba};
 use std::collections::{HashMap, HashSet};
 
 const WHAT: &str = "BCFNT";
-const MAX_MAP_BLOCKS: usize = 256;
+/// How many characters the blocks of a map may ask for in all, those asked twice counted twice: far
+/// above any font's, with thousands of new characters in blocks of their own.
+const MAX_MAPPED: usize = 0x40_0000;
 
 fn bad(why: &str) -> TextureError {
     TextureError::format(WHAT, why)
@@ -64,37 +66,49 @@ impl FontWidths {
             cwdh = u32_at(b, cwdh + 4)? as usize;
         }
         let mut map = HashMap::new();
-        // far above any font's chains; each block can ask for a whole range
-        let mut blocks = 0;
-        while cmap != 0 && seen.insert(cmap) && blocks < MAX_MAP_BLOCKS {
-            blocks += 1;
+        // the game takes the first block whose range covers a character and asks no other, so
+        // what a later block says of it does not count
+        let mut covered = vec![false; 0x1_0000];
+        // each block can ask for a whole range
+        let mut mapped = 0;
+        while cmap != 0 && seen.insert(cmap) && mapped < MAX_MAPPED {
             let (start, end) = (u16_at(b, cmap)?, u16_at(b, cmap + 2)?);
             let body = cmap + 0xC;
+            let mut add = |c: u16, g: u16| {
+                if (start..=end).contains(&c) && !covered[usize::from(c)] {
+                    map.insert(c, g);
+                }
+            };
             match u16_at(b, cmap + 4)? {
                 0 => {
                     let first = u16_at(b, body)?;
                     for c in start..=end {
-                        map.insert(c, first.wrapping_add(c - start));
+                        add(c, first.wrapping_add(c - start));
                     }
                 }
                 1 => {
                     for c in start..=end {
                         let g = u16_at(b, body + 2 * usize::from(c - start))?;
                         if g != 0xFFFF {
-                            map.insert(c, g);
+                            add(c, g);
                         }
                     }
                 }
                 2 => {
                     let n = usize::from(u16_at(b, body)?);
+                    mapped += n;
                     for i in 0..n {
                         let p = body + 2 + 4 * i;
-                        map.insert(u16_at(b, p)?, u16_at(b, p + 2)?);
+                        add(u16_at(b, p)?, u16_at(b, p + 2)?);
                     }
                 }
                 other => {
                     return Err(TextureError::format(WHAT, format!("CMAP method {other}")));
                 }
+            }
+            if start <= end {
+                covered[usize::from(start)..=usize::from(end)].fill(true);
+                mapped += usize::from(end - start) + 1;
             }
             cmap = u32_at(b, cmap + 8)? as usize;
         }
@@ -400,7 +414,9 @@ fn add_sheet(b: &[u8], s: &Sheets) -> Result<Vec<u8>, TextureError> {
 }
 
 /// The font with a new character: its picture (a cell's size) in the next free cell, on a new sheet
-/// when there is none, and a block each for its widths and its code at the end of the file.
+/// when there is none, and a block each for its widths and its code at the end of the file. The code's
+/// block is linked before the others: fonts end their chain with a block that covers every code, and
+/// the game asks none behind it.
 pub fn add_character(
     b: &[u8],
     code: u16,
@@ -462,16 +478,16 @@ pub fn add_character(
     out.extend_from_slice(&glyph.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&[widths.left as u8, widths.glyph, widths.advance, 0]);
-    // the code
-    let link = last_link(&out, finf + 0x18, 8)?;
+    // the code, before the blocks there are
+    let first = u32_at(&out, finf + 0x18)?;
     let block = out.len();
-    put_u32(&mut out, link, block + 8)?;
+    put_u32(&mut out, finf + 0x18, block + 8)?;
     out.extend_from_slice(b"CMAP");
     out.extend_from_slice(&24u32.to_le_bytes());
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&first.to_le_bytes());
     out.extend_from_slice(&glyph.to_le_bytes());
     out.extend_from_slice(&[0, 0]);
     let total = out.len();
@@ -603,6 +619,79 @@ mod tests {
         assert_eq!(f.widths(1).advance, 8);
         assert_eq!(u32_at(&out, 0xC).unwrap() as usize, out.len());
         assert_eq!(u32_at(&out, 0x10).unwrap(), 6);
+    }
+
+    /// `b` with one more map block behind the others, as retail fonts have it: a sorted list of
+    /// (code, glyph) that covers every code.
+    fn with_list(b: &[u8], pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut out = b.to_vec();
+        out.resize(out.len().next_multiple_of(4), 0);
+        let finf = usize::from(u16_at(&out, 6).unwrap());
+        let mut link = finf + 0x18;
+        while u32_at(&out, link).unwrap() != 0 {
+            link = u32_at(&out, link).unwrap() as usize + 8;
+        }
+        let block = out.len();
+        put_u32(&mut out, link, block + 8).unwrap();
+        out.extend(b"CMAP");
+        out.extend(((0x16 + 4 * pairs.len()) as u32).to_le_bytes());
+        for v in [0, 0xFFFF, 2, 0, 0, 0, pairs.len() as u16] {
+            out.extend(v.to_le_bytes());
+        }
+        for (code, glyph) in pairs {
+            out.extend(code.to_le_bytes());
+            out.extend(glyph.to_le_bytes());
+        }
+        let total = out.len();
+        put_u32(&mut out, 0xC, total).unwrap();
+        out
+    }
+
+    /// The game asks the first block that covers a character and no other.
+    #[test]
+    fn a_character_is_looked_up_in_the_first_block_that_covers_it() {
+        let b = with_list(&font_bytes_of(0x41, 3), &[(0x42, 0), (0x50, 2)]);
+        let f = read(&b).unwrap();
+        assert_eq!(f.glyph(0x50), 2);
+        assert_eq!(f.glyph(0x42), 1, "the first block has it");
+        // a block behind the list is never asked
+        let dead = with_list(&b, &[(0x60, 1)]);
+        assert!(!read(&dead).unwrap().metrics.has('`'));
+    }
+
+    #[test]
+    fn a_new_character_comes_before_a_block_that_covers_every_code() {
+        let b = with_list(&font_bytes_of(0x41, 3), &[(0x50, 2)]);
+        let out = add_character(&b, 0x3042, &cell(), NEW).unwrap();
+        let f = read(&out).unwrap();
+        assert_eq!(f.glyph(0x3042), 3);
+        assert_eq!((f.glyph(0x41), f.glyph(0x50)), (0, 2), "the others stay");
+        let more = add_character(&out, 0x3044, &cell(), NEW).unwrap();
+        let f = read(&more).unwrap();
+        assert_eq!((f.glyph(0x3042), f.glyph(0x3044), f.glyph(0x50)), (3, 4, 2));
+    }
+
+    /// Hundreds of new characters, each with a block of its own before the font's: the font's stay.
+    #[test]
+    fn many_new_characters_leave_the_fonts_own_readable() {
+        let mut b = font_bytes(0x41);
+        let own = FontWidths::parse(&b).unwrap().map;
+        let finf = usize::from(u16_at(&b, 6).unwrap());
+        for code in 0x3000..0x3000 + 600u16 {
+            let first = u32_at(&b, finf + 0x18).unwrap();
+            let block = b.len();
+            put_u32(&mut b, finf + 0x18, block + 8).unwrap();
+            b.extend_from_slice(b"CMAP");
+            b.extend_from_slice(&24u32.to_le_bytes());
+            for v in [code, code, 0, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&first.to_le_bytes());
+            b.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        let map = FontWidths::parse(&b).unwrap().map;
+        assert_eq!(map.len(), own.len() + 600);
+        assert!(own.iter().all(|(c, g)| map.get(c) == Some(g)));
     }
 
     #[test]

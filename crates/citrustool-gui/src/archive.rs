@@ -61,8 +61,9 @@ pub fn read_entries_until(
 ) -> Result<Arrived, String> {
     let (mut nodes, read) =
         citrustool::front::archives::expand(project, path, cancel).map_err(|e| format!("{e:#}"))?;
-    // a hashed FARC's members show the names the project's name set knows
+    // a hashed FARC's members and a SARC's nameless ones show the names the project gives them
     citrustool::front::farc_names::show_in_kept(project, &mut nodes);
+    citrustool::front::sarc_names::show_in_kept(project, &mut nodes, cancel);
     let changed: BTreeSet<&str> = old
         .iter()
         .filter(|n| n.state != FileState::Unchanged)
@@ -159,21 +160,31 @@ pub fn read_containers(
 /// images to CitrusTool-Texture, streams, waves and sound archives to CitrusTool-Audio, messages
 /// to CitrusTool-Text.
 pub fn route(view: &mut FilesView, tree: &[FileNode]) {
-    route_nodes(
-        view,
-        flatten_all(tree).into_iter().filter(|(_, inside)| *inside),
-    );
+    let all = flatten_all(tree);
+    let loose: BTreeSet<&str> = all
+        .iter()
+        .filter(|(n, inside)| !inside && is_darc(n))
+        .map(|(n, _)| n.path.as_str())
+        .collect();
+    let inside = all.iter().filter(|(_, inside)| *inside).map(|(n, _)| *n);
+    route_nodes(view, inside, loose);
 }
 
-/// Routes `nodes` (each with whether it lies inside a container): the DARCs first, so their own
-/// images know whether the DARC went to a tool.
-fn route_nodes<'a>(view: &mut FilesView, nodes: impl Iterator<Item = (&'a FileNode, bool)>) {
-    let nodes: Vec<&FileNode> = nodes.map(|(n, _)| n).collect();
-    let (darcs, rest): (Vec<&FileNode>, Vec<&FileNode>) = nodes
-        .into_iter()
-        .partition(|n| n.kind.as_ref().is_some_and(|k| k.format == "DARC"));
-    for node in darcs.into_iter().chain(rest) {
-        route_one(view, node);
+fn is_darc(node: &FileNode) -> bool {
+    node.kind.as_ref().is_some_and(|k| k.format == "DARC")
+}
+
+/// Routes `nodes`, all inside containers: the DARCs first, so their own images know whether the
+/// DARC went to a tool. `darcs`: the DARCs among the files that hold them.
+fn route_nodes<'a>(
+    view: &mut FilesView,
+    nodes: impl Iterator<Item = &'a FileNode>,
+    mut darcs: BTreeSet<&'a str>,
+) {
+    let (first, rest): (Vec<&FileNode>, Vec<&FileNode>) = nodes.partition(|n| is_darc(n));
+    darcs.extend(first.iter().map(|n| n.path.as_str()));
+    for node in first.into_iter().chain(rest) {
+        route_one(view, node, &darcs);
     }
 }
 
@@ -197,14 +208,23 @@ fn darc_holds(node: &FileNode) -> (bool, bool) {
     (images, layouts)
 }
 
-fn route_one(view: &mut FilesView, node: &FileNode) {
+fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
     let Some(kind) = &node.kind else {
         return;
     };
+    let parent = citrustool_archive::address::parent(&node.path);
+    // a layout opens with the archive around it; a DARC tells its own ([`darc_holds`])
+    if kind.format == "BCLYT"
+        && let Some(archive) = parent.filter(|p| !darcs.contains(p))
+    {
+        view.layout_files.insert(archive.to_string());
+        return;
+    }
     // an image of a DARC that opens in CitrusTool-Texture is one of the DARC's entries there,
     // as `TextureProject::files` lists it, not a file of its own
-    let in_darc = citrustool_archive::address::parent(&node.path)
-        .is_some_and(|p| view.texture_files.contains(p) || view.layout_files.contains(p));
+    let in_darc = parent.is_some_and(|p| {
+        darcs.contains(p) && (view.texture_files.contains(p) || view.layout_files.contains(p))
+    });
     if in_darc && matches!(kind.format, "BCLIM" | "BFLIM") {
         return;
     }
@@ -241,11 +261,15 @@ fn route_one(view: &mut FilesView, node: &FileNode) {
             _ => {}
         },
         "BFLIM" if !citrustool::front::kinds::texture_reads(kind) => {}
-        "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" => {
+        "CTPK" if !citrustool::front::kinds::holds_textures(kind) => {}
+        "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" | "CTPK" | "GF texture" => {
             view.texture_files.insert(path);
         }
         "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" => {
             view.audio_files.insert(path);
+        }
+        "Table" => {
+            view.plain_files.insert(path);
         }
         "MSBT" | "GF text" => {
             let changed = node.state != FileState::Unchanged;
@@ -267,6 +291,8 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
     let prefix = format!("{path}::");
     let ours = |p: &String| p.starts_with(&prefix);
     view.text_members.retain(|p, _| !ours(p));
+    // the rule sets were found by the text tool, not in the tree
+    view.plain_files.retain(|p| !ours(p) || p.ends_with(".rst"));
     for set in [
         &mut view.texture_files,
         &mut view.layout_files,
@@ -276,7 +302,16 @@ fn take_in(view: &mut FilesView, path: &str, arrived: Arrived) {
     ] {
         set.retain(|p| !ours(p));
     }
-    route_nodes(view, flatten_all(&nodes).into_iter());
+    let loose = find(&view.tree, path).is_some_and(is_darc);
+    if !loose {
+        // its own layouts are told by the entries that arrived; a DARC's by the layout list
+        view.layout_files.remove(path);
+    }
+    route_nodes(
+        view,
+        flatten_all(&nodes).into_iter().map(|(n, _)| n),
+        loose.then_some(path).into_iter().collect(),
+    );
     let Some(node) = find_mut(&mut view.tree, path) else {
         return;
     };
@@ -608,8 +643,8 @@ impl GuiState {
         out
     }
 
-    /// Lets go of what the panes hold of the archive `archive` of `project` (its entries' bytes):
-    /// it changed on disk, so a pane reads it again when shown.
+    /// Lets go of what the panes hold of the archive or file `archive` of `project` (its entries'
+    /// bytes, edits not saved): it changed on disk, so a pane reads it again when shown.
     pub(crate) fn forget_archive(&mut self, project: &std::path::Path, archive: &str) {
         let inside = |path: &str| touched_by(path, archive);
         if self

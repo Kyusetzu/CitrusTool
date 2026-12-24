@@ -366,6 +366,9 @@ pub struct TextPane {
     pub pending_message: Option<(String, usize, usize)>,
     /// A file this pane just saved, for the Files tree to mark changed.
     pub saved: Option<String>,
+    /// A file this pane wrote in another way (a table, a plain text or a flow saved, a file
+    /// brought back): the files are read again.
+    pub wrote: Option<String>,
     /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// The expert view's caches: the project's colours, the open part's tags, the size check.
@@ -794,6 +797,7 @@ impl TextPane {
             moved: None,
             pending_message: None,
             saved: None,
+            wrote: None,
             fonts: BTreeMap::new(),
             index_shown: false,
             member: None,
@@ -965,8 +969,9 @@ impl TextPane {
             return;
         };
         open.status = Some(match self.text.save_plain(&open.path, &open.text) {
-            Ok(_) => {
+            Ok(written) => {
                 open.saved = open.text.clone();
+                self.wrote = written.then(|| open.path.clone());
                 crate::state::Status::Info(
                     "Saved to the project; Restore original brings the file back".into(),
                 )
@@ -981,6 +986,9 @@ impl TextPane {
             return;
         };
         let result = self.text.restore_file(&path);
+        if matches!(result, Ok(true)) {
+            self.wrote = Some(path.clone());
+        }
         self.plain = None;
         self.plain_drafts.remove(&path);
         let _ = self.choose_plain(&path);
@@ -1022,7 +1030,8 @@ impl TextPane {
             return;
         };
         match self.text.save_flow(&open.path, &open.bytes) {
-            Ok(_) => {
+            Ok(written) => {
+                self.wrote = written.then(|| open.path.clone());
                 open.saved = open.bytes.clone();
                 open.status = Some(crate::state::Status::Info(
                     "Saved to the project; Restore original brings the file back".into(),
@@ -1040,6 +1049,9 @@ impl TextPane {
             return;
         };
         let result = self.text.restore_file(&path);
+        if matches!(result, Ok(true)) {
+            self.wrote = Some(path.clone());
+        }
         self.flow = None;
         self.flow_drafts.remove(&path);
         let _ = self.choose_flow(&path);
@@ -2212,6 +2224,7 @@ impl TextPane {
                 return;
             }
         };
+        self.wrote = restored.then(|| path.clone());
         self.load(&path);
         if let Some(open) = self.open.as_mut() {
             (open.part, open.index) = (part, index);
@@ -2258,6 +2271,7 @@ impl TextPane {
         };
         let (path, part, index) = (open.path.clone(), open.part, open.index);
         let result = self.text.restore_message(&path, part, index);
+        self.wrote = result.is_ok().then(|| path.clone());
         let (drafts, broken) = (open.drafts.clone(), open.broken.clone());
         self.load(&path);
         if let Some(open) = self.open.as_mut() {

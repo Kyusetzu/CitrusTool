@@ -707,10 +707,11 @@ fn inline(
             super::expert::expert(ui, p, pane);
         }
         View::Layout => {
+            let mut go_to = state.go_to_layout.take();
             let Some(pane) = state.layout_pane() else {
                 return false;
             };
-            pane.choose(path);
+            pane.choose_entry(path, &mut go_to);
             super::layout_expert::expert(ui, p, pane);
         }
         View::Texture => {

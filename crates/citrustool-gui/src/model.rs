@@ -1447,7 +1447,11 @@ impl ModelPane {
         }
         let saved = self.models.save(&open.path, &pending.bytes);
         open.status = Some(match &saved {
-            Ok(()) => Status::Info(format!("Saved to {}", open.path)),
+            Ok(None) => Status::Info(format!("Saved to {}", open.path)),
+            Ok(Some(div)) => {
+                let note = citrustool_model::div::followed(div);
+                Status::Info(format!("Saved to {}. {note}", open.path))
+            }
             Err(e) => Status::Error(format!("Cannot save: {e}")),
         });
         if saved.is_ok() {

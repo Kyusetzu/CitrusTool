@@ -788,8 +788,7 @@ fn no_container_message() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("x.bin");
     std::fs::write(&file, b"not an archive at all, just text").unwrap();
-    let message =
-        "no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC, LZ chain or CPK)";
+    let message = "no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, FARC, LZ chain or CPK)";
     run(&[Path::new("list"), &file])
         .assert()
         .failure()
@@ -1006,4 +1005,58 @@ fn bg4_hash_note_shown() {
         .stdout(predicate::str::contains(
             "note: a BG4 index: the data of its 2 entries is in another file\n",
         ));
+}
+
+/// A SARC that keeps only its names' hashes: the listing shows the names the project itself gives
+/// them, and a member is reached by its name as by its hash.
+#[test]
+fn a_nameless_sarc_shows_and_takes_names() {
+    use citrustool_archive::sarc;
+    use citrustool_archive::testing::sarc_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let path = "0000/romfs/ui.sarc";
+    std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+    let layout = b"CLYT\xFF\xFE\0\0cup.bclim\0".to_vec();
+    let mut image = vec![0u8; 0x40];
+    image.extend(b"CLIM");
+    image.resize(0x68, 7);
+    let sarc = sarc_bytes(false, 4, &[("#cup.bclim", &image), ("#x.y", &layout)]);
+    std::fs::write(dir.path().join(path), sarc).unwrap();
+    let hash = sarc::hash_segment(sarc::hash(b"cup.bclim", sarc::MULTIPLIER));
+    run(&[
+        Path::new("list"),
+        Path::new(path),
+        Path::new("--project"),
+        dir.path(),
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains(format!(
+        "{hash}         104 bytes  -  (cup.bclim)"
+    )));
+    // the names found last until a file of the project changes
+    assert!(dir.path().join(".citrus/sarc-names.bin").is_file());
+    let new = dir.path().join("new.bin");
+    for (segment, first) in [("cup.bclim", 1), (hash.as_str(), 2)] {
+        image[0] = first;
+        std::fs::write(&new, &image).unwrap();
+        run(&[
+            Path::new("replace"),
+            Path::new(path),
+            Path::new(segment),
+            &new,
+            Path::new("--project"),
+            dir.path(),
+        ])
+        .assert()
+        .success();
+        let (_, members) = citrustool_archive::members::list(dir.path(), path).unwrap();
+        assert_eq!(members.len(), 2, "replaced, not added");
+        let at = format!("{path}::{hash}");
+        assert_eq!(
+            citrustool_archive::members::read(dir.path(), &at).unwrap(),
+            image,
+            "{segment}"
+        );
+    }
 }

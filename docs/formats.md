@@ -43,13 +43,15 @@ archive, packed again with the codec it came with.
 | Format | Typical games | Read | Put back |
 |---|---|---|---|
 | GARC (v4, v6) and its two-letter packs | Pokémon X/Y to Ultra Sun/Moon | Entries | Entries |
-| SARC | Many Nintendo games | Entries | Entries |
+| SARC | Many Nintendo games | Entries (names from the project where the archive keeps only hashes) | Entries |
 | NARC | | Entries | Entries |
 | DARC (`.arc`) | Layout archives | Entries | Entries |
 | BG4 | Mario & Luigi | Entries (names by hash) | Entries |
 | OBT | Puzzle & Dragons | Entries | Entries |
 | FARC | | Entries (names from the project) | Entries |
 | RZPK, NDCF | | Entries (zlib) | Entries |
+| LCPK | Mario Party: Island Tour | Entries (zlib) | Entries |
+| GF model packs | Pokémon Sun/Moon, Ultra Sun/Moon | Models, textures and shaders by name | Entries |
 | CPK (ID mode) | CRI middleware games | Entries | Entries, packed again with CRILAYLA |
 | LZ11 chains | | Entries | Entries |
 | Compression: LZ10, LZ11, Yaz0, BLZ, CX LH (`.cx`), Camelot 0x60, CRILAYLA | | Unpacked on the fly | Packed again on write |
@@ -63,6 +65,7 @@ archive, packed again with the codec it came with.
 | MSBF flows | `.msbf` | Conversation flows | | |
 | Game Freak text (Gen 6/7) | GARC entries | Lines, control codes with names, search, limits | CSV | Edit or CSV import |
 | Plain text | `.txt`, packed XML, `.rst` speech rules | Text (Shift_JIS kept) | | Edit |
+| Parameter tables | Mario Kart 7: kart points, item odds, computer drivers | Rows and columns with their names | CSV | Edit or CSV: cells change, rows, columns and names stay |
 
 Game profile with named tags and text box limits: Animal Crossing: New Leaf - Welcome amiibo.
 
@@ -75,7 +78,9 @@ All 14 PICA200 pixel formats, ETC1 and ETC1A4 included (encoded by CitrusTool it
 | CGFX textures | `.bcres`, `.bctex`, `.bcmdl` | Every mip level, alpha | PNG | PNG of the same size |
 | BCH textures | `.bch` and inside archives | Every mip level, cube faces | PNG, six PNGs per cube | PNG of the same size, cube faces |
 | BCLIM, BFLIM | `.bclim`, `.bflim` | Image | PNG | PNG of the same size |
-| Layouts BCLYT, BCLAN | `.bclyt`, `.bclan` | Both screens drawn, animations played | PNG | Pane positions, sizes, colours, visibility |
+| CTPK texture packages | `.ctpk`, inside archives too | Every image, every mip level | PNG | PNG of the same size |
+| GF textures | Inside the GARC archives and model packs of Pokémon Sun/Moon, Ultra Sun/Moon | Every mip level | PNG | PNG of the same size |
+| Layouts BCLYT, BCLAN | `.bclyt`, `.bclan` in a DARC, SARC, NARC or an archive inside one, the e-manual (`.bcma`) included | Both screens drawn, animations played | PNG | Pane positions, sizes, colours, visibility |
 | Fonts | `.bcfnt`, packed `.bcfnz` | Glyph sheets, glyph widths | PNG | Glyph sheets as PNG (not in packed fonts) |
 | Particle images | Effect files | Images | PNG | PNG |
 | Raw images, save icon | | Image | PNG | PNG (packed ones are read only) |
@@ -87,7 +92,7 @@ A whole folder of textures can be exported to PNGs and imported back in one go, 
 
 | Format | Extensions | Read | Export | Put back |
 |---|---|---|---|---|
-| BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop |
+| BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop, the IMA-ADPCM songs of Mario Golf: World Tour and Mario Tennis Open included (not into streams with regions) |
 | BCWAV, BCWAR | `.bcwav`, `.bcwar` | Play | WAV | Same import as above |
 | BCSAR (sound archive) | `.bcsar` | Sounds, groups, play each | WAV | Same import as above |
 | CRI HCA, ADX | `.hca`, `.adx` | Play | WAV | Same import as above |
@@ -101,6 +106,7 @@ CitrusTool itself.
 | Format | Extensions | Read | Export | Put back |
 |---|---|---|---|---|
 | CGFX models | `.bcres`, `.bcmdl` | 3D view, skeleton, materials, lights, cameras | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | Colours, texture transforms, visibility, meshes from glTF/GLB |
+| Mario Kart 7 course pieces (`.div`) | Beside a course model | | | Calculated anew after a mesh import into the course |
 | CGFX animations | `.bcres` and animation files | Skeletal, material and visibility animations played | glTF, FBX, COLLADA, SMD, animated PNG | |
 | BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
 | BCH animations | `.bch` | Skeletal and material animations played | Same as CGFX | Animation keys |

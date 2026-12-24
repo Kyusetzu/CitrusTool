@@ -12,7 +12,9 @@ use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
 use crate::theme::MEDIUM;
 use crate::widgets;
-use citrustool::front::audio::{holder_word, kind_word, length, replace_line, time};
+use citrustool::front::audio::{
+    holder_word, kind_word, length, read_only_line, replace_line, time,
+};
 use citrustool::front::text::count;
 use citrustool_audio::project::{AudioItem, Holder};
 use citrustool_audio::project::{Others, Placement, Target};
@@ -809,16 +811,14 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
     transport(ui, roles, pane, player, &item, height);
     ui.add_space(12.0);
-    actions(ui, pane, player, &item, changed);
+    let read_only = (pane.open.as_ref())
+        .and_then(|o| o.facts.as_ref())
+        .and_then(read_only_line);
+    actions(ui, pane, player, &item, changed, read_only.as_deref());
     others_question(ui, roles, pane, player, &item);
     ui.add_space(8.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(replace_line(&item, stream, pane.block_samples()))
-                .color(roles.on_surface_variant),
-        )
-        .wrap(),
-    );
+    let fits = read_only.unwrap_or_else(|| replace_line(&item, stream, pane.loop_step()));
+    ui.add(egui::Label::new(RichText::new(fits).color(roles.on_surface_variant)).wrap());
     if let Some(err) = &player.error {
         ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
@@ -905,22 +905,28 @@ fn transport(
     }
 }
 
-/// Replace with my sound, Save as WAV and Restore original.
+/// Replace with my sound (off for a file that is only read: `read_only` says why), Save as WAV
+/// and Restore original.
 fn actions(
     ui: &mut Ui,
     pane: &mut AudioPane,
     player: &mut Player,
     item: &AudioItem,
     changed: bool,
+    read_only: Option<&str>,
 ) {
     let t = crate::look::of(ui);
     let (mut replace, mut save, mut restore) = (false, false, false);
     ui.horizontal_wrapped(|ui| {
         replace = ui
-            .add(widgets::filled(&t, "Replace with my sound").icon(Icon::Upload))
+            .add_enabled(
+                read_only.is_none(),
+                widgets::filled(&t, "Replace with my sound").icon(Icon::Upload),
+            )
             .on_hover_text(
                 "Choose a WAV, FLAC, OGG or MP3 to put in its place; the original is kept",
             )
+            .on_disabled_hover_text(read_only.unwrap_or_default())
             .clicked();
         save = ui
             .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))

@@ -170,7 +170,7 @@ fn check(b: &[u8], location: String, narc_member: bool, c: &mut Counts) {
         if plain.starts_with(&got) && got.len() == plain.len().min(16) {
             c.heads += 1;
         }
-        c.heads_sound += usize::from(wrap::inner_sound(&got, plain.len() as u64));
+        c.heads_sound += usize::from(wrap::inner_sound(Wrap::Camelot, &got, plain.len() as u64));
     }
     if wrap::rewrap(Some(Wrap::Camelot), b, plain.clone())
         .ok()

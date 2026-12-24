@@ -43,10 +43,20 @@ pub fn block_samples(facts: &StreamFacts) -> Option<u32> {
     let samples = match facts.codec.as_str() {
         "PCM8" => bytes,
         "PCM16" => bytes / 2,
+        "IMA-ADPCM" => bytes * 2,
         // DSP-ADPCM: 14 samples in a frame of 8 bytes
         _ => bytes / 8 * 14,
     };
     (samples > 0).then_some(samples)
+}
+
+/// Samples between the places a stream's loop may start at: its blocks, in IMA-ADPCM the turns
+/// its channels take.
+pub fn loop_step(facts: &StreamFacts) -> Option<u32> {
+    match facts.codec.as_str() {
+        "IMA-ADPCM" => Some(citrustool_audio::ima::TURN_SAMPLES as u32),
+        _ => block_samples(facts),
+    }
 }
 
 /// "14,336".
@@ -79,6 +89,46 @@ pub fn loop_block_note(block: Option<u32>) -> String {
     )
 }
 
+/// Why a stream cannot be replaced: it is only read.
+pub fn read_only_line(facts: &StreamFacts) -> Option<String> {
+    facts.read_only.as_ref().map(|why| {
+        format!(
+            "This stream {why}: it plays and goes out as a WAV, but a new one cannot be written \
+             yet."
+        )
+    })
+}
+
+/// What writing back keeps of a stream or, without `stream`, of a wave.
+pub fn writing_back(stream: Option<&StreamFacts>) -> String {
+    let Some(facts) = stream else {
+        return "Writing back keeps the rate and the channels; each channel's ADPCM state is \
+                worked out anew."
+            .into();
+    };
+    if let Some(line) = read_only_line(facts) {
+        return line;
+    }
+    let keeps = "Writing back keeps the codec, the rate, the channels, the tracks and the block \
+                 size.";
+    if facts.codec == "IMA-ADPCM" {
+        let step = loop_step(facts).map_or_else(|| "whole".into(), grouped);
+        return format!(
+            "{keeps} A loop start moves to the next step of {step} samples, and each channel's \
+             ADPCM state there is worked out anew."
+        );
+    }
+    let seek = if facts.seek_entries > 0 {
+        "the seek table and "
+    } else {
+        ""
+    };
+    format!(
+        "{keeps} A loop start between blocks moves to the next block start, and {seek}each \
+         channel's ADPCM state are worked out anew."
+    )
+}
+
 /// How a replacement for `item` (of a stream when `stream`, with `block` samples per block) is
 /// made to fit: its rate, channels and tracks, and what becomes of the loop.
 pub fn replace_line(item: &AudioItem, stream: bool, block: Option<u32>) -> String {
@@ -95,9 +145,15 @@ pub fn replace_line(item: &AudioItem, stream: bool, block: Option<u32>) -> Strin
              start moved onto {}.",
             a_block(block)
         ),
-        (true, false) => {
+        // CRI waves loop from any sample
+        (true, false) if item.codec.is_some_and(|c| c != "CWAV") => {
             "It loops like the original, over your file's own loop or else all of it.".to_string()
         }
+        (true, false) => format!(
+            "It loops like the original, over your file's own loop or else all of it, the loop \
+             start moved onto a step of {} samples.",
+            grouped(citrustool_audio::cwav::LOOP_ALIGN as u32)
+        ),
         (false, _) => "It plays once, like the original, unless your file has a loop.".to_string(),
     };
     format!(
@@ -271,6 +327,7 @@ mod tests {
 
     #[test]
     fn kinds_and_the_replace_line() {
+        use citrustool_audio::testing::{cstm_bytes, cstm_ima_bytes};
         assert_eq!(kind_word(true, true), "Music, loops");
         assert_eq!(kind_word(true, false), "Music");
         assert_eq!(kind_word(false, true), "Sound, loops");
@@ -296,6 +353,32 @@ mod tests {
             "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 4 channels, \
              2 tracks. It plays once, like the original, unless your file has a loop."
         );
-        assert!(replace_line(&item(1, 0, true), false, None).contains("1 channel. It loops"));
+        let song = cstm_ima_bytes(&[vec![0; 2000], vec![0; 2000]], 22_050, None);
+        let facts = citrustool_audio::inspect::stream_facts(&song).unwrap();
+        assert_eq!(read_only_line(&facts), None);
+        assert_eq!(block_samples(&facts), Some(16_384));
+        assert_eq!(loop_step(&facts), Some(1024));
+        let pcm16 = StreamFacts {
+            codec: "PCM16".into(),
+            read_only: Some("is stored in PCM16".into()),
+            ..facts.clone()
+        };
+        assert!(read_only_line(&pcm16).unwrap().contains("in PCM16:"));
+        assert_eq!(writing_back(Some(&pcm16)), read_only_line(&pcm16).unwrap());
+        assert!(writing_back(Some(&facts)).contains("the next step of 1,024 samples"));
+        assert!(writing_back(None).contains("the rate and the channels;"));
+        let usual = cstm_bytes(&[vec![0; 2000]], 22_050, None, None);
+        let facts = citrustool_audio::inspect::stream_facts(&usual).unwrap();
+        assert_eq!(read_only_line(&facts), None);
+        assert_eq!(loop_step(&facts), Some(14_336));
+        assert!(writing_back(Some(&facts)).contains("block start, and the seek table and each"));
+        let wave = replace_line(&item(1, 0, true), false, None);
+        assert!(wave.contains("1 channel. It loops"));
+        assert!(wave.ends_with("the loop start moved onto a step of 896 samples."));
+        let hca = AudioItem {
+            codec: Some("HCA"),
+            ..item(1, 0, true)
+        };
+        assert!(replace_line(&hca, false, None).ends_with("or else all of it."));
     }
 }

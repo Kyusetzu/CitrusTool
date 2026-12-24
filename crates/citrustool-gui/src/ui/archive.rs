@@ -2414,6 +2414,172 @@ mod tests {
         }
     }
 
+    /// A parameter table shows as CSV in the text view, a GF texture (here in a GF model pack) in
+    /// Texture.
+    #[test]
+    fn a_table_and_a_gf_texture_in_an_archive_open_in_their_tools() {
+        use citrustool_archive::testing::{gf_model_bytes, sarc_bytes};
+        use citrustool_texture::pica::Format;
+        let one = 1i32.to_le_bytes().to_vec();
+        let table = citrustool_text::testing::table_bytes(0, &["Mario"], &["Speed"], &[one]);
+        let cup = citrustool_texture::testing::gftex_bytes("cup.tga", 16, 8, Format::Rgba8, 1);
+        let pack = gf_model_bytes([&[("m", &[7; 9])], &[("cup", &cup)], &[], &[], &[]]);
+        let sarc = sarc_bytes(false, 0x80, &[("p.bin", &pack), ("t.bin", &table)]);
+        let f = garc_fixture(&sarc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        press(&mut h, "t.bin", egui::Key::Enter);
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        assert!(
+            view.plain_files.contains(&at("t.bin")),
+            "{:?}",
+            view.plain_files
+        );
+        h.get_by_label_contains("Table as CSV");
+        let view = h.state().files.as_ref().unwrap();
+        assert!(
+            view.texture_files.contains(&at("p.bin::textures/cup")),
+            "{:?}",
+            view.texture_files
+        );
+    }
+
+    /// A table saved, undone in the changes and saved again: the list follows each step, and the
+    /// undone cells do not come back.
+    #[test]
+    fn a_saved_table_is_a_change_and_its_undo_reaches_the_pane() {
+        use citrustool_archive::testing::sarc_bytes;
+        let cells = [1i32.to_le_bytes().to_vec(), 2i32.to_le_bytes().to_vec()];
+        let names = ["Speed", "Weight"];
+        let table = citrustool_text::testing::table_bytes(0, &["Mario"], &names, &cells);
+        let sarc = sarc_bytes(false, 0x80, &[("t.bin", &table)]);
+        let f = garc_fixture(&sarc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        press(&mut h, "t.bin", egui::Key::Enter);
+        settle(&mut h);
+        let changed = |h: &H| h.state().files.as_ref().unwrap().changed;
+        let text = |h: &H| {
+            let pane = &h.state().texts[0];
+            pane.plain.as_ref().map(|p| p.text.clone())
+        };
+        let edit = |h: &mut H, from: &str, to: &str| {
+            let pane = &mut h.state_mut().texts[0];
+            let open = pane.plain.as_mut().unwrap();
+            assert!(open.text.contains(from), "{}", open.text);
+            open.text = open.text.replace(from, to);
+            pane.save_plain();
+            settle(h);
+        };
+        assert_eq!(changed(&h), 0);
+        edit(&mut h, "Mario,1,2", "Mario,5,2");
+        assert_eq!(changed(&h), 1);
+        let archive = citrustool_archive::address::top(&at("t.bin")).to_string();
+        assert!(
+            h.state()
+                .files
+                .as_ref()
+                .unwrap()
+                .undoable
+                .contains(&archive)
+        );
+        h.state_mut().ask_undo(&archive);
+        h.state_mut().confirm_undo();
+        settle(&mut h);
+        assert_eq!(changed(&h), 0);
+        assert!(text(&h).unwrap().contains("Mario,1,2"), "{:?}", text(&h));
+        edit(&mut h, "Mario,1,2", "Mario,1,3");
+        assert_eq!(changed(&h), 1);
+        h.state_mut().texts[0].restore_plain();
+        settle(&mut h);
+        assert_eq!(changed(&h), 0);
+    }
+
+    /// The question before an undo names the edits in the same archive that are not saved.
+    #[test]
+    fn undo_names_the_unsaved_edits_it_takes_along() {
+        use citrustool_archive::testing::sarc_bytes;
+        let cells = [1i32.to_le_bytes().to_vec(), 2i32.to_le_bytes().to_vec()];
+        let names = ["Speed", "Weight"];
+        let table = citrustool_text::testing::table_bytes(0, &["Mario"], &names, &cells);
+        let sarc = sarc_bytes(false, 0x80, &[("t.bin", &table), ("u.bin", &table)]);
+        let f = garc_fixture(&sarc);
+        let mut h = files(state_at(&f, "project/"));
+        press(&mut h, "7", egui::Key::ArrowRight);
+        settle(&mut h);
+        let edit = |h: &mut H, name: &str, save: bool| {
+            press(h, name, egui::Key::Enter);
+            settle(h);
+            let pane = &mut h.state_mut().texts[0];
+            let open = pane.plain.as_mut().unwrap();
+            open.text = open.text.replace("Mario,1,2", "Mario,5,2");
+            if save {
+                pane.save_plain();
+            }
+            settle(h);
+        };
+        edit(&mut h, "t.bin", true);
+        let archive = citrustool_archive::address::top(&at("t.bin")).to_string();
+        h.state_mut().ask_undo(&archive);
+        let text = h.state_mut().confirm.take().unwrap().text;
+        assert!(!text.contains("not saved"), "{text}");
+        edit(&mut h, "u.bin", false);
+        h.state_mut().ask_undo(&archive);
+        let text = h.state().confirm.as_ref().unwrap().text.clone();
+        let says = format!("Edits not saved are lost too: {}.", at("u.bin"));
+        assert!(text.ends_with(&says), "{text}");
+    }
+
+    /// One message saved and brought back: the changes follow both.
+    #[test]
+    fn a_restored_message_leaves_the_changes() {
+        const TALK: &str = "0000/romfs/talk.msbt";
+        let garc = citrustool_archive::testing::garc_bytes(0x0400, 4, &[vec![(0, vec![1; 9], 0)]]);
+        let talk = citrustool_text::testing::msbt_bytes(&[("a", "Hello"), ("b", "Bye")]);
+        let f = fixture_with(&garc, &[("talk.msbt", talk)]);
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.state_mut().open_files(Some(TALK.into()));
+        settle(&mut h);
+        let changed = |h: &H| h.state().files.as_ref().unwrap().changed;
+        assert_eq!(changed(&h), 0);
+        let pane = &mut h.state_mut().texts[0];
+        pane.open
+            .as_mut()
+            .unwrap()
+            .set_draft((0, 0), "Hello there".into());
+        assert!(pane.save());
+        settle(&mut h);
+        assert_eq!(changed(&h), 1);
+        let pane = &mut h.state_mut().texts[0];
+        let open = pane.open.as_mut().unwrap();
+        (open.part, open.index) = (0, 0);
+        pane.restore_message();
+        settle(&mut h);
+        assert_eq!(changed(&h), 0);
+    }
+
+    /// A text file broken by other bytes and undone is read again.
+    #[test]
+    fn a_text_that_could_not_be_read_opens_after_its_undo() {
+        const PLAIN: &str = "0000/romfs/notes.txt";
+        let garc = citrustool_archive::testing::garc_bytes(0x0400, 4, &[vec![(0, vec![1; 9], 0)]]);
+        let f = fixture_with(&garc, &[("notes.txt", b"name = one\n".to_vec())]);
+        let project = f.dir.path().join("project");
+        citrustool::front::hex::save(&project, PLAIN, 0, &[0xFF, 0xFF, 0xFF]).unwrap();
+        let mut h = harness_sized(state_at(&f, "project/"), 0.25, egui::vec2(1440.0, 900.0));
+        h.state_mut().open_files(Some(PLAIN.into()));
+        settle(&mut h);
+        assert!(h.state().texts[0].plain_error.is_some());
+        h.state_mut().ask_undo(PLAIN);
+        h.state_mut().confirm_undo();
+        settle(&mut h);
+        let open = h.state().texts[0].plain.as_ref();
+        assert_eq!(open.map(|p| p.text.as_str()), Some("name = one\n"));
+    }
+
     #[test]
     fn bflim_in_sarc_opens_in_texture() {
         let f = garc_fixture(&nested_sarc());
@@ -3371,6 +3537,79 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         finish_job(&mut h);
         assert_eq!(std::fs::read(root.join(GARC)).unwrap(), before, "untouched");
+    }
+
+    /// Layouts in a SARC that keeps no names, as Mario Kart 7 has them: the archive opens as a
+    /// layout and shows the one clicked, its images stay texture files of their own.
+    #[test]
+    fn a_layout_in_a_sarc_opens_its_archive_at_that_layout() {
+        use citrustool::front::path::View;
+        use citrustool_archive::sarc;
+        use citrustool_texture::pica::Format;
+        use citrustool_texture::testing as tex;
+        let screen = |width: f32| {
+            let mut root = tex::TestPane::new("root", tex::TestKind::Null, [width, 20.0]);
+            root.children
+                .push(tex::TestPane::picture("back", [width, 20.0]));
+            let mat = [tex::TestMaterial::with_image("mat", 0)];
+            tex::layout_bytes([width, 20.0], &["a.bclim"], &[], &mat, &root)
+        };
+        let (one_, two) = (screen(40.0), screen(60.0));
+        let image = tex::clim_bytes(8, 8, Format::Rgba4);
+        let ui = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[
+                ("#a.bclim", &image),
+                ("#one.bclyt", &one_),
+                ("#two.bclyt", &two),
+            ],
+        );
+        let hash = |n: &str| sarc::hash_segment(sarc::hash(n.as_bytes(), sarc::MULTIPLIER));
+        // the rows show the names the project gives the hashes (here a layout names its image,
+        // and loose files the layouts), the addresses stay
+        let shown = |n: &str| format!("{n} {}", hash(n));
+        let f = fixture_with(
+            &garc_bytes(0x0400, 4, &[one(b"x".to_vec())]),
+            &[
+                ("ui.sarc", ui),
+                ("one.txt", b"1".to_vec()),
+                ("two.txt", b"2".to_vec()),
+            ],
+        );
+        const UI: &str = "0000/romfs/ui.sarc";
+        let mut h = files(state_at(&f, "project/"));
+        settle(&mut h);
+        let view = h.state().files.as_ref().unwrap();
+        assert!(view.layout_files.contains(UI), "{:?}", view.layout_files);
+        let picture = format!("{UI}::{}", hash("a.bclim"));
+        assert!(
+            view.texture_files.contains(&picture),
+            "{:?}",
+            view.texture_files
+        );
+        press(&mut h, "ui.sarc", egui::Key::ArrowRight);
+        settle(&mut h);
+        for (name, width) in [("two.bclyt", 60.0), ("one.bclyt", 40.0)] {
+            get(&h, &shown(name)).click();
+            settle(&mut h);
+            h.run();
+            let selected = h.state().files.as_ref().unwrap().selected.clone();
+            assert_eq!(selected.as_deref(), Some(UI), "{name} opens its archive");
+            let at = h.state().open.clone().unwrap();
+            let (_, tool) = super::super::single::mode_at(h.state(), &at.project, UI);
+            assert_eq!(tool, Some(View::Layout), "{name}");
+            let open = h.state().layout_panes[0].open.as_ref().unwrap();
+            assert_eq!(open.layouts[open.chosen], hash(name));
+            assert_eq!(open.base.width, width, "{name}");
+            assert!(open.assets.images.contains_key("a.bclim"), "its image");
+        }
+        assert!(h.state().hex.is_none());
+        // the image is a texture file, as before
+        get(&h, &shown("a.bclim")).click();
+        settle(&mut h);
+        let selected = h.state().files.as_ref().unwrap().selected.clone();
+        assert_eq!(selected, Some(picture));
     }
 
     /// A DARC's own image and layout rows open the DARC in its tool, as its entries.

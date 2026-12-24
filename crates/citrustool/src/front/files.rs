@@ -127,6 +127,7 @@ pub fn file_tree_until(project: &LoadedProject, cancel: &Cancel) -> Vec<FileNode
     let mut tree = tree_from(flat);
     attach_archives(root, &mut tree, cancel);
     crate::front::farc_names::show_in(root, &mut tree);
+    crate::front::sarc_names::show_in(root, &mut tree, cancel);
     tree
 }
 
@@ -187,23 +188,10 @@ pub fn is_garc(node: &FileNode) -> bool {
 /// a DARC, an OBT or a BG4, plain or packed (a BG4 index has its data elsewhere: no members).
 pub fn is_container(node: &FileNode) -> bool {
     !node.dir
-        && node.kind.as_ref().is_some_and(|k| {
-            matches!(
-                k.format,
-                "GARC"
-                    | "Pack"
-                    | "SARC"
-                    | "NARC"
-                    | "DARC"
-                    | "OBT"
-                    | "BG4"
-                    | "RZPK"
-                    | "FARC"
-                    | "CPK"
-                    | "LZ10 chain"
-                    | "LZ11 chain"
-            )
-        })
+        && node
+            .kind
+            .as_ref()
+            .is_some_and(super::archives::is_container_kind)
 }
 
 /// A file of the tree before it is one: path, state, size, kind.

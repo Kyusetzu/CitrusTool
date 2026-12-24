@@ -21,10 +21,10 @@ fn print(text: String) -> Result<()> {
     Ok(())
 }
 
-/// `archive::path/in/it.bclyt` in its two parts.
+/// `archive::path/in/it.bclyt` in its two parts; the archive may itself lie in another one.
 fn split(layout: &str) -> Result<(&str, &str)> {
     layout
-        .split_once("::")
+        .rsplit_once("::")
         .ok_or_else(|| anyhow!("{layout} names no layout: write archive::path/in/it.bclyt"))
 }
 

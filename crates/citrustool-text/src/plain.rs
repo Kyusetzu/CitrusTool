@@ -1,4 +1,4 @@
-//! Plain text files: loose `.txt` files and LZ11-packed XML. Their encoding and line ends stay as
+//! Plain text files: loose `.txt` files and LZ11-packed XML; parameter tables ([`crate::table`]) as CSV. Their encoding and line ends stay as
 //! they are: UTF-8 when the bytes are that, else Shift_JIS, as the games\' own text files are.
 
 use crate::TextError;
@@ -8,6 +8,8 @@ use crate::TextError;
 pub enum Encoding {
     Utf8,
     ShiftJis,
+    /// No text file: a parameter table, its text is CSV.
+    Table,
 }
 
 impl Encoding {
@@ -15,6 +17,7 @@ impl Encoding {
         match self {
             Encoding::Utf8 => "UTF-8",
             Encoding::ShiftJis => "Shift_JIS",
+            Encoding::Table => "a table, as CSV",
         }
     }
 }
@@ -33,7 +36,8 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Encoding), TextError> {
 /// The bytes of `text` in `encoding`; a character it cannot hold is refused.
 pub fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, TextError> {
     match encoding {
-        Encoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        // a table's bytes need the table: [`encode_keeping`]
+        Encoding::Utf8 | Encoding::Table => Ok(text.as_bytes().to_vec()),
         Encoding::ShiftJis => {
             let (bytes, _, unmappable) = encoding_rs::SHIFT_JIS.encode(text);
             if unmappable {
@@ -62,6 +66,9 @@ pub fn encode_keeping(
     old_text: &str,
     old_bytes: &[u8],
 ) -> Result<Vec<u8>, TextError> {
+    if encoding == Encoding::Table {
+        return crate::table::from_csv(old_bytes, text);
+    }
     let old_lines: Vec<&str> = old_text.split('\n').collect();
     let old_raw: Vec<&[u8]> = old_bytes.split(|&b| b == b'\n').collect();
     let mut out = Vec::with_capacity(old_bytes.len());

@@ -379,19 +379,19 @@ mod tests {
 
     #[test]
     fn a_failure_halfway_says_what_was_restored_and_what_failed() {
-        // the text tool kept the oldest original, but cannot restore a file it does not read:
-        // the hex editor's restore runs first and succeeds, the text one fails
-        let file = "0000/romfs/m.bin";
+        // the text tool kept the oldest original, but restores nothing outside a RomFS:
+        // the texture tool's restore runs first and succeeds, the text one fails
+        let file = "0000/exefs/icon.bin";
         let dir = project_with_originals(
             file,
             &[
                 citrustool_text::project::ORIGINALS,
-                crate::front::hex::ORIGINALS,
+                citrustool_texture::project::ORIGINALS,
             ],
         );
         let err = undo_change(dir.path(), file).unwrap_err();
         assert!(err.contains("partly restored"), "{err}");
-        assert!(err.contains("restored through the hex editor"), "{err}");
+        assert!(err.contains("restored through CitrusTool-Texture"), "{err}");
         assert!(err.contains("CitrusTool-Text failed"), "{err}");
     }
 

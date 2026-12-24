@@ -1,7 +1,7 @@
 //! The models of an unpacked project: which files hold them, reading them, and finding their
 //! textures, which often live in other files (found by name, the nearest file first).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
@@ -18,7 +18,7 @@ use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
-use crate::{bch, cgfx};
+use crate::{bch, cgfx, div};
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -391,7 +391,8 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
     }
     if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&bytes, bytes.len(), 16) {
         let n = wrap::unpacked_len(wrap::Wrap::Blz, &bytes);
-        let sound = scene_magic(&inner) && n.is_some_and(|n| wrap::inner_sound(&inner, n));
+        let sound =
+            scene_magic(&inner) && n.is_some_and(|n| wrap::inner_sound(wrap::Wrap::Blz, &inner, n));
         return if sound {
             lz11::decompress(&bytes).ok().and_then(kind)
         } else {
@@ -669,6 +670,43 @@ fn texture_names(bytes: &[u8]) -> Vec<String> {
     textures_of(bytes)
         .map(|t| t.into_iter().map(|t| t.name).collect())
         .unwrap_or_default()
+}
+
+/// The members of the container at `up` that start as a `.div` ([`div`]).
+fn divs(root: &Path, up: &str) -> Result<Vec<String>, ModelError> {
+    let mut around = members::open_container(root, up)?;
+    let mut out = Vec::new();
+    for m in around.members.clone() {
+        if m.is_addressable() && around.stored_part(&m, 0, 4)? == div::MAGIC {
+            out.push(format!("{up}::{}", m.segment));
+        }
+    }
+    Ok(out)
+}
+
+/// What has to go back as unpacked together with the member at `path`, by whichever tool: for a
+/// course model its `.div` ([`div`]), when that is not as unpacked. The original archive tells
+/// which one it is.
+pub fn goes_back_with(root: &Path, path: &str) -> Vec<String> {
+    let found = || {
+        let (up, _) = path.rsplit_once("::")?;
+        let file = path.split("::").next()?;
+        let original = members::first_original(root, file).ok()??;
+        // the kept file lies in its folder as the file does in the project
+        let base = original.ancestors().nth(file.split('/').count())?;
+        let divs = divs(base, up).ok().filter(|d| !d.is_empty())?;
+        let model = members::read(base, path).ok()?;
+        let model = div::of_model(&model).ok()?;
+        divs.into_iter().find_map(|at| {
+            let then = members::read(base, &at).ok()?;
+            if div::read(&then).as_ref() != Some(&model) {
+                return None;
+            }
+            let now = members::read(root, &at).ok()?;
+            Some((now != then).then_some(at))
+        })?
+    };
+    found().into_iter().collect()
 }
 
 impl ModelProject {
@@ -1067,7 +1105,8 @@ impl ModelProject {
             return Ok(false);
         }
         if members::is_member(&self.root, path) {
-            return self.save_member(path, bytes);
+            self.save_member(path, bytes)?;
+            return Ok(true);
         }
         if !bytes.starts_with(b"DVLB") {
             self.save(path, bytes)?;
@@ -1199,9 +1238,59 @@ impl ModelProject {
         }))
     }
 
+    /// The `.div` beside the model at `path` ([`div`]) and what it has to be once the model `was`
+    /// is `now`; none when nothing moved. Which one it is the original archive tells: the one
+    /// made from the model there.
+    fn culling(
+        &self,
+        path: &str,
+        was: &[u8],
+        now: &[u8],
+    ) -> Result<Option<(String, Vec<u8>)>, ModelError> {
+        let Some((up, _)) = path.rsplit_once("::") else {
+            return Ok(None);
+        };
+        let beside = divs(&self.root, up)?;
+        if beside.is_empty() {
+            return Ok(None);
+        }
+        let (Ok(before), after) = (div::of_model(was), div::of_model(now)) else {
+            return Ok(None);
+        };
+        if after.as_ref().is_ok_and(|a| *a == before) {
+            return Ok(None);
+        }
+        let after = after?;
+        // an archive changed for the first time is its own original
+        let kept = |at: &str| match self.original_member(at) {
+            Ok(Some(b)) => Some(b),
+            Ok(None) => members::read(&self.root, at).ok(),
+            Err(_) => None,
+        };
+        let Some(model) = kept(path).and_then(|b| div::of_model(&b).ok()) else {
+            return Ok(None);
+        };
+        Ok(beside
+            .into_iter()
+            .find(|at| kept(at).and_then(|b| div::read(&b)).as_ref() == Some(&model))
+            .map(|at| (at, div::write(&after))))
+    }
+
+    /// The member at `at` as its archive's kept original has it; none when none is kept.
+    fn original_member(&self, at: &str) -> Result<Option<Vec<u8>>, ModelError> {
+        let file = at.split_once("::").map_or(at, |(f, _)| f);
+        let Some(original) = members::first_original(&self.root, file)? else {
+            return Ok(None);
+        };
+        // the kept file lies in its folder as the file does in the project
+        let base = original.ancestors().nth(file.split('/').count());
+        Ok(base.map(|base| members::read(base, at)).transpose()?)
+    }
+
     /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it. A BCH
-    /// member takes BCH bytes only, and keeps what follows its extent.
-    fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
+    /// member takes BCH bytes only, and keeps what follows its extent. The address of the `.div`
+    /// that changed with it, if one did ([`ModelProject::culling`]).
+    fn save_member(&self, path: &str, bytes: &[u8]) -> Result<Option<String>, ModelError> {
         self.member_paths(path)?;
         let raw = self.member_bytes(path)?;
         let now = raw.clone().and_then(|b| scene_bytes("", b));
@@ -1217,9 +1306,26 @@ impl ModelProject {
                 )));
             }
             let out = bch_whole(path, raw, old, bytes)?;
-            return Ok(members::write(&self.root, path, &out)?);
+            members::write(&self.root, path, &out)?;
+            return Ok(None);
         }
-        Ok(members::write(&self.root, path, bytes)?)
+        let beside = match &now {
+            Some((_, old)) => self.culling(path, old, bytes)?,
+            None => None,
+        };
+        let Some((at, div)) = beside else {
+            members::write(&self.root, path, bytes)?;
+            return Ok(None);
+        };
+        // in one write: the archive never holds the one without the other
+        let both = BTreeMap::from([(path.to_string(), bytes.to_vec()), (at.clone(), div)]);
+        members::write_all(
+            &self.root,
+            &both,
+            members::Keep::Original,
+            &wrap::no_progress,
+        )?;
+        Ok(Some(at))
     }
 
     /// Writes a changed BCH (its extent, as [`ModelProject::read`] gave it) at `path`, keeping
@@ -1299,15 +1405,16 @@ impl ModelProject {
 
     /// Writes a changed CGFX or BCH file at `path`, packed as the file there is. The first
     /// change keeps the original. The same bytes change nothing. A BCH is its extent as
-    /// [`ModelProject::read`] gives it: what follows the extent stays.
-    pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<(), ModelError> {
+    /// [`ModelProject::read`] gives it: what follows the extent stays. Meshes that moved take
+    /// the course's `.div` beside the model along ([`div`]): its address then.
+    pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<Option<String>, ModelError> {
         let now = self.read(path)?;
         if now == cgfx {
-            return Ok(());
+            return Ok(None);
         }
         let bch = SceneKind::of(&now) == Some(SceneKind::Bch);
         if members::is_member(&self.root, path) {
-            return self.save_member(path, cgfx).map(|_| ());
+            return self.save_member(path, cgfx);
         }
         if bch {
             if SceneKind::of(cgfx) != Some(SceneKind::Bch) {
@@ -1318,7 +1425,7 @@ impl ModelProject {
                     "{path}: the changed BCH would not read back"
                 )));
             }
-            return self.save_bch(path, &now, cgfx);
+            return self.save_bch(path, &now, cgfx).map(|()| None);
         }
         let target = self.inside(&self.root.join(path), path)?;
         let raw = read_bounded(&target)?;
@@ -1346,7 +1453,8 @@ impl ModelProject {
         if members::first_original(&self.root, path)?.is_none() {
             self.write_file(&backup, &raw, false)?;
         }
-        self.write_file(&target, &out, true)
+        self.write_file(&target, &out, true)?;
+        Ok(None)
     }
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
@@ -1357,7 +1465,8 @@ impl ModelProject {
         }
         if members::is_member(&self.root, path) {
             self.member_paths(path)?;
-            return Ok(members::restore(&self.root, path)?);
+            let beside = goes_back_with(&self.root, path);
+            return Ok(members::restore_with(&self.root, path, &beside)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(path), path)?;
@@ -1832,7 +1941,7 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     {
         return scene_magic(&inner)
             && wrap::unpacked_len(wrap::Wrap::Blz, &head)
-                .is_some_and(|n| wrap::inner_sound(&inner, n));
+                .is_some_and(|n| wrap::inner_sound(wrap::Wrap::Blz, &inner, n));
     }
     if is_banner(name, &head) || scene_magic(&head) {
         return true;
@@ -2931,6 +3040,82 @@ mod tests {
         p.save_shader(&format!("{GARC}::0000"), &changed_model())
             .unwrap();
         assert_eq!(p.read(&format!("{GARC}::0000")).unwrap(), changed_model());
+    }
+
+    /// The model with its first shape reaching further, as an import leaves it.
+    fn wider_model() -> Vec<u8> {
+        let model = cgfx_model();
+        let was = div::of_model(&model).unwrap();
+        let far = was[0].boxes[0][2].to_le_bytes();
+        (0..model.len() - 4)
+            .filter(|&at| model[at..at + 4] == far)
+            .find_map(|at| {
+                let mut wider = model.clone();
+                wider[at..at + 4].copy_from_slice(&50.0f32.to_le_bytes());
+                let now = div::of_model(&wider).ok()?;
+                (now[0].boxes[0][2] == 50.0).then_some(wider)
+            })
+            .expect("a vertex at the edge")
+    }
+
+    /// The course of Mario Kart 7 has its `.div` follow the model, and only its own.
+    #[test]
+    fn a_div_follows_its_model_and_goes_back_with_it() {
+        use citrustool_archive::testing::sarc_bytes;
+        let own = div::write(&div::of_model(&cgfx_model()).unwrap());
+        let mut other = div::read(&own).unwrap();
+        other[0].boxes[0][0] -= 1.0;
+        let sarc = sarc_bytes(
+            false,
+            0x80,
+            &[
+                ("a.div", &div::write(&other)[..]),
+                ("c.bcmdl", &cgfx_model()),
+                ("c.div", &own),
+                ("t.txt", b"text"),
+            ],
+        );
+        const SARC: &str = "0000/romfs/Course/c.szs";
+        let packed = citrustool_archive::yaz0::compress(&sarc);
+        let dir = project(&BTreeMap::from([(SARC, packed.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let at = |m: &str| format!("{SARC}::{m}");
+        let bytes = |m: &str| members::read(dir.path(), &at(m)).unwrap();
+        // a change that moves nothing leaves it alone
+        assert_eq!(p.save(&at("c.bcmdl"), &changed_model()).unwrap(), None);
+        assert_eq!(bytes("c.div"), own);
+        for _ in 0..2 {
+            let wide = wider_model();
+            assert_eq!(p.save(&at("c.bcmdl"), &wide).unwrap(), Some(at("c.div")));
+            assert_eq!(bytes("c.bcmdl"), wide);
+            assert_eq!(bytes("c.div"), div::write(&div::of_model(&wide).unwrap()));
+            assert_eq!(bytes("a.div"), div::write(&other));
+            // moved back by hand, or by its original
+            assert_eq!(
+                p.save(&at("c.bcmdl"), &cgfx_model()).unwrap(),
+                Some(at("c.div"))
+            );
+            assert_eq!(bytes("c.div"), own);
+        }
+        p.save(&at("c.bcmdl"), &wider_model()).unwrap();
+        assert!(p.restore(&at("c.bcmdl")).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(SARC)).unwrap(), packed);
+        assert!(!p.is_changed(&at("c.bcmdl")));
+        // the `.div` alone still changed, or no longer one: it goes back all the same
+        for broken in [div::write(&other), b"gone".to_vec()] {
+            p.save(&at("c.bcmdl"), &wider_model()).unwrap();
+            members::write(dir.path(), &at("c.div"), &broken).unwrap();
+            members::write(dir.path(), &at("c.bcmdl"), &cgfx_model()).unwrap();
+            assert_eq!(
+                goes_back_with(dir.path(), &at("c.bcmdl")),
+                [at("c.div")],
+                "for every tool"
+            );
+            assert!(goes_back_with(dir.path(), &at("t.txt")).is_empty());
+            assert!(p.restore(&at("c.bcmdl")).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(SARC)).unwrap(), packed);
+        }
+        assert!(goes_back_with(dir.path(), &at("c.bcmdl")).is_empty());
     }
 
     #[test]

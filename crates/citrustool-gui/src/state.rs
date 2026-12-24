@@ -695,6 +695,9 @@ pub struct GuiState {
     /// A DARC's own image chosen in the explorer: the DARC's path and the image's path inside it,
     /// shown once the DARC's images are.
     pub(crate) go_to_image: Option<(String, String)>,
+    /// A layout chosen in the explorer: its archive's path and its own inside it, shown once the
+    /// archive's layouts are.
+    pub(crate) go_to_layout: Option<(String, String)>,
     /// The running action is the hex editor's save through a Yaz0 level.
     pub(crate) hex_job: bool,
     /// The project and member a running hex save writes (set when it starts) and whether it
@@ -843,6 +846,7 @@ impl GuiState {
             archive_card: Default::default(),
             archive_job: false,
             go_to_image: None,
+            go_to_layout: None,
             hex_job: false,
             hex_slot: Default::default(),
             archive_slot: Default::default(),
@@ -1588,7 +1592,7 @@ impl GuiState {
                     }
                     let layout_files = textures
                         .as_ref()
-                        .map(|t| t.layout_files().into_iter().map(|f| f.path).collect())
+                        .map(|t| t.loose_layout_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
                     let audio_files = citrustool_audio::project::AudioProject::open(&project)
                         .map(|a| a.loose_files().into_iter().map(|f| f.path).collect())
@@ -1695,6 +1699,7 @@ impl GuiState {
         // text files that could not be read are tried again too
         for pane in &mut self.texts {
             pane.load_error = None;
+            pane.plain_error = None;
         }
         if let Some(files) = &mut self.files {
             files.stamp = None;
@@ -1734,9 +1739,17 @@ impl GuiState {
         let Some(Form::Build(request)) = &self.form else {
             return;
         };
+        let project = request.project.clone();
+        // what a pane holds of it and has not saved goes too ([`Self::confirm_undo`])
+        let mut others = self.unsaved_in_archive(&project, file);
+        others.retain(|p| p != file);
+        let mut text = format!("Undo the change to {file}? Your edit is lost.");
+        if !others.is_empty() {
+            text += &format!(" Edits not saved are lost too: {}.", others.join(", "));
+        }
         self.confirm = Some(Confirm {
-            text: format!("Undo the change to {file}? Your edit is lost."),
-            project: request.project.clone(),
+            text,
+            project,
             destination: None,
             output: file.to_string(),
         });
@@ -1763,7 +1776,11 @@ impl GuiState {
         }
         self.confirm = None;
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
-            Ok(line) => Status::Info(line.trim().to_string()),
+            Ok(line) => {
+                // what a pane still shows of it is the undone state
+                self.forget_archive(&confirm.project, &confirm.output);
+                Status::Info(line.trim().to_string())
+            }
             Err(err) => Status::Error(err),
         };
         self.status = Some(line.clone());

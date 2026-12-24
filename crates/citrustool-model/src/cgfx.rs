@@ -29,6 +29,22 @@ const MAX_VERTICES: usize = 1 << 22;
 /// Indices of one model. The largest real model has far fewer; lists that point at one big part
 /// many times must not unpack to more than this.
 pub(crate) const MAX_INDICES: usize = 1 << 24;
+/// The most index lists of one shape: small lists may be named many times over. The games' shapes
+/// have a few dozen, and a course's `.div` counts them in 16 bits.
+const MAX_LISTS: usize = u16::MAX as usize;
+/// The most indices, lists and bones read for the meshes of one file, whatever they draw: more
+/// than the largest file holds, so only one that names the same ones over and over has them.
+const MAX_READ: usize = 1 << 26;
+
+/// What is left of [`MAX_READ`].
+struct Budget(usize);
+
+impl Budget {
+    fn take(&mut self, n: usize) -> Option<()> {
+        self.0 = self.0.checked_sub(n)?;
+        Some(())
+    }
+}
 
 pub(crate) fn bad(why: impl Into<String>) -> ModelError {
     ModelError::format(WHAT, why)
@@ -300,15 +316,17 @@ pub fn models(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
     let dict = r
         .dict(data + 8)
         .ok_or_else(|| bad("the models' dictionary cannot be read"))?;
+    let mut budget = Budget(MAX_READ);
     dict.into_iter()
         .filter(|(_, at)| holds_meshes(&r, *at))
         .map(|(name, at)| {
-            model(&r, at, &name).ok_or_else(|| bad(format!("model {name} cannot be read")))
+            model(&r, at, &name, &mut budget)
+                .ok_or_else(|| bad(format!("model {name} cannot be read")))
         })
         .collect()
 }
 
-fn model(r: &Reader, at: usize, name: &str) -> Option<Model> {
+fn model(r: &Reader, at: usize, name: &str, budget: &mut Budget) -> Option<Model> {
     let kind = r.u32(at)?;
     if (kind != SKELETAL && kind != PLAIN) || r.slice(at + 4, 4)? != b"CMDL" {
         return None;
@@ -330,7 +348,7 @@ fn model(r: &Reader, at: usize, name: &str) -> Option<Model> {
     let mut total = 0;
     for (i, m) in r.pointers(at + 0xB4)?.into_iter().enumerate() {
         let shape = *shapes.get(usize::try_from(r.i32(m + 0x18)?).ok()?)?;
-        let mut mesh = shape_mesh(r, shape, &bones)?;
+        let mut mesh = shape_pieces(r, shape, &bones, budget, &mut Vec::new())?;
         total += mesh.indices.len();
         if total > MAX_INDICES {
             return None;
@@ -607,12 +625,20 @@ pub fn rotate(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
     [row(&m[0]), row(&m[1]), row(&m[2])]
 }
 
-/// The triangles of a face: indices of the shape's vertices.
-fn triangles(r: &Reader, face: usize, out: &mut Vec<u32>) -> Option<()> {
+/// The triangles of a face: indices of the shape's vertices. `end` hears how many `out` holds
+/// after each list of them.
+fn triangles(
+    r: &Reader,
+    face: usize,
+    budget: &mut Budget,
+    out: &mut Vec<u32>,
+    mut end: impl FnMut(usize),
+) -> Option<()> {
     for d in r.pointers(face)? {
         let format = r.u32(d)?;
         let mode = r.u8(d + 4)?;
         let (len, start) = r.list(d + 8, 1)?;
+        budget.take(1 + len)?;
         let raw = r.slice(start, len)?;
         let list: Vec<u32> = if format == 0x1403 {
             raw.chunks_exact(2)
@@ -625,6 +651,7 @@ fn triangles(r: &Reader, face: usize, out: &mut Vec<u32>) -> Option<()> {
             return None;
         }
         assemble(mode, &list, out)?;
+        end(out.len());
     }
     Some(())
 }
@@ -655,9 +682,55 @@ pub(crate) fn assemble(mode: u8, list: &[u32], out: &mut Vec<u32>) -> Option<()>
     Some(())
 }
 
+/// The shapes of the first model of `bytes`, seen from above: how many vertices each stores, and
+/// per piece (one list of indices) the smallest x and z and the largest x and z it draws, in the
+/// model's space.
+pub(crate) fn ground(bytes: &[u8]) -> Option<Vec<(usize, Vec<[f32; 4]>)>> {
+    let r = Reader::new(bytes);
+    let models = r.dict(data_block(&r).ok()? + 8)?;
+    let (_, at) = models.into_iter().next()?;
+    let bones = match r.pointer(at + 0xE0) {
+        Some(skeleton) if r.u32(at)? == SKELETAL => bones(&r, skeleton)?,
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    // a small file can name one large shape many times over: all of them together are bounded
+    let mut total = 0usize;
+    let mut budget = Budget(MAX_READ);
+    for shape in r.pointers(at + 0xC4)? {
+        let mut ends = Vec::new();
+        let mesh = shape_pieces(&r, shape, &bones, &mut budget, &mut ends)?;
+        total = total.saturating_add(mesh.indices.len() + mesh.positions.len() + ends.len());
+        if total > MAX_INDICES {
+            return None;
+        }
+        let mut from = 0;
+        let mut boxes = Vec::with_capacity(ends.len());
+        for end in ends {
+            let mut around: Option<[f32; 4]> = None;
+            for &i in mesh.indices.get(from..end)? {
+                let [x, _, z] = *mesh.positions.get(i as usize)?;
+                let b = around.unwrap_or([x, z, x, z]);
+                around = Some([b[0].min(x), b[1].min(z), b[2].max(x), b[3].max(z)]);
+            }
+            from = end;
+            boxes.push(around.unwrap_or_default());
+        }
+        out.push((attributes(&r, shape)?.1, boxes));
+    }
+    Some(out)
+}
+
 /// A shape as a mesh in the model's space: each sub-mesh names its own bones, so a vertex used by
-/// two sub-meshes becomes two vertices.
-fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
+/// two sub-meshes becomes two vertices. `ends` gets how many indices the mesh has after each list
+/// of them.
+fn shape_pieces(
+    r: &Reader,
+    shape: usize,
+    bones: &[Bone],
+    budget: &mut Budget,
+    ends: &mut Vec<usize>,
+) -> Option<Mesh> {
     let offset = r.vec3(shape + 0x20)?;
     let (attributes, count) = attributes(r, shape)?;
     let find = |name: u32| attributes.iter().find(|a| a.name == name);
@@ -671,6 +744,7 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
     let mut mesh = Mesh::default();
     for sub in r.pointers(shape + 0x2C)? {
         let (palette_len, palette_at) = r.list(sub, 4)?;
+        budget.take(1 + palette_len)?;
         let palette: Vec<usize> = (0..palette_len)
             .map(|i| usize::try_from(r.i32(palette_at + 4 * i)?).ok())
             .collect::<Option<_>>()?;
@@ -680,7 +754,13 @@ fn shape_mesh(r: &Reader, shape: usize, bones: &[Bone]) -> Option<Mesh> {
         let skinning = r.u32(sub + 8)?;
         let mut indices = Vec::new();
         for face in r.pointers(sub + 0xC)? {
-            triangles(r, face, &mut indices)?;
+            budget.take(1)?;
+            triangles(r, face, budget, &mut indices, |n| {
+                ends.push(mesh.indices.len() + n)
+            })?;
+            if ends.len() > MAX_LISTS {
+                return None;
+            }
         }
         if mesh.indices.len().saturating_add(indices.len()) > MAX_INDICES {
             return None;
@@ -1022,7 +1102,8 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
         out.tables.clamp_highlight = light_flags & 1 != 0;
         out.tables.fresnel_selector = (r.u32(shader + 0x18)? & 3) as u8;
         if let Some(list) = r.pointer(shader + 0x28) {
-            if light_flags & 16 != 0 {
+            // bits 3 and 4 are the geometric factors
+            if light_flags & 32 != 0 {
                 for c in 0..3 {
                     out.tables.reflection[c] = light_table(r, list, c);
                 }
@@ -1334,6 +1415,33 @@ mod tests {
         assert_eq!((table.input, table.scale), (2, 2.0));
     }
 
+    /// Bit 5 of the light flags switches the reflection tables on; bits 3 and 4 are something else
+    /// (1,973 materials of the samples set bit 4, none of them with a reflection table).
+    #[test]
+    fn a_reflection_table_counts_with_its_own_flag() {
+        let bytes = cgfx_model();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        // the light flags, then (after two words) the bump map's unit and mode
+        let flags = (0..bytes.len() - 24)
+            .step_by(4)
+            .filter(|&at| [0, 1, 2, 3, 4].map(|i| word(at + 4 * i)) == [2, 0, 0, 1, 1])
+            .collect::<Vec<_>>();
+        let [flags] = flags[..] else {
+            panic!("the light flags are not found: {flags:?}");
+        };
+        // the red reflection table is the one of distribution 0, three places on in the list
+        let list = word(flags + 0x18).wrapping_add(flags as u32 + 0x18) as usize;
+        let reflection = |value: u32| {
+            let mut b = bytes.clone();
+            b[flags..flags + 4].copy_from_slice(&value.to_le_bytes());
+            b[list..list + 4].copy_from_slice(&word(list + 12).wrapping_add(12).to_le_bytes());
+            let tables = models(&b).unwrap().remove(0).materials.remove(0).tables;
+            tables.reflection[0].clone().map(|t| t.key)
+        };
+        assert_eq!(reflection(32).as_deref(), Some("Lut_set/glow"));
+        assert_eq!(reflection(2 | 8 | 16), None);
+    }
+
     #[test]
     fn light_tables_load_all_their_values() {
         let list = luts(&cgfx_model()).unwrap();
@@ -1352,6 +1460,24 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(models(&bytes).is_err());
         assert!(started.elapsed().as_secs() < 20);
+    }
+
+    /// Lists in a mode that draws nothing leave no triangles to count: what is read is bounded.
+    #[test]
+    fn lists_that_draw_nothing_are_bounded_too() {
+        let silent = |lists, indices| {
+            let mut bytes = crate::testing::cgfx_aliased(lists, indices);
+            let at = bytes
+                .windows(5)
+                .position(|w| w == [0x03, 0x14, 0, 0, 0])
+                .unwrap();
+            bytes[at + 4] = 5;
+            bytes
+        };
+        let few = models(&silent(10, 60)).unwrap();
+        assert!(few[0].meshes[0].indices.is_empty());
+        let many = silent(20_000, 60_000);
+        assert!(models(&many).is_err() && ground(&many).is_none());
     }
 
     #[test]

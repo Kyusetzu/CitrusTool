@@ -20,7 +20,7 @@ use crate::scheme::Roles;
 use crate::sound_tree::{Detail, TreeLine, grouped};
 use crate::theme::MEDIUM;
 use crate::widgets;
-use citrustool::front::audio::{holder_word, loop_block_note, time};
+use citrustool::front::audio::{holder_word, loop_block_note, time, writing_back};
 use citrustool::front::text::count;
 use citrustool_audio::inspect::Levels;
 use citrustool_audio::project::{AudioItem, Holder, Placement, Target};
@@ -967,7 +967,7 @@ fn expert_detail(
     {
         player.seek(at);
     }
-    let block = pane.block_samples().map(|b| b as usize);
+    let block = pane.loop_step().map(|b| b as usize);
     let mut snap_on = pane.open.as_ref().is_some_and(|o| o.snap);
     let snap = &mut snap_on;
     let Some(form) = pane.form() else {
@@ -1050,7 +1050,7 @@ fn expert_detail(
     }
     ui.add(
         egui::Label::new(
-            RichText::new(loop_block_note(pane.block_samples()))
+            RichText::new(loop_block_note(pane.loop_step()))
                 .small()
                 .color(roles.on_surface_variant),
         )
@@ -1609,18 +1609,6 @@ fn regions(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     }
 }
 
-/// What writing back keeps of a stream (`stream`) or a wave.
-fn writing_back(stream: bool) -> &'static str {
-    if stream {
-        "Writing back keeps the codec, the rate, the channels, the tracks and the block size. A \
-         loop start between blocks moves to the next block start, and the seek table and each \
-         channel's ADPCM state are worked out anew."
-    } else {
-        "Writing back keeps the rate and the channels; each channel's ADPCM state is worked out \
-         anew."
-    }
-}
-
 /// The File tab: sections, blocks and seek table, header, what writing back keeps, what plays
 /// the file, and its first bytes.
 fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
@@ -1701,7 +1689,11 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     }
     ui.add_space(10.0);
     heading(ui, "Header");
-    let head = &file.head;
+    let mut head = &file.head[..];
+    if citrustool_audio::golf::is(head) {
+        // behind its checksum
+        head = &head[4..];
+    }
     let magic = head
         .get(..4)
         .filter(|m| m.iter().all(u8::is_ascii_graphic))
@@ -1721,9 +1713,12 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     rows.push(("Kind", holder_word(open.holder).to_string()));
     rows.push(("Size", bytes_text(file.size)));
     facts(ui, roles, "audio-expert-header", &rows);
-    ui.add_space(10.0);
-    heading(ui, "Writing back");
-    ui.add(egui::Label::new(writing_back(stream)).wrap());
+    let facts_here = open.facts.as_ref().filter(|_| stream);
+    if facts_here.is_some() || !stream {
+        ui.add_space(10.0);
+        heading(ui, "Writing back");
+        ui.add(egui::Label::new(writing_back(facts_here)).wrap());
+    }
     ui.add_space(10.0);
     heading(ui, "Played by");
     match &played {
@@ -1749,7 +1744,7 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     }
     ui.add_space(10.0);
     heading(ui, "Bytes, start of file");
-    hex_lines(ui, head, 16, 8);
+    hex_lines(ui, &file.head, 16, 8);
 }
 
 #[cfg(test)]
@@ -2237,6 +2232,26 @@ mod tests {
         ctrl_tab(&mut h, false);
         h.get_by_label("Regions");
         h.get_by_label("This stream has no regions.");
+    }
+
+    /// The file's bytes begin with its checksum, as the sections say.
+    #[test]
+    fn a_mario_golf_file_shows_its_first_bytes() {
+        let f = fixture();
+        let mut h = files_harness(&f);
+        h.set_size(egui::vec2(1440.0, 900.0));
+        h.run();
+        let path = f.dir.path().join("project").join(STREAM);
+        let golf = citrustool_audio::golf::wrapped(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(&path, &golf).unwrap();
+        h.get_by_label("town.bcstm").click();
+        h.run();
+        expert(&mut h);
+        ctrl_tab(&mut h, true);
+        assert_eq!(tab(&h), StreamTab::File);
+        let first: Vec<String> = golf[..8].iter().map(|b| format!("{b:02X}")).collect();
+        h.get_by_label_contains(&format!("0000  {}", first.join(" ")));
+        h.get_by_label("Checksum");
     }
 
     #[test]
