@@ -15,6 +15,8 @@ const MAX_DEPTH: usize = 160;
 /// The most bytes of texts and names a file may unpack to: any number of values can name one
 /// text. The largest file of the games is 235 KB.
 const MAX_TEXT: usize = 64 << 20;
+/// How often lists are looked at to find the names they go by.
+const MAX_STEPS: usize = 1 << 22;
 const HEADER: usize = 0x10;
 
 const TEXT: u8 = 0xA0;
@@ -74,6 +76,38 @@ impl Group {
             Group::List(l) => 4 + l.len().next_multiple_of(4) + 4 * l.len(),
             Group::Map(m) => 4 + 8 * m.len(),
         }
+    }
+}
+
+/// The kinds of numbers a name has in a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Kinds {
+    whole: bool,
+    decimal: bool,
+}
+
+impl Kinds {
+    const WHOLE: Kinds = Kinds {
+        whole: true,
+        decimal: false,
+    };
+    const DECIMAL: Kinds = Kinds {
+        whole: false,
+        decimal: true,
+    };
+
+    fn of<'a>(values: impl IntoIterator<Item = &'a Value>) -> Kinds {
+        let mut out = Kinds::default();
+        for v in values {
+            out.whole |= matches!(v, Value::Int(_));
+            out.decimal |= matches!(v, Value::Float(_));
+        }
+        out
+    }
+
+    fn add(&mut self, other: Kinds) {
+        self.whole |= other.whole;
+        self.decimal |= other.decimal;
     }
 }
 
@@ -307,97 +341,114 @@ impl Tree {
         (out, deepest)
     }
 
-    /// The names whose values are numbers of one kind only: `true` for those with a point. A
-    /// list's numbers go by the list's name.
-    fn numbers(&self) -> HashMap<String, Option<bool>> {
-        let mut out: HashMap<String, Option<bool>> = HashMap::new();
-        self.named(&mut |name, value| {
-            let point = match value {
-                Value::Float(_) => true,
-                Value::Int(_) => false,
-                _ => return,
-            };
-            let known = out.entry(name.to_string()).or_insert(Some(point));
-            if *known != Some(point) {
-                *known = None;
-            }
-        });
-        out
-    }
-
-    /// Shows `visit` every plain value once with the name it goes by: its own in a map, that of
-    /// the list (or of the list around it) in a list.
-    fn named(&self, visit: &mut dyn FnMut(&str, &Value)) {
-        let mut seen = HashSet::new();
-        let mut left: Vec<(usize, &str)> = self.root.map(|g| (g, "")).into_iter().collect();
-        while let Some((g, of)) = left.pop() {
-            if !seen.insert(g) {
-                continue;
-            }
-            let mut one = |name, value| match value {
-                &Value::Group(inner) => left.push((inner, name)),
-                plain => visit(name, plain),
-            };
-            match &self.groups[g] {
-                Group::List(l) => l.iter().for_each(|v| one(of, v)),
-                Group::Map(m) => m.iter().for_each(|(name, v)| one(name, v)),
-            }
-        }
-    }
-
-    /// Gives the numbers the kind their names have in `before`: `2` typed for a decimal is 2.0.
-    /// A decimal for a whole number is refused, naming it.
-    fn keep_kinds(&mut self, before: &Tree) -> Result<(), TextError> {
-        let kinds = before.numbers();
-        let mut wrong = None;
-        let mut whole = HashSet::new();
-        self.named(&mut |name, value| match (value, kinds.get(name)) {
-            (Value::Float(v), Some(Some(false))) => {
-                wrong.get_or_insert_with(|| format!("{name}: {v:?} is not a whole number"));
-            }
-            (Value::Int(_), Some(Some(true))) => {
-                whole.insert(name.to_string());
-            }
-            _ => {}
-        });
-        if let Some(why) = wrong {
-            return Err(bad(format!("{why}, and the file has whole numbers there")));
-        }
-        if whole.is_empty() {
-            return Ok(());
-        }
-        // the lists by the names they hang under
-        let mut lists: Vec<usize> = Vec::new();
+    /// The names each list goes by: that of its entry, or of the list around it; the outermost
+    /// list goes by "".
+    fn list_names(&self) -> Result<HashMap<usize, BTreeSet<&str>>, TextError> {
+        let is_list = |g: &usize| matches!(self.groups[*g], Group::List(_));
+        let mut left: Vec<(usize, &str)> = Vec::new();
+        left.extend(self.root.filter(is_list).map(|g| (g, "")));
         for g in &self.groups {
             if let Group::Map(m) = g {
-                let under = m.iter().filter(|(name, _)| whole.contains(name));
-                lists.extend(under.filter_map(|(_, v)| match v {
-                    Value::Group(g) => Some(*g),
+                left.extend(m.iter().filter_map(|(name, v)| match v {
+                    Value::Group(g) if is_list(g) => Some((*g, name.as_str())),
                     _ => None,
                 }));
             }
         }
-        let decimal = |v: &mut Value| {
-            if let Value::Int(n) = v {
-                *v = Value::Float(*n as f32);
+        let mut out: HashMap<usize, BTreeSet<&str>> = HashMap::new();
+        let mut steps = 0;
+        while let Some((g, name)) = left.pop() {
+            if out.entry(g).or_default().insert(name) {
+                let from = left.len();
+                left.extend(self.groups[g].inner().filter(is_list).map(|g| (g, name)));
+                steps += 1 + left.len() - from;
+                if steps > MAX_STEPS {
+                    return Err(bad("too many names share its lists"));
+                }
             }
+        }
+        Ok(out)
+    }
+
+    /// The kinds of the numbers each name has. A list's numbers go by the names of the list.
+    fn numbers(&self) -> Result<HashMap<String, Kinds>, TextError> {
+        let mut out: HashMap<String, Kinds> = HashMap::new();
+        for g in &self.groups {
+            if let Group::Map(m) = g {
+                for (name, v) in m {
+                    let kinds = Kinds::of([v]);
+                    if kinds != Kinds::default() {
+                        out.entry(name.clone()).or_default().add(kinds);
+                    }
+                }
+            }
+        }
+        for (g, names) in self.list_names()? {
+            let kinds = Kinds::of(self.groups[g].values());
+            if kinds != Kinds::default() {
+                for name in names {
+                    out.entry(name.to_string()).or_default().add(kinds);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Gives the numbers the kind their names have in `before`: `2` typed for a decimal is 2.0.
+    /// A decimal for a whole number is refused, naming it, where the file shows that its names
+    /// decide: it holds a decimal without a fraction. In another file it is taken, and its name
+    /// is among those returned.
+    fn keep_kinds(&mut self, before: &Tree) -> Result<BTreeSet<String>, TextError> {
+        let kinds = before.numbers()?;
+        let by_name = (before.groups.iter().flat_map(Group::values))
+            .any(|v| matches!(v, Value::Float(v) if v.fract() == 0.0));
+        // whether a name has decimals only, and one that has whole numbers only
+        let asked = |names: &[&str]| {
+            let has = |name: &&&str, kind| kinds.get(**name) == Some(&kind);
+            let decimal = names.iter().any(|n| has(&n, Kinds::DECIMAL));
+            let whole = names.iter().find(|n| has(n, Kinds::WHOLE));
+            (decimal, whole.map(|n| n.to_string()))
         };
-        let mut seen = HashSet::new();
-        while let Some(g) = lists.pop() {
-            if let Group::List(l) = &mut self.groups[g]
-                && seen.insert(g)
-            {
-                l.iter_mut().for_each(decimal);
-                lists.extend(self.groups[g].inner());
+        let lists: Vec<(usize, (bool, Option<String>))> = (self.list_names()?.into_iter())
+            .map(|(g, names)| (g, asked(&names.into_iter().collect::<Vec<_>>())))
+            .collect();
+        let mut turned = BTreeSet::new();
+        let mut keep = |v: &mut Value, (decimal, whole): &(bool, Option<String>)| {
+            match (&*v, whole) {
+                (Value::Int(n), None) if *decimal => *v = Value::Float(*n as f32),
+                // no whole number has a sign at 0
+                (Value::Float(0.0), Some(_)) => *v = Value::Int(0),
+                (Value::Float(typed), Some(name)) if by_name => {
+                    let place = match name.as_str() {
+                        "" => "in the outermost list",
+                        name => name,
+                    };
+                    return Err(bad(format!(
+                        "{place}: {typed:?} is not a whole number, and the file has whole numbers \
+                         there"
+                    )));
+                }
+                (Value::Float(_), Some(name)) if !turned.contains(name) => {
+                    turned.insert(name.clone());
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        for (g, kind) in &lists {
+            if let Group::List(l) = &mut self.groups[*g] {
+                l.iter_mut().try_for_each(|v| keep(v, kind))?;
             }
         }
         for g in &mut self.groups {
             if let Group::Map(m) = g {
-                let named = m.iter_mut().filter(|(name, _)| whole.contains(name));
-                named.for_each(|(_, v)| decimal(v));
+                for (name, v) in m {
+                    let kind = asked(&[name]);
+                    keep(v, &kind)?;
+                }
             }
         }
-        Ok(())
+        Ok(turned)
     }
 
     fn write(&self) -> Result<Vec<u8>, TextError> {
@@ -715,10 +766,12 @@ fn scalar(s: &str) -> Result<Value, String> {
             Some((text, "")) => Value::Text(text),
             _ => return Err(format!("{s} is not a text in quotes")),
         },
-        _ if number(s) && !s.contains(['.', 'e', 'E']) => Value::Int(
-            s.parse()
-                .map_err(|_| format!("{s} is no whole number of 32 bits"))?,
-        ),
+        _ if number(s) && !s.contains(['.', 'e', 'E']) => match s.parse() {
+            // only a decimal has a sign there
+            Ok(0) if s.starts_with('-') => Value::Float(-0.0),
+            Ok(n) => Value::Int(n),
+            Err(_) => return Err(format!("{s} is no whole number of 32 bits")),
+        },
         _ if number(s) => match s.parse::<f32>() {
             Ok(v) if v.is_finite() => Value::Float(v),
             _ => return Err(format!("{s} is no number the file can hold")),
@@ -918,6 +971,16 @@ pub fn to_yaml(b: &[u8]) -> Result<String, TextError> {
 /// `text` as a file in place of `old`. Refused when `old` is laid out in a way this would not
 /// write again.
 pub fn from_yaml(old: &[u8], text: &str) -> Result<Vec<u8>, TextError> {
+    Ok(changed(old, text)?.0)
+}
+
+/// The names whose numbers `text` turns from whole ones into decimals ([`from_yaml`] takes them
+/// where the file does not show that its names decide).
+pub fn turned_decimal(old: &[u8], text: &str) -> Result<BTreeSet<String>, TextError> {
+    Ok(changed(old, text)?.1)
+}
+
+fn changed(old: &[u8], text: &str) -> Result<(Vec<u8>, BTreeSet<String>), TextError> {
     let before = read(old)?;
     if before.write()? != old {
         return Err(TextError::Unsupported(
@@ -928,8 +991,8 @@ pub fn from_yaml(old: &[u8], text: &str) -> Result<Vec<u8>, TextError> {
     if new.root.is_none() && before.root.is_some() {
         return Err(bad("the text is empty; the game needs its parameters"));
     }
-    new.keep_kinds(&before)?;
-    new.write()
+    let turned = new.keep_kinds(&before)?;
+    Ok((new.write()?, turned))
 }
 
 #[cfg(test)]
@@ -1043,6 +1106,53 @@ Objects:
         assert_eq!(to_yaml(&from_yaml(&b, typed).unwrap()).unwrap(), shown);
         let err = from_yaml(&b, "Count: 4.5\n").unwrap_err().to_string();
         assert!(err.contains("Count: 4.5 is not a whole number"), "{err}");
+        assert!(to_yaml(&from_yaml(&b, "Count: -0\n").unwrap()).unwrap() == "Count: 0\n");
+        let zero = from_yaml(&b, "Scale: -0\nNew: -1\n").unwrap();
+        assert_eq!(to_yaml(&zero).unwrap(), "New: -1\nScale: -0.0\n");
+    }
+
+    #[test]
+    fn a_number_in_a_list_keeps_the_kind_of_every_name_of_the_list() {
+        let written = |old: &[u8], text: &str| to_yaml(&from_yaml(old, text)?);
+        // the outermost list, and one in it
+        let b = from_yaml(&sample(), "- 1.0\n-\n  - 2.5\n").unwrap();
+        let back = written(&b, "- 2\n-\n  - 3\n").unwrap();
+        assert_eq!(back, "- 2.0\n-\n  - 3.0\n");
+        let b = from_yaml(&sample(), "- 1\n-\n  Size: 2.0\n").unwrap();
+        let err = written(&b, "- 1.5\n").unwrap_err().to_string();
+        assert!(err.contains("in the outermost list: 1.5"), "{err}");
+        // one list under two names, then under each on its own, and the other way round
+        let shared = "Again: &1\n  - 90.0\n  - 45.0\nAngles: *1\n";
+        let b = from_yaml(&sample(), shared).unwrap();
+        for name in ["Again", "Angles"] {
+            let back = written(&b, &format!("{name}:\n  - 91\n")).unwrap();
+            assert_eq!(back, format!("{name}:\n  - 91.0\n"));
+        }
+        let b = from_yaml(&sample(), "M:\n  - 90.0\n").unwrap();
+        for text in ["M: &1\n  - 90\nQ: *1\n", "B: &1\n  - 90\nM: *1\n"] {
+            assert_eq!(written(&b, text).unwrap(), text.replace("90", "90.0"));
+        }
+    }
+
+    #[test]
+    fn a_file_that_writes_whole_numbers_as_such_takes_decimals() {
+        // no decimal without a fraction: 2 may stand where its neighbour has 2.5
+        let b = from_yaml(&sample(), "H: 1.5\nV: 10\n").unwrap();
+        let text = "H: 1.5\nV: 10.5\n";
+        assert_eq!(to_yaml(&from_yaml(&b, text).unwrap()).unwrap(), text);
+        let turned = |text| turned_decimal(&b, text).unwrap();
+        assert_eq!(turned(text), BTreeSet::from(["V".to_string()]));
+        assert!(turned("H: 2.5\nV: 11\n").is_empty());
+    }
+
+    #[test]
+    fn lists_shared_by_very_many_names_are_refused() {
+        // 3,000 names of one list that holds 3,000 lists
+        let mut text = String::from("\"0000\": &1\n");
+        (0..3000).for_each(|_| text += "  -\n    - 1\n");
+        (1..3000).for_each(|n| text += &format!("\"{n:04}\": *1\n"));
+        let err = from_yaml(&sample(), &text).unwrap_err().to_string();
+        assert!(err.contains("too many names"), "{err}");
     }
 
     /// A file with the names 000, 001 and so on, `text` unless it is empty, and `groups` behind

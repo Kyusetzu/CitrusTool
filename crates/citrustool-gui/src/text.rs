@@ -968,13 +968,18 @@ impl TextPane {
         let Some(open) = self.plain.as_mut() else {
             return;
         };
+        // of the file before it is written; what is wrong with the text shows when saving
+        let note = (self.text.plain_note(&open.path, &open.text)).unwrap_or_default();
         open.status = Some(match self.text.save_plain(&open.path, &open.text) {
             Ok(written) => {
                 open.saved = open.text.clone();
                 self.wrote = written.then(|| open.path.clone());
-                crate::state::Status::Info(
-                    "Saved to the project; Restore original brings the file back".into(),
-                )
+                let mut said =
+                    "Saved to the project; Restore original brings the file back".to_string();
+                if let Some(note) = note {
+                    said = format!("{said}. {note}");
+                }
+                crate::state::Status::Info(said)
             }
             Err(err) => crate::state::Status::Error(format!("Not saved: {err}")),
         });

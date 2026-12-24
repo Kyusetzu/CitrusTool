@@ -785,15 +785,19 @@ pub fn run_plain_set(dir: &Path, file: &str, text: &Path, apply: bool) -> Result
     if !project.check_plain(file, &new)? {
         return print(format!("{file}: nothing changes\n"));
     }
+    let note = match project.plain_note(file, &new)? {
+        Some(note) => format!("{note}\n"),
+        None => String::new(),
+    };
     if !apply {
         return print(format!(
-            "{file}: would change ({}). Nothing written; --apply writes it\n",
+            "{file}: would change ({}). Nothing written; --apply writes it\n{note}",
             encoding.name()
         ));
     }
     project.save_plain(file, &new)?;
     print(format!(
-        "{file}: changed. `citrustool text restore` brings it back\n"
+        "{file}: changed. `citrustool text restore` brings it back\n{note}"
     ))
 }
 

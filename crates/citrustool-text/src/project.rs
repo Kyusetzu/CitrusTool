@@ -1096,6 +1096,27 @@ impl TextProject {
         Ok(now != text && crate::plain::encode_keeping(text, encoding, &now, &old)? != old)
     }
 
+    /// What to know about writing `text`, which the file can hold: numbers that were whole and
+    /// become decimals.
+    pub fn plain_note(&self, path: &str, text: &str) -> Result<Option<String>, TextError> {
+        let (_, encoding, _, old) = self.plain_raw(path)?;
+        if encoding != Encoding::Tree {
+            return Ok(None);
+        }
+        let names: Vec<String> = (crate::byml::turned_decimal(&old, text)?.into_iter())
+            .map(|n| match n.is_empty() {
+                true => "the outermost list".to_string(),
+                false => n,
+            })
+            .collect();
+        Ok((!names.is_empty()).then(|| {
+            format!(
+                "Decimals now, where the file had whole numbers: {}",
+                names.join(", ")
+            )
+        }))
+    }
+
     /// Writes a plain file's text, in its encoding, packed again if it was. False when nothing changes.
     pub fn save_plain(&self, path: &str, text: &str) -> Result<bool, TextError> {
         let (now, encoding, packed, old) = self.plain_raw(path)?;
