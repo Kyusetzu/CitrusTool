@@ -1027,8 +1027,11 @@ impl Frame<'_> {
                 + material.diffuse[i] * lit * s.light_color[i])
                 .clamp(0.0, 1.0);
             let first = material.specular[i] * d0 * weak[0];
-            // a reflection takes the light's own colour, not the material's second highlight
-            let own = reflection[i].unwrap_or(material.specular2[i]);
+            // a reflection takes the light's own colour, not the material's second highlight; one
+            // whose table no file holds stays away
+            let named = t.reflection[i].is_some() || t.reflection[0].is_some();
+            let even = if named { 0.0 } else { material.specular2[i] };
+            let own = reflection[i].unwrap_or(even);
             let second = own * d1 * weak[1];
             let shine = if s.specular { s.highlight } else { 0.0 };
             secondary[i] =
@@ -1352,11 +1355,16 @@ fn fill(band: &mut Band, tri: &Tri, frame: &Frame) {
                     color[3],
                     dst[3],
                 );
-                // what it keeps of the frame shows through it; what it adds to the frame is there
-                let kept = df[0].min(df[1]).min(df[2]);
-                let added = (0..3).fold(0.0, |most: f32, i| most.max(color[i] * sf[i]));
+                // what it keeps of the frame shows through it, also where the frame is a factor
+                // of its own colour; what it adds to the frame is there, and so is all light the
+                // frame holds by now
+                let tints = mode.equation == 0 && mode.src == Factor::DstColor;
+                let kept = (0..3).fold(1.0, |least: f32, i| {
+                    least.min(df[i] + if tints { color[i] } else { 0.0 })
+                });
+                let there = (0..3).fold(0.0, |most: f32, i| most.max(color[i] * sf[i]).max(o[i]));
                 let cover = 1.0 - (1.0 - band.cover[at]) * kept;
-                band.cover[at] = cover.max(added).clamp(0.0, 1.0);
+                band.cover[at] = cover.max(there).clamp(0.0, 1.0);
                 o
             } else {
                 band.cover[at] = 1.0;
@@ -2335,6 +2343,30 @@ mod tests {
         }
         assert_eq!(middle(&m, black), [128, 0, 0, 255]);
         assert_eq!(middle(&m, Background::Transparent), [255, 0, 0, 128]);
+        // two such lights, one before the other, add up
+        for s in &mut m.materials[0].stages {
+            s.constant = [0.4, 0.4, 0.4, 0.0];
+        }
+        m.materials[0].depth_write = false;
+        let mut two = m.clone();
+        let mut front = two.meshes[0].clone();
+        front.positions.iter_mut().for_each(|p| p[2] += 0.01);
+        two.meshes.push(front);
+        assert_eq!(middle(&two, black), [204, 204, 204, 255]);
+        let alone = middle(&two, Background::Transparent);
+        assert_eq!(alone, [255, 255, 255, 204]);
+        // a colour the frame is taken times: white changes nothing, grey takes half away
+        m.materials[0].blend.src = Factor::DstColor;
+        m.materials[0].blend.dst = Factor::Zero;
+        for (grey, over_white, alone) in [(1.0, 255, 0), (0.5, 128, 128)] {
+            for s in &mut m.materials[0].stages {
+                s.constant = [grey, grey, grey, 1.0];
+            }
+            let white = middle(&m, Background::Solid([1.0; 3]));
+            assert_eq!(white[..3], [over_white; 3]);
+            let without = middle(&m, Background::Transparent);
+            assert_eq!(without, [0, 0, 0, alone]);
+        }
     }
 
     #[test]
@@ -2474,6 +2506,11 @@ mod tests {
         m.materials[0].tables.reflection[0] = Some(table);
         let lit = middle(&m);
         assert!(lit[0] > 0, "{lit:?}");
+        // one whose table is in no file does not give way to an even second highlight
+        m.materials[0].specular2 = [0.5; 4];
+        m.materials[0].tables.reflection[0].as_mut().unwrap().key = "set/nowhere".into();
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
+        m.materials[0].specular2 = [0.0; 4];
         // the first highlight: even without a table, away when its table is in no file
         m.materials[0].tables.reflection[0] = None;
         m.materials[0].specular = [0.5; 4];
