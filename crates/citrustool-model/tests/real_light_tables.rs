@@ -147,15 +147,15 @@ fn every_light_table_a_bch_material_switches_on_is_named() {
         n.copied().unwrap_or(0)
     };
     assert!(looked_up(false) <= looked_up(true) / 5);
-    // some materials switch on a table they do not name (a seventh of Mario Party: Star Rush's);
-    // the Fresnel table is often left out
+    // some materials switch on a table they do not name (a twentieth of Mario Party: Star
+    // Rush's); the Fresnel table is often left out
+    let sum = |end: &str| -> usize {
+        (counts.iter().filter(|(k, _)| k.ends_with(end)))
+            .map(|(_, n)| n)
+            .sum()
+    };
     for what in ["D0", "D1", "reflection"] {
-        let sum = |end: &str| -> usize {
-            (counts.iter().filter(|(k, _)| k.ends_with(end)))
-                .map(|(_, n)| n)
-                .sum()
-        };
-        let (named, unnamed) = (sum(&format!(" {what}")), sum(&format!(" {what} unnamed")));
-        assert!(unnamed <= 5 + named / 6, "{what}: {unnamed} of {named}");
+        let (unnamed, all) = (sum(&format!(" {what} unnamed")), sum(" materials"));
+        assert!(unnamed <= 5 + all / 15, "{what}: {unnamed} of {all}");
     }
 }
