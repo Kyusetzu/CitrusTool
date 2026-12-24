@@ -1,7 +1,7 @@
 //! Listings of what sequences play and of the instruments they play with: a loose BCSEQ or
 //! BCBNK, or a sequence sound or a bank of a sound archive.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::csar::{self, Archive, SoundKind};
 use crate::{AudioError, bank, seq};
@@ -68,7 +68,9 @@ fn bank_listing(b: &bank::Bank, names: &HashMap<(usize, usize), String>) -> List
 /// Why a sequence or a bank of the archive has no bytes.
 pub fn missing(a: &Archive) -> AudioError {
     AudioError::Audio(if a.outside() > 0 {
-        "it lies in a loose group file beside the archive, which is not read yet".into()
+        "it lies past the archive's end; the game keeps such files in loose group files beside \
+         it, which are not read yet"
+            .into()
     } else {
         "the archive has no file for it".into()
     })
@@ -116,32 +118,61 @@ fn named(name: &Option<String>, what: &str, n: usize) -> String {
 /// The archive's sequence sounds, then its banks.
 pub fn entries(b: &[u8]) -> Result<Vec<Entry>, AudioError> {
     let a = csar::read(b)?;
-    // many sounds share one sequence: each is read once
-    let mut read: HashMap<u32, Result<seq::Sequence, String>> = HashMap::new();
+    // a made-up archive may lead to the same bytes from any number of places: real files lie once
+    let again = || AudioError::Audio("the archive leads to the same bytes too often".into());
+    let mut room = b.len().saturating_mul(4);
+    let mut steps = b.len().saturating_mul(64).max(1 << 20);
+    let mut take = |file| {
+        let own = bytes(&a, b, file)?;
+        room = room.checked_sub(own.len()).ok_or_else(again)?;
+        Ok(own)
+    };
+    // many sounds share one sequence: each is read once, and one at a time is kept
+    let mut starts: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
+    for s in a.sounds.iter().filter(|s| s.kind == SoundKind::Sequence) {
+        let of_file = starts.entry(s.file).or_default();
+        of_file.insert(s.start.unwrap_or(0), String::new());
+    }
+    let mut unread: HashMap<u32, String> = HashMap::new();
+    for (&file, starts) in &mut starts {
+        let q = match take(file).and_then(seq::read) {
+            Ok(q) => q,
+            Err(e) => {
+                unread.insert(file, e.to_string());
+                continue;
+            }
+        };
+        for (&start, facts) in starts {
+            let commands = q.reached(start);
+            match steps.checked_sub(commands.len()) {
+                Some(left) => steps = left,
+                None => {
+                    unread.insert(file, again().to_string());
+                    break;
+                }
+            }
+            *facts = q.facts(&commands);
+        }
+    }
     let mut out = Vec::new();
     for (n, s) in a.sounds.iter().enumerate() {
         if s.kind != SoundKind::Sequence {
             continue;
         }
-        let sequence = read.entry(s.file).or_insert_with(|| {
-            bytes(&a, b, s.file)
-                .and_then(seq::read)
-                .map_err(|e| e.to_string())
-        });
         out.push(Entry {
             name: named(&s.name, "sound", n),
             bank: false,
-            facts: sequence
-                .as_ref()
-                .map(|q| q.facts(&q.reached(s.start.unwrap_or(0))))
-                .map_err(Clone::clone),
+            facts: match unread.get(&s.file) {
+                Some(why) => Err(why.clone()),
+                None => Ok(starts[&s.file][&s.start.unwrap_or(0)].clone()),
+            },
         });
     }
     for (n, x) in a.banks.iter().enumerate() {
         out.push(Entry {
             name: named(&x.name, "bank", n),
             bank: true,
-            facts: bytes(&a, b, x.file)
+            facts: take(x.file)
                 .and_then(bank::read)
                 .map(|k| k.facts())
                 .map_err(|e| e.to_string()),
@@ -236,8 +267,29 @@ mod tests {
         let all = entries(&b).unwrap();
         assert_eq!(
             all[0].facts.as_ref().unwrap_err(),
-            "it lies in a loose group file beside the archive, which is not read yet"
+            "it lies past the archive's end; the game keeps such files in loose group files \
+             beside it, which are not read yet"
         );
         assert!(all[1].facts.is_ok());
+    }
+
+    #[test]
+    fn an_archive_that_leads_to_one_sequence_over_and_over_is_listed_in_bounds() {
+        // 16 KiB of one-byte commands
+        let mut stream = vec![0xFB; (1 << 14) - 1];
+        stream.push(0xFF);
+        let sequence = crate::testing::cseq_bytes(&stream, &[]);
+        // many files of the same bytes; many places in one of them
+        for (files, first) in [(1000, true), (1, false)] {
+            let b = crate::testing::crafted_archive(1000, files, &sequence);
+            let all = entries(&b).unwrap();
+            assert_eq!(all.len(), 1000);
+            assert_eq!(all[0].facts.is_ok(), first, "{:?}", all[0].facts);
+            let last = all[999].facts.as_ref().unwrap_err();
+            assert!(last.contains("too often"), "{last}");
+        }
+        // a few places are fine
+        let b = crate::testing::crafted_archive(20, 1, &sequence);
+        assert!(entries(&b).unwrap().iter().all(|e| e.facts.is_ok()));
     }
 }

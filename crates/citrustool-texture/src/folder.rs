@@ -1083,6 +1083,51 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_font_is_refused_and_the_rest_written() {
+        use crate::testing::{archive_font_bytes, cgfx_bytes, font_bytes, project_with};
+        let archive = archive_font_bytes(&font_bytes(0x41));
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[
+                ("a.bcfna", &archive),
+                ("b.bin", &crate::lz11::compress(&archive)),
+            ],
+        );
+        let (font, pack) = ("0000/romfs/f.bcfna", "0000/romfs/z.sarc");
+        let model = cgfx_bytes(&[("bark", 8, 8, Format::Rgb565, 1)], &[]);
+        let dir = project_with(&[
+            (font, archive.clone()),
+            (pack, sarc.clone()),
+            ("0000/romfs/a.bcres", model),
+        ]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        export(&p, &Filter::default(), out.path(), &Cancel::default()).unwrap();
+        let text = std::fs::read_to_string(manifest_path(out.path())).unwrap();
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+        assert!(manifest.textures.len() > 2);
+        for record in &manifest.textures {
+            let png = out.path().join(&record.png);
+            let mut image = read_png(&png).unwrap();
+            image.pixels.fill([255, 0, 0, 255]);
+            write_png(&png, &image).unwrap();
+        }
+        for apply in [false, true] {
+            let r = import(&p, out.path(), apply, &Cancel::default()).unwrap();
+            assert_eq!(r.changes.len(), 1, "{r:?}");
+            assert_eq!(r.refused.len(), manifest.textures.len() - 1, "{r:?}");
+            assert!(
+                r.refused
+                    .iter()
+                    .all(|(_, why)| why.contains("archive font"))
+            );
+        }
+        assert!(std::fs::read(dir.path().join(font)).unwrap() == archive);
+        assert!(std::fs::read(dir.path().join(pack)).unwrap() == sarc);
+    }
+
+    #[test]
     fn paths_stay_inside_the_folder() {
         assert_eq!(safe(".."), "_");
         assert_eq!(safe("a:b"), "a_b");

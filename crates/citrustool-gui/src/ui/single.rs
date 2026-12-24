@@ -428,8 +428,10 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         View::Model
     } else if texture {
         View::Texture
-    } else if audio || is_score(node) {
+    } else if audio {
         View::Audio
+    } else if is_score(node) {
+        View::Score
     } else if text.is_some_and(|t| t.entry(path).is_some()) {
         View::Text
     } else if path.ends_with("/exefs/code.bin") || is_module(path) || is_name_list(path) {
@@ -520,8 +522,8 @@ pub(super) fn mode_of(
                 })
             }
         }
-        View::Audio => (!is_score(node) && !is_video(node)).then_some(View::Audio),
-        View::Plain | View::Bytes | View::Code => None,
+        View::Audio => (!is_video(node)).then_some(View::Audio),
+        View::Score | View::Plain | View::Bytes | View::Code => None,
     };
     // a file its tool cannot read shows why in the simple view
     let tool = tool.filter(|&tool| !unreadable(state, project, tool, path));
@@ -557,7 +559,7 @@ fn unreadable(state: &GuiState, project: &std::path::Path, tool: View, path: &st
             .model_panes
             .iter()
             .any(|t| ours(&t.project) && failed(&t.load_error, path)),
-        View::Plain | View::Bytes | View::Code => true,
+        View::Score | View::Plain | View::Bytes | View::Code => true,
     }
 }
 
@@ -685,7 +687,7 @@ fn set_flag(state: &mut GuiState, tool: View) {
                 pane.expert = true;
             }
         }
-        View::Plain | View::Bytes | View::Code => {}
+        View::Score | View::Plain | View::Bytes | View::Code => {}
     }
 }
 
@@ -771,7 +773,7 @@ fn inline(
             }
             super::model_expert::expert(ui, p, pane, threads);
         }
-        View::Plain | View::Bytes | View::Code => return false,
+        View::Score | View::Plain | View::Bytes | View::Code => return false,
     }
     true
 }

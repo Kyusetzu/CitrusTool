@@ -494,12 +494,9 @@ fn pane_body(
     t: &crate::look::Tokens,
 ) {
     // above the sheets, of which a font may have a hundred
-    if matches!(
-        holder,
-        Some(Holder::Font | Holder::PackedFont | Holder::ArchiveFont)
-    ) {
+    if let Some(font) = holder.filter(|h| h.is_font()) {
         super::section_card(ui, t.roles.surface_container, |ui| {
-            font_section(ui, roles, pane, path, holder != Some(Holder::ArchiveFont));
+            font_section(ui, roles, pane, path, !font.is_archive_font());
         });
         ui.add_space(6.0);
     }
@@ -611,10 +608,7 @@ fn pane_body(
         }
         if let Some((_, texture)) = open.pane_big.clone() {
             // a font's characters follow, and have to stay on screen
-            let height = if matches!(
-                holder,
-                Some(Holder::Font | Holder::PackedFont | Holder::ArchiveFont)
-            ) {
+            let height = if holder.is_some_and(Holder::is_font) {
                 128.0
             } else {
                 320.0
@@ -667,6 +661,7 @@ pub(super) fn image_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path:
             Holder::Font
                 | Holder::PackedFont
                 | Holder::ArchiveFont
+                | Holder::PackedArchiveFont
                 | Holder::Icon
                 | Holder::PackedIcon
                 | Holder::Ptcl
@@ -1267,6 +1262,8 @@ pub(super) fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
         .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
     let mut job = None;
     let t = crate::look::of(ui);
+    let holder = pane.open.as_ref().and_then(|o| o.holder);
+    let writable = !holder.is_some_and(Holder::is_archive_font);
     ui.horizontal_wrapped(|ui| {
         if ui
             .add(widgets::tonal(&t, "Export"))
@@ -1278,12 +1275,13 @@ pub(super) fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
         {
             job = Some(0);
         }
-        if ui
-            .add(widgets::tonal(&t, "Import"))
-            .on_hover_text(format!(
-                "Check which edited PNGs in {folder} replace a texture; Apply writes them"
-            ))
-            .clicked()
+        if writable
+            && ui
+                .add(widgets::tonal(&t, "Import"))
+                .on_hover_text(format!(
+                    "Check which edited PNGs in {folder} replace a texture; Apply writes them"
+                ))
+                .clicked()
         {
             job = Some(1);
         }
@@ -2319,5 +2317,97 @@ pub(super) mod tests {
             pane.font_status,
             Some(crate::state::Status::Info(_))
         ));
+    }
+
+    const ICON: &str = "0000/exefs/icon.bin";
+
+    /// The Details tab of an icon file for Japan alone.
+    fn icon_details() -> (
+        Fixture,
+        std::path::PathBuf,
+        Vec<u8>,
+        egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
+        let f = fixture();
+        let icon = f.dir.path().join("project").join(ICON);
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        let mut bytes = citrustool_texture::testing::smdh_bytes();
+        bytes[0x2018] = 1;
+        std::fs::write(&icon, &bytes).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        for label in ["Files (F)", "icon.bin", "Details"] {
+            h.get_by_label(label).click();
+            h.run();
+        }
+        (f, icon, bytes, h)
+    }
+
+    #[test]
+    fn an_undone_icon_setting_stays_undone() {
+        let (f, icon, bytes, mut h) = icon_details();
+        h.get_by_label("Europe").click();
+        h.run();
+        let project = f.dir.path().join("project");
+        assert_eq!(h.state().unsaved_in_archive(&project, ICON), [ICON]);
+        h.state_mut().texture_panes[0].save_icon_settings();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert_eq!(std::fs::read(&icon).unwrap()[0x2018], 5);
+        h.state_mut().ask_undo(ICON);
+        h.state_mut().confirm_undo();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert_eq!(std::fs::read(&icon).unwrap(), bytes, "undone");
+        h.get_by_label("Shown on the HOME Menu").click();
+        h.run();
+        h.state_mut().texture_panes[0].save_icon_settings();
+        let now = std::fs::read(&icon).unwrap();
+        assert_eq!((now[0x2018], now[0x2028]), (1, 1), "regions, switches");
+    }
+
+    #[test]
+    fn an_icon_setting_from_outside_is_kept() {
+        let (f, icon, _, mut h) = icon_details();
+        // the command line changes a rating while the window is open
+        let project = f.dir.path().join("project");
+        let p = citrustool_texture::project::TextureProject::open(&project).unwrap();
+        let mut s = p.icon_settings(ICON).unwrap();
+        s.ratings[1] = 0x8A;
+        p.save_icon_settings(ICON, &s).unwrap();
+        h.run();
+        h.get_by_label("Shown on the HOME Menu").click();
+        h.run();
+        h.state_mut().texture_panes[0].save_icon_settings();
+        let now = std::fs::read(&icon).unwrap();
+        assert_eq!((now[0x2009], now[0x2028]), (0x8A, 1), "ESRB, switches");
+        let shown = h.state().texture_panes[0].names.as_ref().unwrap();
+        assert_eq!(shown.settings.ratings[1], 0x8A);
+        assert!(!shown.unsaved());
+    }
+
+    #[test]
+    fn an_archive_font_offers_no_writing() {
+        let f = fixture();
+        let font = f.dir.path().join("project/0000/romfs/font/f.bcfna");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        let plain = citrustool_texture::testing::font_bytes(0x41);
+        let archive = citrustool_texture::testing::archive_font_bytes(&plain);
+        std::fs::write(&font, archive).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("f.bcfna").click();
+        h.run();
+        h.get_by_label_contains("An archive font (BCFNA)");
+        assert_eq!(h.query_all_by_label("Import").count(), 0);
+        open_expert(&mut h);
+        h.get_by_label("Format and sizes").click();
+        h.run();
+        assert_eq!(h.query_all_by_label("Replace with a PNG").count(), 0);
+        h.state_mut().texture_panes[0].tab = crate::texture::ImageTab::File;
+        h.run();
+        h.get_by_label_contains("the bytes of the BCFNT it unpacks to");
     }
 }

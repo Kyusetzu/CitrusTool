@@ -72,7 +72,7 @@ fn every_byml_goes_through_yaml_byte_for_byte() {
     let mut files = Vec::new();
     walk(Path::new(&dir), &mut files);
     let (mut archives, mut seen) = (HashSet::new(), HashSet::new());
-    let (mut all, mut bytes, mut numbers, mut others) = (0, 0, 0, 0);
+    let (mut all, mut bytes, mut numbers, mut others, mut large) = (0, 0, 0, 0, 0);
     let mut problems = Vec::new();
     let mut check = |name: &str, b: &[u8]| {
         all += 1;
@@ -87,6 +87,7 @@ fn every_byml_goes_through_yaml_byte_for_byte() {
         let name = path.to_string_lossy().into_owned();
         // the largest archive of such files is far below this
         if path.metadata().map_or(true, |m| m.len() > 32 << 20) {
+            large += 1;
             continue;
         }
         let Ok(b) = std::fs::read(&path) else {
@@ -122,8 +123,13 @@ fn every_byml_goes_through_yaml_byte_for_byte() {
         }
     }
     let distinct = seen.len();
+    // for a sum over parts that ran on their own
+    if let Some(list) = std::env::var_os("CITRUSTOOL_HASHES") {
+        let lines: String = seen.iter().map(|h| format!("{h:016x}\n")).collect();
+        std::fs::write(list, lines).unwrap();
+    }
     println!(
-        "RESULT {all} files, {distinct} distinct, {bytes} bytes, {numbers} whole numbers, {} archives, {others} packed files that are none, {} problems",
+        "RESULT {all} files, {distinct} distinct, {bytes} bytes, {numbers} whole numbers, {} archives, {others} packed files that are none, {large} files over 32 MiB not looked at, {} problems",
         archives.len() - others,
         problems.len()
     );

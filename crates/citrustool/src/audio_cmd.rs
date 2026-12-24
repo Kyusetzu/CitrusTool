@@ -55,8 +55,8 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
             let outside = csar::read(&bytes).map_or(0, |a| a.outside());
             if outside > 0 {
                 out.push_str(&format!(
-                    "{} in loose group files beside the archive, not read yet: its waves can be exported, not replaced\n",
-                    count(outside, "file more", "files more")
+                    "{} past the archive's end, in loose group files beside it where the title has them, not read yet: the waves here can be exported, not replaced\n",
+                    count(outside, "file", "files")
                 ));
             }
         }

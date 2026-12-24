@@ -735,7 +735,12 @@ fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
 fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
     heading(ui, "In groups");
     if d.groups.is_empty() {
-        ui.label(RichText::new("No group holds it.").color(roles.on_surface_variant));
+        let line = if d.more_groups {
+            "No group in this file holds it; the loose group files are not read yet."
+        } else {
+            "No group holds it."
+        };
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
     } else {
         egui::Grid::new("audio-sound-groups")
             .num_columns(2)
@@ -859,10 +864,9 @@ fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     ui.add_space(10.0);
     heading(ui, "Writing back");
     let outside = tree.map_or(0, |t| t.outside());
-    if outside > 0 {
-        ui.add(egui::Label::new(super::audio::outside_note(outside)).wrap());
-    }
-    let line = if open.holder == Holder::Archive {
+    let line = if outside > 0 {
+        &super::audio::outside_note(outside)
+    } else if open.holder == Holder::Archive {
         "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt."
     } else {
         "IDs never change; a replaced wave keeps its slot."

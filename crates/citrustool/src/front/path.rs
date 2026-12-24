@@ -307,6 +307,8 @@ pub enum View {
     /// Archives with layouts.
     Layout,
     Audio,
+    /// A sequence or a bank: what it holds, line by line.
+    Score,
     /// Models, shaders, emitters, banner.
     Model,
     /// Plain text.
@@ -317,9 +319,9 @@ pub enum View {
     Code,
 }
 
-/// Whether the view has an expert view; Plain, Bytes and Code have only one view.
+/// Whether the view has an expert view; Score, Plain, Bytes and Code have only one view.
 pub fn has_expert(view: View) -> bool {
-    !matches!(view, View::Plain | View::Bytes | View::Code)
+    !matches!(view, View::Score | View::Plain | View::Bytes | View::Code)
 }
 
 /// What the "?" of a file view says, simple or expert. Views without an expert view answer the
@@ -358,6 +360,10 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         (View::Audio, true) => (
             "Audio, expert",
             "The expert view plays one sound and lets you set trim, loop markers and gain, then Apply edits writes them into the file. Import file replaces the sound with a WAV, FLAC, OGG or MP3, converted to its rate and channels. Reset edits forgets what you set.",
+        ),
+        (View::Score, _) => (
+            "Sequence or bank",
+            "Listing shows what a sequence plays, or the instruments of a bank, line by line; it is only read. Bytes shows the file itself, which can be changed byte by byte.",
         ),
         (View::Model, false) => (
             "Models",
@@ -713,7 +719,9 @@ mod tests {
     #[test]
     fn every_view_has_both_explanations() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let e = explain_view(v, expert);
                 assert!(!e.title.is_empty());
@@ -727,7 +735,7 @@ mod tests {
     #[test]
     fn plain_bytes_and_code_have_no_expert_view() {
         use View::*;
-        for v in [Plain, Bytes, Code] {
+        for v in [Score, Plain, Bytes, Code] {
             assert!(!has_expert(v));
             assert_eq!(explain_view(v, true), explain_view(v, false));
         }
@@ -740,7 +748,9 @@ mod tests {
     #[test]
     fn view_texts_name_the_switch_spell_colour_and_place_the_hex_editor() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let body = explain_view(v, expert).body;
                 assert!(!body.contains("color"), "{body}");
@@ -754,7 +764,9 @@ mod tests {
     #[test]
     fn view_texts_name_no_window_or_files_view() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let e = explain_view(v, expert);
                 for t in [e.title, e.body] {

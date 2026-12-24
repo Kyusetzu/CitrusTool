@@ -104,6 +104,12 @@ fn every_sequence_and_bank_reads() {
                 continue;
             }
         };
+        // the listing's limits hold for every retail archive
+        for e in citrustool_audio::score::entries(&b).unwrap() {
+            if e.facts.is_err_and(|why| why.contains("too often")) {
+                problems.push(format!("{}: {} is over a limit", path.display(), e.name));
+            }
+        }
         for (i, s) in a.sounds.iter().enumerate() {
             if s.kind != SoundKind::Sequence {
                 continue;

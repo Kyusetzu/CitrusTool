@@ -111,6 +111,23 @@ pub struct Settings {
     pub streetpass: u32,
 }
 
+impl Settings {
+    /// These settings with what changed from `old` to `new`: what someone else wrote meanwhile
+    /// stays.
+    pub fn with_change(mut self, old: &Settings, new: &Settings) -> Settings {
+        for (i, rating) in new.ratings.iter().enumerate() {
+            if old.ratings[i] != *rating {
+                self.ratings[i] = *rating;
+            }
+        }
+        let regions = old.regions ^ new.regions;
+        self.regions = self.regions & !regions | new.regions & regions;
+        let flags = old.flags ^ new.flags;
+        self.flags = self.flags & !flags | new.flags & flags;
+        self
+    }
+}
+
 /// What a rating says, as the command line takes it.
 pub fn rating_text(v: u8) -> String {
     match v {

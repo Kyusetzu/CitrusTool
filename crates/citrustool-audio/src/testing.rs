@@ -495,6 +495,45 @@ pub struct ArchiveSpec {
     pub extra_sounds: usize,
 }
 
+/// A sound archive of `sounds` sequence sounds over `files` files, which are all the same bytes:
+/// `file`, which it holds once. Sound n starts at byte n of its stream.
+pub fn crafted_archive(sounds: u32, files: u32, file: &[u8]) -> Vec<u8> {
+    let words = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // the sounds: a table, then an entry of 0x18 + 0x18 bytes each
+    let mut s = words(&[sounds]);
+    for i in 0..sounds {
+        s.extend(words(&[0x2200, 4 + 8 * sounds + 0x30 * i]));
+    }
+    for i in 0..sounds {
+        s.extend(words(&[i % files, u32::MAX, 0, 0x2203, 0x18, 0]));
+        s.extend(words(&[0, u32::MAX, 1, 3, i, 0]));
+    }
+    // the files: a table whose entries all lead to one record
+    let mut f = words(&[files]);
+    for _ in 0..files {
+        f.extend(words(&[0x220A, 4 + 8 * files]));
+    }
+    f.extend(words(&[0x220C, 8, 0x1F00, 0x18, file.len() as u32]));
+    let mut info = words(&[0x2100, 0x40, 0x2106, 0x40 + s.len() as u32]);
+    info.resize(0x40, 0);
+    info.extend(s);
+    info.extend(f);
+    let at = 0x48 + info.len() as u32;
+    let block = 0x20 + file.len() as u32;
+    let mut b = b"CSAR\xFF\xFE\x40\x00\x00\x02\x03\x02".to_vec();
+    b.extend(words(&[at + block, 2]));
+    b.extend(words(&[0x2001, 0x40, at - 0x40, 0x2002, at, block]));
+    b.resize(0x40, 0);
+    b.extend(b"INFO");
+    b.extend(words(&[at - 0x40]));
+    b.extend(info);
+    b.extend(b"FILE");
+    b.extend(words(&[block]));
+    b.resize(b.len() + 0x18, 0);
+    b.extend(file);
+    b
+}
+
 /// A sound archive: a sequence "SE_SEQ" ([`sample_sequence`]) playing bank "BANK_A" (wave archive 0), a wave sound
 /// "SE_WAVE" playing wave 0 of wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`,
 /// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (waves 1 and 0) of the same CWSD,

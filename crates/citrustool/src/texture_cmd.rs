@@ -158,6 +158,7 @@ pub fn run_font_width(
     apply: bool,
 ) -> Result<()> {
     let project = open(dir)?;
+    project.writable(file)?;
     let code = unit(c)?;
     let (_, index, now) = project
         .font_characters(file)?
@@ -188,6 +189,7 @@ pub fn run_font_add(
     apply: bool,
 ) -> Result<()> {
     let project = open(dir)?;
+    project.writable(file)?;
     let cell = folder::read_png(png)?;
     let widths = citrustool_texture::bcfnt::Widths {
         left,
@@ -220,9 +222,14 @@ pub fn icon(dir: &Path, changes: &IconChanges, apply: bool) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("this project has no icon file"))?;
     let old = project.icon_settings(&path)?;
     let mut new = old;
+    let named_regions = REGIONS.iter().fold(0, |bits, r| bits | r.0);
     if !changes.regions.is_empty() {
-        new.regions = 0;
-        for name in &changes.regions {
+        // bits that are not named stay; "all" is more than the named ones
+        new.regions = match old.regions {
+            EVERY_REGION => 0,
+            bits => bits & !named_regions,
+        };
+        for name in changes.regions.iter().map(|n| n.trim()) {
             new.regions |= if name.eq_ignore_ascii_case("all") {
                 EVERY_REGION
             } else {
@@ -277,7 +284,12 @@ pub fn icon(dir: &Path, changes: &IconChanges, apply: bool) -> Result<String> {
             .collect::<Vec<_>>()
             .join(", "),
     };
-    let mut out = format!("{path}\nregions: {regions}\nratings:\n");
+    let mut out = format!("{path}\nregions: {regions}\n");
+    if new.regions != EVERY_REGION && new.regions & !named_regions != 0 {
+        let rest = new.regions & !named_regions;
+        out.push_str(&format!("  not named: {rest:#x}\n"));
+    }
+    out.push_str("ratings:\n");
     for (at, board, place) in BOARDS {
         let text = rating_text(new.ratings[at]);
         out.push_str(&format!("  {board}={text} ({place})\n"));
@@ -474,5 +486,41 @@ mod tests {
             let top = file.split("::").next().unwrap();
             assert_eq!(&before(top), original, "{file}");
         }
+    }
+
+    fn icon_with_regions(regions: u8) -> tempfile::TempDir {
+        let mut b = citrustool_texture::testing::smdh_bytes();
+        b[0x2018] = regions;
+        let files = [("0000/exefs/icon.bin", b)];
+        citrustool_model::testing::project(&files.into())
+    }
+
+    #[test]
+    fn the_regions_as_printed_are_taken() {
+        let dir = icon_with_regions(0x21);
+        let text = icon(dir.path(), &IconChanges::default(), false).unwrap();
+        let line = text.lines().find(|l| l.starts_with("regions: ")).unwrap();
+        // as the command line hands it over: split at each comma
+        let regions = line["regions: ".len()..].split(',').map(String::from);
+        let changes = IconChanges {
+            regions: regions.collect(),
+            ..IconChanges::default()
+        };
+        let text = icon(dir.path(), &changes, false).unwrap();
+        assert!(text.contains("nothing changes"), "{text}");
+    }
+
+    #[test]
+    fn region_bits_without_a_name_show_and_stay() {
+        let dir = icon_with_regions(0x84);
+        let text = icon(dir.path(), &IconChanges::default(), false).unwrap();
+        assert!(text.contains("Europe\n  not named: 0x80\n"), "{text}");
+        let changes = IconChanges {
+            regions: vec!["Japan".into()],
+            ..IconChanges::default()
+        };
+        icon(dir.path(), &changes, true).unwrap();
+        let now = std::fs::read(dir.path().join("0000/exefs/icon.bin")).unwrap();
+        assert_eq!(now[0x2018], 0x81);
     }
 }

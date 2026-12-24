@@ -618,7 +618,9 @@ impl AudioProject {
             self.garc_paths(path)?;
             return Ok(members::read(&self.root, path)?);
         }
-        read_bounded(&self.checked_path(path)?)
+        let bytes = read_bounded(&self.checked_path(path)?)?;
+        // a loose file behind a codec, as a member comes unpacked
+        Ok(citrustool_archive::wrap::unwrap(&bytes).map_or(bytes, |(_, plain)| plain))
     }
 
     /// The items of the file at `path`.

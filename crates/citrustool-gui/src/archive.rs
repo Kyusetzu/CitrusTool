@@ -629,7 +629,15 @@ impl GuiState {
             .as_ref()
             .filter(|h| h.project == project && hex_typed(h))
             .map(|h| h.path.clone());
+        let icons = self
+            .texture_panes
+            .iter()
+            .filter(|p| p.project == project)
+            .filter_map(|p| p.names.as_ref())
+            .filter(|n| n.unsaved())
+            .map(|n| n.path.clone());
         let mut out: Vec<String> = models
+            .chain(icons)
             .chain(layouts)
             .chain(texts)
             .chain(audio)
@@ -666,6 +674,10 @@ impl GuiState {
         {
             if pane.open.as_ref().is_some_and(|o| inside(&o.path)) {
                 pane.open = None;
+                pane.font_widths = None;
+            }
+            if pane.names.as_ref().is_some_and(|n| inside(&n.path)) {
+                pane.names = None;
             }
         }
         for pane in self.audio_panes.iter_mut().filter(|p| p.project == project) {

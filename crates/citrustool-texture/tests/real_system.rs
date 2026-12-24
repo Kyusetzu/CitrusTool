@@ -295,7 +295,11 @@ fn every_archive_font_reads() {
             if file.holder != citrustool_texture::project::Holder::ArchiveFont {
                 continue;
             }
-            let packed = std::fs::read(root.join(&file.path)).unwrap();
+            let packed = if file.path.contains("::") {
+                citrustool_archive::members::read(&root, &file.path).unwrap()
+            } else {
+                std::fs::read(root.join(&file.path)).unwrap()
+            };
             if !seen.insert(packed.clone()) {
                 continue;
             }

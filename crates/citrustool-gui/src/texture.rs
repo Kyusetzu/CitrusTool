@@ -898,18 +898,20 @@ impl TexturePane {
         });
     }
 
-    /// Writes the icon file's settings.
+    /// Writes the icon file's settings that changed here.
     pub fn save_icon_settings(&mut self) {
         let Some(names) = self.names.as_mut() else {
             return;
         };
-        let saved = self
-            .textures
-            .save_icon_settings(&names.path, &names.settings);
+        let (textures, path) = (&self.textures, names.path.as_str());
+        let saved = textures.icon_settings(path).and_then(|now| {
+            let new = now.with_change(&names.settings_saved, &names.settings);
+            textures.save_icon_settings(path, &new).map(|_| new)
+        });
         names.status = Some(match saved {
-            Ok(_) => {
+            Ok(new) => {
                 self.wrote = true;
-                names.settings_saved = names.settings;
+                (names.settings, names.settings_saved) = (new, new);
                 Status::Info("Saved to the project; Restore original brings the file back".into())
             }
             Err(err) => Status::Error(format!("Not saved: {err}")),

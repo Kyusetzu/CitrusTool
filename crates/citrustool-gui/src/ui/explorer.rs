@@ -413,7 +413,7 @@ fn rail_name(view: citrustool::front::path::View) -> &'static str {
         View::Text | View::Plain => "Text",
         View::Texture => "Image",
         View::Layout => "Layout",
-        View::Audio => "Audio",
+        View::Audio | View::Score => "Audio",
         View::Model => "Model",
         View::Bytes => "Bytes",
         View::Code => "Code",

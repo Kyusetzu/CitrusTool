@@ -93,6 +93,8 @@ pub struct Detail {
     pub pan: bool,
     /// The groups holding it: (name, "embedded" or "link").
     pub groups: Vec<(String, &'static str)>,
+    /// The archive goes on in loose group files, so others may hold it too.
+    pub more_groups: bool,
     /// The heading over `same` and the sounds there: (name, volume).
     pub same_title: &'static str,
     pub same: Vec<(String, String)>,
@@ -117,7 +119,8 @@ pub struct SoundTree {
     archive: Option<Archive>,
     /// Each wave archive's label (as its waves are named) and size.
     labels: Vec<String>,
-    archive_sizes: Vec<usize>,
+    /// None: its file is not in the archive.
+    archive_sizes: Vec<Option<usize>>,
     /// The waves each sound plays (a wave sound: one per note), as `used_by` counts them.
     sound_wave: Vec<Vec<(usize, usize)>>,
     /// The wave sounds that play each wave.
@@ -251,8 +254,9 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
     let a = csar::read(bytes).ok()?;
     let mut counts = Vec::new();
     for (i, w) in a.wave_archives.iter().enumerate() {
-        let file = a.file(bytes, w.file).unwrap_or_default();
-        tree.archive_sizes.push(file.len());
+        let file = a.file(bytes, w.file);
+        tree.archive_sizes.push(file.map(<[u8]>::len));
+        let file = file.unwrap_or_default();
         let list = cwar::waves(file).unwrap_or_default();
         counts.push(list.len());
         for (n, &(at, size)) in list.iter().enumerate() {
@@ -268,12 +272,18 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
         tree.labels.push(label);
     }
     let sequences = a.sounds.iter().filter(|s| s.kind == SoundKind::Sequence);
+    // files lie side by side: only a made-up archive leads to more bytes than it has
+    let mut room = bytes.len();
     for file in sequences
         .map(|s| s.file)
         .chain(a.banks.iter().map(|b| b.file))
     {
-        if let Some(bytes) = a.file(bytes, file) {
-            tree.scores.entry(file).or_insert_with(|| bytes.to_vec());
+        if !tree.scores.contains_key(&file)
+            && let Some(own) = a.file(bytes, file)
+            && let Some(left) = room.checked_sub(own.len())
+        {
+            room = left;
+            tree.scores.insert(file, own.to_vec());
         }
     }
     // each CWSD read once, however many sounds it holds
@@ -308,8 +318,13 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
             Source::Bank(n),
         ));
     }
+    let beyond = a.outside() > 0;
     for (i, &waves) in counts.iter().enumerate() {
-        let name = format!("{}, {}", tree.labels[i], count(waves, "wave", "waves"));
+        let holds = match tree.archive_sizes[i] {
+            None if beyond => "past the archive's end".to_string(),
+            _ => count(waves, "wave", "waves"),
+        };
+        let name = format!("{}, {holds}", tree.labels[i]);
         let mut parent = row(TreeKind::WaveArchives, name, Source::WaveArchive(i));
         parent.children = waves;
         tree.rows.push(parent);
@@ -588,6 +603,7 @@ impl SoundTree {
             return Some(d);
         }
         let a = self.archive.as_ref()?;
+        d.more_groups = a.outside() > 0;
         match source {
             Source::Sound(n) => {
                 let s = a.sounds.get(n)?;
@@ -727,12 +743,16 @@ impl SoundTree {
                 let w = a.wave_archives.get(n)?;
                 d.facts.push(("ID", id(5, n)));
                 d.facts.push(("Kind", "wave archive".into()));
-                let waves = self.rows.get(chosen).map_or(0, |r| r.children);
-                d.facts.push(("Waves", grouped(waves)));
-                d.facts.push((
-                    "Size",
-                    bytes_text(self.archive_sizes.get(n).copied().unwrap_or(0)),
-                ));
+                match self.archive_sizes.get(n).copied().flatten() {
+                    None if self.outside() > 0 => {
+                        d.facts.push(("Waves", score::missing(a).to_string()));
+                    }
+                    size => {
+                        let waves = self.rows.get(chosen).map_or(0, |r| r.children);
+                        d.facts.push(("Waves", grouped(waves)));
+                        d.facts.push(("Size", bytes_text(size.unwrap_or(0))));
+                    }
+                }
                 d.groups = self.groups_of(w.file);
             }
             Source::Wave(i, n) => {
@@ -785,7 +805,7 @@ impl SoundTree {
             .ok_or_else(|| score::missing(a))
     }
 
-    /// How many of the archive's files lie in loose group files beside it.
+    /// How many of the archive's files lie past its end.
     pub fn outside(&self) -> usize {
         self.archive.as_ref().map_or(0, Archive::outside)
     }
@@ -908,6 +928,42 @@ mod tests {
         // a wave sound has none
         t.chosen = t.rows.iter().position(|r| r.source == Source::Sound(1));
         assert!(t.detail(&[]).unwrap().listing.is_none());
+    }
+
+    #[test]
+    fn a_wave_archive_past_the_end_is_not_called_empty() {
+        let mut b = archive();
+        let third = b
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| w == b"CWAR")
+            .nth(2)
+            .unwrap()
+            .0;
+        b.truncate(third);
+        let mut t = sound_tree(Holder::Archive, &b, &[]).unwrap();
+        assert!(t.outside() > 0);
+        let of = |s| t.rows.iter().position(|r| r.source == s).unwrap();
+        let (here, past) = (of(Source::WaveArchive(0)), of(Source::WaveArchive(2)));
+        assert!(t.rows[here].name.ends_with(", 2 waves"));
+        assert!(t.rows[past].name.ends_with(", past the archive's end"));
+        t.chosen = Some(past);
+        let d = t.detail(&[]).unwrap();
+        assert!(d.more_groups);
+        let waves = &d.facts.iter().find(|f| f.0 == "Waves").unwrap().1;
+        assert!(waves.contains("not read yet"), "{waves}");
+        assert!(d.facts.iter().all(|f| f.0 != "Size"));
+    }
+
+    #[test]
+    fn an_archive_that_leads_to_one_sequence_over_and_over_copies_it_once() {
+        let stream = [0xFB; 5000];
+        let sequence = citrustool_audio::testing::cseq_bytes(&stream, &[]);
+        let b = citrustool_audio::testing::crafted_archive(1000, 1000, &sequence);
+        let t = sound_tree(Holder::Archive, &b, &[]).unwrap();
+        assert_eq!(t.rows.len(), 1000);
+        let copied: usize = t.scores.values().map(Vec::len).sum();
+        assert!((1..=b.len()).contains(&copied), "{copied} of {}", b.len());
     }
 
     #[test]

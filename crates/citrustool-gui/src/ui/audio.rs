@@ -635,15 +635,16 @@ pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     }
 }
 
-/// What an archive that keeps files in loose groups beside it can and cannot do.
+/// What an archive that names files past its end can and cannot do.
 pub(super) fn outside_note(files: usize) -> String {
+    let lie = if files == 1 {
+        "1 file of this archive lies".to_string()
+    } else {
+        format!("{files} files of this archive lie")
+    };
     format!(
-        "{} of this archive in loose group files beside it, which are not read yet. The waves here can be played and exported, not replaced.",
-        if files == 1 {
-            "1 file lies".to_string()
-        } else {
-            format!("{files} files lie")
-        }
+        "{lie} past its end: the game keeps such files in loose group files beside it, which are \
+         not read yet. The waves here can be played and exported, not replaced."
     )
 }
 
@@ -1306,13 +1307,19 @@ pub(super) mod tests {
         // it has no expert view
         assert_eq!(
             super::super::single::mode_at(h.state(), &f.dir.path().join("project"), own),
-            (citrustool::front::path::View::Audio, None)
+            (citrustool::front::path::View::Score, None)
         );
         h.get_by_label("Bytes").click();
         h.run();
         assert!(h.query_by_label("SE_OTHER:").is_none());
         h.get_by_label("Listing").click();
         h.run();
+        // a packed one shows as well
+        let sequence = citrustool_audio::testing::sample_sequence();
+        let packed = citrustool_archive::lz11::compress(&sequence);
+        std::fs::write(&at, packed).unwrap();
+        let project = citrustool_audio::project::AudioProject::open(&f.dir.path().join("project"));
+        assert_eq!(project.unwrap().bytes(own).unwrap(), sequence);
         // a damaged one says so
         std::fs::write(&at, b"CSEQ broken").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
