@@ -785,6 +785,79 @@ impl AudioPane {
         });
     }
 
+    /// Writes the sequence or bank `name` of the sound archive at `path`, or the sequence that is
+    /// the file at `path`, for other programs: a sequence as MIDI at `out`, and the SoundFont it
+    /// plays with beside it under the same name (one that is there already stays).
+    pub fn save_midi(&mut self, path: &str, name: Option<&str>, out: &std::path::Path) {
+        let shown = |p: &std::path::Path| {
+            p.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        };
+        let write = || -> Result<Vec<String>, String> {
+            let bytes = self.audio.bytes(path).map_err(|e| e.to_string())?;
+            let files = citrustool::front::audio::midi_files(&bytes, path, name, &[])
+                .map_err(|e| e.to_string())?;
+            let mut said = Vec::new();
+            for (n, f) in files.iter().enumerate() {
+                let to = match n {
+                    0 => out.to_path_buf(),
+                    _ => out.with_extension("sf2"),
+                };
+                let there = n > 0 && to.exists();
+                if there && std::fs::read(&to).ok().as_ref() != Some(&f.bytes) {
+                    said.push(format!("{} was there already and stays", shown(&to)));
+                    continue;
+                }
+                std::fs::write(&to, &f.bytes).map_err(|e| format!("{}: {e}", shown(&to)))?;
+                said.push(format!("Saved {}", shown(&to)));
+                said.extend(f.notes.iter().cloned());
+            }
+            Ok(said)
+        };
+        self.status = Some(match write() {
+            Ok(said) => Status::Info(said.join("; ")),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+    }
+
+    /// Where [`AudioPane::export_midi`] writes.
+    pub fn midi_folder(&self) -> Option<PathBuf> {
+        let folder = self.file_folder()?;
+        let name = folder.file_name()?.to_string_lossy().into_owned();
+        Some(folder.with_file_name(format!("{name} MIDI")))
+    }
+
+    /// Writes all sequences of the open sound archive as MIDI, with their SoundFonts, to
+    /// [`AudioPane::midi_folder`]; a folder that is not empty is left alone.
+    pub fn export_midi(&mut self) {
+        let (Some(open), Some(out)) = (self.open.as_ref(), self.midi_folder()) else {
+            return;
+        };
+        if out.exists() && std::fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
+            self.status = Some(Status::Error(format!(
+                "{} is not empty: move or delete it first",
+                out.display()
+            )));
+            return;
+        }
+        let done = (self.audio.bytes(&open.path))
+            .and_then(|b| citrustool::front::audio::midi_folder(&b, &out, &[]));
+        self.status = Some(match done {
+            Ok(lines) => {
+                let mut text = lines[0].replacen("wrote", "Wrote", 1);
+                if lines.len() > 1 {
+                    text.push_str(&format!(
+                        "; {} more, the first {}",
+                        lines.len() - 1,
+                        lines[1]
+                    ));
+                }
+                Status::Info(text)
+            }
+            Err(err) => Status::Error(format!("Not exported: {err}")),
+        });
+    }
+
     /// Starts the spectrogram of the selected item, as the file holds it now, unless one ran or
     /// runs for it. With `threads`, off the UI thread.
     pub fn start_spectrum(&mut self, threads: bool) {

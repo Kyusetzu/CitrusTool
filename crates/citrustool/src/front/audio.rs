@@ -1,11 +1,14 @@
 //! What every front end of CitrusTool-Audio shows the same way: the words for audio files, times
 //! as typed, and the texts of an export or import.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use citrustool_audio::AudioError;
 use citrustool_audio::folder::{ExportReport, ImportReport};
 use citrustool_audio::inspect::StreamFacts;
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others};
+use citrustool_audio::score::{self, Written};
 
 use crate::front::text::count;
 
@@ -228,6 +231,124 @@ pub fn parse_range(text: &str, rate: u32) -> Option<(usize, usize)> {
 pub fn time(samples: usize, rate: u32) -> String {
     let ms = (samples as f64 * 1000.0 / f64::from(rate.max(1))).round() as u64;
     format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+/// The files of the sequence or bank `name` of the sound archive `b`: a sequence as MIDI and, where
+/// its banks read, the SoundFont it plays with; a bank as a SoundFont. Without `name`, `b` is a
+/// sequence in a file of its own, called `file`. `set`: the variables the game sets before.
+pub fn midi_files(
+    b: &[u8],
+    file: &str,
+    name: Option<&str>,
+    set: &[(u8, i16)],
+) -> Result<Vec<Written>, AudioError> {
+    let Some(name) = name else {
+        let name = file.rsplit(['/', ':']).next().unwrap_or(file);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        return Ok(vec![score::file_as_midi(b, stem, set)?]);
+    };
+    let mut w = score::Writer::new(b)?;
+    if let Some(bank) = w.bank(name) {
+        return Ok(vec![w.font(&[bank])?]);
+    }
+    let mut song = w.midi(name, set)?;
+    let banks = w.banks_of(name);
+    Ok(match w.font(&banks) {
+        Ok(font) => vec![song, font],
+        Err(why) => {
+            song.notes.push(format!("no SoundFont: {why}"));
+            vec![song]
+        }
+    })
+}
+
+/// "0=1" as a variable's number and its value; the numbers are those a listing shows, up to 31.
+pub fn parse_variable(text: &str) -> Option<(u8, i16)> {
+    let (n, v) = text.split_once('=')?;
+    let n = n.trim().parse().ok().filter(|n| *n < 32)?;
+    Some((n, v.trim().parse().ok()?))
+}
+
+/// The list [`midi_folder`] writes beside the songs.
+const SONGS: &str = "songs.txt";
+
+/// Writes every sequence of the sound archive `b` as MIDI into the folder `out`, each set of
+/// banks they play with as a SoundFont, and a list that says which goes with which; returns what
+/// it wrote in a line, and a line for each one it could not.
+pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String>, AudioError> {
+    let mut w = score::Writer::new(b)?;
+    let names = w.names().0;
+    if names.is_empty() {
+        return Err(AudioError::Audio("the archive has no sequences".into()));
+    }
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| AudioError::Io { path, source }
+    };
+    std::fs::create_dir_all(out).map_err(io(out))?;
+    let mut taken = HashSet::new();
+    let mut put = |w: &Written| -> Result<String, AudioError> {
+        // names that differ only in what a file name cannot hold
+        let (stem, end) = w.file.rsplit_once('.').unwrap_or((&w.file, ""));
+        let mut file = w.file.clone();
+        let mut n = 2;
+        while !taken.insert(file.to_lowercase()) {
+            file = format!("{stem}_{n}.{end}");
+            n += 1;
+        }
+        let path = out.join(&file);
+        std::fs::write(&path, &w.bytes).map_err(io(&path))?;
+        Ok(file)
+    };
+    let mut fonts: HashMap<Vec<usize>, Option<String>> = HashMap::new();
+    let mut failed = Vec::new();
+    let mut list = String::new();
+    let mut songs = 0;
+    for name in names {
+        let song = match w.midi(&name, set) {
+            Ok(song) => song,
+            Err(why) => {
+                failed.push(format!("not written: {name}: {why}"));
+                continue;
+            }
+        };
+        let banks = w.banks_of(&name);
+        if !fonts.contains_key(&banks) {
+            let font = match w.font(&banks) {
+                Ok(font) => {
+                    let file = put(&font)?;
+                    for note in &font.notes {
+                        list.push_str(&format!("{file}: {note}\n"));
+                    }
+                    Some(file)
+                }
+                Err(why) => {
+                    failed.push(format!("no SoundFont for {name}: {why}"));
+                    None
+                }
+            };
+            fonts.insert(banks.clone(), font);
+        }
+        let file = put(&song)?;
+        songs += 1;
+        match &fonts[&banks] {
+            Some(font) => list.push_str(&format!("{file} plays with {font}\n")),
+            None => list.push_str(&format!("{file} has no SoundFont\n")),
+        }
+        for note in &song.notes {
+            list.push_str(&format!("    {note}\n"));
+        }
+    }
+    let path = out.join(SONGS);
+    std::fs::write(&path, list).map_err(io(&path))?;
+    let mut lines = vec![format!(
+        "wrote {} and {} to {}; {SONGS} says which go together",
+        count(songs, "sequence", "sequences"),
+        count(fonts.values().flatten().count(), "SoundFont", "SoundFonts"),
+        out.display()
+    )];
+    lines.extend(failed);
+    Ok(lines)
 }
 
 /// "exported 412 items of 2 files to out/", then the files that could not be read.

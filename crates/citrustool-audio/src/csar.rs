@@ -13,7 +13,7 @@ use crate::bin::Reader;
 const WHAT: &str = "BCSAR";
 
 /// An item ID's index (the high byte says the kind).
-fn index(id: u32) -> usize {
+pub(crate) fn index(id: u32) -> usize {
     (id & 0x00FF_FFFF) as usize
 }
 

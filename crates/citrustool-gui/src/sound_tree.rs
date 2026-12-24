@@ -805,6 +805,15 @@ impl SoundTree {
             .ok_or_else(|| score::missing(a))
     }
 
+    /// How many sequence sounds the archive has.
+    pub fn sequences(&self) -> usize {
+        let sounds = self.archive.as_ref().map_or(&[][..], |a| &a.sounds);
+        sounds
+            .iter()
+            .filter(|s| s.kind == SoundKind::Sequence)
+            .count()
+    }
+
     /// How many of the archive's files lie past its end.
     pub fn outside(&self) -> usize {
         self.archive.as_ref().map_or(0, Archive::outside)

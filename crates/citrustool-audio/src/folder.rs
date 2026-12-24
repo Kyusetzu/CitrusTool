@@ -92,7 +92,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// A path part safe on every system: letters, digits, `.`, `-` and `_`; the rest becomes `_`.
-fn safe(part: &str) -> String {
+pub(crate) fn safe(part: &str) -> String {
     let out: String = part
         .chars()
         .map(|c| {

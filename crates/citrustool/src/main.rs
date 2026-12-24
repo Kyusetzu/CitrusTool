@@ -1024,6 +1024,24 @@ enum AudioCommand {
         #[arg(value_name = "FILE")]
         file: String,
     },
+    /// Write a sequence as a MIDI file with the SoundFont (SF2) it plays with, a bank as a
+    /// SoundFont, or all of a sound archive
+    Midi {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A BCSEQ file, a sound archive, or a sequence or bank in one as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The folder to write (new or empty)
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// A variable the game sets before it plays, as `audio show` lists them (can be repeated)
+        #[arg(long, value_name = "N=VALUE", value_parser = parse_variable)]
+        set: Vec<(u8, i16)>,
+        /// Write into a folder that is not empty
+        #[arg(long)]
+        force: bool,
+    },
     /// Export music and effects as WAV files with an audio.toml for importing them back
     Export {
         #[arg(value_name = "PROJECT")]
@@ -1281,6 +1299,11 @@ enum BuildAs {
 
 fn parse_others(text: &str) -> Result<citrustool_audio::project::Others, String> {
     citrustool::front::audio::parse_others(text).ok_or_else(|| "mute or keep".to_string())
+}
+
+fn parse_variable(text: &str) -> Result<(u8, i16), String> {
+    citrustool::front::audio::parse_variable(text)
+        .ok_or_else(|| "a variable (0 to 31) and its value, as 0=1".to_string())
 }
 
 fn parse_model_target(text: &str) -> Result<citrustool_model::export::Target, String> {
@@ -1557,6 +1580,13 @@ fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     match command {
         AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
         AudioCommand::Show { project, file } => audio_cmd::run_show(&project, &file),
+        AudioCommand::Midi {
+            project,
+            file,
+            output,
+            set,
+            force,
+        } => audio_cmd::run_midi(&project, &file, &output, &set, force),
         AudioCommand::Export {
             project,
             output,

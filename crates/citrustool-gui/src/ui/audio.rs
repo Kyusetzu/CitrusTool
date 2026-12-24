@@ -689,12 +689,64 @@ pub(super) fn score_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path:
     let Some(pane) = state.audio_pane() else {
         return false;
     };
-    let score = pane.score(path);
-    let height = ui.available_height() - 60.0;
+    let score = pane.score(path).clone();
+    let height = ui.available_height() - 110.0;
     let name = path.rsplit('/').next().unwrap_or(path);
     ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
-    listing(ui, roles, "audio-score", score, height.max(120.0));
+    listing(ui, roles, "audio-score", &score, height.max(120.0));
+    // a bank of its own does not hold its waves
+    if matches!(score, Ok(l) if !l.bank) {
+        save_midi(ui, pane, path, None, false);
+        status_line(ui, roles, &pane.status);
+    }
     true
+}
+
+/// Save as MIDI for a sequence (with the SoundFont it plays with, where its banks are known),
+/// Save as SoundFont for a bank; [`AudioPane::save_midi`] takes `path` and `name`.
+pub(super) fn save_midi(
+    ui: &mut Ui,
+    pane: &mut AudioPane,
+    path: &str,
+    name: Option<&str>,
+    bank: bool,
+) {
+    let t = crate::look::of(ui);
+    let (label, hint, end) = match (bank, name) {
+        (true, _) => (
+            "Save as SoundFont",
+            "Write its instruments and their waves as an SF2 file, for any sampler or MIDI player",
+            "sf2",
+        ),
+        (false, Some(_)) => (
+            "Save as MIDI",
+            "Write its notes as a MIDI file, and the instruments it plays with as a SoundFont (SF2) beside it",
+            "mid",
+        ),
+        (false, None) => (
+            "Save as MIDI",
+            "Write its notes as a MIDI file; which instruments it plays with is not in this file",
+            "mid",
+        ),
+    };
+    ui.add_space(6.0);
+    let button = widgets::tonal(&t, label).icon(Icon::Download);
+    if !ui.add(button).on_hover_text(hint).clicked() {
+        return;
+    }
+    let shown = name.unwrap_or(path);
+    let file = shown.rsplit(['/', ':']).next().unwrap_or(shown);
+    let stem = match name {
+        Some(_) => file,
+        None => file.rsplit_once('.').map_or(file, |(stem, _)| stem),
+    };
+    if let Some(out) = rfd::FileDialog::new()
+        .add_filter(end.to_uppercase(), &[end])
+        .set_file_name(format!("{stem}.{end}"))
+        .save_file()
+    {
+        pane.save_midi(path, name, &out);
+    }
 }
 
 /// The simple view of an audio file in the Files view: for a file of several items their list
@@ -1306,6 +1358,7 @@ pub(super) mod tests {
         h.run();
         h.get_by_label("1 track, 120 BPM, 8 commands, 2 notes");
         h.get_by_label("SE_OTHER:");
+        h.get_by_label("Save as MIDI");
         // it has no expert view
         assert_eq!(
             super::super::single::mode_at(h.state(), &f.dir.path().join("project"), own),

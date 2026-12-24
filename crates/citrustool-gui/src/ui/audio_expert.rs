@@ -600,7 +600,7 @@ fn sound_detail(
         .get(chosen)
         .map(|r| r.name.clone())
         .unwrap_or_default();
-    let selected = open.selected;
+    let (selected, path) = (open.selected, open.path.clone());
     let Some(d) = tree.detail(&open.items).cloned() else {
         return;
     };
@@ -627,6 +627,10 @@ fn sound_detail(
         ui.add_space(10.0);
         heading(ui, title);
         super::audio::listing(ui, roles, "audio-sound-listing", listing, LISTING);
+        if let Ok(listing) = listing {
+            super::audio::save_midi(ui, pane, &path, Some(&name), listing.bank);
+            status_line(ui, roles, &pane.status);
+        }
     }
     let wave = d.item.filter(|&i| i == selected);
     if wave.is_some() {
@@ -802,6 +806,24 @@ fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
     ui.add_space(10.0);
     heading(ui, "WAV folder");
     transfer(ui, roles, pane);
+    let tree = pane.open.as_ref().and_then(|o| o.tree.as_ref());
+    if tree.is_some_and(|t| t.sequences() > 0)
+        && let Some(folder) = pane.midi_folder()
+    {
+        ui.add_space(10.0);
+        heading(ui, "MIDI folder");
+        let t = crate::look::of(ui);
+        if ui
+            .add(widgets::tonal(&t, "Export MIDI").icon(Icon::Download))
+            .on_hover_text(format!(
+                "Write every sequence as a MIDI file, and the banks they play with as SoundFonts (SF2), to {}",
+                folder.display()
+            ))
+            .clicked()
+        {
+            pane.export_midi();
+        }
+    }
 }
 
 fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
@@ -2708,12 +2730,51 @@ mod tests {
         h.get_by_label("What it plays");
         h.get_by_label("1 track, 120 BPM, 5 commands, 2 notes");
         h.get_by_label("  0008  note C4, velocity 100, 48 ticks");
+        h.get_by_label("Save as MIDI");
         // the tree's row; the sequence's details name the bank too
         h.get_all_by_label("BANK_A").next().unwrap().click();
         h.run();
         h.get_by_label("Instruments");
         h.get_by_label("Program 0:");
+        h.get_by_label("Save as SoundFont");
         assert!(h.query_by_label("What it plays").is_none());
+    }
+
+    #[test]
+    fn sequences_are_saved_as_midi_with_their_soundfont() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let out = f.dir.path().join("mine.mid");
+        let font = f.dir.path().join("mine.sf2");
+        let pane = &mut h.state_mut().audio_panes[0];
+        let path = pane.open.as_ref().unwrap().path.clone();
+        pane.save_midi(&path, Some("SE_SEQ"), &out);
+        assert!(std::fs::read(&out).unwrap().starts_with(b"MThd"));
+        assert!(std::fs::read(&font).unwrap().starts_with(b"RIFF"));
+        // a SoundFont that is there already is not written over
+        std::fs::write(&font, b"mine").unwrap();
+        pane.save_midi(&path, Some("SE_SEQ"), &out);
+        assert_eq!(std::fs::read(&font).unwrap(), b"mine");
+        assert_eq!(
+            pane.status,
+            Some(crate::state::Status::Info(
+                "Saved mine.mid; mine.sf2 was there already and stays".into()
+            ))
+        );
+        let folder = pane.midi_folder().unwrap();
+        assert!(folder.starts_with(f.dir.path()));
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File;
+        h.run();
+        // below the archive's facts
+        h.get_by_label("Export MIDI").scroll_to_me();
+        h.run();
+        h.get_by_label("Export MIDI").click();
+        h.run();
+        assert!(folder.join("SE_SEQ.mid").is_file() && folder.join("BANK_A.sf2").is_file());
+        // once more: the folder may hold what was made from them
+        h.get_by_label("Export MIDI").click();
+        h.run();
+        h.get_by_label_contains("is not empty: move or delete it first");
     }
 
     #[test]

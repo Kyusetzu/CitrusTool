@@ -1,5 +1,7 @@
 //! Synthetic audio files for tests: streams and tones built in code, never game audio.
 
+use std::collections::BTreeMap;
+
 use crate::cstm;
 
 /// `len` samples of a sine at `freq` Hz for `rate`, peak `amp`.
@@ -1437,4 +1439,166 @@ pub fn loose_project() -> tempfile::TempDir {
         put(sound.join("extData").join(name), &b);
     }
     dir
+}
+
+/// The ticks a quarter and the events (track, tick, message) of a MIDI file; panics on anything
+/// that is not one.
+pub fn midi_events(b: &[u8]) -> (u16, Vec<(usize, u64, Vec<u8>)>) {
+    let be = |at: usize, n: usize| (b[at..at + n].iter()).fold(0usize, |v, &x| v << 8 | x as usize);
+    assert_eq!((&b[..4], be(4, 4), be(8, 2)), (&b"MThd"[..], 6, 1));
+    let mut out = Vec::new();
+    let mut at = 14;
+    for track in 0..be(10, 2) {
+        assert_eq!(&b[at..at + 4], b"MTrk");
+        let end = at + 8 + be(at + 4, 4);
+        at += 8;
+        let mut tick = 0u64;
+        let mut last = Vec::new();
+        while at < end {
+            let var = |at: &mut usize| {
+                let mut v = 0u64;
+                loop {
+                    v = v << 7 | u64::from(b[*at] & 0x7F);
+                    *at += 1;
+                    if b[*at - 1] & 0x80 == 0 {
+                        return v;
+                    }
+                }
+            };
+            tick += var(&mut at);
+            let from = at;
+            match b[at] {
+                0xFF => {
+                    at += 2;
+                    let n = var(&mut at);
+                    at += n as usize;
+                }
+                0xF0 => {
+                    at += 1;
+                    let n = var(&mut at);
+                    at += n as usize;
+                    assert_eq!(b[at - 1], 0xF7);
+                }
+                s @ 0x80..=0xEF => {
+                    at += if matches!(s >> 4, 0xC | 0xD) { 2 } else { 3 };
+                    assert!(b[from + 1..at].iter().all(|v| *v < 0x80));
+                }
+                s => panic!("no message: {s:#x}"),
+            }
+            last = b[from..at].to_vec();
+            out.push((track, tick, last.clone()));
+        }
+        assert_eq!((at, last), (end, vec![0xFF, 0x2F, 0]));
+    }
+    assert_eq!(at, b.len());
+    (be(12, 2) as u16, out)
+}
+
+/// A sample of a SoundFont: its data up to its end, its loop within.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfSample {
+    pub name: String,
+    pub pcm: Vec<i16>,
+    pub looping: (usize, usize),
+    pub rate: u32,
+}
+
+/// A zone of a SoundFont's instrument, with the preset it plays for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfZone {
+    pub bank: u16,
+    pub program: u16,
+    pub generators: BTreeMap<u16, i16>,
+    pub sample: SfSample,
+}
+
+/// The zones of a SoundFont, preset by preset; panics on anything that is not one.
+pub fn sf2_zones(b: &[u8]) -> Vec<SfZone> {
+    let u16_ = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_ =
+        |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+    fn chunks(b: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < b.len() {
+            let n = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]) as usize;
+            assert_eq!(n % 2, 0);
+            out.push((&b[at..at + 4], &b[at + 8..at + 8 + n]));
+            at += 8 + n;
+        }
+        out
+    }
+    let whole = chunks(b);
+    assert_eq!((whole.len(), whole[0].0), (1, &b"RIFF"[..]));
+    let body = whole[0].1.strip_prefix(b"sfbk").unwrap();
+    let mut tables = BTreeMap::new();
+    for (id, list) in chunks(body) {
+        assert_eq!(id, b"LIST");
+        tables.extend(chunks(&list[4..]));
+    }
+    let table = |id: &[u8; 4], size: usize| -> Vec<&[u8]> {
+        assert_eq!(tables[&id[..]].len() % size, 0);
+        tables[&id[..]].chunks(size).collect()
+    };
+    let name = |r: &[u8]| {
+        let end = r.iter().position(|&c| c == 0).unwrap();
+        String::from_utf8(r[..end].to_vec()).unwrap()
+    };
+    let pcm = tables[&b"smpl"[..]];
+    let samples: Vec<SfSample> = (table(b"shdr", 46).split_last().unwrap().1.iter())
+        .map(|r| {
+            let (start, end) = (u32_(r, 20), u32_(r, 24));
+            let silence = &pcm[2 * end..2 * (end + 46)];
+            assert!(start < end && silence.iter().all(|&v| v == 0));
+            let looping = (u32_(r, 28) - start, u32_(r, 32) - start);
+            assert!(looping.0 < looping.1 && looping.1 <= end - start);
+            assert_eq!((u16_(r, 42), u16_(r, 44)), (0, 1));
+            SfSample {
+                name: name(r),
+                pcm: (pcm[2 * start..2 * end].chunks(2))
+                    .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                    .collect(),
+                looping,
+                rate: u32_(r, 36) as u32,
+            }
+        })
+        .collect();
+    let (presets, instruments) = (table(b"phdr", 38), table(b"inst", 22));
+    let (preset_bags, instrument_bags) = (table(b"pbag", 4), table(b"ibag", 4));
+    let (preset_gens, instrument_gens) = (table(b"pgen", 4), table(b"igen", 4));
+    let mut out = Vec::new();
+    let mut before = None;
+    for p in presets.windows(2) {
+        let (program, bank) = (u16_(p[0], 20), u16_(p[0], 22));
+        assert!(program < 128 && bank < 128 && before < Some((bank, program)));
+        before = Some((bank, program));
+        let bag = usize::from(u16_(p[0], 24));
+        assert_eq!(usize::from(u16_(p[1], 24)), bag + 1, "one zone a preset");
+        let at = usize::from(u16_(preset_bags[bag], 0));
+        assert_eq!(usize::from(u16_(preset_bags[bag + 1], 0)), at + 1);
+        assert_eq!(u16_(preset_gens[at], 0), 41);
+        let i = usize::from(u16_(preset_gens[at], 2));
+        let zones =
+            usize::from(u16_(instruments[i], 20))..usize::from(u16_(instruments[i + 1], 20));
+        assert!(!zones.is_empty());
+        for z in zones {
+            let gens = usize::from(u16_(instrument_bags[z], 0))
+                ..usize::from(u16_(instrument_bags[z + 1], 0));
+            let rows = &instrument_gens[gens];
+            assert_eq!(u16_(rows[rows.len() - 1], 0), 53, "the sample comes last");
+            let keys = rows.iter().position(|r| u16_(r, 0) == 43);
+            assert!(keys.is_none_or(|at| at == 0), "the keys come first");
+            let generators: BTreeMap<u16, i16> = (rows.iter())
+                .map(|r| (u16_(r, 0), u16_(r, 2) as i16))
+                .collect();
+            assert_eq!(generators.len(), rows.len());
+            out.push(SfZone {
+                bank,
+                program,
+                sample: samples[usize::from(generators[&53] as u16)].clone(),
+                generators,
+            });
+        }
+    }
+    out
 }

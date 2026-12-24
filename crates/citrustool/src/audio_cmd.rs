@@ -15,7 +15,8 @@ use citrustool_audio::project::{Holder, Others, Placement, Target, VIDEO_ONLY_RE
 use citrustool_audio::score;
 
 use crate::front::audio::{
-    export_summary, holder_word, import_summary, open, parse_range, tracks_line,
+    export_summary, holder_word, import_summary, midi_files, midi_folder, open, parse_range,
+    tracks_line,
 };
 use crate::front::text::count;
 
@@ -128,6 +129,65 @@ pub fn run_show(dir: &Path, target: &str) -> Result<()> {
     print(show_audio(dir, target)?)
 }
 
+/// Writes the sequence or bank `target` (as [`show_audio`] takes it) into the folder `out` for
+/// other programs, or every sequence of a sound archive with the banks they play with.
+/// `set`: the variables the game sets before.
+pub fn midi_audio(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+) -> Result<String> {
+    let project = open(dir)?;
+    let (path, name) = match target.split_once('#') {
+        Some((path, name)) => (path, Some(name)),
+        None => (target, None),
+    };
+    let bytes = project.bytes(path)?;
+    let archive = bytes.starts_with(b"CSAR");
+    if !archive && (name.is_some() || !score::is_score(&bytes)) {
+        bail!("{target} is neither a sequence, a bank nor a sound archive");
+    }
+    new_folder(out, force)?;
+    if archive && name.is_none() {
+        return Ok(midi_folder(&bytes, out, set)?.join("\n") + "\n");
+    }
+    let files = midi_files(&bytes, path, name, set)?;
+    std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
+    let mut text = String::new();
+    for f in &files {
+        let to = out.join(&f.file);
+        std::fs::write(&to, &f.bytes).with_context(|| to.display().to_string())?;
+        text.push_str(&format!("wrote {}\n", to.display()));
+        for note in &f.notes {
+            text.push_str(&format!("  {note}\n"));
+        }
+    }
+    Ok(text)
+}
+
+pub fn run_midi(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+) -> Result<()> {
+    print(midi_audio(dir, target, out, set, force)?)
+}
+
+/// Whether an export may write into `out`: a new or an empty folder, any with `force`.
+fn new_folder(out: &Path, force: bool) -> Result<()> {
+    if out.exists() && std::fs::read_dir(out)?.next().is_some() && !force {
+        bail!(
+            "{} is not empty (--force exports into it anyway)",
+            out.display()
+        );
+    }
+    Ok(())
+}
+
 /// What an export takes.
 pub struct ExportChoice<'a> {
     pub prefix: Option<&'a str>,
@@ -140,12 +200,7 @@ pub struct ExportChoice<'a> {
 /// Exports to `out`, which must be new or empty unless `force`.
 pub fn export_audio(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<String> {
     let project = open(dir)?;
-    if out.exists() && std::fs::read_dir(out)?.next().is_some() && !choice.force {
-        bail!(
-            "{} is not empty (--force exports into it anyway)",
-            out.display()
-        );
-    }
+    new_folder(out, choice.force)?;
     // neither flag means both
     let both = !choice.streams && !choice.effects;
     let filter = Filter {
@@ -397,6 +452,52 @@ mod tests {
             "{own}"
         );
         assert!(show_audio(dir.path(), "../citrus.toml").is_err());
+    }
+
+    #[test]
+    fn midi_writes_a_sequence_with_its_soundfont_and_a_whole_archive() {
+        let dir = sample_project();
+        let out = tempfile::tempdir().unwrap();
+        let to = |name: &str| out.path().join(name);
+        let one = midi_audio(
+            dir.path(),
+            &format!("{ARCHIVE}#SE_SEQ"),
+            &to("one"),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(one.lines().count(), 2, "{one}");
+        let b = std::fs::read(to("one/SE_SEQ.mid")).unwrap();
+        let (_, events) = citrustool_audio::testing::midi_events(&b);
+        assert_eq!(events.iter().filter(|e| e.2[0] == 0x90).count(), 2);
+        let font = std::fs::read(to("one/BANK_A.sf2")).unwrap();
+        assert_eq!(citrustool_audio::testing::sf2_zones(&font).len(), 1);
+        // a bank alone
+        midi_audio(
+            dir.path(),
+            &format!("{ARCHIVE}#BANK_A"),
+            &to("bank"),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(to("bank/BANK_A.sf2")).unwrap(), font);
+        // all of it, into a folder that is new or named with --force
+        let refused = midi_audio(dir.path(), ARCHIVE, &to("one"), &[], false).unwrap_err();
+        assert!(refused.to_string().contains("--force"), "{refused}");
+        let all = midi_audio(dir.path(), ARCHIVE, &to("all"), &[], false).unwrap();
+        assert!(
+            all.starts_with("wrote 1 sequence and 1 SoundFont to "),
+            "{all}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to("all/songs.txt")).unwrap(),
+            "SE_SEQ.mid plays with BANK_A.sf2\n"
+        );
+        for wrong in [STREAM.to_string(), format!("{ARCHIVE}#NOTHING")] {
+            assert!(midi_audio(dir.path(), &wrong, &to("no"), &[], false).is_err());
+        }
     }
 
     #[test]

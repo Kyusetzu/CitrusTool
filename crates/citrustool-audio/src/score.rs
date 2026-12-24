@@ -1,14 +1,18 @@
-//! Listings of what sequences play and of the instruments they play with: a loose BCSEQ or
-//! BCBNK, or a sequence sound or a bank of a sound archive.
+//! Listings of what sequences play and of the instruments they play with, and both as files
+//! other programs play (MIDI, SoundFont): a loose BCSEQ or BCBNK, or a sequence sound or a bank
+//! of a sound archive.
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::csar::{self, Archive, SoundKind};
-use crate::{AudioError, bank, seq};
+use crate::csar::{self, Archive, Sound, SoundKind, index};
+use crate::folder::safe;
+use crate::{AudioError, bank, cwar, cwav, midi, seq, sf2};
 
 /// A listing as front ends show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
+    /// Of a bank's instruments, not of a sequence.
+    pub bank: bool,
     /// "3 tracks, 120 BPM, 214 commands, 96 notes".
     pub facts: String,
     pub lines: Vec<String>,
@@ -41,6 +45,7 @@ pub fn of_file(b: &[u8]) -> Result<Listing, AudioError> {
 fn sequence_listing(s: &seq::Sequence, commands: &[usize]) -> Listing {
     let names = s.names();
     Listing {
+        bank: false,
         facts: s.facts(commands),
         lines: s
             .rows(commands)
@@ -60,6 +65,7 @@ fn bank_listing(b: &bank::Bank, names: &HashMap<(usize, usize), String>) -> List
             .unwrap_or_else(|| format!("WARC_{warc}/{i:03}"))
     };
     Listing {
+        bank: true,
         facts: b.facts(),
         lines: b.lines(&name),
     }
@@ -197,6 +203,203 @@ pub fn find(b: &[u8], name: &str) -> Result<Listing, AudioError> {
     )))
 }
 
+/// A file written for other programs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// With its extension; no path.
+    pub file: String,
+    pub bytes: Vec<u8>,
+    /// What it does not hold as the game plays it.
+    pub notes: Vec<String>,
+}
+
+/// A name as a file can have it.
+fn file_name(name: &str) -> String {
+    safe(name).chars().take(120).collect()
+}
+
+/// A BCSEQ of its own, called `name`, as MIDI: it does not say which instruments it plays with.
+/// `set`: the variables the game sets before (see [`midi::Setup`]).
+pub fn file_as_midi(b: &[u8], name: &str, set: &[(u8, i16)]) -> Result<Written, AudioError> {
+    if bank::is_bank(b) {
+        return Err(AudioError::Audio(
+            "a bank of its own does not hold the waves its instruments play".into(),
+        ));
+    }
+    let lasts = &|_| None;
+    let song = midi::write(&seq::read(b)?, 0, &midi::Setup { name, lasts, set })?;
+    Ok(Written {
+        file: format!("{}.mid", file_name(name)),
+        bytes: song.bytes,
+        notes: song.notes,
+    })
+}
+
+/// Writes the sequences of a sound archive as MIDI and its banks as SoundFonts.
+pub struct Writer<'a> {
+    b: &'a [u8],
+    a: Archive,
+    names: HashMap<(usize, usize), String>,
+    /// Where the waves of each wave archive read so far lie.
+    archives: HashMap<usize, Option<Table<'a>>>,
+}
+
+/// A wave archive and where its waves lie.
+type Table<'a> = (&'a [u8], Vec<(usize, usize)>);
+
+impl<'a> Writer<'a> {
+    pub fn new(b: &'a [u8]) -> Result<Writer<'a>, AudioError> {
+        let a = csar::read(b)?;
+        Ok(Writer {
+            names: wave_names(&a, b),
+            archives: HashMap::new(),
+            a,
+            b,
+        })
+    }
+
+    /// The names of the archive's sequence sounds, then of its banks.
+    pub fn names(&self) -> (Vec<String>, Vec<String>) {
+        let sounds = self.a.sounds.iter().enumerate();
+        (
+            sounds
+                .filter(|(_, s)| s.kind == SoundKind::Sequence)
+                .map(|(n, s)| named(&s.name, "sound", n))
+                .collect(),
+            (self.a.banks.iter().enumerate())
+                .map(|(n, x)| named(&x.name, "bank", n))
+                .collect(),
+        )
+    }
+
+    fn wave(&mut self, archive: u32, i: u32) -> Option<&'a [u8]> {
+        let at = index(archive);
+        let table = self.archives.entry(at).or_insert_with(|| {
+            let file = self.a.wave_archives.get(at)?.file;
+            let b = self.a.file(self.b, file)?;
+            Some((b, cwar::waves(b).ok()?))
+        });
+        let (b, waves) = table.as_ref()?;
+        let &(at, size) = waves.get(i as usize)?;
+        b.get(at..at + size)
+    }
+
+    /// The banks a sound plays with, as far as they read.
+    fn banks(&self, s: &Sound) -> Vec<Option<bank::Bank>> {
+        let one = |id: &u32| {
+            let file = self.a.banks.get(index(*id))?.file;
+            bank::read(bytes(&self.a, self.b, file).ok()?).ok()
+        };
+        s.banks.iter().take(4).map(one).collect()
+    }
+
+    /// The sequence sound `name` as MIDI; `set` as for [`file_as_midi`].
+    pub fn midi(&mut self, name: &str, set: &[(u8, i16)]) -> Result<Written, AudioError> {
+        let sounds = self.a.sounds.iter().enumerate();
+        let sound = sounds
+            .filter(|(_, s)| s.kind == SoundKind::Sequence)
+            .find(|(n, s)| named(&s.name, "sound", *n) == name)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| AudioError::Audio(format!("no sequence sound called {name}")))?;
+        let s = seq::read(bytes(&self.a, self.b, sound.file)?)?;
+        let banks = self.banks(&sound);
+        // how long each wave plays as recorded, and nothing for one that goes round
+        let mut seconds: HashMap<(u32, u32), Option<f64>> = HashMap::new();
+        for w in banks.iter().flatten().flat_map(|b| &b.waves) {
+            seconds.entry(*w).or_insert_with(|| {
+                let w = cwav::read(self.wave(w.0, w.1)?).ok()?;
+                (!w.looping).then(|| f64::from(w.samples) / f64::from(w.rate))
+            });
+        }
+        let lasts = |p: midi::Played| {
+            let bank = banks.get(usize::from(p.slot))?.as_ref()?;
+            let regions = bank.instruments.get(p.program as usize)?.as_ref()?;
+            let within = |r: (u8, u8), v: u8| (r.0..=r.1).contains(&v);
+            let region = regions
+                .iter()
+                .find(|r| within(r.keys, p.key) && within(r.velocities, p.velocity))?;
+            let recorded = (*seconds.get(bank.waves.get(region.wave as usize)?)?)?;
+            let keys = f64::from(p.key) - f64::from(region.original_key.unwrap_or(60));
+            let faster = f64::from(region.pitch.unwrap_or(1.0)) * (keys / 12.0).exp2();
+            Some(recorded / faster).filter(|s| s.is_finite())
+        };
+        let lasts = &lasts;
+        let song = midi::write(
+            &s,
+            sound.start.unwrap_or(0),
+            &midi::Setup { name, lasts, set },
+        )?;
+        Ok(Written {
+            file: format!("{}.mid", file_name(name)),
+            bytes: song.bytes,
+            notes: song.notes,
+        })
+    }
+
+    /// The banks the sequence sound `name` plays with, as [`Writer::font`] takes them.
+    pub fn banks_of(&self, name: &str) -> Vec<usize> {
+        let sounds = self.a.sounds.iter().enumerate();
+        sounds
+            .filter(|(_, s)| s.kind == SoundKind::Sequence)
+            .find(|(n, s)| named(&s.name, "sound", *n) == name)
+            .map(|(_, s)| s.banks.iter().take(4).map(|&b| index(b)).collect())
+            .unwrap_or_default()
+    }
+
+    /// The bank called `name`.
+    pub fn bank(&self, name: &str) -> Option<usize> {
+        let mut banks = self.a.banks.iter().enumerate();
+        banks
+            .find(|(n, x)| named(&x.name, "bank", *n) == name)
+            .map(|b| b.0)
+    }
+
+    /// The SoundFont of `banks` (places in the archive), the first, second, … of a sound.
+    pub fn font(&mut self, banks: &[usize]) -> Result<Written, AudioError> {
+        let mut read = Vec::new();
+        let mut names = Vec::new();
+        for &n in banks {
+            let x = self
+                .a
+                .banks
+                .get(n)
+                .ok_or_else(|| AudioError::Audio(format!("no bank {n}")))?;
+            names.push(named(&x.name, "bank", n));
+            read.push(bank::read(bytes(&self.a, self.b, x.file)?)?);
+        }
+        let name = names.join("+");
+        let called = std::mem::take(&mut self.names);
+        let label = |archive: u32, i: u32| match called.get(&(index(archive), i as usize)) {
+            Some(name) => name.clone(),
+            None => format!("WARC_{}/{i:03}", index(archive)),
+        };
+        let font = sf2::write(
+            &name,
+            &read.iter().collect::<Vec<_>>(),
+            &mut |archive, i| {
+                let label = label(archive, i);
+                let b = self
+                    .wave(archive, i)
+                    .ok_or_else(|| format!("{label} is not in the archive"))?;
+                let (w, channels) = cwav::decode(b).map_err(|e| format!("{label}: {e}"))?;
+                Ok(sf2::Wave {
+                    name: label,
+                    rate: w.rate,
+                    channels,
+                    looping: w.looping.then_some(w.loop_start as usize),
+                })
+            },
+        );
+        self.names = called;
+        let font = font?;
+        Ok(Written {
+            file: format!("{}.sf2", file_name(&name)),
+            bytes: font.bytes,
+            notes: font.notes,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +449,46 @@ mod tests {
         assert_eq!(l.lines[0], "Program 0:");
         assert!(l.lines[1].starts_with("  all keys: BANK_A/000, original key C4"));
         assert!(find(&b, "SE_WAVE").is_err(), "a wave sound has no listing");
+    }
+
+    #[test]
+    fn a_sequence_sound_is_written_as_midi_and_its_bank_as_a_soundfont() {
+        let b = archive();
+        let mut w = Writer::new(&b).unwrap();
+        assert_eq!(
+            w.names(),
+            (vec!["SE_SEQ".to_string()], vec!["BANK_A".to_string()])
+        );
+        let song = w.midi("SE_SEQ", &[]).unwrap();
+        assert_eq!(song.file, "SE_SEQ.mid");
+        // the sound's own part, not the sequence's other sound
+        let (_, events) = crate::testing::midi_events(&song.bytes);
+        let on: Vec<(u64, u8)> = (events.iter())
+            .filter(|e| e.2[0] == 0x90)
+            .map(|e| (e.1, e.2[1]))
+            .collect();
+        assert_eq!(on, [(0, 60), (48, 64)]);
+        let banks = w.banks_of("SE_SEQ");
+        assert_eq!((banks.as_slice(), w.bank("BANK_A")), (&[0][..], Some(0)));
+        let font = w.font(&banks).unwrap();
+        assert_eq!((font.file.as_str(), font.notes.len()), ("BANK_A.sf2", 0));
+        let zones = crate::testing::sf2_zones(&font.bytes);
+        assert_eq!(zones.len(), 1);
+        assert_eq!(
+            (zones[0].sample.rate, zones[0].sample.pcm.len()),
+            (16_000, 300)
+        );
+        assert_eq!(zones[0].sample.name, "BANK_A/000");
+        assert!(w.midi("SE_WAVE", &[]).is_err() && w.font(&[7]).is_err());
+    }
+
+    #[test]
+    fn a_loose_sequence_is_written_as_midi_and_a_loose_bank_is_not() {
+        let song = file_as_midi(&sample_sequence(), "0012: a", &[]).unwrap();
+        assert_eq!(song.file, "0012__a.mid");
+        crate::testing::midi_events(&song.bytes);
+        let bank = crate::testing::cbnk_bytes(&[(0, 0)]);
+        assert!(file_as_midi(&bank, "x", &[]).is_err());
     }
 
     #[test]

@@ -22,11 +22,13 @@ pub mod hca;
 pub mod ima;
 pub mod inspect;
 pub mod loose;
+pub mod midi;
 pub mod moflex;
 pub mod project;
 pub mod resample;
 pub mod score;
 pub mod seq;
+pub mod sf2;
 pub mod spectrum;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
