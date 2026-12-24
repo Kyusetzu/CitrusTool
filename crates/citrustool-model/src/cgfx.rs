@@ -80,7 +80,7 @@ pub fn model_names(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
 /// One light table of a CGFX file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lut {
-    /// The input is taken without its sign.
+    /// The entries go from 0 to 1, an input below 0 counts as 0 (the light here is one-sided).
     pub absolute: bool,
     pub values: Vec<f32>,
     /// From each value to the next, for the inputs between them.
@@ -102,11 +102,13 @@ impl Lut {
         }
     }
 
-    /// The value for a cosine: 256 entries, by the size alone or with the sign's half of them,
+    /// The value for a cosine: 256 entries, from 0 to 1 or with a half for each sign,
     /// and in between by the entry's step.
     pub fn at(&self, cosine: f32) -> f32 {
+        // a damaged normal may give no number at all
+        let cosine = if cosine.is_nan() { 0.0 } else { cosine };
         let (index, part) = if self.absolute {
-            let x = cosine.abs().min(1.0) * 256.0;
+            let x = cosine.clamp(0.0, 1.0) * 256.0;
             let index = x.floor().min(255.0);
             (index as usize, x - index)
         } else {

@@ -752,4 +752,30 @@ mod tests {
             .remove(0);
         assert!(project.pcm(&item).unwrap()[2].iter().all(|&v| v == 0));
     }
+
+    #[test]
+    fn a_wave_of_an_archive_with_loose_groups_is_refused_and_the_rest_written() {
+        let dir = sample();
+        let at = dir.path().join(ARCHIVE);
+        let mut b = std::fs::read(&at).unwrap();
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        std::fs::write(&at, &b).unwrap();
+        let project = AudioProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let none = &Cancel::default();
+        export(&project, &Filter::default(), out.path(), none).unwrap();
+        let new = |rel: &str, channels: usize| {
+            let t = vec![tone(4000, 32_728, 880.0, 8000.0); channels];
+            std::fs::write(out.path().join(rel), wav::write(32_728, &t, None)).unwrap();
+        };
+        new("0000/romfs/Sound/game/SE_WAVE/000.wav", 1);
+        new("0000/romfs/Sound/stream/town.wav", 2);
+        let dry = import(&project, out.path(), false, None, none).unwrap();
+        assert_eq!((dry.changes.len(), dry.refused.len()), (1, 1));
+        assert!(format!("{:?}", dry.refused).contains("loose group files"));
+        let done = import(&project, out.path(), true, None, none).unwrap();
+        assert_eq!(done.written, [STREAM]);
+        assert_eq!(std::fs::read(&at).unwrap(), b);
+    }
 }

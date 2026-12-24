@@ -919,10 +919,7 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
     transport(ui, roles, pane, player, &item, height);
     ui.add_space(12.0);
-    let read_only = (pane.open.as_ref())
-        .and_then(|o| o.facts.as_ref())
-        .and_then(read_only_line)
-        .or_else(|| video.then(|| format!("It plays and goes out as a WAV; {VIDEO_ONLY_READ}.")));
+    let read_only = only_read(pane);
     actions(ui, pane, player, &item, changed, read_only.as_deref());
     others_question(ui, roles, pane, player, &item);
     ui.add_space(8.0);
@@ -1012,6 +1009,21 @@ fn transport(
     {
         player.seek(at);
     }
+}
+
+/// Why the open file can only be played and saved, not changed; None when it can.
+pub(super) fn only_read(pane: &AudioPane) -> Option<String> {
+    let open = pane.open.as_ref()?;
+    if open.holder == Holder::Video {
+        return Some(format!(
+            "It plays and goes out as a WAV; {VIDEO_ONLY_READ}."
+        ));
+    }
+    let outside = open.tree.as_ref().map_or(0, |t| t.outside());
+    if outside > 0 {
+        return Some(outside_note(outside));
+    }
+    open.facts.as_ref().and_then(read_only_line)
 }
 
 /// Replace with my sound (off for a file that is only read: `read_only` says why), Save as WAV
@@ -1203,6 +1215,41 @@ pub(super) mod tests {
         harness.get_by_label("Files (F)").click();
         harness.run();
         harness
+    }
+
+    /// Mario Kart 7's archive: it goes on in loose files beside it, so nothing offers to change it.
+    #[test]
+    fn an_archive_with_loose_groups_offers_no_replacing() {
+        let f = fixture();
+        with_audio(&f);
+        let at = f.dir.path().join("project").join(ARCHIVE);
+        let mut b = std::fs::read(&at).unwrap();
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        std::fs::write(&at, &b).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.set_size(eframe::egui::vec2(1100.0, 1600.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.run_steps(4);
+        let off = |h: &egui_kittest::Harness<crate::state::GuiState>, label: &str| {
+            assert!(
+                h.get_by_label(label).accesskit_node().is_disabled(),
+                "{label}"
+            );
+        };
+        off(&h, "Replace with my sound");
+        assert!(h.query_by_label_contains("Any WAV, FLAC, OGG").is_none());
+        h.get_by_label("Expert").click();
+        h.run_steps(4);
+        h.get_by_label("SE_WAVE").click();
+        h.run_steps(4);
+        off(&h, "Replace the wave");
+        h.get_by_label("Edit the wave").click();
+        h.run_steps(8);
+        off(&h, "Apply edits");
+        off(&h, "Import file…");
     }
 
     #[test]

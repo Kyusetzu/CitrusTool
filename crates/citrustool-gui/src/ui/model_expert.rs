@@ -1127,7 +1127,12 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     let maps_editable = editable && !open.bch;
     texture_maps(ui, roles, open, model, i, maps_editable, &mut out);
     group(ui, "Fragment lighting");
-    lighting(ui, roles, open, m, &cache.plots);
+    if open.bch {
+        // its tables are read, how a material uses them is not
+        ui.label(RichText::new("Not read yet").color(roles.on_surface_variant));
+    } else {
+        lighting(ui, roles, open, m, &cache.plots);
+    }
     group(ui, "Drawing");
     let blend = if m.blend.enabled {
         format!("{:?} + {:?}", m.blend.src, m.blend.dst)
@@ -1630,11 +1635,7 @@ fn lighting(
                         "{}, by {}{}",
                         count(lut.values.len(), "entry", "entries"),
                         input_word(table.input),
-                        if lut.absolute {
-                            ", without its sign"
-                        } else {
-                            ""
-                        }
+                        if lut.absolute { ", from 0 to 1" } else { "" }
                     ))
                     .small()
                     .color(roles.on_surface_variant),
@@ -4763,7 +4764,7 @@ mod tests {
             h.query_by_role_and_label(egui::accesskit::Role::Image, name)
                 .is_some()
         );
-        for line in ["D0", "256 entries, by N·V, without its sign", "yes"] {
+        for line in ["D0", "256 entries, by N·V, from 0 to 1", "yes"] {
             assert!(
                 h.query_all_by_label_contains(line).next().is_some(),
                 "{line}"

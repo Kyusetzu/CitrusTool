@@ -2135,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn a_light_table_is_read_by_size_or_with_its_sign() {
+    fn a_light_table_is_read_from_zero_or_with_the_sign() {
         let values: Vec<f32> = (0..256).map(|i| i as f32).collect();
         let by_size = Lut {
             absolute: true,
@@ -2143,7 +2143,8 @@ mod tests {
             steps: vec![1.0; 256],
         };
         assert_eq!(by_size.at(0.5), 128.0);
-        assert_eq!(by_size.at(-0.5), 128.0);
+        assert_eq!(by_size.at(-0.5), 0.0, "the light is behind");
+        assert_eq!(by_size.at(f32::NAN), 0.0);
         assert_eq!(by_size.at(1.0), 256.0, "the last entry and its step");
         assert_eq!(
             by_size.at(0.5 + 0.25 / 256.0),
@@ -2156,6 +2157,7 @@ mod tests {
             steps: vec![1.0; 256],
         };
         assert_eq!(signed.at(0.5), 64.0);
+        assert_eq!(signed.at(f32::NAN), 0.0);
         assert_eq!(signed.at(-0.5), 192.0);
         assert_eq!(signed.at(-1.0), 128.0);
         assert_eq!(signed.at(1.0), 128.0, "entry 127 and its step");

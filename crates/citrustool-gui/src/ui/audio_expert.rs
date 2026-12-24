@@ -634,6 +634,7 @@ fn sound_detail(
         let key = pane.item().map(AudioItem::key);
         let playing = player.playing().is_some_and(|(k, _)| Some(k) == key);
         let (mut play, mut replace, mut save, mut restore) = (false, false, false, false);
+        let only_read = super::audio::only_read(pane);
         let t = crate::look::of(ui);
         ui.horizontal_wrapped(|ui| {
             play = ui
@@ -645,10 +646,14 @@ fn sound_detail(
                 .on_hover_text("Listen to the wave as the file holds it now")
                 .clicked();
             replace = ui
-                .add(widgets::filled(&t, "Replace the wave").icon(Icon::Upload))
+                .add_enabled(
+                    only_read.is_none(),
+                    widgets::filled(&t, "Replace the wave").icon(Icon::Upload),
+                )
                 .on_hover_text(
                     "Choose a WAV, FLAC, OGG or MP3: it keeps the wave's slot and ID, and the groups that embed it are rebuilt",
                 )
+                .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
                 .clicked();
             save = ui
                 .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
@@ -1075,6 +1080,7 @@ fn expert_detail(
     let mut reset = false;
     let mut import = false;
     let mut restore = false;
+    let only_read = super::audio::only_read(pane);
     ui.horizontal_wrapped(|ui| {
         if let Some(a) = listen_button(
             ui,
@@ -1113,10 +1119,14 @@ fn expert_detail(
             .on_hover_text("Forget the markers and gain you set here")
             .clicked();
         import = ui
-            .add(widgets::tonal(&t, "Import file…").icon(Icon::Upload))
+            .add_enabled(
+                only_read.is_none(),
+                widgets::tonal(&t, "Import file…").icon(Icon::Upload),
+            )
             .on_hover_text(
                 "Replace the item with a WAV, FLAC, OGG or MP3: converted to its rate and channels",
             )
+            .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
             .clicked();
         if changed && whole_file {
             restore = ui
@@ -1128,8 +1138,12 @@ fn expert_detail(
     others_question(ui, roles, pane, player, &item);
     ui.add_space(6.0);
     if ui
-        .add(widgets::filled(&t, "Apply edits").icon(Icon::Save))
+        .add_enabled(
+            only_read.is_none(),
+            widgets::filled(&t, "Apply edits").icon(Icon::Save),
+        )
         .on_hover_text("Write the trim, loop and gain into the file")
+        .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
         .clicked()
     {
         apply = true;

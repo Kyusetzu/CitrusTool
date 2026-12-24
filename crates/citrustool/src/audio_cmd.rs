@@ -11,7 +11,7 @@ use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
 
 use citrustool_audio::moflex;
-use citrustool_audio::project::{Holder, Others, Placement, Target};
+use citrustool_audio::project::{Holder, Others, Placement, Target, VIDEO_ONLY_READ};
 use citrustool_audio::score;
 
 use crate::front::audio::{
@@ -233,6 +233,9 @@ pub fn replace_item(
         Some((f, n)) => (f, Some(n)),
         None => (item, None),
     };
+    if project.holder(file)? == Holder::Video {
+        bail!("{file}: {VIDEO_ONLY_READ}");
+    }
     let items = project.items(file)?;
     let target = items
         .iter()
@@ -565,5 +568,22 @@ mod tests {
             .is_ok()
         );
         std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
+    fn replacing_in_a_video_says_what_it_is() {
+        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos};
+        let dir = sample_project();
+        add_videos(dir.path());
+        let wav = dir.path().join("new.wav");
+        let sound = [tone(4000, 32_728, 440.0, 9000.0)];
+        std::fs::write(&wav, wav::write(32_728, &sound, None)).unwrap();
+        for video in [SILENT_VIDEO, VIDEO] {
+            for source in [Some(wav.as_path()), None] {
+                let err = replace_item(dir.path(), video, source, &EditFlags::default());
+                let err = format!("{:#}", err.unwrap_err());
+                assert!(err.contains("the sound of a video"), "{err}");
+            }
+        }
     }
 }

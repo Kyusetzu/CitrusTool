@@ -49,16 +49,17 @@ struct Part {
 /// segments (text R+X, rodata R, data R+W with BSS), entry at the text address, and the
 /// sections `.text`, `.rodata`, `.data`, `.bss` and `.shstrtab`.
 pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, FormatError> {
-    build_arm_elf_named(code, exheader, &[])
+    Ok(build_arm_elf_named(code, exheader, &[])?.0)
 }
 
 /// Like [`build_arm_elf`], with `symbols` in a symbol table (`.symtab` and `.strtab`): functions
-/// in the text, objects elsewhere. Those outside the code set are left out.
+/// in the text, objects elsewhere. Those outside the code set are left out; the number beside the
+/// ELF counts those in it.
 pub fn build_arm_elf_named(
     code: &[u8],
     exheader: &ExHeader,
     symbols: &[Symbol],
-) -> Result<Vec<u8>, FormatError> {
+) -> Result<(Vec<u8>, usize), FormatError> {
     let (text, rodata, data) = (exheader.text, exheader.rodata, exheader.data);
     let pages = |n: u32| u64::from(n).checked_mul(PAGE).ok_or_else(bad);
     let rodata_offset = pages(text.pages)?;
@@ -144,11 +145,13 @@ pub fn build_arm_elf_named(
     let mut symtab = vec![0u8; if symbols.is_empty() { 0 } else { SYM_LEN }];
     let mut strtab = vec![0u8; symtab.len().min(1)];
     for s in symbols {
-        // the end of a part has names of its own
-        let within = |&(from, size, _): &(u32, u32, u16)| {
-            s.address >= from && u64::from(s.address) <= u64::from(from) + u64::from(size)
-        };
-        let Some(&(.., section)) = spans.iter().find(|p| within(p)) else {
+        let at = u64::from(s.address);
+        let end = |p: &(u32, u32, u16)| u64::from(p.0) + u64::from(p.1);
+        let inside = spans
+            .iter()
+            .find(|p| (u64::from(p.0)..end(p)).contains(&at));
+        // the end of a part has names of its own, where no other part begins
+        let Some(&(.., section)) = inside.or_else(|| spans.iter().find(|p| end(p) == at)) else {
             continue;
         };
         symtab.extend_from_slice(&to_u32(strtab.len() as u64)?.to_le_bytes());
@@ -282,7 +285,7 @@ pub fn build_arm_elf_named(
             [strtab_name, 3, 0, 0, strtab_offset, names, 0, 0, 1, 0],
         );
     }
-    Ok(elf)
+    Ok((elf, (symtab.len() / SYM_LEN).saturating_sub(1)))
 }
 
 /// The largest ELF [`parse_arm_elf`] is given: room for a code set at the 3DS's code limit.
@@ -577,11 +580,13 @@ mod tests {
             named("thumb", 0x10_0021),
             named("table", 0x10_2004),
             named("value", 0x10_3008),
-            named("empty", 0x10_3018),
+            named("bss", 0x10_3010),
+            named("end", 0x10_3018),
             named("nowhere", 0x20_0000),
         ];
         let plain = build_arm_elf(&code(), &exheader()).unwrap();
-        let elf = build_arm_elf_named(&code(), &exheader(), &symbols).unwrap();
+        let (elf, held) = build_arm_elf_named(&code(), &exheader(), &symbols).unwrap();
+        assert_eq!(held, 6);
         assert_eq!(segments(&elf), segments(&plain));
         let sections = u32_at(&elf, 0x20) as usize;
         assert_eq!((u16_at(&elf, 0x30), u16_at(&elf, 0x32)), (8, 5));
@@ -607,7 +612,8 @@ mod tests {
             ("thumb", 0x10_0021, 0x12, 1),
             ("table", 0x10_2004, 0x11, 2),
             ("value", 0x10_3008, 0x11, 3),
-            ("empty", 0x10_3018, 0x11, 4),
+            ("bss", 0x10_3010, 0x11, 4),
+            ("end", 0x10_3018, 0x11, 4),
         ];
         assert_eq!(got, want.map(|(n, a, i, s)| (n.to_string(), a, i, s)));
     }

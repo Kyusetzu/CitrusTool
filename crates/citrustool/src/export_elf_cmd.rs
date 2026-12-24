@@ -58,6 +58,16 @@ pub(crate) fn export_elf_text(
         if bytes.len() > citrus_core::formats::blz::MAX_CODE {
             bail!("{} is larger than any module can be", input.display());
         }
+        if input
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("crs"))
+        {
+            bail!(
+                "{} holds names for the game's code and no code of its own: export the project, \
+                 its ELF carries these names",
+                input.display()
+            );
+        }
         let elf = citrus_core::formats::cro::elf_of(&bytes)?;
         citrus_core::output::write_file_atomic(
             output,

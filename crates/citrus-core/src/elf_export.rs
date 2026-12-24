@@ -31,6 +31,8 @@ pub enum ElfSource<'a> {
 const NAME_LIST: &str = "static.crs";
 /// The largest list read: 2 MiB is the largest seen.
 const MAX_NAME_LIST: u64 = 0x100_0000;
+/// How many lists are looked at; a title has one.
+const MAX_NAME_LISTS: usize = 8;
 
 /// What [`export_elf`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +46,10 @@ pub struct ElfSummary {
     pub names: usize,
 }
 
-/// The name lists in an NCCH's RomFS. The names are an extra: a RomFS that cannot be read has none.
-fn ncch_lists<S: ReadAt>(ncch: &NcchReader<S>) -> Vec<Vec<u8>> {
-    let read = || -> Result<Vec<Vec<u8>>, ReadError> {
+/// The names an NCCH's RomFS holds for this code. They are an extra: a RomFS that cannot be read
+/// has none.
+fn ncch_names<S: ReadAt>(ncch: &NcchReader<S>, exheader: &ExHeader) -> Vec<Symbol> {
+    let read = || -> Result<Vec<Symbol>, ReadError> {
         let Some(romfs) = ncch.romfs()? else {
             return Ok(Vec::new());
         };
@@ -61,23 +64,23 @@ fn ncch_lists<S: ReadAt>(ncch: &NcchReader<S>) -> Vec<Vec<u8>> {
         let lists = tree
             .files
             .iter()
-            .filter(|f| f.path.last().is_some_and(|n| n == NAME_LIST));
-        lists
-            .map(|f| {
-                let at = start.saturating_add(data).saturating_add(f.data_offset);
-                read_bounded(&romfs, at, f.size, MAX_NAME_LIST, NAME_LIST)
-            })
-            .collect()
+            .filter(|f| f.path.last().is_some_and(|n| n == NAME_LIST))
+            .take(MAX_NAME_LISTS);
+        let lists = lists.filter_map(|f| {
+            let at = start.saturating_add(data).saturating_add(f.data_offset);
+            read_bounded(&romfs, at, f.size, MAX_NAME_LIST, NAME_LIST).ok()
+        });
+        Ok(names_from(lists, exheader))
     };
     read().unwrap_or_default()
 }
 
-/// The names of the first list made for this code.
-fn names_from(lists: &[Vec<u8>], exheader: &ExHeader) -> Vec<Symbol> {
+/// The names of the first list made for this code; each list is read when the one before was not.
+fn names_from(lists: impl IntoIterator<Item = Vec<u8>>, exheader: &ExHeader) -> Vec<Symbol> {
     let starts = [&exheader.text, &exheader.rodata, &exheader.data].map(|s| s.address);
     lists
-        .iter()
-        .find_map(|b| static_names(b, starts).ok())
+        .into_iter()
+        .find_map(|b| static_names(&b, starts).ok())
         .unwrap_or_default()
 }
 
@@ -139,14 +142,14 @@ fn code_of(
                 }
             };
             let files = project.romfs[index].iter().flat_map(|r| &r.files);
-            let lists: Vec<Vec<u8>> = files
+            let lists = files
                 .filter(|f| f.path.rsplit('/').next() == Some(NAME_LIST))
+                .take(MAX_NAME_LISTS)
                 .filter_map(|f| {
                     let rel = format!("{}/romfs/{}", content.folder, f.path);
                     read(&rel, MAX_NAME_LIST).ok()
-                })
-                .collect();
-            let names = names_from(&lists, &exheader);
+                });
+            let names = names_from(lists, &exheader);
             Ok((code, exheader, names))
         }
         ElfSource::Ncch(ncch) => named(*ncch),
@@ -167,7 +170,7 @@ fn code_of(
 /// The code, ExHeader and names of an NCCH.
 fn named<S: ReadAt>(ncch: &NcchReader<S>) -> Result<(Vec<u8>, ExHeader, Vec<Symbol>), BuildError> {
     let (code, exheader) = ncch_code(ncch)?;
-    let names = names_from(&ncch_lists(ncch), &exheader);
+    let names = ncch_names(ncch, &exheader);
     Ok((code, exheader, names))
 }
 
@@ -189,7 +192,7 @@ pub fn export_elf(
         }
     }
     let (code, exheader, names) = code_of(&source, keys)?;
-    let elf = build_arm_elf_named(&code, &exheader, &names)?;
+    let (elf, names) = build_arm_elf_named(&code, &exheader, &names)?;
     if cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
@@ -226,7 +229,7 @@ pub fn export_elf(
         rodata: exheader.rodata.address,
         data: exheader.data.address,
         entry: exheader.text.address,
-        names: names.len(),
+        names,
     })
 }
 
@@ -327,5 +330,62 @@ mod tests {
         let (names, elf) = export(&cia_with(dir.path(), &files[1..]), "plain.elf");
         assert_eq!(names, 0);
         assert!(!elf.windows(8).any(|w| w == b".symtab\0"));
+    }
+
+    /// Lists that share their bytes in the file are not all held at once, and one that cannot be
+    /// read does not hide the next.
+    #[test]
+    fn name_lists_are_looked_at_one_by_one() {
+        use crate::formats::cro::tests::crs_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let good = crs_bytes(&[("main_loop", 0, 0x21)]);
+        let large = vec![0u8; MAX_NAME_LIST as usize + 1];
+        let names = |files: &[(&str, &[u8])]| {
+            let cia = cia_with(dir.path(), files);
+            let target = dir.path().join("o.elf");
+            let (keys, cancel) = (dummy_keys(), Cancel::default());
+            export_elf(ElfSource::Cia(&cia), &keys, &target, &[], true, &cancel)
+                .unwrap()
+                .names
+        };
+        assert_eq!(
+            names(&[("a/static.crs", &large), ("b/static.crs", &good)]),
+            1
+        );
+        assert_eq!(
+            names(&[("a/static.crs", b"none"), ("b/static.crs", &good)]),
+            1
+        );
+        // more lists than any title has: the first ones are looked at
+        let paths: Vec<String> = (0..MAX_NAME_LISTS + 1)
+            .map(|i| format!("d{i}/static.crs"))
+            .collect();
+        let mut files: Vec<(&str, &[u8])> =
+            paths.iter().map(|p| (p.as_str(), &b"none"[..])).collect();
+        files[MAX_NAME_LISTS].1 = &good;
+        assert_eq!(names(&files), 0);
+        files.remove(0);
+        assert_eq!(names(&files), 1);
+    }
+
+    #[test]
+    fn the_summary_counts_the_names_the_elf_holds() {
+        use crate::formats::cro::tests::crs_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        // the list says more data than the title has
+        let mut crs = crs_bytes(&[("inside", 0, 0x20), ("outside", 2, 0x9000)]);
+        let at = crs
+            .windows(8)
+            .position(|w| w == [0, 0x20, 0x11, 0, 0x56, 4, 0, 0])
+            .unwrap();
+        crs[at + 4..at + 8].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        let cia = cia_with(dir.path(), &[("static.crs", &crs)]);
+        let target = dir.path().join("o.elf");
+        let (keys, cancel) = (dummy_keys(), Cancel::default());
+        let done = export_elf(ElfSource::Cia(&cia), &keys, &target, &[], false, &cancel).unwrap();
+        let elf = std::fs::read(&target).unwrap();
+        let holds = |name: &[u8]| elf.windows(name.len()).any(|w| w == name);
+        assert!(holds(b"inside\0") && !holds(b"outside\0"));
+        assert_eq!(done.names, 1);
     }
 }

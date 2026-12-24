@@ -3,7 +3,7 @@
 
 use eframe::egui::{RichText, Ui};
 
-use super::files::{details, is_module, module_export, node_at};
+use super::files::{details, is_module, is_name_list, module_export, node_at};
 use crate::state::{FilesView, GuiState};
 use crate::text::TextPane;
 use crate::widgets;
@@ -343,6 +343,10 @@ fn simple(
                 {
                     to_ghidra = true;
                 }
+                if node.as_ref().is_some_and(|n| is_name_list(&n.path)) {
+                    let line = "Names in the game's code: Code for Ghidra puts them into its ELF.";
+                    ui.label(RichText::new(line).color(p.on_surface_variant));
+                }
                 // a module goes as it is; nothing about it needs the project built
                 if node.as_ref().is_some_and(|n| is_module(&n.path))
                     && ui
@@ -428,7 +432,7 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         View::Audio
     } else if text.is_some_and(|t| t.entry(path).is_some()) {
         View::Text
-    } else if path.ends_with("/exefs/code.bin") || is_module(path) {
+    } else if path.ends_with("/exefs/code.bin") || is_module(path) || is_name_list(path) {
         View::Code
     } else {
         View::Bytes

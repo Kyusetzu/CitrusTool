@@ -183,6 +183,8 @@ fn list(b: &[u8]) -> Option<(Vec<(u8, Kind)>, usize)> {
                     Some(other) => Eyes::Other(other),
                 },
             },
+            // no console plays more; the numbers go into sums further on
+            (2, 6) if body[5] >= 8 || body[2] >= 4 => return None,
             (2, 6) => Kind::Sound {
                 codec: match body[1] {
                     0 => Codec::Fast,
@@ -386,7 +388,7 @@ impl Stream {
         let (first, last) = (self.frames.first()?.time, self.frames.last()?.time);
         let steps = self.frames.windows(2).filter(|w| w[0].time != w[1].time);
         let n = steps.count();
-        (n > 0 && last > first).then(|| (last - first) as f64 / n as f64)
+        (n > 0 && last > first).then(|| (last as f64 - first as f64) / n as f64)
     }
 
     /// Pictures a second, each eye for itself.
@@ -394,9 +396,20 @@ impl Stream {
         self.step().map(|us| 1e6 / us)
     }
 
-    /// Samples of a sound stream; what its frames' sizes say.
+    /// Samples of a sound stream: what its frames' sizes say, or, for a codec that is not known,
+    /// their times.
     pub fn samples(&self) -> usize {
         match self.kind {
+            Kind::Sound {
+                codec: Codec::Other(_),
+                rate,
+                ..
+            } => match (self.step(), self.frames.first(), self.frames.last()) {
+                (Some(step), Some(a), Some(z)) => {
+                    ((z.time as f64 - a.time as f64 + step) * f64::from(rate) / 1e6) as usize
+                }
+                _ => 0,
+            },
             Kind::Sound {
                 codec, channels, ..
             } => self
@@ -423,7 +436,7 @@ impl Stream {
                     parts.push(format!("{rate:.1} pictures a second"));
                     let step = self.step().unwrap_or(0.0) as i64;
                     let (a, z) = (&self.frames[0], &self.frames[self.frames.len() - 1]);
-                    parts.push(clock(z.time - a.time + step));
+                    parts.push(clock(z.time.saturating_sub(a.time).saturating_add(step)));
                 }
                 match eyes {
                     Eyes::One => {}
@@ -640,5 +653,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sync header at `time` with the streams `list`.
+    fn begin(time: i64, list: &[u8]) -> Vec<u8> {
+        let word = time.to_be_bytes();
+        let sum = word
+            .chunks_exact(2)
+            .fold(0xAAAA, |s, w| s ^ u16::from_be_bytes([w[0], w[1]]));
+        let mut b = b"L2".to_vec();
+        b.extend(sum.to_be_bytes());
+        b.extend(word);
+        b.extend(4095u16.to_be_bytes());
+        b.extend(list);
+        b
+    }
+
+    #[test]
+    fn far_times_are_shown_not_a_crash() {
+        const PICTURES: [u8; 17] = [3, 13, 0, 0, 0, 60, 0, 1, 1, 0x90, 0, 240, 1, 1, 6, 0, 0];
+        let two = |time: i64| {
+            let mut b = Vec::new();
+            for t in [1, time] {
+                b.extend(begin(t, &PICTURES));
+                b.extend([9, 0xB2, 0, 0, 0, 0, 0, 7, 0]);
+            }
+            b
+        };
+        let facts = |time| read(&two(time)).unwrap().pictures();
+        assert_eq!(
+            facts(1_000_001),
+            ["400 x 240, 1.0 pictures a second, 2.0 s"]
+        );
+        let far = facts(i64::MAX);
+        assert!(!far[0].contains('-'), "{far:?}");
+    }
+
+    #[test]
+    fn a_sound_no_console_plays_is_refused() {
+        for (rate, channels, reads) in [
+            ([0, 0x7F, 0xFF], 1, true),
+            ([3, 0, 0], 7, true),
+            ([4, 0, 0], 1, false),
+            ([0, 0x7F, 0xFF], 8, false),
+        ] {
+            let [a, b, c] = rate;
+            let list = [2, 6, 0, 1, a, b, c, channels, 0, 0];
+            assert_eq!(streams(&begin(1, &list)).is_some(), reads, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_codec_not_known_is_as_long_as_its_times_say() {
+        let known = read(&crate::testing::moflex_with(Some(1))).unwrap();
+        let other = read(&crate::testing::moflex_with(Some(2))).unwrap();
+        let samples = |m: &Movie| m.sounds().next().unwrap().samples() as f64;
+        assert!((samples(&other) / samples(&known) - 1.0).abs() < 0.05);
+        assert!(!other.sounds().next().unwrap().facts().ends_with(" 0.0 s"));
     }
 }

@@ -64,10 +64,18 @@ impl Holder {
         match self {
             Holder::Stream => cstm::writable(bytes).err().map(|e| e.to_string()),
             Holder::Video => Some(VIDEO_ONLY_READ.into()),
+            Holder::Archive => csar::read(bytes)
+                .ok()
+                .filter(|a| a.outside() > 0)
+                .map(|_| LOOSE_ONLY_READ.into()),
             _ => None,
         }
     }
 }
+
+/// Said where a wave of an archive that keeps files in loose groups would be replaced.
+pub const LOOSE_ONLY_READ: &str =
+    "a sound archive that goes on in loose group files is only read, not changed";
 
 /// Said where a video's sound would be replaced.
 pub const VIDEO_ONLY_READ: &str = "the sound of a video cannot be replaced yet";

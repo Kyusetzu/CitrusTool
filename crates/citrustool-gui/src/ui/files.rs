@@ -365,9 +365,16 @@ fn archive_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> O
     (entry && !taken).then_some(darc)
 }
 
+/// A module of the game's code.
 pub(super) fn is_module(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("/romfs/") && (lower.ends_with(".cro") || lower.ends_with(".crs"))
+    lower.contains("/romfs/") && lower.ends_with(".cro")
+}
+
+/// The list of names in the game's own code that comes with the modules; it holds no code.
+pub(super) fn is_name_list(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/romfs/") && lower.ends_with(".crs")
 }
 
 /// Writes the CRO at `path` as an ELF, outside the project only.
@@ -1332,6 +1339,13 @@ mod tests {
             crate::state::Status::Info(_)
         ));
         assert_eq!(&std::fs::read(&elf).unwrap()[..4], b"\x7fELF");
+        // the list of names beside the modules holds no code
+        std::fs::write(project.join("0000/romfs/static.crs"), &cro).unwrap();
+        h.state_mut()
+            .open_files(Some("0000/romfs/static.crs".into()));
+        h.run_steps(4);
+        assert!(h.query_by_label("Module for Ghidra…").is_none());
+        h.get_by_label_contains("Names in the game's code");
         let inside = project.join("a.elf");
         assert!(matches!(
             super::module_export(&project, module, &inside),
