@@ -93,6 +93,8 @@ pub struct RenderFlags {
     pub animated: bool,
     /// Light it with the lights of this file instead of the viewer's.
     pub light_from: Option<String>,
+    /// Draw it in this fog of the project.
+    pub fog: Option<String>,
     /// Look through this camera of the project.
     pub camera: Option<String>,
 }
@@ -683,7 +685,8 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         .next()
         .ok_or_else(|| anyhow!("{file} holds no model"))?;
     // it reads the whole project, so only when asked, and once
-    let everything = if flags.animation.is_some() || flags.camera.is_some() {
+    let wanted = [&flags.animation, &flags.camera, &flags.fog];
+    let everything = if wanted.iter().any(|w| w.is_some()) {
         project.animation_index()
     } else {
         AnimationIndex::default()
@@ -722,6 +725,12 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         }
         let found: Vec<_> = found.into_iter().map(|(_, l)| l).collect();
         light::apply(&found, &mut settings);
+    }
+    if let Some(name) = &flags.fog {
+        let fogs = everything.fogs(file);
+        let found = (fogs.iter().find(|f| &f.name == name))
+            .ok_or_else(|| anyhow!("the project holds no fog {name}"))?;
+        settings.fog = Some(found.fog);
     }
     let camera = Camera::framing(&posed);
     let camera = flags.view.map_or(camera, |v| camera.from(v));
@@ -1080,7 +1089,7 @@ mod tests {
         let files = std::collections::BTreeMap::from([(path, ground)]);
         let dir = citrustool_model::testing::project(&files);
         let list = list_models(dir.path(), None).unwrap();
-        assert!(list.contains("Boo.kcl: Collision"), "{list}");
+        assert!(list.contains("Boo.kcl: Boo"), "{list}");
         let edits = Edits {
             shown: vec![("Ground 0x0100".to_string(), false)],
             ..Edits::default()
@@ -1397,6 +1406,7 @@ mod tests {
             sequence: false,
             animated: false,
             light_from: None,
+            fog: None,
             camera: None,
         };
         let text = render_model(dir.path(), FILE, &target, &flags).unwrap();
@@ -1428,6 +1438,7 @@ mod tests {
             sequence,
             animated: false,
             light_from: None,
+            fog: None,
             camera: None,
         }
     }
@@ -1573,6 +1584,19 @@ mod tests {
         asked.light_from = Some(FILE.into());
         let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
         assert!(e.to_string().contains("no light"));
+        asked.light_from = None;
+        // the fog starts behind the camera and the material asks for it
+        let model = dir.path().join(FILE);
+        let mut foggy = std::fs::read(&model).unwrap();
+        citrustool_model::testing::ask_for_fog(&mut foggy);
+        std::fs::write(&model, foggy).unwrap();
+        render_model(dir.path(), FILE, &plain, &asked).unwrap();
+        asked.fog = Some("haze".into());
+        render_model(dir.path(), FILE, &lit, &asked).unwrap();
+        assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&lit).unwrap());
+        asked.fog = Some("smoke".into());
+        let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
+        assert!(e.to_string().contains("no fog smoke"));
     }
 
     #[test]

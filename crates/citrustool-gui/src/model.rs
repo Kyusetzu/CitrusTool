@@ -19,7 +19,8 @@ use citrustool_model::light;
 use citrustool_model::patch::{self, Edits};
 use citrustool_model::pose;
 use citrustool_model::project::{
-    AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, SceneKind, TextureIndex,
+    AnimationIndex, AnimationInfo, FileCamera, FileFog, LightSet, ModelProject, SceneKind,
+    TextureIndex,
 };
 use citrustool_model::render::{
     Background, Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
@@ -287,6 +288,7 @@ pub struct Loaded {
     pub animations: Vec<Vec<AnimationInfo>>,
     pub light_sets: Vec<LightSet>,
     pub cameras: Vec<FileCamera>,
+    pub fogs: Vec<FileFog>,
     /// Textures found nowhere, each with the name most like it and a file holding that.
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
@@ -525,6 +527,8 @@ pub struct OpenModel {
     pub cameras: Vec<FileCamera>,
     /// The file's camera in use, by its place in the list.
     pub file_camera: Option<usize>,
+    /// The fogs to choose from; the one in use is the settings'.
+    pub fogs: Vec<FileFog>,
     pub similar: Vec<(String, String, String)>,
     /// What the last picture was asked with, the chosen animation and its frame among it.
     pub asked: Option<PictureKey>,
@@ -587,6 +591,13 @@ pub struct OpenModel {
 }
 
 impl OpenModel {
+    /// The fogs to choose from; one that is no longer among them clears.
+    fn take_fogs(&mut self, fogs: Vec<FileFog>) {
+        let in_use = self.settings.fog;
+        self.settings.fog = in_use.filter(|now| fogs.iter().any(|f| f.fog == *now));
+        self.fogs = fogs;
+    }
+
     /// Why no material changes, where [`Self::materials_unread`] says so.
     pub fn fixed(&self) -> &'static str {
         self.only_read.unwrap_or(NO_MATERIALS)
@@ -930,6 +941,7 @@ fn load(
         animations,
         light_sets: known.light_sets(path),
         cameras: known.cameras(path),
+        fogs: known.fogs(path),
         similar,
         shaders,
         bch,
@@ -1131,6 +1143,7 @@ impl ModelPane {
             open.animations = loaded.animations;
             open.light_sets = loaded.light_sets;
             open.cameras = loaded.cameras;
+            open.take_fogs(loaded.fogs);
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
             open.bch = loaded.bch;
@@ -1269,6 +1282,7 @@ impl ModelPane {
             file_light,
             cameras: loaded.cameras,
             file_camera: None,
+            fogs: Vec::new(),
             similar: loaded.similar,
             asked: None,
             picture: None,
@@ -1298,6 +1312,9 @@ impl ModelPane {
             skeleton_by_focus: false,
             shaded: Shading::Material,
         });
+        if let Some(open) = self.open.as_mut() {
+            open.take_fogs(loaded.fogs);
+        }
     }
 
     /// Chooses another model of the file.

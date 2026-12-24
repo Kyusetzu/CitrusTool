@@ -450,7 +450,8 @@ impl Stream {
                 rate,
                 channels,
             } => {
-                let samples = self.samples() as i64;
+                // far apart times give more than a whole number holds
+                let time = self.samples() as f64 * 1e6 / f64::from(rate);
                 format!(
                     "{}, {}, {rate} Hz, {}",
                     codec.name(),
@@ -459,7 +460,7 @@ impl Stream {
                     } else {
                         format!("{channels} channels")
                     },
-                    clock(samples * 1_000_000 / i64::from(rate))
+                    clock(time as i64)
                 )
             }
             Kind::Timeline { of } => format!("an index of stream {of}"),
@@ -687,6 +688,17 @@ mod tests {
         );
         let far = facts(i64::MAX);
         assert!(!far[0].contains('-'), "{far:?}");
+        // a sound of a codec that is not known goes by the times too
+        for time in [1 << 50, i64::MAX] {
+            let mut b = Vec::new();
+            for t in [1, time] {
+                b.extend(begin(t, &[2, 6, 0, 2, 0, 0x7F, 0xFF, 1, 0, 0]));
+                b.extend([9, 0xB2, 0, 0, 0, 0, 0, 7, 0]);
+            }
+            let read = read(&b).unwrap();
+            let far: Vec<String> = read.streams.iter().map(Stream::facts).collect();
+            assert!(!far[0].contains('-'), "{far:?}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use citrus_core::output::Cancel;
+use citrus_core::output::{Cancel, lies_inside};
 use citrustool_audio::csar;
 use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
@@ -149,9 +149,16 @@ pub fn midi_audio(
     if !archive && (name.is_some() || !score::is_score(&bytes)) {
         bail!("{target} is neither a sequence, a bank nor a sound archive");
     }
+    // a build would take the songs into the game
+    if lies_inside(dir, out)? {
+        bail!(
+            "{} lies inside the project: write it elsewhere",
+            out.display()
+        );
+    }
     new_folder(out, force)?;
     if archive && name.is_none() {
-        return Ok(midi_folder(&bytes, out, set)?.join("\n") + "\n");
+        return Ok(midi_folder(&bytes, out, set, &Cancel::default())?.join("\n") + "\n");
     }
     let files = midi_files(&bytes, path, name, set)?;
     std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
@@ -486,6 +493,13 @@ mod tests {
         // all of it, into a folder that is new or named with --force
         let refused = midi_audio(dir.path(), ARCHIVE, &to("one"), &[], false).unwrap_err();
         assert!(refused.to_string().contains("--force"), "{refused}");
+        // not into the project, where a build would take them into the game
+        let inside = dir.path().join("0000/romfs/songs");
+        for force in [false, true] {
+            let refused = midi_audio(dir.path(), ARCHIVE, &inside, &[], force).unwrap_err();
+            assert!(refused.to_string().contains("lies inside"), "{refused}");
+        }
+        assert!(!inside.exists());
         let all = midi_audio(dir.path(), ARCHIVE, &to("all"), &[], false).unwrap();
         assert!(
             all.starts_with("wrote 1 sequence and 1 SoundFont to "),

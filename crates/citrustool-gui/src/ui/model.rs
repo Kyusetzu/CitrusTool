@@ -487,6 +487,7 @@ pub(super) fn support_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, pat
                 ("Light tables", &support.light_tables),
                 ("Lights", &support.lights),
                 ("Cameras", &support.cameras),
+                ("Fog", &support.fogs),
             ] {
                 if names.is_empty() {
                     continue;
@@ -2658,7 +2659,7 @@ pub(super) mod tests {
         assert_eq!(open.target, Some(citrustool_model::export::Target::Maya));
     }
 
-    fn with_lights(f: &Fixture) {
+    pub(in crate::ui) fn with_lights(f: &Fixture) {
         let dir = f.dir.path().join("project/0000/romfs/Scene");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lit.bcres"), citrustool_model::testing::cgfx_lit()).unwrap();

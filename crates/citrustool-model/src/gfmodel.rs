@@ -371,18 +371,6 @@ fn numbers(list: &[(u16, u32)]) -> BTreeMap<u32, [f32; 4]> {
     out
 }
 
-/// The scale a light table's result is taken with.
-fn table_scale(bits: u32) -> f32 {
-    match bits & 7 {
-        1 => 2.0,
-        2 => 4.0,
-        3 => 8.0,
-        6 => 0.25,
-        7 => 0.5,
-        _ => 1.0,
-    }
-}
-
 /// A material as its section has it, and which fragment shader it wants.
 struct Read {
     material: Material,
@@ -495,7 +483,7 @@ fn material(b: &[u8], textures: &[String]) -> Result<Read, ModelError> {
             (reflection[i] != 0).then(|| LightTable {
                 key: table_name(textures, reflection[i]),
                 input: (inputs >> shift & 7) as u8,
-                scale: table_scale(scales >> shift),
+                scale: cgfx::table_scale(scales >> shift),
             })
         }),
         ..LightTables::default()

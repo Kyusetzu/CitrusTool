@@ -56,7 +56,6 @@ pub struct H3dMaterial {
     pub params: Option<H3dParams>,
 }
 
-/// Material parameters (slot 1).
 /// How a texture coordinate is made (+12, +36, +60): the four bytes and five numbers of its record.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct H3dCoord {
@@ -70,8 +69,28 @@ pub struct H3dCoord {
     pub translation: [f32; 2],
 }
 
+/// How the fragment light uses its tables (+6, +164 to +167, +176, +184). The tables' names go by
+/// pairs: the two distributions, the Fresnel table, then the reflection of red, green and blue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct H3dFragmentLight {
+    /// Bit 1 no highlight on faces turned away, 2 and 3 the distributions on, 4 the reflection
+    /// on, 5 and 6 each highlight weakened by how light and viewer stand to the surface.
+    pub flags: u8,
+    /// Bit 0 the Fresnel table feeds the primary colour's alpha, bit 1 the secondary's.
+    pub fresnel: u8,
+    /// 0 no bump map, 1 a normal map, 2 a tangent map, and the texture unit it is in.
+    pub bump: u8,
+    pub bump_unit: u8,
+    /// What indexes each table and how far its values are scaled: registers 0x1D1 and 0x1D2.
+    pub inputs: u32,
+    pub scales: u32,
+}
+
+/// Material parameters (slot 1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3dParams {
+    /// Which lights and whether fog change its colour: bit 0 the fragment light, 4 fog.
+    pub flags: u16,
     /// Their own name (+264).
     pub name: String,
     /// Where they lie in main.
@@ -88,9 +107,10 @@ pub struct H3dParams {
     pub stages: [H3dStage; 6],
     /// The writes of the parameters' command list (+200).
     pub registers: Vec<(u16, u32)>,
-    /// The LUT-set (slot-4 item) names; which hardware table each feeds is `raw`.
+    /// The LUT-set (slot-4 item) names, in the order of [`H3dFragmentLight`].
     pub lut_sets: [Option<String>; 6],
     pub lut_samplers: [Option<String>; 6],
+    pub light: H3dFragmentLight,
     pub coords: [H3dCoord; 3],
     /// Parameter fields the survey leaves `raw` or `bounds-only` (+0, +4, the texture-coordinate
     /// records +12–+84, the light-set and fog indices +84, +136–+168, +196, the shader name's
@@ -263,6 +283,9 @@ struct Place {
     lut_samplers: u32,
     name: u32,
     coords: u32,
+    /// The light flags, and the words from +164 on.
+    light_flags: u32,
+    light: u32,
     raw: &'static [(u32, u32)],
 }
 
@@ -277,6 +300,8 @@ const PLACE: Place = Place {
     lut_samplers: 236,
     name: 264,
     coords: 12,
+    light_flags: 6,
+    light: 164,
     raw: &[
         (0, 8),
         (12, 88),
@@ -299,6 +324,8 @@ const PLACE_04: Place = Place {
     lut_samplers: 228,
     name: 256,
     coords: 8,
+    light_flags: 2,
+    light: 160,
     raw: &[(0, 104), (132, 164), (192, 196), (252, 256), (260, 264)],
 };
 
@@ -340,6 +367,14 @@ fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> 
         lut_sets[i as usize] = ctx.name(p + f.lut_sets + 4 * i)?;
         lut_samplers[i as usize] = ctx.name(p + f.lut_samplers + 4 * i)?;
     }
+    let light = H3dFragmentLight {
+        flags: ctx.byte(p + f.light_flags)?,
+        fresnel: ctx.byte(p + f.light + 1)?,
+        bump: ctx.byte(p + f.light + 2)?,
+        bump_unit: ctx.byte(p + f.light + 3)?,
+        inputs: ctx.word(p + f.light + 12)?,
+        scales: ctx.word(p + f.light + 20)?,
+    };
     let mut coords = [H3dCoord::default(); 3];
     for (i, coord) in coords.iter_mut().enumerate() {
         let at = p + f.coords + 24 * i as u32;
@@ -357,6 +392,8 @@ fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> 
         .name(p + f.name)?
         .ok_or_else(|| bad("its parameters have no name"))?;
     Ok(H3dParams {
+        // right before the light flags in every compat value
+        flags: ctx.half(p + f.light_flags - 2)?,
         name,
         at: p,
         list: list_at,
@@ -368,6 +405,7 @@ fn parameters(ctx: &mut Ctx, compat: u8, p: u32) -> Result<H3dParams, H3dError> 
         registers,
         lut_sets,
         lut_samplers,
+        light,
         coords,
         raw: items::raw(ctx, p, f.raw)?,
     })

@@ -95,13 +95,25 @@ fn check(b: &[u8], counts: &Counts) {
                 Some(Channel::Curve(c)) => c.keys().map(|k| k.value).collect(),
                 _ => continue,
             };
-            // two backgrounds have swaps and no list, one animation ends on -1: neither is played
-            if a.textures.is_empty() || picks.contains(&-1.0) {
+            // two backgrounds have swaps and no list: they are listed, not played
+            if a.textures.is_empty() {
                 add("texture swap to no texture".into());
                 continue;
             }
+            // two animations have a last key of -1, far behind their end
+            let last = match channels.first() {
+                Some(Channel::Curve(c)) => c.keys().filter(|k| k.value == -1.0).last(),
+                _ => None,
+            };
+            if let Some(k) = last {
+                let behind = k.frame > a.frames;
+                add(format!(
+                    "texture swap with a key of -1, behind the end {behind}"
+                ));
+            }
             let good = picks
                 .iter()
+                .filter(|v| **v != -1.0)
                 .all(|v| v.fract() == 0.0 && *v >= 0.0 && (*v as usize) < a.textures.len());
             add(format!("texture swap from its list {good}"));
         }

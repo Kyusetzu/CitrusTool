@@ -7,16 +7,17 @@
 //!
 //! - **Vertices** are scaled by the float uniforms the vertex list uploads (W0–W11, written
 //!   w, z, y, x): positions × W7 + (W3, W2, W1), normals × W6, colours × W4, texture
-//!   coordinates × W11 and W10, bone weights × W8; bone indices are taken as stored.
+//!   coordinates × W11, W10 and W9 (which is 1 in every file with a third set), bone weights
+//!   × W8; bone indices are taken as stored.
 //! - **Skinning** by the submesh's kind: 0, the whole submesh follows its first palette bone
 //!   (positions in model space, as the samples' boxes show); 1, smooth (positions in model
 //!   space, weighted bones); 2, rigid (positions in the space of their one bone, moved by its
 //!   world matrix; baked without bones where the bone's stored inverse does not undo it).
 //! - **Materials** render from the combiner and fragment registers their command list stores.
 //!   The constant-colour selector only says which colour a stage's constant follows when a
-//!   material animation changes it. What the survey leaves `raw` or `bounds-only` stays at the
-//!   neutral default: no light tables (which hardware table each LUT name feeds is `raw`), no
-//!   lighting switches, no billboard.
+//!   material animation changes it. The fragment light reads the tables the parameters name and
+//!   switch on; they lie in the model's file or in another of the title. What the survey leaves
+//!   `raw` or `bounds-only` stays at the neutral default: no vertex light, no billboard.
 //! - **Texture coordinates** come from the set the command list names (number 10) and move by the
 //!   matrix it holds (numbers 11 to 18), which the tool that wrote the file worked out of the
 //!   coordinate's scale, rotation and translation by the formula CGFX files use (every one of
@@ -24,6 +25,8 @@
 //! - **Visibility:** a mesh is shown where its bit of the model's bit set is set (survey
 //!   §12.1, proven for 0x22); in the other compat values, and where it names no bit read, it is
 //!   shown.
+
+use std::sync::Arc;
 
 use citrustool_h3d::{
     self as h3d, Bch, H3dError, H3dMaterial, H3dMesh, H3dModel, H3dParams, Slot, Support,
@@ -36,11 +39,12 @@ use crate::anim::{
     Segment, Transform, Value,
 };
 use crate::cgfx::{self, Lut};
+use crate::fog::{Fog, FogKind};
 use crate::light::Light;
 use crate::render::Camera;
 use crate::scene::{
-    Billboard, Blend, Bone, Collapsed, Cull, Factor, MapRole, Mapping, Material, Mesh, Model,
-    Stage, TextureMap, Wrap,
+    Billboard, Blend, Bone, Collapsed, Cull, Factor, LightTable, LightTables, MapRole, Mapping,
+    Material, Mesh, Model, Stage, TextureMap, Wrap,
 };
 
 const WHAT: &str = "BCH";
@@ -169,8 +173,7 @@ pub fn models(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
     Ok(read(bytes)?.models)
 }
 
-/// The light tables of a BCH file, by "item/sampler". Whether a table's input is taken without
-/// its sign is the material's (register 0x1D0), not the table's: `absolute` stays false.
+/// The light tables of a BCH file, by "item/sampler".
 pub fn luts(bytes: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
     let bch = Bch::parse(bytes).map_err(err)?;
     let compat = bch.header().compat;
@@ -183,7 +186,7 @@ pub fn luts(bytes: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
         .into_iter()
         .filter_map(|(_, item)| item.ok())
         .flatten()
-        .map(|(key, t)| (key, Lut::of_words(false, &t.words)))
+        .map(|(key, t)| (key, Lut::of_words(t.absolute, &t.words)))
         .collect())
 }
 
@@ -270,8 +273,8 @@ pub fn cameras(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
     }))
 }
 
-/// The fogs of a BCH file, by name. The viewer has no fog, so they are listed only.
-pub fn fogs(bytes: &[u8]) -> Result<Vec<(String, h3d::H3dFog)>, ModelError> {
+/// The fogs of a BCH file, by name.
+pub fn fogs(bytes: &[u8]) -> Result<Vec<(String, Fog)>, ModelError> {
     let bch = Bch::parse(bytes).map_err(err)?;
     if !slot_read(&bch, Slot::Raw(7))? {
         return Ok(Vec::new());
@@ -279,9 +282,26 @@ pub fn fogs(bytes: &[u8]) -> Result<Vec<(String, h3d::H3dFog)>, ModelError> {
     Ok(h3d::fogs(&bch)
         .map_err(err)?
         .into_iter()
-        .filter_map(|(_, f)| f.ok())
-        .map(|f| (f.name.clone(), f))
+        .filter_map(|(name, f)| Some((name, fog(&f.ok()?)?)))
         .collect())
+}
+
+fn fog(f: &h3d::H3dFog) -> Option<Fog> {
+    let channel = |i: usize| f32::from(f.color[i]) / 255.0;
+    let fog = Fog {
+        kind: match f.kind {
+            0 => FogKind::Linear,
+            1 => FogKind::Exponential,
+            2 => FogKind::ExponentialSquared,
+            _ => return None,
+        },
+        color: std::array::from_fn(channel),
+        start: f.start,
+        end: f.end,
+        density: f.density,
+    };
+    let numbers = [fog.start, fog.end, fog.density];
+    numbers.iter().all(|v| v.is_finite()).then_some(fog)
 }
 
 /// A shader item of a BCH file with the names its binary holds.
@@ -637,6 +657,7 @@ fn animation(
             more += 1;
         }
     };
+    let list: Arc<[String]> = a.textures.as_slice().into();
     for (element, e) in a.elements.iter().enumerate() {
         let origin = CurveOrigin {
             slot,
@@ -695,12 +716,11 @@ fn animation(
                             skip(format!("{}: a texture from no list", e.name));
                             continue;
                         };
-                        spend(budget, a.textures.len())?;
                         elements.push(Element {
                             name: path,
                             value: Value::Texture {
                                 index,
-                                names: a.textures.clone(),
+                                names: list.clone(),
                             },
                         });
                         continue;
@@ -984,7 +1004,7 @@ fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, 
             let mut weights = [0.0f32; 4];
             if skinned {
                 let ids = read(7, index)?.unwrap_or_default();
-                // bone indices as stored (W9 is `raw`), below the palette's length
+                // bone indices as stored, below the palette's length
                 let bone = |e: usize| {
                     let id = ids[e].round();
                     (id >= 0.0)
@@ -1047,7 +1067,8 @@ fn mesh(body: &[u8], h: &H3dMesh, bones: &[Bone], name: String) -> Result<Mesh, 
                 mesh.colors
                     .push([c[0] * w[4], c[1] * w[4], c[2] * w[4], alpha]);
             }
-            for (set, (input, scale)) in [(4u8, w[11]), (5, w[10])].into_iter().enumerate() {
+            let sets = [(4u8, w[11]), (5, w[10]), (6, w[9])];
+            for (set, (input, scale)) in sets.into_iter().enumerate() {
                 if let Some(c) = read(input, index)? {
                     mesh.uvs[set].push([c[0] * scale, c[1] * scale]);
                 }
@@ -1109,7 +1130,9 @@ pub(crate) fn material(h: &H3dMaterial) -> Material {
     if h.params.is_none() {
         display(&mut out);
     }
-    cgfx::assign_roles(&mut out, None);
+    let light = h.params.as_ref().map(|p| p.light).unwrap_or_default();
+    let bump = (usize::from(light.bump_unit), u32::from(light.bump));
+    cgfx::assign_roles(&mut out, Some(bump).filter(|b| b.1 != 0));
     out
 }
 
@@ -1212,6 +1235,8 @@ fn parameters(name: &str, h: &H3dParams) -> Material {
     ]);
     Material {
         name: name.to_string(),
+        tables: light_tables(h),
+        fog: h.flags & 16 != 0,
         emission: colors[0],
         ambient: colors[1],
         diffuse: colors[2],
@@ -1229,6 +1254,30 @@ fn parameters(name: &str, h: &H3dParams) -> Material {
             _ => Cull::Back,
         },
         ..Material::default()
+    }
+}
+
+/// The light tables a material switches on (survey of the parameters: +6 and +164 on).
+fn light_tables(h: &H3dParams) -> LightTables {
+    let light = &h.light;
+    let table = |pair: usize, shift: u32| {
+        let (set, sampler) = (h.lut_sets[pair].as_ref()?, h.lut_samplers[pair].as_ref()?);
+        Some(LightTable {
+            key: format!("{set}/{sampler}"),
+            input: (light.inputs >> shift & 7) as u8,
+            scale: cgfx::table_scale(light.scales >> shift),
+        })
+    };
+    let on = |bit: u8| light.flags >> bit & 1 != 0;
+    LightTables {
+        distribution0: table(0, 0).filter(|_| on(2)),
+        distribution1: table(1, 4).filter(|_| on(3)),
+        fresnel: table(2, 12).filter(|_| light.fresnel & 3 != 0),
+        // red, green and blue lie at the top of the registers, downwards
+        reflection: std::array::from_fn(|i| table(3 + i, 24 - 4 * i as u32).filter(|_| on(4))),
+        fresnel_selector: light.fresnel & 3,
+        clamp_highlight: on(1),
+        geometric: [on(5), on(6)],
     }
 }
 
@@ -1527,7 +1576,7 @@ mod tests {
         assert_eq!(name, "mist");
         assert_eq!(
             (f.kind, f.start, f.end, f.density),
-            (1, 1000.0, 5000.0, 1.0)
+            (FogKind::Exponential, 1000.0, 5000.0, 1.0)
         );
         // a file without fog has none; a compat value not read yet is refused
         assert!(fogs(&bch_triangle()).unwrap().is_empty());
@@ -1596,6 +1645,81 @@ mod tests {
             render::render(&posed, &none, &camera, &settings, 64, 64),
             render::render(&their_posed, &none, &camera, &settings, 64, 64)
         );
+    }
+
+    #[test]
+    fn a_mesh_with_a_third_set_of_coordinates_has_it() {
+        let mut scene = citrustool_h3d::testing::model_scene();
+        let mesh = &mut scene.models[0].meshes[0];
+        let third = [[0.25, 0.5], [0.75, 0.5], [0.25, 1.0]];
+        mesh.third_uvs = third.to_vec();
+        let first = mesh.uvs.clone();
+        let list = models(&citrustool_h3d::testing::scene(0x22, 15, &[], &scene)).unwrap();
+        let read = &list[0].meshes[0].uvs;
+        assert_eq!((&read[0][..], read[1].len()), (&first[..], 0));
+        assert_eq!(read[2], third);
+    }
+
+    #[test]
+    fn light_tables_go_by_their_pairs_and_switches() {
+        use citrustool_h3d::H3dFragmentLight;
+        use citrustool_h3d::testing::{model_scene, scene};
+        let tables = |compat: u8, flags: u8, fresnel: u8| {
+            let mut s = model_scene();
+            s.luts[0].absolute = true;
+            let m = &mut s.models[0].materials[0];
+            m.luts = std::array::from_fn(|i| Some(("LutSet".into(), format!("t{i}"))));
+            m.light = H3dFragmentLight {
+                flags,
+                fresnel,
+                // N·H, V·H, N·V for D0, D1 and Fresnel; L·N, then 4 and 5 for red to blue
+                inputs: 0x10 | 2 << 12 | 5 << 16 | 4 << 20 | 3 << 24,
+                scales: 1 | 7 << 4 | 2 << 12 | 6 << 24,
+                ..H3dFragmentLight::default()
+            };
+            let b = scene(compat, 15, &[], &s);
+            // 0x20 has none in any file
+            assert!(compat == 0x20 || luts(&b).unwrap()[0].1.absolute);
+            models(&b).unwrap().remove(0).materials.remove(0).tables
+        };
+        for compat in [0x04, 0x07, 0x08, 0x20, 0x21, 0x22] {
+            let t = tables(compat, 0b101_1110, 3);
+            let all = [&t.distribution0, &t.distribution1, &t.fresnel];
+            let read: Vec<_> = all
+                .into_iter()
+                .chain(&t.reflection)
+                .map(|t| t.as_ref().unwrap())
+                .map(|t| (t.key.as_str(), t.input, t.scale))
+                .collect();
+            let want = [
+                ("LutSet/t0", 0, 2.0),
+                ("LutSet/t1", 1, 0.5),
+                ("LutSet/t2", 2, 4.0),
+                ("LutSet/t3", 3, 0.25),
+                ("LutSet/t4", 4, 1.0),
+                ("LutSet/t5", 5, 1.0),
+            ];
+            assert_eq!(read, want, "{compat:#x}");
+            assert_eq!((t.fresnel_selector, t.clamp_highlight), (3, true));
+            assert_eq!(t.geometric, [false, true]);
+        }
+        // a table named but not switched on is none
+        assert_eq!(tables(0x22, 0, 0), LightTables::default());
+    }
+
+    #[test]
+    fn a_bump_map_is_the_unit_the_material_says() {
+        let mut s = citrustool_h3d::testing::model_scene();
+        let role = |s: &citrustool_h3d::testing::Scene| {
+            let b = citrustool_h3d::testing::scene(0x22, 15, &[("tex", 8, 8, 0, 1)], s);
+            let m = models(&b).unwrap().remove(0).materials.remove(0);
+            m.maps[0].as_ref().unwrap().role
+        };
+        assert_eq!(role(&s), MapRole::Base);
+        for (mode, want) in [(1, MapRole::Normal), (2, MapRole::Tangent)] {
+            s.models[0].materials[0].light.bump = mode;
+            assert_eq!(role(&s), want);
+        }
     }
 
     #[test]
@@ -2189,6 +2313,21 @@ mod tests {
         let posed = crate::pose::apply(&model, &[&glow], 0.0);
         let map = posed.materials[0].maps[0].as_ref().unwrap();
         assert_eq!(map.texture, "other");
+        // however many swaps there are, the list is held once
+        let mut many = s.clone();
+        let swap = many.animations[1].elements[4].clone();
+        many.animations[1].elements.extend(vec![swap; 50]);
+        let glow = animations(&scene(0x22, 15, &[], &many)).unwrap().remove(1);
+        let lists: Vec<_> = glow
+            .elements
+            .iter()
+            .filter_map(|e| match &e.value {
+                Value::Texture { names, .. } => Some(names),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists.len(), 51);
+        assert!(lists.iter().all(|l| Arc::ptr_eq(l, lists[0])));
         // without a list there is nothing to pick from
         s.animations[1].textures.clear();
         let read = read_animations(&scene(0x22, 15, &[], &s)).unwrap();

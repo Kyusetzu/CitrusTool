@@ -2,8 +2,9 @@
 //! as typed, and the texts of an export or import.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use citrus_core::output::Cancel;
 use citrustool_audio::AudioError;
 use citrustool_audio::folder::{ExportReport, ImportReport};
 use citrustool_audio::inspect::StreamFacts;
@@ -272,10 +273,54 @@ pub fn parse_variable(text: &str) -> Option<(u8, i16)> {
 /// The list [`midi_folder`] writes beside the songs.
 const SONGS: &str = "songs.txt";
 
+/// The most bytes [`midi_folder`] writes: many sets of banks may share the same waves, and each
+/// SoundFont holds its own copy of them.
+const MAX_MIDI_FOLDER: u64 = 8 << 30;
+
 /// Writes every sequence of the sound archive `b` as MIDI into the folder `out`, each set of
 /// banks they play with as a SoundFont, and a list that says which goes with which; returns what
-/// it wrote in a line, and a line for each one it could not.
-pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String>, AudioError> {
+/// it wrote in a line, and a line for each one it could not. An export that fails or is stopped
+/// takes the files it wrote away again.
+pub fn midi_folder(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+) -> Result<Vec<String>, AudioError> {
+    midi_folder_within(b, out, set, cancel, MAX_MIDI_FOLDER)
+}
+
+fn midi_folder_within(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+    most: u64,
+) -> Result<Vec<String>, AudioError> {
+    let new = !out.exists();
+    let mut written = Vec::new();
+    let done = write_songs(b, out, set, cancel, most, &mut written);
+    if done.is_err() {
+        for path in &written {
+            // what cannot be removed stays; the error says why the export ended
+            let _ = std::fs::remove_file(path);
+        }
+        if new {
+            let _ = std::fs::remove_dir(out);
+        }
+    }
+    done
+}
+
+/// [`midi_folder_within`], noting in `written` the files it made.
+fn write_songs(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+    most: u64,
+    written: &mut Vec<PathBuf>,
+) -> Result<Vec<String>, AudioError> {
     let mut w = score::Writer::new(b)?;
     let names = w.names().0;
     if names.is_empty() {
@@ -286,8 +331,24 @@ pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String
         move |source| AudioError::Io { path, source }
     };
     std::fs::create_dir_all(out).map_err(io(out))?;
+    // one that was there before and could not be written over is not this export's to remove
+    let mut write = |path: PathBuf, bytes: &[u8]| {
+        let there = path.exists();
+        let done = std::fs::write(&path, bytes).map_err(io(&path));
+        if done.is_ok() || !there {
+            written.push(path);
+        }
+        done
+    };
     let mut taken = HashSet::new();
+    let mut left = most;
     let mut put = |w: &Written| -> Result<String, AudioError> {
+        left = left.checked_sub(w.bytes.len() as u64).ok_or_else(|| {
+            AudioError::Audio(format!(
+                "the sequences and their SoundFonts take more than {} MB; export single ones",
+                most / 1_000_000
+            ))
+        })?;
         // names that differ only in what a file name cannot hold
         let (stem, end) = w.file.rsplit_once('.').unwrap_or((&w.file, ""));
         let mut file = w.file.clone();
@@ -296,8 +357,7 @@ pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String
             file = format!("{stem}_{n}.{end}");
             n += 1;
         }
-        let path = out.join(&file);
-        std::fs::write(&path, &w.bytes).map_err(io(&path))?;
+        write(out.join(&file), &w.bytes)?;
         Ok(file)
     };
     let mut fonts: HashMap<Vec<usize>, Option<String>> = HashMap::new();
@@ -305,6 +365,9 @@ pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String
     let mut list = String::new();
     let mut songs = 0;
     for name in names {
+        if cancel.is_cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let song = match w.midi(&name, set) {
             Ok(song) => song,
             Err(why) => {
@@ -339,8 +402,7 @@ pub fn midi_folder(b: &[u8], out: &Path, set: &[(u8, i16)]) -> Result<Vec<String
             list.push_str(&format!("    {note}\n"));
         }
     }
-    let path = out.join(SONGS);
-    std::fs::write(&path, list).map_err(io(&path))?;
+    write(out.join(SONGS), list.as_bytes())?;
     let mut lines = vec![format!(
         "wrote {} and {} to {}; {SONGS} says which go together",
         count(songs, "sequence", "sequences"),
@@ -416,6 +478,31 @@ mod tests {
         assert_eq!(time(62_250, 1000), "1:02.250");
         assert_eq!(length(182_400, 1000), "3:02");
         assert_eq!(length(7_000, 1000), "0:07");
+    }
+
+    #[test]
+    fn a_midi_folder_that_grows_too_large_or_is_stopped_leaves_nothing() {
+        use citrustool_audio::testing::{ARCHIVE, sample_project};
+        let b = std::fs::read(sample_project().path().join(ARCHIVE)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("songs");
+        let go = Cancel::default();
+        let err = midi_folder_within(&b, &out, &[], &go, 100).unwrap_err();
+        assert!(err.to_string().contains("export single ones"), "{err}");
+        assert!(!out.exists());
+        // files of others stay
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("mine.txt"), "mine").unwrap();
+        let stop = Cancel::default();
+        stop.cancel();
+        assert!(matches!(
+            midi_folder(&b, &out, &[], &stop),
+            Err(AudioError::Cancelled)
+        ));
+        assert!(midi_folder_within(&b, &out, &[], &go, 100).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        assert!(midi_folder(&b, &out, &[], &go).is_ok());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4);
     }
 
     #[test]

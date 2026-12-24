@@ -222,8 +222,11 @@ impl Tables {
         if release != -12_000 {
             gen_(g, RELEASE, release);
         }
-        let volume = f64::from(r.volume.unwrap_or(127).max(1));
-        let attenuation = (200.0 * (127.0 / volume).log10() + quieter).round();
+        let attenuation = match r.volume.unwrap_or(127) {
+            // the most there is
+            0 => 1440.0,
+            v => (200.0 * (127.0 / f64::from(v)).log10() + quieter).round(),
+        };
         if attenuation != 0.0 {
             gen_(g, ATTENUATION, attenuation.clamp(0.0, 1440.0) as i16);
         }
@@ -525,6 +528,13 @@ mod tests {
         assert_eq!((zones[1].bank, zones[1].program), (33, 1));
         assert!(!zones[0].generators.contains_key(&ATTENUATION));
         assert_eq!(zones[1].generators[&ATTENUATION], 60);
+        // and no volume is as quiet as it goes
+        let mut silent = region(127, 0);
+        silent.volume = 0;
+        let bank = bank_bytes(&[(5, 0)], &[Some(vec![silent])]);
+        let bank = crate::bank::read(&bank).unwrap();
+        let font = write("S", &[&bank], &mut |_, _| Ok(wave(50, 1, None))).unwrap();
+        assert_eq!(sf2_zones(&font.bytes)[0].generators[&ATTENUATION], 1440);
     }
 
     #[test]

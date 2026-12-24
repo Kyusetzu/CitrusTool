@@ -35,8 +35,8 @@ use crate::anim::{
 const WHAT: &str = "GF motions";
 /// More slots than this are not looked for (the games have 273 at most).
 const MAX_SLOTS: usize = 0x1000;
-/// What one pack may unpack to, in keys.
-const MAX_KEYS: usize = 1 << 23;
+/// What one pack may unpack to, in curves and keys.
+const MAX_KEYS: usize = 1 << 20;
 /// The zeros a pack may end with.
 const PADDING: usize = 0x80;
 /// Slopes are per second, curves count in frames.
@@ -139,8 +139,9 @@ enum Channel {
 
 /// The curves of a motion, by bone: its frames and three axes each of
 /// translation, rotation and scale.
-fn motion(b: &[u8], keys: &mut usize) -> Option<(u16, Vec<[Axes; 3]>)> {
-    let count = usize::from(u16_at(b, 0)?);
+fn motion(b: &[u8], bones: usize, keys: &mut usize) -> Option<(u16, Vec<[Axes; 3]>)> {
+    // two codes that say nothing, then at most one a channel
+    let count = Some(usize::from(u16_at(b, 0)?)).filter(|&n| n <= 2 + 9 * bones)?;
     let frames = u16_at(b, 2)?;
     let mut at = 4 + 3 * count.div_ceil(8);
     let packed = b.get(4..at)?;
@@ -193,6 +194,8 @@ fn motion(b: &[u8], keys: &mut usize) -> Option<(u16, Vec<[Axes; 3]>)> {
                 }
             }
         };
+        // a constant takes no byte of the file but its code
+        *keys = keys.checked_sub(1)?;
         channels.push(channel);
     }
     at = at.next_multiple_of(4);
@@ -247,19 +250,19 @@ fn motion(b: &[u8], keys: &mut usize) -> Option<(u16, Vec<[Axes; 3]>)> {
     Some((frames, out))
 }
 
-/// The motions of a pack by slot, named by it ("Motion 3").
-fn motions(b: &[u8]) -> Result<BTreeMap<usize, Animation>, ModelError> {
+/// The motions of a pack by slot, named by it ("Motion 3"); `keys` is what they may still
+/// unpack to.
+fn motions(b: &[u8], keys: &mut usize) -> Result<BTreeMap<usize, Animation>, ModelError> {
     let slots = slots(b, b.len() as u64).ok_or_else(|| bad("no pack of motions"))?;
     let part = |(from, to): (usize, usize)| &b[from..to];
     let bones = slots[0]
         .and_then(|s| bones(part(s)))
         .ok_or_else(|| bad("the skeleton cannot be read"))?;
-    let mut keys = MAX_KEYS;
     let mut out = BTreeMap::new();
     for (i, slot) in slots.iter().enumerate().skip(1) {
         let Some(slot) = slot else { continue };
         let broken = || bad(format!("motion {i} cannot be read"));
-        let (frames, moved) = motion(part(*slot), &mut keys).ok_or_else(broken)?;
+        let (frames, moved) = motion(part(*slot), bones.len(), keys).ok_or_else(broken)?;
         if moved.len() != bones.len() {
             return Err(broken());
         }
@@ -291,24 +294,28 @@ fn motions(b: &[u8]) -> Result<BTreeMap<usize, Animation>, ModelError> {
 
 /// The motions of a pack, in the order of its slots.
 pub fn animations(b: &[u8]) -> Result<Vec<Animation>, ModelError> {
-    Ok(motions(b)?.into_values().collect())
+    Ok(motions(b, &mut { MAX_KEYS })?.into_values().collect())
 }
 
 /// What plays in a Game Freak pack (`b`) of two letters: the motions in it and the animations of
 /// its BCH files. A Pokémon's pack holds its motions first, then something else, then four equal
 /// runs, of visibility, two of material animations and of sounds, one place a motion: what lies
-/// there has the motion's name. `None` when it is no such pack.
+/// there has the motion's name. Their curves do not say where they lie: the pack's address is
+/// not the BCH's, so nothing is changed through it. `None` when it is no such pack.
 pub fn in_pack(b: &[u8]) -> Option<Vec<Animation>> {
     let members = pack(b)?.members;
     let run = members.len().checked_sub(2).filter(|n| n % 4 == 0);
     let mut out = Vec::new();
+    let mut keys = MAX_KEYS;
     for (place, range) in members.iter().enumerate() {
         let member = &b[range.clone()];
         if citrustool_h3d::is_bch(member) {
-            out.extend(crate::bch::animations(member).unwrap_or_default());
+            let mut read = crate::bch::animations(member).unwrap_or_default();
+            read.iter_mut().for_each(Animation::detach);
+            out.extend(read);
             continue;
         }
-        let Ok(mut found) = motions(member) else {
+        let Ok(mut found) = motions(member, &mut keys) else {
             continue;
         };
         if let Some(run) = run.map(|n| n / 4).filter(|&n| place == 0 && n > 0) {
@@ -426,6 +433,18 @@ mod tests {
         // the head alone tells, the length given apart
         assert!(is_motions(&b[..60], b.len() as u64));
         assert!(!is_motions(b"", 0));
+    }
+
+    #[test]
+    fn a_pack_unpacks_to_a_bounded_number_of_curves() {
+        // a constant is three bits in the file and a whole curve in memory
+        let still = || Some(gf_motion(7, &vec![Zero; 36]));
+        let b = gf_motions(&BONES, &[still(), still()]);
+        assert!(motions(&b, &mut 72).is_ok());
+        assert!(motions(&b, &mut 71).is_err());
+        // no more codes than the bones have channels
+        let b = gf_motions(&BONES, &[Some(gf_motion(7, &vec![Rest; 15]))]);
+        assert!(animations(&b).is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! model is the business of [`crate::pose`].
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use crate::ModelError;
 use crate::bin::Reader;
@@ -365,7 +366,8 @@ pub enum Value {
     /// A curve picking from a list of textures.
     Texture {
         index: Curve,
-        names: Vec<String>,
+        /// One list for all that pick from it.
+        names: Arc<[String]>,
     },
 }
 
@@ -383,6 +385,25 @@ pub struct Animation {
     pub frames: f32,
     pub looping: bool,
     pub elements: Vec<Element>,
+}
+
+impl Animation {
+    /// Forgets where its curves lie in the file, so that none of them is changed there.
+    pub(crate) fn detach(&mut self) {
+        for e in &mut self.elements {
+            let curves: Vec<&mut Curve> = match &mut e.value {
+                Value::Numbers(v) => v.iter_mut().flatten().collect(),
+                Value::Transform(t) => [&mut t.scale, &mut t.rotation, &mut t.translation]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect(),
+                Value::Texture { index, .. } => vec![index],
+                Value::Flags(_) | Value::Baked(_) => Vec::new(),
+            };
+            curves.into_iter().for_each(|c| c.origin = None);
+        }
+    }
 }
 
 /// What is left of [`MAX_UNPACKED`] while a file is read.
@@ -702,11 +723,15 @@ fn boolean(r: &Reader, budget: &Budget, at: usize) -> Option<Flags> {
 fn texture(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value> {
     let index = word(r, budget, at, flags & 1 != 0, flags & 2 != 0)?.unwrap_or_default();
     let links = r.pointers(at + 4)?;
-    budget.spend(links.len())?;
     let names = links
         .into_iter()
-        .map(|t| r.name(t + 0x18))
-        .collect::<Option<Vec<String>>>()?;
+        .map(|t| {
+            let name = r.name(t + 0x18)?;
+            // any number of links can name one long text
+            budget.spend(1 + name.len() / 16)?;
+            Some(name)
+        })
+        .collect::<Option<_>>()?;
     Some(Value::Texture { index, names })
 }
 
@@ -971,7 +996,7 @@ mod tests {
         let Value::Texture { index, names } = &swap.value else {
             panic!("a texture");
         };
-        assert_eq!(names, &["skin", "other"]);
+        assert_eq!(names[..], ["skin", "other"]);
         assert_eq!(index.at(1.0), 0.0);
         assert_eq!(index.at(2.0), 1.0);
         let fixed = shine
@@ -982,7 +1007,7 @@ mod tests {
         let Value::Texture { index, names } = &fixed.value else {
             panic!("a texture");
         };
-        assert_eq!(names, &["held"]);
+        assert_eq!(names[..], ["held"]);
         assert_eq!(index.at(5.0), 0.0);
         let colour = shine
             .elements

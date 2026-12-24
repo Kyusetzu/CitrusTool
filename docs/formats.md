@@ -70,7 +70,7 @@ archive, packed again with the codec it came with.
 | Parameter tables | Mario Kart 7: kart points, item odds, computer drivers | Rows and columns with their names | CSV | Edit or CSV: cells change, rows, columns and names stay |
 | Course tables | Mario Kart 7: the list of course objects (`FBOC`), what happens when each is hit, the places of a course's map pictures | Rows and columns | CSV | Edit or CSV: cells change, rows and columns stay |
 | Course layouts (KMP) | Mario Kart 7: `.kmp`, in the course archives and loose under `Patch` | Start positions, routes of drivers, items and gliders, checkpoints, objects, areas, cameras, respawn points | Text with a table per section | Edit or that text: rows change, come and go |
-| Parameter trees (BYML) | Super Mario 3D Land (stages, objects, cameras, rails), Super Mario Maker: `.byml`, `.byaml`, loose or in Yaz0-packed NARC files | Names, values, lists and maps | YAML | Edit or YAML: values, names, new and removed entries |
+| Parameter trees (BYML) | Super Mario 3D Land (stages, objects, cameras, rails), Super Mario Maker: `.byml`, `.byaml`, loose or in Yaz0-packed NARC files | Names, values, lists and maps | YAML | Edit or YAML: values, names, new and removed entries; a number stays whole or decimal, as its name has it |
 
 Game profile with named tags and text box limits: Animal Crossing: New Leaf - Welcome amiibo.
 
@@ -113,10 +113,10 @@ CitrusTool itself.
 
 | Format | Extensions | Read | Export | Put back |
 |---|---|---|---|---|
-| CGFX models | `.bcres`, `.bcmdl` | 3D view, skeleton, materials, lights, cameras | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | Colours, texture transforms, visibility, meshes from glTF/GLB |
+| CGFX models | `.bcres`, `.bcmdl` | 3D view, skeleton, materials, light tables, lights, cameras, fog | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | Colours, texture transforms, visibility, meshes from glTF/GLB |
 | Mario Kart 7 course pieces (`.div`) | Beside a course model | | | Calculated anew after a mesh import into the course |
 | CGFX animations | `.bcres` and animation files | Skeletal, material and visibility animations played | glTF, FBX, COLLADA, SMD, animated PNG | |
-| BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and texture transforms (not 0x04), visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
+| BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, light tables, lights, fog | Same formats as CGFX | Material colours, blend and texture transforms (not 0x04), visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
 | Collision (KCL) | Mario Kart 7 and Super Mario 3D Land: `.kcl`, in the archives of courses, stages and objects | 3D view with a colour per surface; what the surfaces are (`.pa` beside it) | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL, a material per surface | |
 | GF models, GF shaders | Pokémon Sun, Moon, Ultra Sun and Ultra Moon: inside the GARC archives and model packs | 3D view with skeleton, materials, light tables and the textures and shaders that lie beside the model; the motions beside it played | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | |
 | BCH animations | `.bch` | Skeletal, material (colours, moving and changing textures) and visibility animations played | Same as CGFX | Animation keys |

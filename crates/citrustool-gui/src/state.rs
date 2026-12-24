@@ -1744,9 +1744,19 @@ impl GuiState {
         };
         let project = request.project.clone();
         // what a pane holds of it and has not saved goes too ([`Self::confirm_undo`])
+        let with = citrustool::front::undo::goes_with(&project, file);
         let mut others = self.unsaved_in_archive(&project, file);
-        others.retain(|p| p != file);
+        for other in &with {
+            others.extend(self.unsaved_in_archive(&project, other));
+        }
+        others.retain(|p| p != file && !with.contains(p));
         let mut text = format!("Undo the change to {file}? Your edit is lost.");
+        if !with.is_empty() {
+            text += &format!(
+                " A sound archive and its loose group files go back together, so these changes are lost too: {}.",
+                with.join(", ")
+            );
+        }
         if !others.is_empty() {
             text += &format!(" Edits not saved are lost too: {}.", others.join(", "));
         }
@@ -1778,10 +1788,14 @@ impl GuiState {
             return;
         }
         self.confirm = None;
+        // told by the originals, which the undo removes
+        let with = citrustool::front::undo::goes_with(&confirm.project, &confirm.output);
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
             Ok(line) => {
-                // what a pane still shows of it is the undone state
-                self.forget_archive(&confirm.project, &confirm.output);
+                // what a pane still shows of them is the undone state
+                for file in with.iter().chain([&confirm.output]) {
+                    self.forget_archive(&confirm.project, file);
+                }
                 Status::Info(line.trim().to_string())
             }
             Err(err) => Status::Error(err),

@@ -157,6 +157,18 @@ fn lut(r: &Reader, t: usize) -> Option<Lut> {
     (table.len() == 256).then(|| Lut::of_words(absolute, &table))
 }
 
+/// The scale a light table's result is taken with.
+pub(crate) fn table_scale(bits: u32) -> f32 {
+    match bits & 7 {
+        1 => 2.0,
+        2 => 4.0,
+        3 => 8.0,
+        6 => 0.25,
+        7 => 0.5,
+        _ => 1.0,
+    }
+}
+
 /// The table at `at` in a material's list of light tables.
 fn light_table(r: &Reader, list: usize, index: usize) -> Option<LightTable> {
     let l = r.pointer(list + 4 * index)?;
@@ -166,14 +178,7 @@ fn light_table(r: &Reader, list: usize, index: usize) -> Option<LightTable> {
     Some(LightTable {
         key: format!("{sampler}/{table}"),
         input: (r.u32(l)? & 7) as u8,
-        scale: match r.u32(l + 4)? {
-            1 => 2.0,
-            2 => 4.0,
-            3 => 8.0,
-            6 => 0.25,
-            7 => 0.5,
-            _ => 1.0,
-        },
+        scale: table_scale(r.u32(l + 4)?),
     })
 }
 
@@ -1079,6 +1084,7 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
         fragment_lighting: flags & 1 != 0,
         vertex_lighting: flags & 2 != 0,
         hemisphere_lighting: flags & 4 != 0,
+        fog: flags & 16 != 0,
         blend,
         depth_test: depth_flags & 1 != 0,
         depth_write: depth_flags & 2 != 0,

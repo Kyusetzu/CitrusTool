@@ -2519,6 +2519,7 @@ impl TextureProject {
             (Holder::Font, bytes) => Ok(bytes),
             (Holder::PackedFont, bytes) => lz11::decompress(&bytes),
             (Holder::ArchiveFont, bytes) => bcfnt::plain(&bytes),
+            (Holder::PackedArchiveFont, bytes) => bcfnt::plain(&lz11::decompress(&bytes)?),
             _ => Err(TextureError::NotTexture(path.to_string())),
         }
     }
@@ -3978,6 +3979,10 @@ pub(crate) mod tests {
         let (entry, mut image) = p.images(path).unwrap().remove(0);
         assert_eq!(image, bcfnt::sheet_image(&font, 0).unwrap());
         assert!(p.stored(path).unwrap().bytes.starts_with(b"CFNT"));
+        assert_eq!(
+            p.font_characters(path).unwrap(),
+            bcfnt::characters(&font).unwrap()
+        );
         image.pixels[0] = [255, 255, 255, 0];
         assert!(p.writable(path).is_err());
         assert!(p.replace(path, &[(entry, image)]).is_err());

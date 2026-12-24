@@ -12,6 +12,9 @@ use crate::TextError;
 const WHAT: &str = "BYML";
 /// How deep the groups lie in one another at most (the games' go to 88).
 const MAX_DEPTH: usize = 160;
+/// The most bytes of texts and names a file may unpack to: any number of values can name one
+/// text. The largest file of the games is 235 KB.
+const MAX_TEXT: usize = 64 << 20;
 const HEADER: usize = 0x10;
 
 const TEXT: u8 = 0xA0;
@@ -150,17 +153,30 @@ struct Reader<'a> {
     seen: HashMap<usize, Option<usize>>,
     /// The values the file has room for.
     room: usize,
+    /// The bytes of texts and names it may still hand out.
+    text: usize,
 }
 
 impl Reader<'_> {
+    /// The entry `i` of a table of texts.
+    fn text(&mut self, names: bool, i: usize) -> Result<String, TextError> {
+        let table = if names { &self.keys } else { &self.texts };
+        let lacks = || {
+            bad(if names {
+                "a name the table lacks"
+            } else {
+                "a text the table lacks"
+            })
+        };
+        let text = table.get(i).ok_or_else(lacks)?;
+        self.text = (self.text.checked_sub(text.len()))
+            .ok_or_else(|| bad("its texts unpack to too much"))?;
+        Ok(text.clone())
+    }
+
     fn value(&mut self, kind: u8, word: usize, depth: usize) -> Result<Value, TextError> {
         Ok(match kind {
-            TEXT => Value::Text(
-                self.texts
-                    .get(word)
-                    .cloned()
-                    .ok_or_else(|| bad("a text the table lacks"))?,
-            ),
+            TEXT => Value::Text(self.text(false, word)?),
             LIST | MAP => Value::Group(self.group(word, depth + 1)?),
             BOOL if word < 2 => Value::Bool(word == 1),
             INT => Value::Int(word as u32 as i32),
@@ -219,11 +235,7 @@ impl Reader<'_> {
                         return Err(bad("the names of a map out of order"));
                     }
                     last = Some(key);
-                    let key = self
-                        .keys
-                        .get(key)
-                        .cloned()
-                        .ok_or_else(|| bad("a name the table lacks"))?;
+                    let key = self.text(true, key)?;
                     match self.value(kind, word, depth)? {
                         Value::Group(g) => groups.push((word, key, Value::Group(g))),
                         v => plain.push((key, v)),
@@ -254,32 +266,138 @@ fn read(b: &[u8]) -> Result<Tree, TextError> {
         groups: Vec::new(),
         seen: HashMap::new(),
         room: b.len() / 4,
+        text: MAX_TEXT,
     };
     let root = match place(12) {
         0 => None,
         at => Some(r.group(at, 0)?),
     };
-    Ok(Tree {
+    let tree = Tree {
         groups: r.groups,
         root,
-    })
+    };
+    // the text nests them in another order than the file is read in
+    if tree.walk().1 > MAX_DEPTH {
+        return Err(bad("groups too deep in one another"));
+    }
+    Ok(tree)
 }
 
 impl Tree {
     /// The groups in the order the file holds them: each, then all it holds.
     fn order(&self) -> Vec<usize> {
+        self.walk().0
+    }
+
+    /// [`Self::order`], and how deep the groups lie in one another where they are written.
+    fn walk(&self) -> (Vec<usize>, usize) {
         let mut out = Vec::new();
+        let mut deepest = 0;
         let mut seen = HashSet::new();
-        let mut left: Vec<usize> = self.root.into_iter().collect();
-        while let Some(g) = left.pop() {
+        let mut left: Vec<(usize, usize)> = self.root.map(|g| (g, 0)).into_iter().collect();
+        while let Some((g, depth)) = left.pop() {
             if seen.insert(g) {
                 out.push(g);
+                deepest = deepest.max(depth);
                 let from = left.len();
-                left.extend(self.groups[g].inner());
+                left.extend(self.groups[g].inner().map(|g| (g, depth + 1)));
                 left[from..].reverse();
             }
         }
+        (out, deepest)
+    }
+
+    /// The names whose values are numbers of one kind only: `true` for those with a point. A
+    /// list's numbers go by the list's name.
+    fn numbers(&self) -> HashMap<String, Option<bool>> {
+        let mut out: HashMap<String, Option<bool>> = HashMap::new();
+        self.named(&mut |name, value| {
+            let point = match value {
+                Value::Float(_) => true,
+                Value::Int(_) => false,
+                _ => return,
+            };
+            let known = out.entry(name.to_string()).or_insert(Some(point));
+            if *known != Some(point) {
+                *known = None;
+            }
+        });
         out
+    }
+
+    /// Shows `visit` every plain value once with the name it goes by: its own in a map, that of
+    /// the list (or of the list around it) in a list.
+    fn named(&self, visit: &mut dyn FnMut(&str, &Value)) {
+        let mut seen = HashSet::new();
+        let mut left: Vec<(usize, &str)> = self.root.map(|g| (g, "")).into_iter().collect();
+        while let Some((g, of)) = left.pop() {
+            if !seen.insert(g) {
+                continue;
+            }
+            let mut one = |name, value| match value {
+                &Value::Group(inner) => left.push((inner, name)),
+                plain => visit(name, plain),
+            };
+            match &self.groups[g] {
+                Group::List(l) => l.iter().for_each(|v| one(of, v)),
+                Group::Map(m) => m.iter().for_each(|(name, v)| one(name, v)),
+            }
+        }
+    }
+
+    /// Gives the numbers the kind their names have in `before`: `2` typed for a decimal is 2.0.
+    /// A decimal for a whole number is refused, naming it.
+    fn keep_kinds(&mut self, before: &Tree) -> Result<(), TextError> {
+        let kinds = before.numbers();
+        let mut wrong = None;
+        let mut whole = HashSet::new();
+        self.named(&mut |name, value| match (value, kinds.get(name)) {
+            (Value::Float(v), Some(Some(false))) => {
+                wrong.get_or_insert_with(|| format!("{name}: {v:?} is not a whole number"));
+            }
+            (Value::Int(_), Some(Some(true))) => {
+                whole.insert(name.to_string());
+            }
+            _ => {}
+        });
+        if let Some(why) = wrong {
+            return Err(bad(format!("{why}, and the file has whole numbers there")));
+        }
+        if whole.is_empty() {
+            return Ok(());
+        }
+        // the lists by the names they hang under
+        let mut lists: Vec<usize> = Vec::new();
+        for g in &self.groups {
+            if let Group::Map(m) = g {
+                let under = m.iter().filter(|(name, _)| whole.contains(name));
+                lists.extend(under.filter_map(|(_, v)| match v {
+                    Value::Group(g) => Some(*g),
+                    _ => None,
+                }));
+            }
+        }
+        let decimal = |v: &mut Value| {
+            if let Value::Int(n) = v {
+                *v = Value::Float(*n as f32);
+            }
+        };
+        let mut seen = HashSet::new();
+        while let Some(g) = lists.pop() {
+            if let Group::List(l) = &mut self.groups[g]
+                && seen.insert(g)
+            {
+                l.iter_mut().for_each(decimal);
+                lists.extend(self.groups[g].inner());
+            }
+        }
+        for g in &mut self.groups {
+            if let Group::Map(m) = g {
+                let named = m.iter_mut().filter(|(name, _)| whole.contains(name));
+                named.for_each(|(_, v)| decimal(v));
+            }
+        }
+        Ok(())
     }
 
     fn write(&self) -> Result<Vec<u8>, TextError> {
@@ -744,6 +862,7 @@ impl Parser {
 
 fn parse(text: &str) -> Result<Tree, TextError> {
     let mut lines = Vec::new();
+    let text = text.trim_start_matches('\u{FEFF}');
     for (i, line) in text.lines().enumerate() {
         let body = without_comment(line);
         let start = body.trim_start_matches(' ');
@@ -805,10 +924,11 @@ pub fn from_yaml(old: &[u8], text: &str) -> Result<Vec<u8>, TextError> {
             "writing a BYML that is laid out in another way".into(),
         ));
     }
-    let new = parse(text)?;
+    let mut new = parse(text)?;
     if new.root.is_none() && before.root.is_some() {
         return Err(bad("the text is empty; the game needs its parameters"));
     }
+    new.keep_kinds(&before)?;
     new.write()
 }
 
@@ -909,6 +1029,87 @@ Objects:
                 .to_string()
                 .contains("deep")
         );
+    }
+
+    #[test]
+    fn a_number_keeps_the_kind_its_name_has() {
+        let b = from_yaml(
+            &sample(),
+            "Scale: 1.5\nCount: 3\nMixed:\n  - 1\n  - 2.0\nAngles:\n  - 90.0\n  -\n    - 45.0\n",
+        )
+        .unwrap();
+        let typed = "\u{FEFF}Scale: 2\nCount: 4\nMixed:\n  - 3\n  - 4.0\nAngles:\n  - 90\n  -\n    - 45\nNew: 7\n";
+        let shown = "Count: 4\nNew: 7\nScale: 2.0\nMixed:\n  - 3\n  - 4.0\nAngles:\n  - 90.0\n  -\n    - 45.0\n";
+        assert_eq!(to_yaml(&from_yaml(&b, typed).unwrap()).unwrap(), shown);
+        let err = from_yaml(&b, "Count: 4.5\n").unwrap_err().to_string();
+        assert!(err.contains("Count: 4.5 is not a whole number"), "{err}");
+    }
+
+    /// A file with the names 000, 001 and so on, `text` unless it is empty, and `groups` behind
+    /// them, given where they start.
+    fn laid_out(names: usize, text: &[u8], groups: impl Fn(u32) -> Vec<u32>) -> Vec<u8> {
+        let mut out = b"YB\x01\x00".to_vec();
+        out.resize(HEADER, 0);
+        let names = (0..names).map(|n| format!("{n:03}\0").into_bytes());
+        for (field, entries) in [(4, names.collect()), (8, vec![[text, &[0]].concat()])] {
+            if entries.concat().len() < 2 {
+                continue;
+            }
+            let at = out.len() as u32;
+            out[field..field + 4].copy_from_slice(&at.to_le_bytes());
+            out.extend((u32::from(TABLE) | (entries.len() as u32) << 8).to_le_bytes());
+            let mut from = 4 + 4 * (entries.len() + 1);
+            for len in entries.iter().map(Vec::len).chain([0]) {
+                out.extend((from as u32).to_le_bytes());
+                from += len;
+            }
+            out.extend(entries.concat());
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        let root = out.len() as u32;
+        out[12..16].copy_from_slice(&root.to_le_bytes());
+        out.extend(groups(root).into_iter().flat_map(u32::to_le_bytes));
+        out
+    }
+
+    #[test]
+    fn groups_that_only_the_text_nests_too_deep_are_refused() {
+        // the root names every group, the innermost first: reading never goes deep, writing does
+        let nested = |n: u32| {
+            laid_out(n as usize, b"", |root| {
+                let place = |i: u32| root + 4 + 8 * n + 12 * i;
+                let map = u32::from(MAP) << 24;
+                let mut words = vec![u32::from(MAP) | n << 8];
+                words.extend((0..n).flat_map(|j| [j | map, place(n - 1 - j)]));
+                for i in 0..n - 1 {
+                    words.extend([u32::from(MAP) | 1 << 8, map, place(i + 1)]);
+                }
+                words.push(u32::from(MAP));
+                words
+            })
+        };
+        let b = nested(MAX_DEPTH as u32);
+        let text = to_yaml(&b).unwrap();
+        assert_eq!(from_yaml(&b, &text).unwrap(), b);
+        for n in [MAX_DEPTH as u32 + 1, 999] {
+            let err = to_yaml(&nested(n)).unwrap_err().to_string();
+            assert!(err.contains("too deep"), "{err}");
+        }
+    }
+
+    #[test]
+    fn one_long_text_named_by_many_values_does_not_fill_the_memory() {
+        let named = |n: u32| {
+            laid_out(0, &vec![b'a'; 1 << 20], |_| {
+                let mut words = vec![u32::from(LIST) | n << 8];
+                words.resize(1 + n as usize / 4, u32::from_le_bytes([TEXT; 4]));
+                words.resize(words.len() + n as usize, 0);
+                words
+            })
+        };
+        assert!(to_yaml(&named(8)).unwrap().len() > 8 << 20);
+        let err = to_yaml(&named(80)).unwrap_err().to_string();
+        assert!(err.contains("too much"), "{err}");
     }
 
     #[test]

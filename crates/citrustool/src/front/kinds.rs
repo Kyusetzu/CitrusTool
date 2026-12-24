@@ -910,15 +910,14 @@ fn bch(head: &[u8], len: u64) -> FileKind {
         return cut(kind);
     };
     let n = |i: usize| count[i].1;
+    // with 14 slots the last is another's
     let moving = if slots == 15 { 8..=10 } else { 8..=9 };
     // counts are the file's own words: a hostile one must not overflow
-    let animations = moving.clone().map(n).fold(0u32, u32::saturating_add);
-    let listed = |i: usize, slot: Slot| {
-        moving.contains(&i) && (citrustool_h3d::support(compat, slot) == Support::Read || i == 10)
+    let animations = moving.map(n).fold(0u32, u32::saturating_add);
+    let read = |i: usize, slot: Slot| {
+        citrustool_h3d::support(compat, slot) == Support::Read && (i != 10 || slots == 15)
     };
-    let partly = count.iter().enumerate().any(|(i, &(slot, items))| {
-        items > 0 && citrustool_h3d::support(compat, slot) != Support::Read && !listed(i, slot)
-    });
+    let partly = (count.iter().enumerate()).any(|(i, &(slot, items))| items > 0 && !read(i, slot));
     let (models, textures) = (n(0), n(3));
     kind.category = if models > 0 {
         Category::Model
@@ -2169,6 +2168,15 @@ mod tests {
         assert_eq!(
             k.describe(),
             format!("BCH, {} animations", moves.animations.len())
+        );
+        // with 14 slots the eleventh is another's, so what it holds is not read
+        let k = kind("a.bch", &scene(0x04, 14, &[], &moves)).unwrap();
+        assert_eq!(
+            k.describe(),
+            format!(
+                "BCH, {} animations, partly not read yet",
+                moves.animations.iter().filter(|a| a.slot < 10).count()
+            )
         );
     }
 

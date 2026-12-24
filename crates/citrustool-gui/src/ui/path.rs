@@ -1156,6 +1156,55 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_loose_group_names_what_goes_back_with_it() {
+        use citrustool_audio::testing::{LOOSE_ARCHIVE, loose_project, tone};
+        const GROUP: &str = "0000/romfs/Sound/extData/GROUP_A.bcgrp";
+        let f = fixture();
+        let root = f.dir.path().join("project");
+        let sounds = loose_project();
+        for file in [
+            LOOSE_ARCHIVE,
+            GROUP,
+            "0000/romfs/Sound/extData/GROUP_B.bcgrp",
+        ] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::copy(sounds.path().join(file), root.join(file)).unwrap();
+        }
+        let read = |file: &str| std::fs::read(root.join(file)).unwrap();
+        let before = [read(LOOSE_ARCHIVE), read(GROUP)];
+        let audio = citrustool_audio::project::AudioProject::open(&root).unwrap();
+        // a longer wave in the group changes the archive's tables too
+        let item = audio.items(LOOSE_ARCHIVE).unwrap().remove(2);
+        let sound = citrustool_audio::wav::Audio {
+            rate: 16_000,
+            channels: vec![
+                tone(5000, 16_000, 500.0, 9000.0)
+                    .iter()
+                    .map(|s| f32::from(*s) / 32_768.0)
+                    .collect(),
+            ],
+            looping: None,
+        };
+        audio.replace(&item, &sound, &Default::default()).unwrap();
+        assert_ne!(read(LOOSE_ARCHIVE), before[0]);
+        let mut state = state_at(&f, "project/");
+        state.sync_form();
+        state.audio_panes = vec![crate::audio::AudioPane::open(&root).unwrap()];
+        state.audio_panes[0].choose(LOOSE_ARCHIVE);
+        assert!(state.audio_panes[0].open.is_some());
+        state.ask_undo(GROUP);
+        let text = &state.undo_question().unwrap().text;
+        assert!(
+            text.ends_with(&format!("so these changes are lost too: {LOOSE_ARCHIVE}.")),
+            "{text}"
+        );
+        state.confirm_undo();
+        assert_eq!([read(LOOSE_ARCHIVE), read(GROUP)], before);
+        // the pane no longer shows the archive as it was changed
+        assert!(state.audio_panes[0].open.is_none());
+    }
+
+    #[test]
     fn confirm_undo_writes_nothing_during_a_job() {
         let f = fixture();
         changed_with_original(&f);

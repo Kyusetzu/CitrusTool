@@ -10,6 +10,7 @@ pub mod bin;
 pub mod cgfx;
 pub mod div;
 pub mod export;
+pub mod fog;
 pub mod gfanim;
 pub mod gfmodel;
 pub mod gfmotion;

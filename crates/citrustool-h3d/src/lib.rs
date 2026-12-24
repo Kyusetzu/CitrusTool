@@ -46,7 +46,7 @@ pub use fog::{H3dFog, fogs};
 pub use header::{Header, Span, head_count, head_slots, header, header_len, is_bch, stated_extent};
 pub use light::{H3dLight, lights};
 pub use lut::{H3dLut, luts};
-pub use material::{H3dCoord, H3dMaterial, H3dParams, H3dStage};
+pub use material::{H3dCoord, H3dFragmentLight, H3dMaterial, H3dParams, H3dStage};
 pub use model::{
     H3dAttribute, H3dBox, H3dDraw, H3dDrawPlace, H3dMesh, H3dMeshPlaces, H3dModel, H3dSubmesh,
     H3dSubmeshPlaces, H3dVertexLayout, models, vertex_layout,

@@ -7,7 +7,8 @@
 //! that plays nothing that way is written as it plays for the value that gives it the most notes.
 //! [`Song::notes`] says where that, or a command MIDI has nothing for, may change how it sounds.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::AudioError;
 use crate::seq::{Sequence, Value};
@@ -20,10 +21,13 @@ const MAX_EVENTS: usize = 1 << 20;
 const MAX_TICKS: u64 = 1 << 27;
 /// How deep calls and loops nest in the engine.
 const MAX_DEPTH: usize = 10;
-/// How often a jump on a condition may lead back before it counts as the song's loop.
-const MAX_TURNS: u32 = 256;
+/// How often a jump may lead back with variables that differ each time before it counts as the
+/// song's loop.
+const MAX_TURNS: usize = 256;
 /// The most values tried for a song that plays nothing with its variables unset.
 const MAX_VALUES: usize = 16;
+/// The variables a track knows: 32 of the whole player and 16 of its own.
+const VARIABLES: usize = 48;
 /// What a variable holds that nothing has set.
 const UNSET: i16 = -1;
 /// The channel most players keep for drums.
@@ -132,6 +136,16 @@ impl Dial {
         }
     }
 
+    /// The dial that stands for all that make one MIDI message together.
+    fn group(self) -> Dial {
+        match self {
+            Dial::InitialPan => Dial::Pan,
+            Dial::Range | Dial::Kind => Dial::Depth,
+            Dial::Quarter => Dial::Tempo,
+            _ => self,
+        }
+    }
+
     fn whole_song(self) -> bool {
         self >= Dial::Tempo
     }
@@ -154,13 +168,49 @@ struct Note {
     end: u64,
     key: u8,
     velocity: u8,
+    /// Its place among all that ran, as an event's.
+    order: usize,
 }
 
+/// A message of a track: its tick, its place among all that ran (0: before all of the tick).
+type Event = (u64, usize, Vec<u8>);
+
 /// What lies on the stack of a track.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 enum Frame {
     Call { back: usize },
     Loop { start: usize, left: u8 },
+}
+
+/// When a track was at a command a jump can lead to, and what the variables held then.
+struct Visit {
+    tick: u64,
+    time: u64,
+    held: [i16; VARIABLES],
+}
+
+/// When a track asked for a variable. Times count the commands run.
+#[derive(Default)]
+struct Asked {
+    /// When the track last gave it a value that does not depend on the one before.
+    set: u64,
+    /// By the time it was last set before: when it was last asked for.
+    asked: Vec<(u64, u64)>,
+}
+
+impl Asked {
+    fn ask(&mut self, now: u64) {
+        match self.asked.last_mut() {
+            Some((set, last)) if *set == self.set => *last = now,
+            _ => self.asked.push((self.set, now)),
+        }
+    }
+
+    /// Whether anything since `time` asked for what it held then.
+    fn since(&self, time: u64) -> bool {
+        let before = self.asked.partition_point(|a| a.0 < time);
+        before > 0 && self.asked[before - 1].1 >= time
+    }
 }
 
 /// A track while it runs.
@@ -178,14 +228,15 @@ struct Track {
     program: u32,
     tie: bool,
     muted: bool,
-    /// When each command was first run, by how deep in calls and loops.
-    seen: HashMap<(usize, usize), u64>,
-    /// How often a jump on a condition led back.
-    turns: HashMap<usize, u32>,
+    /// By [`Player::place`].
+    visits: HashMap<u64, Vec<Visit>>,
+    asked: [Asked; VARIABLES],
     /// Commands run since time last went on.
     still: usize,
     /// The first time it started over: from which tick, at which.
     looped: Option<(u64, u64)>,
+    /// Whether that is only where [`MAX_TURNS`] gave up.
+    endless: bool,
     done: bool,
 }
 
@@ -203,10 +254,11 @@ impl Track {
             program: 0,
             tie: false,
             muted: false,
-            seen: HashMap::new(),
-            turns: HashMap::new(),
+            visits: HashMap::new(),
+            asked: std::array::from_fn(|_| Asked::default()),
             still: 0,
             looped: None,
+            endless: false,
             done: false,
         }
     }
@@ -217,11 +269,10 @@ impl Track {
 struct Part {
     used: bool,
     notes: Vec<Note>,
-    /// Tick and message.
-    events: Vec<(u64, Vec<u8>)>,
+    events: Vec<Event>,
     /// Where each dial stands, and the way it still has to go: ticks and values to come.
     dials: BTreeMap<Dial, i32>,
-    ways: BTreeMap<Dial, Vec<(u64, i32)>>,
+    ways: BTreeMap<Dial, VecDeque<(u64, i32)>>,
     bank: u8,
     vibrato: u8,
     /// The note that a tie holds.
@@ -232,12 +283,18 @@ struct Player<'a> {
     seq: &'a Sequence,
     lasts: Lasts<'a>,
     globals: [i16; 32],
+    /// The commands that jumps and loops lead to.
+    targets: Vec<bool>,
     tracks: Vec<Option<Track>>,
     parts: Vec<Part>,
     /// The whole song's dials, as [`Part::dials`].
     song: Part,
     steps: usize,
+    /// The commands run.
+    time: u64,
     events: usize,
+    /// What has run so far, for [`Event`].
+    order: usize,
     random: usize,
     unset: usize,
     asked: BTreeMap<u8, BTreeSet<i16>>,
@@ -299,15 +356,30 @@ fn play(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioError> {
             *to = v;
         }
     }
+    let mut targets = vec![false; seq.commands.len() + 1];
+    for (at, c) in seq.commands.iter().enumerate() {
+        match c.code {
+            0x89 => {
+                if let Some(to) = c.target().and_then(|to| seq.find(to)) {
+                    targets[to] = true;
+                }
+            }
+            0xD4 => targets[at + 1] = true,
+            _ => {}
+        }
+    }
     let mut p = Player {
         seq,
         lasts: with.lasts,
         globals,
+        targets,
         tracks: (0..TRACKS).map(|_| None).collect(),
         parts: (0..TRACKS).map(|_| Part::default()).collect(),
         song: Part::default(),
         steps: 0,
+        time: 0,
         events: 0,
+        order: 0,
         random: 0,
         unset: 0,
         asked: BTreeMap::new(),
@@ -321,11 +393,12 @@ fn play(seq: &Sequence, start: u32, with: &Setup) -> Result<Song, AudioError> {
 
 impl Player<'_> {
     fn start(&mut self, track: usize, pc: usize, tick: u64) {
+        self.release(track, tick);
         self.tracks[track] = Some(Track::new(pc, tick));
         if !self.parts[track].used {
             self.parts[track].used = true;
             // MIDI's own default is quieter
-            self.parts[track].events.push((tick, vec![0xB0, 7, 127]));
+            self.send(track, tick, vec![0xB0, 7, 127]);
         }
     }
 
@@ -342,6 +415,9 @@ impl Player<'_> {
             };
             let mut track = self.tracks[i].take().expect("chosen above");
             let result = self.step(i, &mut track);
+            if track.done && self.tracks[i].is_none() {
+                self.release(i, track.tick);
+            }
             // unless the track started itself anew
             self.tracks[i].get_or_insert(track);
             result?;
@@ -372,26 +448,53 @@ impl Player<'_> {
         }
     }
 
-    /// Goes back to `to`; the first time that is where the track starts over.
-    fn back(&mut self, t: &mut Track, at: usize, to: usize, on_condition: bool) {
-        let depth = t.stack.len();
-        if let Some(&from) = t.seen.get(&(to, depth)) {
-            let turns = t.turns.entry(at).or_default();
-            *turns += 1;
-            let counts = !on_condition || *turns >= MAX_TURNS;
-            if from == t.tick && counts {
+    /// Where track `t` is at the command `pc`, with the calls and loops it is in.
+    fn place(t: &Track, pc: usize) -> u64 {
+        let mut h = DefaultHasher::new();
+        (pc, &t.stack).hash(&mut h);
+        h.finish()
+    }
+
+    /// What all variables hold for track `t`.
+    fn variables(&self, t: &Track) -> [i16; VARIABLES] {
+        let mut all = [UNSET; VARIABLES];
+        all[..32].copy_from_slice(&self.globals);
+        all[32..].copy_from_slice(&t.variables);
+        all
+    }
+
+    /// Jumps to `to`. Where the track has been before and everything it asked for since then is
+    /// as it was, it starts over. (Whether the last comparison held is left out: a round compares
+    /// anew before it asks.)
+    fn back(&mut self, t: &mut Track, to: usize) {
+        t.pc = to;
+        if t.looped.is_some() {
+            return;
+        }
+        let Some(visits) = t.visits.get(&Self::place(t, to)) else {
+            return;
+        };
+        self.steps += visits.len();
+        let now = self.variables(t);
+        let same =
+            |v: &&Visit| (0..VARIABLES).all(|n| v.held[n] == now[n] || !t.asked[n].since(v.time));
+        let round = visits.iter().rev().find(same);
+        let endless = round.is_none() && visits.len() >= MAX_TURNS;
+        if let Some(from) = round.or(visits.last().filter(|_| endless)).map(|v| v.tick) {
+            if from == t.tick {
                 // it would go round without ever playing on
                 t.done = true;
-            } else if counts && t.looped.is_none() {
+            } else {
                 t.looped = Some((from, t.tick));
+                t.endless = endless;
             }
         }
-        t.pc = to;
     }
 
     /// Runs one command of track `i`.
     fn step(&mut self, i: usize, t: &mut Track) -> Result<(), AudioError> {
         self.steps += 1;
+        self.time += 1;
         t.still += 1;
         if self.steps > MAX_STEPS || t.tick > MAX_TICKS || self.events > MAX_EVENTS {
             return Err(too_much());
@@ -406,10 +509,31 @@ impl Player<'_> {
             return Ok(());
         }
         let at = t.pc;
-        t.seen.entry((at, t.stack.len())).or_insert(t.tick);
+        if self.targets[at] {
+            // as much work and memory as some commands
+            self.steps += 8;
+            let visit = Visit {
+                tick: t.tick,
+                time: self.time,
+                held: self.variables(t),
+            };
+            let place = Self::place(t, at);
+            t.visits.entry(place).or_default().push(visit);
+        }
         t.pc += 1;
         if c.only_if && !t.flag {
             return Ok(());
+        }
+        let compared = (0xF090..=0xF095).contains(&c.code).then_some(c.first);
+        let used = [c.value, c.over].into_iter().filter_map(|v| match v {
+            Some(Value::Variable(n)) => Some(n),
+            _ => None,
+        });
+        // what the game is told is not played here
+        for n in used.chain(compared).filter(|_| c.code != 0xF0E0) {
+            if let Some(asked) = t.asked.get_mut(usize::from(n)) {
+                asked.ask(self.time);
+            }
         }
         let value = c.value.map(|v| self.value(t, v));
         let v = value.unwrap_or(0);
@@ -441,7 +565,7 @@ impl Player<'_> {
                 }
             }
             0x89 => match c.target().and_then(|to| self.seq.find(to)) {
-                Some(to) => self.back(t, at, to, c.only_if),
+                Some(to) => self.back(t, to),
                 None => t.done = true,
             },
             0x8A => match c.target().and_then(|to| self.seq.find(to)) {
@@ -467,7 +591,7 @@ impl Player<'_> {
             0xFC => match t.stack.last_mut() {
                 Some(Frame::Loop { start, left: 0 }) => {
                     let start = *start;
-                    self.back(t, at, start, false);
+                    self.back(t, start);
                 }
                 Some(Frame::Loop { start, left }) if *left > 1 => {
                     *left -= 1;
@@ -516,8 +640,12 @@ impl Player<'_> {
                 if let Some(dial) = Dial::of(code) {
                     self.dial(i, t.tick, dial, v, over);
                 } else if let Some((_, what)) = LEFT_OUT.iter().find(|l| l.0 == code) {
-                    // 255 gives the bank's own envelope back
-                    if v != 255 && v != 0 {
+                    // an envelope past 127 is the bank's own; filter and sweep are off at 0
+                    let set = match code {
+                        0xB5 | 0xE3 => v != 0,
+                        _ => (0..=127).contains(&v),
+                    };
+                    if set {
                         self.left_out.insert(what);
                     }
                 }
@@ -547,8 +675,24 @@ impl Player<'_> {
             0xF08B if v != 0 => old % v,
             _ => old,
         } as i16;
+        // set anew, or made at random
+        if matches!(code, 0xF080 | 0xF086)
+            && let Some(asked) = t.asked.get_mut(usize::from(n))
+        {
+            asked.set = self.time;
+        }
         match usize::from(n) {
-            n @ 0..32 => self.globals[n] = new,
+            n @ 0..32 => {
+                // what another track waits for may be this
+                if self.globals[n] != new && t.looped.is_none() {
+                    let others = self.tracks.iter_mut().flatten();
+                    for other in others.filter(|o| !o.asked[n].asked.is_empty()) {
+                        other.looped = None;
+                        other.endless = false;
+                    }
+                }
+                self.globals[n] = new;
+            }
             n @ 32..48 => t.variables[n - 32] = new,
             _ => {}
         }
@@ -575,6 +719,7 @@ impl Player<'_> {
                     key: sounding.clamp(0, 127) as u8,
                     velocity,
                 });
+                self.advance(i, Dial::Tempo, at);
                 let quarter = f64::from(self.at(i, Dial::Quarter).max(1));
                 let tempo = f64::from(self.at(i, Dial::Tempo).max(1));
                 match known {
@@ -598,6 +743,8 @@ impl Player<'_> {
             return;
         }
         self.events += 1;
+        self.order += 1;
+        let order = self.order;
         let part = &mut self.parts[i];
         if t.tie {
             part.held = Some(part.notes.len());
@@ -607,12 +754,14 @@ impl Player<'_> {
             end: at + ticks,
             key,
             velocity,
+            order,
         });
     }
 
     fn send(&mut self, i: usize, tick: u64, message: Vec<u8>) {
         self.events += 1;
-        self.parts[i].events.push((tick, message));
+        self.order += 1;
+        self.parts[i].events.push((tick, self.order, message));
     }
 
     fn program(&mut self, i: usize, t: &Track) {
@@ -632,7 +781,7 @@ impl Player<'_> {
         }
     }
 
-    /// Where a dial stands (at the start of the way it is on).
+    /// Where a dial stands (as far as [`Self::advance`] has taken it).
     fn at(&mut self, i: usize, dial: Dial) -> i32 {
         let part = self.part(i, dial);
         part.dials.get(&dial).copied().unwrap_or(dial.start())
@@ -640,7 +789,9 @@ impl Player<'_> {
 
     /// Turns a dial to `to`, at once or over some ticks.
     fn dial(&mut self, i: usize, tick: u64, dial: Dial, to: i32, over: i32) {
-        self.settle(i, dial, tick);
+        // those it makes a message with go on along their ways
+        self.advance(i, dial, tick);
+        self.part(i, dial).ways.remove(&dial);
         if over <= 0 {
             self.turn(i, tick, dial, to);
             return;
@@ -650,11 +801,11 @@ impl Player<'_> {
         // the way is worked out tick by tick
         self.steps += over as usize / 16;
         let mut last = from;
-        let mut way = Vec::new();
+        let mut way = VecDeque::new();
         for n in 1..=over {
             let v = from + (i64::from(to - from) * n / over) as i32;
             if v != last {
-                way.push((tick + n as u64, v));
+                way.push_back((tick + n as u64, v));
                 last = v;
             }
         }
@@ -662,11 +813,25 @@ impl Player<'_> {
         self.part(i, dial).ways.insert(dial, way);
     }
 
-    /// Takes a dial along the way it is on as far as `tick`; the rest of the way is given up.
-    fn settle(&mut self, i: usize, dial: Dial, tick: u64) {
-        let way = self.part(i, dial).ways.remove(&dial).unwrap_or_default();
-        for (at, v) in way.into_iter().take_while(|w| w.0 <= tick) {
+    /// Takes a dial and those of its group along the ways they are on as far as `tick`.
+    fn advance(&mut self, i: usize, dial: Dial, tick: u64) {
+        loop {
+            let ways = self.part(i, dial).ways.iter_mut();
+            let next = ways
+                .filter(|(d, way)| {
+                    d.group() == dial.group() && way.front().is_some_and(|w| w.0 <= tick)
+                })
+                .min_by_key(|(_, way)| way.front().map(|w| w.0));
+            let Some((&dial, way)) = next else {
+                return;
+            };
+            let (at, v) = way.pop_front().expect("looked at above");
+            // a step on the way comes before what runs at its tick
+            let events = self.part(i, dial).events.len();
             self.turn(i, at, dial, v);
+            for e in &mut self.part(i, dial).events[events..] {
+                e.1 = 0;
+            }
         }
     }
 
@@ -696,7 +861,12 @@ impl Player<'_> {
                 let deep = 2 * self.at(i, Dial::Depth) * self.at(i, Dial::Range);
                 let v = match self.at(i, Dial::Kind) {
                     0 => deep.clamp(0, 127) as u8,
-                    _ => 0,
+                    _ => {
+                        if deep != 0 {
+                            self.left_out.insert("volume and pan modulation");
+                        }
+                        0
+                    }
                 };
                 if self.parts[i].vibrato == v {
                     return;
@@ -711,22 +881,16 @@ impl Player<'_> {
             Dial::PortamentoTime => control(5, to7),
             Dial::Damper => control(64, to7),
             Dial::Tempo | Dial::Quarter => {
-                self.events += 1;
-                self.song.events.push((tick, Vec::new()));
-                let n = self.song.events.len() - 1;
-                let (bpm, quarter) = (self.at(i, Dial::Tempo), self.at(i, Dial::Quarter));
                 // worked out once the file's own quarter is known
-                self.song.events[n].1 = [bpm, quarter]
-                    .iter()
-                    .flat_map(|v| v.max(&1).to_le_bytes())
-                    .collect();
-                return;
+                let both = [self.at(i, Dial::Tempo), self.at(i, Dial::Quarter)];
+                both.iter().flat_map(|v| v.max(&1).to_le_bytes()).collect()
             }
             Dial::Master => vec![0xF0, 7, 0x7F, 0x7F, 4, 1, 0, to7, 0xF7],
         };
-        if dial == Dial::Master {
+        if dial.whole_song() {
             self.events += 1;
-            self.song.events.push((tick, message));
+            self.order += 1;
+            self.song.events.push((tick, self.order, message));
         } else {
             self.send(i, tick, message);
         }
@@ -736,19 +900,23 @@ impl Player<'_> {
     fn file(mut self, name: &str, end: u64) -> Song {
         for i in 0..TRACKS {
             for dial in self.parts[i].ways.keys().copied().collect::<Vec<_>>() {
-                self.settle(i, dial, end);
+                self.advance(i, dial, end);
             }
+            // a tie that nothing ends holds its note
+            self.release(i, end);
         }
         for dial in self.song.ways.keys().copied().collect::<Vec<_>>() {
-            self.settle(0, dial, end);
+            self.advance(0, dial, end);
         }
+        // in the order of their ticks; `rfind` below takes the last of the first tick
+        self.song.events.sort_by_key(|e| (e.0, e.1));
         let used: Vec<usize> = (0..TRACKS).filter(|&i| self.parts[i].used).collect();
         // the file's ticks are the sequence's; a quarter is what it is at the start
         let is_tempo = |m: &Vec<u8>| m.len() == 8;
         let quarter_of = |m: &[u8]| i32::from_le_bytes([m[4], m[5], m[6], m[7]]);
         let division = (self.song.events.iter())
-            .rfind(|(at, m)| *at == 0 && is_tempo(m))
-            .map_or(Dial::Quarter.start(), |(_, m)| quarter_of(m));
+            .rfind(|(at, _, m)| *at == 0 && is_tempo(m))
+            .map_or(Dial::Quarter.start(), |(_, _, m)| quarter_of(m));
 
         let mut out = b"MThd".to_vec();
         out.extend(6u32.to_be_bytes());
@@ -756,8 +924,10 @@ impl Player<'_> {
         out.extend((used.len() as u16 + 1).to_be_bytes());
         out.extend((division as u16).to_be_bytes());
 
-        let mut song: Vec<(u64, u8, Vec<u8>)> = vec![(0, 0, meta(3, name.as_bytes()))];
-        for (at, m) in &self.song.events {
+        // named first; then what stops, then what runs
+        const RUNS: u8 = 2;
+        let mut song = vec![(0, 0, 0, meta(3, name.as_bytes()))];
+        for (at, order, m) in &self.song.events {
             let message = if is_tempo(m) {
                 let bpm = i32::from_le_bytes([m[0], m[1], m[2], m[3]]);
                 let us = 60e6 * f64::from(division) / (f64::from(bpm) * f64::from(quarter_of(m)));
@@ -766,29 +936,30 @@ impl Player<'_> {
             } else {
                 m.clone()
             };
-            song.push((*at, 1, message));
+            song.push((*at, RUNS, *order, message));
         }
         // the track that starts over last tells where
         let looped = (self.tracks.iter().flatten())
             .filter_map(|t| t.looped)
             .max_by_key(|l| (l.1, std::cmp::Reverse(l.0)));
         if let Some((from, to)) = looped {
-            song.push((from, 2, meta(6, b"loopStart")));
-            song.push((to, 2, meta(6, b"loopEnd")));
+            song.push((from, RUNS, usize::MAX, meta(6, b"loopStart")));
+            song.push((to, RUNS, usize::MAX, meta(6, b"loopEnd")));
         }
         chunk(&mut out, song, end);
 
         let mut played = 0;
+        let mut dropped = 0;
         // the channel for drums comes last
         let mut channels = (0..16).filter(|&c| c != DRUMS).chain([DRUMS]);
         for &i in &used {
             let channel = channels.next().unwrap_or(DRUMS);
             let part = &self.parts[i];
-            let mut events = vec![(0, 0, meta(3, format!("Track {i}").as_bytes()))];
-            for (at, m) in &part.events {
+            let mut events = vec![(0, 0, 0, meta(3, format!("Track {i}").as_bytes()))];
+            for (at, order, m) in &part.events {
                 let mut m = m.clone();
                 m[0] |= channel;
-                events.push((*at, 2, m));
+                events.push((*at, RUNS, *order, m));
             }
             let mut notes = part.notes.clone();
             notes.sort_by_key(|n| n.at);
@@ -798,6 +969,7 @@ impl Player<'_> {
                 if let Some(before) = last.insert(notes[n].key, n)
                     && notes[before].end > notes[n].at
                 {
+                    dropped += usize::from(notes[before].at == notes[n].at);
                     notes[before].end = notes[n].at;
                 }
             }
@@ -805,8 +977,8 @@ impl Player<'_> {
                 played += usize::from(n.at < n.end.min(end));
                 // two at once: the later alone
                 if n.at < n.end.min(end) {
-                    events.push((n.at, 3, vec![0x90 | channel, n.key, n.velocity]));
-                    events.push((n.end, 1, vec![0x80 | channel, n.key, 64]));
+                    events.push((n.at, RUNS, n.order, vec![0x90 | channel, n.key, n.velocity]));
+                    events.push((n.end, 1, 0, vec![0x80 | channel, n.key, 64]));
                 }
             }
             chunk(&mut out, events, end);
@@ -842,6 +1014,19 @@ impl Player<'_> {
                 count(self.guessed, "note plays", "notes play")
             ));
         }
+        let endless = self.tracks.iter().flatten().filter(|t| t.endless).count();
+        if endless > 0 {
+            notes.push(format!(
+                "{} in which no round is like another: {MAX_TURNS} rounds",
+                count(endless, "loop", "loops")
+            ));
+        }
+        if dropped > 0 {
+            notes.push(format!(
+                "{} together with another on the same key of a track, which MIDI plays once",
+                count(dropped, "note starts", "notes start")
+            ));
+        }
         for what in &self.left_out {
             notes.push(format!("not in MIDI: {what}"));
         }
@@ -874,14 +1059,14 @@ fn meta(kind: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// A track of `events` (tick, order within the tick, message) that ends at `end`.
-fn chunk(out: &mut Vec<u8>, mut events: Vec<(u64, u8, Vec<u8>)>, end: u64) {
+fn chunk(out: &mut Vec<u8>, mut events: Vec<(u64, u8, usize, Vec<u8>)>, end: u64) {
     for e in &mut events {
         e.0 = e.0.min(end);
     }
-    events.sort_by_key(|e| (e.0, e.1));
+    events.sort_by_key(|e| (e.0, e.1, e.2));
     let mut body = Vec::new();
     let mut now = 0;
-    for (at, _, message) in events {
+    for (at, _, _, message) in events {
         variable(&mut body, (at - now) as u32);
         now = at;
         body.extend(message);
@@ -1069,6 +1254,145 @@ mod tests {
         };
         assert_eq!(of(0xC0), [[0xC0, 44], [0xC0, 44]]);
         assert!(of(0xB0).contains(&vec![0xB0, 0, 2]) && of(0xB0).contains(&vec![0xB0, 0, 34]));
+    }
+
+    #[test]
+    fn a_jump_run_twice_is_no_loop_of_the_song() {
+        // two calls of a part with a jump on to its next command
+        let (_, events) = song(&[
+            0x8A, 0, 0, 9, 0x8A, 0, 0, 9, 0xFF, 60, 100, 12, 0x89, 0, 0, 16, 64, 100, 12, 0xFD,
+            0xFF,
+        ]);
+        let want = [(0, 60), (12, 64), (24, 60), (36, 64)];
+        assert_eq!(notes(&events, 1), want);
+        assert!(markers(&events).is_empty());
+        // the same in a loop of two rounds
+        let (_, events) = song(&[0xD4, 2, 60, 100, 12, 0x89, 0, 0, 9, 64, 100, 12, 0xFC, 0xFF]);
+        assert_eq!(notes(&events, 1), want);
+        assert!(markers(&events).is_empty());
+    }
+
+    #[test]
+    fn a_loop_counted_by_a_variable_ends_as_it_says() {
+        // variable 0 from 0: at 3 out of the loop, else a note, one more, and back
+        let (counted, events) = song(&[
+            0xF0, 0x80, 0, 0, 0, 0xF0, 0x91, 0, 0, 3, 0xA2, 0x89, 0, 0, 27, 60, 100, 12, 0xF0,
+            0x81, 0, 0, 1, 0x89, 0, 0, 5, 72, 100, 12, 0xFF,
+        ]);
+        assert_eq!(notes(&events, 1), [(0, 60), (12, 60), (24, 60), (36, 72)]);
+        assert!(markers(&events).is_empty() && counted.notes.is_empty());
+        // counted on and on, but nothing asks: that is the song's loop
+        let count = [60, 100, 12, 0xF0, 0x81, 0, 0, 1];
+        let from = [&[0xF0, 0x80, 0, 0, 0][..], &count].concat();
+        let (_, events) = song(&[&from[..], &[0x89, 0, 0, 5, 0xFF]].concat());
+        assert_eq!((notes(&events, 1).len(), markers(&events).len()), (1, 2));
+        // and with a question whose answer never comes round again
+        let (long, events) =
+            song(&[&from[..], &[0xF0, 0x90, 0, 0, 0, 0x89, 0, 0, 5, 0xFF]].concat());
+        assert_eq!(notes(&events, 1).len(), MAX_TURNS);
+        assert!(long.notes[0].contains("256 rounds"), "{:?}", long.notes);
+    }
+
+    #[test]
+    fn a_loop_starts_over_when_what_it_asks_for_is_as_before() {
+        // variable 0 anew in each round, transposed by it, then one more: nobody asks for that
+        let (_, events) = song(&[
+            0xD4, 0, 0xF0, 0x80, 0, 0, 5, 0xA1, 0xC3, 0, 60, 100, 12, 0xF0, 0x81, 0, 0, 1, 0xFC,
+            0xFF,
+        ]);
+        assert_eq!(notes(&events, 1), [(0, 65)]);
+        assert_eq!(markers(&events)[1].0, 12);
+        // asked for first, then turned over (^ 1): every second round is the same
+        let (_, events) = song(&[
+            0xF0, 0x80, 0, 0, 0, 0xD4, 0, 0xA1, 0xC3, 0, 60, 100, 12, 0xF0, 0x89, 0, 0, 1, 0xFC,
+            0xFF,
+        ]);
+        assert_eq!(notes(&events, 1), [(0, 60), (12, 61)]);
+        assert_eq!(markers(&events)[1].0, 24);
+        // the game is told how many rounds were played
+        let (_, events) = song(&[
+            0xF0, 0x80, 0, 0, 0, 0xD4, 0, 0xA1, 0xF0, 0xE0, 0, 0xF0, 0x81, 0, 0, 1, 60, 100, 12,
+            0xFC, 0xFF,
+        ]);
+        assert_eq!(notes(&events, 1), [(0, 60)]);
+        assert_eq!(markers(&events)[1].0, 12);
+    }
+
+    #[test]
+    fn a_track_that_waits_for_another_goes_on() {
+        // the second track (at 20) waits until the first sets variable 0 to 1, at tick 24
+        let (_, events) = song(&[
+            0x88, 1, 0, 0, 20, 0xF0, 0x80, 0, 0, 0, 0x80, 24, 0xF0, 0x80, 0, 0, 1, 0x80, 24, 0xFF,
+            0xF0, 0x90, 0, 0, 1, 0xA2, 0x89, 0, 0, 36, 0x80, 6, 0x89, 0, 0, 20, 72, 100, 12, 0xFF,
+        ]);
+        assert_eq!(notes(&events, 2), [(24, 72)]);
+        assert!(markers(&events).is_empty());
+    }
+
+    #[test]
+    fn notes_of_one_tick_keep_the_programs_before_them() {
+        let layers = |key| {
+            song(&[
+                0xC7, 0, 0x81, 1, 60, 100, 12, 0x81, 2, key, 100, 12, 0x80, 12, 0xFF,
+            ])
+        };
+        let (two, events) = layers(64);
+        let first: Vec<&[u8]> = (events.iter())
+            .filter(|e| e.0 == 1 && matches!(e.2[0], 0x90 | 0xC0))
+            .map(|e| &e.2[..2])
+            .collect();
+        assert_eq!(first, [[0xC0, 1], [0x90, 60], [0xC0, 2], [0x90, 64]]);
+        assert!(two.notes.is_empty());
+        let (one, events) = layers(60);
+        assert_eq!(notes(&events, 1), [(0, 60)]);
+        assert!(one.notes[0].contains("same key"), "{:?}", one.notes);
+    }
+
+    #[test]
+    fn a_way_goes_on_when_its_partner_is_turned() {
+        // pan to 0 over 4 ticks; at tick 8 the initial pan to 74
+        let (_, events) = song(&[0xA3, 0xC0, 0, 0, 4, 0x80, 8, 0xDC, 74, 60, 100, 4, 0xFF]);
+        let pan: Vec<(u64, u8)> = (events.iter())
+            .filter(|e| e.2.starts_with(&[0xB0, 10]))
+            .map(|e| (e.1, e.2[2]))
+            .collect();
+        assert_eq!(pan, [(1, 48), (2, 32), (3, 16), (4, 0), (8, 10)]);
+    }
+
+    #[test]
+    fn what_midi_has_nothing_for_is_said() {
+        for (stream, says) in [
+            (&[0xCC, 1, 0xCA, 100][..], "volume and pan modulation"),
+            (&[0xCC, 0, 0xCA, 100], ""),
+            // a release of 0 is the slowest, 255 the bank's own
+            (&[0xD3, 0], "envelopes"),
+            (&[0xD3, 1], "envelopes"),
+            (&[0xD3, 255], ""),
+            (&[0xB5, 0], ""),
+            (&[0xB5, 1], "filters"),
+        ] {
+            let (song, _) = song(&[stream, &[60, 100, 4, 0xFF]].concat());
+            assert_eq!(song.notes.is_empty(), says.is_empty(), "{stream:?}");
+            assert!(song.notes.iter().all(|n| n.contains(says)), "{stream:?}");
+        }
+    }
+
+    #[test]
+    fn a_tie_holds_its_note_until_the_track_ends() {
+        let ends = |stream: &[u8]| -> Vec<u64> {
+            let (_, events) = song(stream);
+            let off = events.iter().filter(|e| e.2[0] == 0x80);
+            off.map(|e| e.1).collect()
+        };
+        assert_eq!(ends(&[0xC8, 0, 24, 100, 12, 0x80, 72, 0xFF]), [12]);
+        assert_eq!(ends(&[0xC8, 1, 24, 100, 12, 0x80, 72, 0xFF]), [84]);
+        assert_eq!(
+            ends(&[0xC8, 1, 24, 100, 12, 0x80, 8, 0xC8, 0, 0x80, 8, 0xFF]),
+            [20]
+        );
+        // over a loop as long as the song is
+        let round = [0xC8, 1, 24, 100, 12, 0xD4, 0, 0x80, 30, 0xFC, 0xFF];
+        assert_eq!(ends(&round), [42]);
     }
 
     #[test]

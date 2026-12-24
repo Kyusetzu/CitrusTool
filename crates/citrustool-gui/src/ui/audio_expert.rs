@@ -249,7 +249,7 @@ pub(super) fn expert(
         if tabbed {
             stream_tabs(ui, roles, pane, player, changed, threads);
         } else if archive {
-            archive_tabs(ui, roles, pane, player, changed);
+            archive_tabs(ui, roles, pane, player, changed, threads);
         } else {
             ui.add_space(8.0);
             archive_view(ui, roles, pane, player, changed);
@@ -380,6 +380,7 @@ fn archive_tabs(
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
+    threads: bool,
 ) {
     let r = crate::look::of(ui).roles;
     let tabs = ArchiveTab::ALL.map(|t| (t, t.label()));
@@ -405,7 +406,7 @@ fn archive_tabs(
             });
         }
         ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| {
-            archive_file_tab(ui, roles, pane)
+            archive_file_tab(ui, roles, pane, threads)
         }),
     }
 }
@@ -801,7 +802,8 @@ fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
 
 /// The File tab of a sound archive or a wave archive: sections and what they hold, the counts
 /// per kind, what writing back keeps, and the first bytes.
-fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
+fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
+    let writes_midi = pane.midi_runs();
     archive_file_facts(ui, roles, pane);
     ui.add_space(10.0);
     heading(ui, "WAV folder");
@@ -813,7 +815,18 @@ fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
         ui.add_space(10.0);
         heading(ui, "MIDI folder");
         let t = crate::look::of(ui);
-        if ui
+        if writes_midi {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Writing the MIDI folder…").color(roles.on_surface_variant),
+                );
+                if ui.add(widgets::text(&t, "Cancel")).clicked() {
+                    pane.stop_midi();
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        } else if ui
             .add(widgets::tonal(&t, "Export MIDI").icon(Icon::Download))
             .on_hover_text(format!(
                 "Write every sequence as a MIDI file, and the banks they play with as SoundFonts (SF2), to {}",
@@ -821,7 +834,7 @@ fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
             ))
             .clicked()
         {
-            pane.export_midi();
+            pane.export_midi(threads);
         }
     }
 }
@@ -2775,6 +2788,39 @@ mod tests {
         h.get_by_label("Export MIDI").click();
         h.run();
         h.get_by_label_contains("is not empty: move or delete it first");
+        // off the UI thread the button gives way until the folder is written
+        std::fs::remove_dir_all(&folder).unwrap();
+        h.state_mut().model_threads = true;
+        h.get_by_label("Export MIDI").click();
+        h.run_steps(1);
+        let start = std::time::Instant::now();
+        while h.state_mut().audio_panes[0].midi_runs() {
+            assert!(start.elapsed().as_secs() < 60, "the export hangs");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(3);
+        h.get_by_label_contains("Wrote 1 sequence and 1 SoundFont to ");
+        assert!(folder.join("songs.txt").is_file());
+    }
+
+    #[test]
+    fn a_running_midi_export_shows_and_stops() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File;
+        let slot = h.state_mut().audio_panes[0].midi_waiting();
+        h.run_steps(3);
+        assert!(h.query_by_label("Export MIDI").is_none());
+        h.get_by_label("Writing the MIDI folder…").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(slot.0.is_cancelled());
+        *slot.1.lock().unwrap() = Some(crate::state::Status::Info("Stopped".into()));
+        h.run_steps(3);
+        h.get_by_label("Export MIDI");
+        h.get_by_label("Stopped");
     }
 
     #[test]

@@ -335,6 +335,8 @@ pub struct Material {
     pub fragment_lighting: bool,
     pub vertex_lighting: bool,
     pub hemisphere_lighting: bool,
+    /// Whether the scene's fog colours it.
+    pub fog: bool,
     pub tables: LightTables,
     pub alpha_test: AlphaTest,
     pub blend: Blend,

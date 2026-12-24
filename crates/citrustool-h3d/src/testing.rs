@@ -333,6 +333,10 @@ pub struct MaterialSpec {
     pub sampling: u32,
     /// The six (LUT set, sampler) name pairs.
     pub luts: [Option<(String, String)>; 6],
+    /// Its flags: which lights and whether fog change its colour.
+    pub flags: u16,
+    /// How the fragment light uses them.
+    pub light: crate::material::H3dFragmentLight,
     /// Whether the list also sets the blend colour (register 0x103).
     pub blend_register: bool,
     /// Texture coordinates 0 to 2; one of scale 0 is unused.
@@ -397,6 +401,8 @@ impl Default for MaterialSpec {
             cull: 0,
             sampling: 0,
             luts: Default::default(),
+            flags: 0,
+            light: Default::default(),
             blend_register: false,
             coords: [CoordSpec::default(); 3],
             uniforms: false,
@@ -415,6 +421,8 @@ pub struct MeshSpec {
     pub offset: [f32; 3],
     /// Float texture coordinates (v4); empty for none.
     pub uvs: Vec<[f32; 2]>,
+    /// The same of the third set (v6).
+    pub third_uvs: Vec<[f32; 2]>,
     /// Two bone indices per vertex (v7, ubyte); empty for none.
     pub bones: Vec<[u8; 2]>,
     /// Two weights per vertex (v8, ubyte × 0.01); empty for none.
@@ -453,6 +461,8 @@ pub struct BoneSpec {
 pub struct LutSpec {
     pub name: String,
     pub samplers: Vec<(String, Vec<u32>)>,
+    /// Whether the tables cover 0 to 1 only.
+    pub absolute: bool,
 }
 
 /// A float as the GPU's 24-bit float (1 sign, 7 exponent, 16 mantissa bits).
@@ -795,6 +805,7 @@ pub fn scene(
             o.name(at + 8, &lut.name);
             for (j, (name, words)) in lut.samplers.iter().enumerate() {
                 let s = samplers + 16 * j;
+                o.put(s, u32::from(lut.absolute));
                 o.list(
                     s + 4,
                     &[Cmd {
@@ -951,6 +962,14 @@ fn write_params(o: &mut Out, compat: u8, at: usize, m: &MaterialSpec) {
     }
     o.put(f(132), m.blend_color);
     o.floats(f(136), &[1.0]);
+    // 0x04 has them before what moves
+    let flags = if old { at } else { at + 4 };
+    o.main[flags..flags + 2].copy_from_slice(&m.flags.to_le_bytes());
+    o.main[flags + 2] = m.light.flags;
+    let light = [0, m.light.fresnel, m.light.bump, m.light.bump_unit];
+    o.put(f(164), u32::from_le_bytes(light));
+    o.put(f(176), m.light.inputs);
+    o.put(f(184), m.light.scales);
     for (i, register) in [0x1D0u32, 0x1D1, 0x1D2].into_iter().enumerate() {
         o.put(f(172) + 8 * i, register | 0xF << 16);
     }
@@ -1174,6 +1193,9 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     if !m.uvs.is_empty() {
         attrs.push((3 | 1 << 2, 4, 8, None));
     }
+    if !m.third_uvs.is_empty() {
+        attrs.push((3 | 1 << 2, 6, 8, None));
+    }
     if !m.bones.is_empty() {
         attrs.push((1 | 1 << 2, 7, 2, None));
     }
@@ -1192,11 +1214,10 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
         if !m.normals.is_empty() {
             raw.extend(m.normals[v].map(|n| n as u8));
         }
-        if !m.uvs.is_empty() {
+        for uvs in [&m.uvs, &m.third_uvs] {
+            let Some(uv) = uvs.get(v) else { continue };
             raw.resize(raw.len().next_multiple_of(4), 0);
-            for c in m.uvs[v] {
-                raw.extend(c.to_le_bytes());
-            }
+            raw.extend(uv.iter().flat_map(|c| c.to_le_bytes()));
         }
         if !m.bones.is_empty() {
             raw.extend(m.bones[v]);
@@ -1256,7 +1277,7 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
         }
     }
     let [ox, oy, oz] = m.offset;
-    // c6 = (offset, 1); c7 = (position, normal, raw, colour scale); c8 = (uv0, uv1, raw, weight)
+    // c6 = (offset, 1); c7 = (position, normal, raw, colour scale); c8 = (uv0, uv1, uv2, weight)
     let c6 = [1.0f32, oz, oy, ox].map(f32::to_bits);
     cmds.extend(upload(6, &c6));
     // colours by 1 when fixed (as the samples have it), by 1/255 when stored as bytes
@@ -1266,7 +1287,7 @@ fn write_mesh(o: &mut Out, compat: u8, at: usize, model: usize, m: &MeshSpec) {
     } else {
         1.0 / 127.0
     };
-    let c78 = [colour, 0.0, normal, m.scale, 0.01, 0.0, 1.0, 1.0].map(f32::to_bits);
+    let c78 = [colour, 0.0, normal, m.scale, 0.01, 1.0, 1.0, 1.0].map(f32::to_bits);
     cmds.extend(upload(7, &c78));
     o.list(at + 8, &cmds);
     // the submeshes: the first draws `indices`, each further one a list of `parts`
@@ -1408,6 +1429,7 @@ pub fn model_scene() -> Scene {
         luts: vec![LutSpec {
             name: "LutSet".into(),
             samplers: vec![("glow".into(), (0..256u32).map(|i| i * 4095 / 255).collect())],
+            absolute: false,
         }],
         ..Scene::default()
     }

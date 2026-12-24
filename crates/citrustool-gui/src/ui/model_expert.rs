@@ -3363,9 +3363,41 @@ fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
     choice
 }
 
+/// The list of the project's fogs; the settings hold the one in use.
+fn fog_box(ui: &mut Ui, open: &mut OpenModel) {
+    let t = crate::look::of(ui);
+    if open.fogs.is_empty() {
+        return;
+    }
+    let current = (open.fogs.iter()).position(|f| Some(f.fog) == open.settings.fog);
+    let shown = current
+        .map_or("None", |c| open.fogs[c].name.as_str())
+        .to_string();
+    super::editor::field_row(ui, |ui| {
+        let label = ui.label("Fog").on_hover_text(
+            "Colours what lies far from the camera, as the game does. The distances are the \
+             game's, so look through a camera of the game's to see it at its strength.",
+        );
+        widgets::select(ui, &t, "model-fog", &shown, 200.0, |ui| {
+            if ui.selectable_label(current.is_none(), "None").clicked() {
+                open.settings.fog = None;
+            }
+            for (i, f) in open.fogs.iter().enumerate().take(LISTED) {
+                let file = f.file.rsplit('/').next().unwrap_or(&f.file);
+                let text = format!("{}, {file}", f.name);
+                if ui.selectable_label(current == Some(i), text).clicked() {
+                    open.settings.fog = Some(f.fog);
+                }
+            }
+        })
+        .labelled_by(label.id);
+    });
+}
+
 fn light_tab(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<Option<usize>> {
     group(ui, "From a file");
     let chosen = lights_box(ui, open);
+    fog_box(ui, open);
     let s = &mut open.settings;
     group(ui, "Light");
     ui.checkbox(&mut s.game_lighting, "Game lighting")
@@ -3983,6 +4015,39 @@ mod tests {
         assert!(o.edits.is_empty());
         assert!(!o.models[0].meshes[0].visible, "read back from the file");
         assert_ne!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_fog_of_the_project_is_chosen_and_goes_with_its_file() {
+        use egui::accesskit::Role;
+        let f = fixture();
+        super::super::model::tests::with_lights(&f);
+        let mut h = scene(&f);
+        h.get_by_label("View settings").click();
+        h.run();
+        h.get_by_role_and_label(Role::ComboBox, "Fog")
+            .scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(Role::ComboBox, "Fog").click();
+        h.run();
+        h.get_by_label("haze, lit.bcres").click();
+        h.run();
+        let fog = open(&h).settings.fog;
+        assert_eq!(fog, Some(open(&h).fogs[0].fog));
+        // read again without that file, it is gone from the view too
+        let project = f.dir.path().join("project");
+        let mut pane = crate::model::ModelPane::open(&project).unwrap();
+        pane.choose(FILE, false);
+        pane.open.as_mut().unwrap().settings.fog = fog;
+        pane.again(false);
+        assert_eq!(pane.open.as_ref().unwrap().settings.fog, fog);
+        std::fs::remove_file(project.join("0000/romfs/Scene/lit.bcres")).unwrap();
+        let mut late = crate::model::ModelPane::open(&project).unwrap();
+        late.choose(FILE, false);
+        late.open.as_mut().unwrap().settings.fog = fog;
+        late.again(false);
+        let left = late.open.as_ref().unwrap();
+        assert!(left.fogs.is_empty() && left.settings.fog.is_none());
     }
 
     #[test]
@@ -5547,7 +5612,7 @@ mod tests {
                         }],
                         ..Curve::default()
                     },
-                    vec![long.into()],
+                    [String::from(long)].into(),
                 ),
             };
             c.tracks = std::sync::Arc::new(tracks);

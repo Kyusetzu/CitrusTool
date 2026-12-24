@@ -592,19 +592,20 @@ fn runs(course: &Course) -> Result<(), TextError> {
 
 /// The first link that leads to no entry: the game would look past the end of a list.
 fn dangling(course: &Course) -> Option<String> {
-    // the section, its column, where that leads, and whether -1 stands for none
-    let links = [
-        (CHECKPOINTS, 4, RESPAWNS, false),
-        (OBJECTS, 11, ROUTES, true),
-        (AREAS, 2, CAMERAS, true),
-        (AREAS, 15, ROUTES, true),
-        (CAMERAS, 3, ROUTES, true),
+    // the section, its column, where that leads, and the numbers that stand for none
+    let links: [(usize, usize, usize, &[i64]); 6] = [
+        (CHECKPOINTS, 4, RESPAWNS, &[]),
+        (OBJECTS, 11, ROUTES, &[-1]),
+        (AREAS, 2, CAMERAS, &[-1]),
+        (AREAS, 15, ROUTES, &[-1]),
+        (CAMERAS, 1, CAMERAS, &[254, 255]),
+        (CAMERAS, 3, ROUTES, &[-1]),
     ];
     for (section, column, to, none) in links {
         let there = course.rows[to].len() as i64;
         for (n, row) in course.rows[section].iter().enumerate() {
             let v = whole(row, column);
-            if !(v < there && v >= 0 || none && v == -1) {
+            if !((0..there).contains(&v) || none.contains(&v)) {
                 let (title, name) = (
                     LAYOUT[section].title,
                     shown(section, course.version)[column],
@@ -662,7 +663,8 @@ pub fn to_text(b: &[u8]) -> Result<String, TextError> {
     let course = read(b)?;
     let mut out = String::from(
         "# Rows can be changed, added and removed. The numbers in the first column are only for \
-         reading.\n# Rotations are in radians; -1 stands for none.\n",
+         reading.\n# Rotations are in radians; -1 stands for none (255 for a next \
+         camera).\n",
     );
     for (title, columns, at) in tables(course.version) {
         let rows = at.map_or(&course.route_points, |i| &course.rows[i]);
@@ -781,7 +783,8 @@ type Part<'a> = (usize, String, Vec<(usize, &'a str)>);
 fn parse(text: &str, old: &Course) -> Result<Course, TextError> {
     let mut parts: Vec<Part> = Vec::new();
     for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
-        let line = line.trim();
+        // tabs separate cells: an empty one at an end stays
+        let line = line.trim_matches([' ', '\r']);
         // a spreadsheet fills every line up with separators
         let bare = line.trim_matches([',', ';', '\t', ' ', '"']);
         if bare.is_empty() || bare.starts_with('#') {
@@ -1023,6 +1026,15 @@ mod tests {
                 .collect();
             assert_eq!(from_text(&b, &format!("\u{FEFF}{sheet}")).unwrap(), b);
         }
+        // an empty number, and an empty last cell: a group without a next one
+        let groups = text.split("[checkpoint groups]").nth(1).unwrap();
+        let row = groups.lines().nth(2).unwrap();
+        let (_, cells) = row.split_once(',').unwrap();
+        let (kept, _) = cells.rsplit_once(',').unwrap();
+        let new = text.replace(row, &format!(",{kept},"));
+        let want = from_text(&b, &new).unwrap();
+        assert_ne!(want, b);
+        assert_eq!(from_text(&b, &new.replace(',', "\t")).unwrap(), want);
     }
 
     #[test]
@@ -1048,6 +1060,18 @@ mod tests {
         assert!(from_text(&b, &text.replace(object, &cells.join(","))).is_ok());
         cells[12] = "x";
         assert!(why(&text.replace(object, &cells.join(","))).contains("route: “x” is not"));
+        // a next camera that is not there; 255 is none
+        let camera = text.split("[cameras]").nth(1).unwrap();
+        let camera = camera.lines().nth(2).unwrap();
+        let mut cells: Vec<&str> = camera.split(',').collect();
+        cells[2] = "1";
+        let why_next = why(&text.replace(camera, &cells.join(",")));
+        assert!(
+            why_next.contains("[cameras] 0: next camera 1, but there are 1"),
+            "{why_next}"
+        );
+        cells[2] = "255";
+        assert!(from_text(&b, &text.replace(camera, &cells.join(","))).is_ok());
         // a group that leads nowhere
         let lost = text.replace("previous,next\n0,2,1,1\n", "previous,next\n0,2,1,2\n");
         assert!(why(&lost).contains("names group 2 of 2"));

@@ -888,7 +888,18 @@ pub fn cgfx_curve(format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> Ve
     f.b
 }
 
-/// A file with lights of each kind (one switched off) and two cameras (one by rotation).
+/// Sets the flag by which each material of a CGFX file asks for the scene's fog.
+pub fn ask_for_fog(bytes: &mut [u8]) {
+    let ends: Vec<usize> = (4..bytes.len().saturating_sub(0x18))
+        .filter(|&at| &bytes[at..at + 4] == b"MTOB")
+        .collect();
+    for at in ends {
+        bytes[at + 0x14] |= 16;
+    }
+}
+
+/// A file with lights of each kind (one switched off), two cameras (one by rotation) and two fogs
+/// (one of a kind not known).
 pub fn cgfx_lit() -> Vec<u8> {
     let mut f = File::default();
     f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
@@ -937,6 +948,19 @@ pub fn cgfx_lit() -> Vec<u8> {
         0x14 + 8 + 5 * 8,
         &[("shot", shot), ("turned", turned), ("flat", flat)],
     );
+    let fog = |f: &mut File, kind: u32| {
+        let at = f.alloc(0xCC);
+        f.u32(at, 0x4000_0042);
+        f.floats(at + 0xB4, &[0.5, 0.75, 1.0, 0.0]);
+        let set = f.alloc(16);
+        f.u32(set, kind);
+        f.floats(set + 4, &[-10.0, 90.0, 2.0]);
+        f.link(at + 0xC8, set);
+        at
+    };
+    let haze = fog(&mut f, 2);
+    let gas = fog(&mut f, 9);
+    f.dict(0x14 + 8 + 7 * 8, &[("haze", haze), ("gas", gas)]);
     f.b
 }
 

@@ -69,6 +69,17 @@ pub fn undo_owner(project: &Path, file: &str) -> Option<&'static str> {
     owners(project, file).last().copied()
 }
 
+/// The other changed files that [`undo_change`] puts back with `file`: a sound archive and its
+/// loose group files go back together.
+pub fn goes_with(project: &Path, file: &str) -> Vec<String> {
+    if !owners(project, file).contains(&"CitrusTool-Audio") {
+        return Vec::new();
+    }
+    citrustool_audio::project::AudioProject::open(project)
+        .map(|p| p.goes_with(file))
+        .unwrap_or_default()
+}
+
 fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<String> {
     match tool {
         "CitrusTool-Texture" => crate::texture_cmd::restore_texture(project, file),

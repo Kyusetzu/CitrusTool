@@ -44,7 +44,7 @@ const FIRST: usize = 0x24;
 /// More slots than this are not looked for (the games have 273 at most).
 const MAX_SLOTS: usize = 0x1000;
 /// What one file may unpack to, in curves: a channel takes three bits.
-const MAX_CURVES: usize = 1 << 21;
+const MAX_CURVES: usize = 1 << 20;
 /// How many frames of a mesh count as a curve. The longest motion hides and shows 319 meshes for
 /// 9,601 frames.
 const FLAGS_PER_CURVE: usize = 16;

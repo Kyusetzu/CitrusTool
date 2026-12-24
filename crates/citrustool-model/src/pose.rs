@@ -367,7 +367,7 @@ pub fn texture_names(animations: &[&Animation]) -> Vec<String> {
     for animation in animations {
         for element in &animation.elements {
             if let Value::Texture { names, .. } = &element.value {
-                for name in names {
+                for name in names.iter() {
                     if !out.contains(name) {
                         out.push(name.clone());
                     }

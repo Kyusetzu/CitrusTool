@@ -251,6 +251,8 @@ pub struct AudioPane {
     pub decoder: Decoder,
     /// The sequence or bank last listed: its path, when it was changed, the listing.
     score: Option<Score>,
+    /// A running [`AudioPane::export_midi`].
+    midi: Option<MidiRun>,
 }
 
 type Score = (
@@ -283,6 +285,7 @@ impl AudioPane {
             stream_users: None,
             decoder: decode,
             score: None,
+            midi: None,
         })
     }
 
@@ -828,8 +831,12 @@ impl AudioPane {
     }
 
     /// Writes all sequences of the open sound archive as MIDI, with their SoundFonts, to
-    /// [`AudioPane::midi_folder`]; a folder that is not empty is left alone.
-    pub fn export_midi(&mut self) {
+    /// [`AudioPane::midi_folder`]; a folder that is not empty is left alone. With `threads`, off
+    /// the UI thread; [`AudioPane::midi_runs`] says when it is done.
+    pub fn export_midi(&mut self, threads: bool) {
+        if self.midi.is_some() {
+            return;
+        }
         let (Some(open), Some(out)) = (self.open.as_ref(), self.midi_folder()) else {
             return;
         };
@@ -840,22 +847,82 @@ impl AudioPane {
             )));
             return;
         }
-        let done = (self.audio.bytes(&open.path))
-            .and_then(|b| citrustool::front::audio::midi_folder(&b, &out, &[]));
-        self.status = Some(match done {
-            Ok(lines) => {
-                let mut text = lines[0].replacen("wrote", "Wrote", 1);
-                if lines.len() > 1 {
-                    text.push_str(&format!(
-                        "; {} more, the first {}",
-                        lines.len() - 1,
-                        lines[1]
-                    ));
+        let run = MidiRun::default();
+        let (cancel, slot) = (run.cancel.clone(), run.slot.clone());
+        self.midi = Some(run);
+        self.status = None;
+        let (audio, path) = (self.audio.clone(), open.path.clone());
+        let work = move || {
+            let write = || {
+                let bytes = audio.bytes(&path)?;
+                citrustool::front::audio::midi_folder(&bytes, &out, &[], &cancel)
+            };
+            // a panic ends the run with an error rather than the view waiting
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+            let said = match done {
+                Ok(Ok(lines)) => {
+                    let mut text = lines[0].replacen("wrote", "Wrote", 1);
+                    if lines.len() > 1 {
+                        text.push_str(&format!(
+                            "; {} more, the first {}",
+                            lines.len() - 1,
+                            lines[1]
+                        ));
+                    }
+                    Status::Info(text)
                 }
-                Status::Info(text)
+                Ok(Err(citrustool_audio::AudioError::Cancelled)) => {
+                    Status::Info("Stopped: no MIDI files were written".into())
+                }
+                Ok(Err(err)) => Status::Error(format!("Not exported: {err}")),
+                Err(_) => Status::Error("Not exported: the sequences could not be read".into()),
+            };
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(said);
             }
-            Err(err) => Status::Error(format!("Not exported: {err}")),
-        });
+        };
+        if threads {
+            std::thread::spawn(work);
+        } else {
+            work();
+            self.midi_runs();
+        }
+    }
+
+    /// Whether an [`AudioPane::export_midi`] runs; one that is done leaves what it says in
+    /// [`AudioPane::status`].
+    pub fn midi_runs(&mut self) -> bool {
+        let Some(run) = &self.midi else {
+            return false;
+        };
+        let said = match run.slot.lock() {
+            Ok(mut s) => s.take(),
+            Err(_) => Some(Status::Error("Not exported".into())),
+        };
+        if said.is_none() {
+            return true;
+        }
+        self.status = said;
+        self.midi = None;
+        false
+    }
+
+    /// An export that runs until its slot is filled.
+    #[cfg(test)]
+    pub(crate) fn midi_waiting(
+        &mut self,
+    ) -> (citrus_core::output::Cancel, Arc<Mutex<Option<Status>>>) {
+        let run = MidiRun::default();
+        let parts = (run.cancel.clone(), run.slot.clone());
+        self.midi = Some(run);
+        parts
+    }
+
+    /// Stops a running [`AudioPane::export_midi`] after the song it writes.
+    pub fn stop_midi(&mut self) {
+        if let Some(run) = &self.midi {
+            run.cancel.cancel();
+        }
     }
 
     /// Starts the spectrogram of the selected item, as the file holds it now, unless one ran or
@@ -1298,6 +1365,21 @@ pub type Samples = Arc<Vec<Vec<i16>>>;
 
 /// A spectrogram run's result: one spectrogram per channel, or why there is none.
 pub type Spectra = Result<Arc<Vec<Spectrogram>>, String>;
+
+/// An export of a sound archive's sequences; dropping it (the project closed) stops it between
+/// two songs.
+#[derive(Default)]
+struct MidiRun {
+    cancel: citrus_core::output::Cancel,
+    /// What it did, once it is done.
+    slot: Arc<Mutex<Option<Status>>>,
+}
+
+impl Drop for MidiRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 /// A spectrogram run on one item; dropping it (another item, another file, a write) cancels it
 /// between two frames.

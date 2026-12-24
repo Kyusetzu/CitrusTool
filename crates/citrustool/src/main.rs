@@ -880,6 +880,9 @@ enum ModelCommand {
         /// Light it with the lights of this file (project-relative path)
         #[arg(long)]
         light_from: Option<String>,
+        /// Draw it in this fog of the project, by name
+        #[arg(long)]
+        fog: Option<String>,
         /// Look through this camera of the project, by name
         #[arg(long)]
         camera: Option<String>,
@@ -896,7 +899,7 @@ enum ModelCommand {
         /// specular1, constant0 to 5, or blend in a BCH); can be given more than once
         #[arg(long, value_parser = model_cmd::parse_color_edit)]
         color: Vec<citrustool_model::patch::ColorEdit>,
-        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY (not in a BCH yet); can be
+        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY (not in a BCH of version 0x04); can be
         /// given more than once
         #[arg(long, value_parser = model_cmd::parse_map_edit)]
         uv: Vec<citrustool_model::patch::MapEdit>,
@@ -1552,6 +1555,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             sequence,
             animated_png,
             light_from,
+            fog,
             camera,
         } => model_cmd::run_render(
             &project,
@@ -1572,6 +1576,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 sequence,
                 animated: animated_png,
                 light_from,
+                fog,
                 camera,
             },
         ),

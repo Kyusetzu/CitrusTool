@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::ModelError;
 use crate::anim::{self, Animation, Kind};
 use crate::export::{Clip, Options, export, safe_name};
+use crate::fog::{self, Fog};
 use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
@@ -53,6 +54,20 @@ impl TextureIndex {
     /// The files holding the texture of this name, by path from the project's root.
     pub fn files(&self, name: &str) -> &[String] {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The light table that takes the place of `wanted` ("set/table") where no file holds the set:
+    /// the one of the same name in another set, and the file with it nearest to `folder`. Happy
+    /// Home Designer's materials name sets of their own (`Lut_furniture`), and its files hold
+    /// every table those name in one set for the whole game.
+    fn stand_in(&self, wanted: &str, folder: &str) -> Option<(&String, &String)> {
+        let name = |k: &str| k.rsplit_once('/').map(|(_, n)| n.to_string());
+        let table = name(wanted)?;
+        let key = (self.tables.keys())
+            .filter(|k| name(k).as_ref() == Some(&table))
+            .min()?;
+        let files = self.tables.get(key)?;
+        Some((key, files.iter().max_by_key(|f| shared_folders(f, folder))?))
     }
 
     /// The texture of the project whose name is most like this one, and a file that holds it; for a
@@ -111,9 +126,10 @@ pub struct AnimationInfo {
 #[derive(Debug, Clone, Default)]
 pub struct AnimationIndex {
     list: Vec<AnimationInfo>,
-    /// The files with lights, and with cameras.
+    /// The files with lights, with cameras and with fogs.
     lights: Vec<LightSet>,
     cameras: Vec<FileCamera>,
+    fogs: Vec<FileFog>,
 }
 
 /// A file's lights, which light a scene together.
@@ -131,6 +147,14 @@ pub struct FileCamera {
     pub camera: Camera,
     /// Across the height, in radians.
     pub fov: f32,
+}
+
+/// One fog of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileFog {
+    pub file: String,
+    pub name: String,
+    pub fog: Fog,
 }
 
 fn by_nearness<T>(list: &[T], file: impl Fn(&T) -> &str, near: &str) -> Vec<T>
@@ -157,6 +181,11 @@ impl AnimationIndex {
     /// The project's cameras, those nearest to `file` first.
     pub fn cameras(&self, file: &str) -> Vec<FileCamera> {
         by_nearness(&self.cameras, |c| &c.file, file)
+    }
+
+    /// The project's fogs, those nearest to `file` first.
+    pub fn fogs(&self, file: &str) -> Vec<FileFog> {
+        by_nearness(&self.fogs, |f| &f.file, file)
     }
 
     pub fn len(&self) -> usize {
@@ -600,6 +629,19 @@ fn holds_models(at: &str, bytes: &[u8]) -> bool {
     found
 }
 
+/// What the model of the collision file at `path` is called: as the file, which says of what
+/// course or stage it is; the file has no name in it.
+fn ground(path: &str) -> String {
+    let file = path.rsplit(['/', ':']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    match stem {
+        "" => kcl::NAME.to_string(),
+        // an entry of an archive without names
+        n if n.bytes().all(|c| c.is_ascii_digit()) => format!("{} {n}", kcl::NAME),
+        _ => stem.to_string(),
+    }
+}
+
 /// How many entries after a model's own are looked through for what belongs to it: a Pokémon's
 /// textures and motions fill eight.
 const NEAR: usize = 16;
@@ -640,6 +682,15 @@ pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
         Some(SceneKind::Bch) => bch::lights(bytes),
         Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => light::lights(bytes),
+    }
+}
+
+/// The fogs of a model file's plain bytes, CGFX or BCH.
+pub fn fogs_of(bytes: &[u8]) -> Result<Vec<(String, Fog)>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::fogs(bytes),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
+        _ => fog::fogs(bytes),
     }
 }
 
@@ -1195,6 +1246,11 @@ impl ModelProject {
                 .into_iter()
                 .map(|(n, ..)| n)
                 .collect(),
+            fogs: fogs_of(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
             shaders: shaders_of(&bytes),
         })
     }
@@ -1375,6 +1431,10 @@ impl ModelProject {
                 gfmodel::name(&bytes)?;
                 Ok(vec![name])
             }
+            _ if SceneKind::of(&bytes) == Some(SceneKind::Kcl) => {
+                kcl::read(&bytes)?;
+                Ok(vec![ground(path)])
+            }
             _ => model_names_of(&bytes),
         }
     }
@@ -1396,7 +1456,9 @@ impl ModelProject {
             .strip_suffix(".kcl")
             .and_then(|stem| self.beside(&format!("{stem}.pa")))
             .and_then(|b| kcl::Rows::read(&b));
-        Ok(vec![kcl::read(bytes)?.model(rows.as_ref())])
+        let mut model = kcl::read(bytes)?.model(rows.as_ref());
+        model.name = ground(path);
+        Ok(vec![model])
     }
 
     /// The bytes of a small file or member that need not be there.
@@ -1769,7 +1831,7 @@ impl ModelProject {
     /// Which files hold which animations (reads every file that can hold some).
     pub fn animation_index(&self) -> AnimationIndex {
         let mut list: Vec<AnimationInfo> = Vec::new();
-        let (mut lights, mut cameras) = (Vec::new(), Vec::new());
+        let (mut lights, mut cameras, mut fogs) = (Vec::new(), Vec::new(), Vec::new());
         for path in self.paths() {
             let name = path.rsplit('/').next().unwrap_or(&path);
             if !path_may_hold(&self.root.join(&path), name) {
@@ -1797,6 +1859,13 @@ impl ModelProject {
                     fov,
                 });
             }
+            for (name, fog) in fogs_of(&bytes).unwrap_or_default() {
+                fogs.push(FileFog {
+                    file: path.clone(),
+                    name,
+                    fog,
+                });
+            }
             let Ok(animations) = animations_of(&bytes) else {
                 continue;
             };
@@ -1806,6 +1875,7 @@ impl ModelProject {
             list,
             lights,
             cameras,
+            fogs,
         }
     }
 
@@ -1855,7 +1925,8 @@ impl ModelProject {
             let Some(rest) = left.checked_sub(bytes.len() as u64) else {
                 break;
             };
-            if holds_models(&at, &bytes) {
+            // a few Pokemon have the model of another form left over among their textures
+            if !bytes.starts_with(b"PT") && holds_models(&at, &bytes) {
                 break;
             }
             left = rest;
@@ -1988,6 +2059,19 @@ impl ModelProject {
                     decode_tables(&bytes, &keys, &mut out);
                 }
             }
+            for wanted in &keys {
+                if out.luts.contains_key(wanted) {
+                    continue;
+                }
+                let stand_in = index.stand_in(wanted, folder);
+                if let Some((key, file)) = stand_in
+                    && let Ok(bytes) = self.read(file)
+                    && let Ok(tables) = luts_of(&bytes)
+                    && let Some((_, table)) = tables.into_iter().find(|(k, _)| k == key)
+                {
+                    out.luts.insert(wanted.clone(), table);
+                }
+            }
             let mut files: Vec<&String> = missing
                 .iter()
                 .filter_map(|n| {
@@ -2067,6 +2151,7 @@ pub struct Support {
     pub light_tables: Vec<String>,
     pub lights: Vec<String>,
     pub cameras: Vec<String>,
+    pub fogs: Vec<String>,
     pub shaders: usize,
 }
 
@@ -2078,6 +2163,7 @@ impl Support {
             (self.light_tables.len(), "light table", "light tables"),
             (self.lights.len(), "light", "lights"),
             (self.cameras.len(), "camera", "cameras"),
+            (self.fogs.len(), "fog", "fogs"),
             (self.shaders, "shader", "shaders"),
         ]
         .into_iter()
@@ -2343,6 +2429,18 @@ mod tests {
         models[0].materials[0].maps[0].as_mut().unwrap().texture = "elsewhere".into();
         let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
         assert!(t.map.is_empty(), "a name found nowhere stays out");
+        // a table of a set no file holds is the one of its name in another set
+        let wanted = "Lut_other/glow";
+        let table = models[0].materials[0].tables.distribution0.as_mut();
+        table.unwrap().key = wanted.into();
+        let t = p.textures(path, &[&models[0]], None).unwrap();
+        assert!(!t.luts.contains_key(wanted));
+        let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
+        assert!(t.luts.contains_key(wanted));
+        let table = models[0].materials[0].tables.distribution0.as_mut();
+        table.unwrap().key = "Lut_other/dark".into();
+        let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
+        assert!(!t.luts.contains_key("Lut_other/dark"));
         assert_eq!(shared_folders("a/b/c", "a/b/d"), 2);
     }
 
@@ -3299,7 +3397,8 @@ mod tests {
         let model = pack_bytes(b"PC", 4, &[&bch_model()]);
         let entries: Vec<Vec<u8>> = vec![
             model.clone(),
-            pack_bytes(b"PT", 4, &[&textures]),
+            // the second with a model left over
+            pack_bytes(b"PT", 4, &[&textures, &bch_model()]),
             pack_bytes(b"PB", 4, &[&moves(&[12, 9]), b"", b"", &glow, b"", b"snd"]),
             model,
             pack_bytes(b"PB", 4, &[&moves(&[5])]),
@@ -3331,6 +3430,13 @@ mod tests {
             "the first motion and its material animation play as one"
         );
         assert_eq!(near[0].kinds, [Kind::Skeletal, Kind::Material]);
+        // its curves lie in a file of the pack, not in the pack: none is offered to be changed
+        let glow = p.animations(&near[0].file, "glow").unwrap();
+        let glow = glow.iter().find(|a| a.kind == Kind::Material).unwrap();
+        let crate::anim::Value::Numbers(curves) = &glow.elements[0].value else {
+            panic!("{glow:?}")
+        };
+        assert!(curves.iter().flatten().all(|c| c.origin.is_none()));
         let second = p.animations_near(&format!("{GARC}::0003::0"));
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].frames, 5.0);
@@ -3840,9 +3946,10 @@ mod kcl_tests {
             assert_eq!(project.files(), paths);
             assert!(project.support_files().is_empty());
         }
-        for path in paths {
-            assert_eq!(project.model_names(path).unwrap(), [kcl::NAME]);
+        for (path, name) in paths.into_iter().zip(["Boo", "course"]) {
+            assert_eq!(project.model_names(path).unwrap(), [name]);
             let models = project.models(path).unwrap();
+            assert_eq!(models[0].name, name);
             assert_eq!(models[0].meshes.len(), 3);
             assert!(project.unread(path).unwrap().is_empty());
             let why = project.save(path, b"CGFX").unwrap_err().to_string();
@@ -3880,6 +3987,7 @@ mod kcl_tests {
         std::fs::remove_file(root.join("0000/romfs/a.pa")).unwrap();
         let model = project.models("0000/romfs/a.kcl").unwrap().remove(0);
         assert_eq!(model.meshes[0].name, "Ground");
+        assert_eq!(super::ground("0000/romfs/a/0/1::0007::2"), "Collision 2");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Read-only views of a model file for the viewer's expert panes: the blocks and dictionaries of
 //! a CGFX file, which vertices a bone moves, and an animation's curves one channel at a time.
 
+use std::sync::Arc;
+
 use crate::anim::{Animation, Curve, Flags, Kind, Value};
 use crate::bin::Reader;
 use crate::cgfx::data_block;
@@ -227,7 +229,7 @@ pub enum TrackCurve {
     /// One value per frame.
     Baked(Vec<f32>),
     /// The index into the names.
-    Texture(Curve, Vec<String>),
+    Texture(Curve, Arc<[String]>),
 }
 
 const XYZW: [&str; 4] = ["X", "Y", "Z", "W"];
@@ -666,7 +668,7 @@ mod tests {
             .into_iter()
             .find(|t| t.channel == "map 1 texture")
             .unwrap();
-        assert!(matches!(held.curve, TrackCurve::Texture(_, names) if names == ["held"]));
+        assert!(matches!(held.curve, TrackCurve::Texture(_, names) if names[..] == ["held"]));
 
         let blink = tracks(find("blink"));
         let got: Vec<_> = blink
