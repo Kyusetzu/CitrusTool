@@ -450,9 +450,11 @@ pub fn import(
             ));
             continue;
         }
-        let list = entries
-            .entry(record.file.clone())
-            .or_insert_with(|| project.entries(&record.file).map_err(|e| e.to_string()));
+        let list = entries.entry(record.file.clone()).or_insert_with(|| {
+            let list = project.writable(&record.file);
+            list.and_then(|()| project.entries(&record.file))
+                .map_err(|e| e.to_string())
+        });
         let named = match list {
             Ok(list) => list
                 .iter()

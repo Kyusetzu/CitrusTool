@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::edit::{self, Edit, Layout, Prepared};
 use crate::wav::{self, Audio};
-use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav, golf};
+use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav, golf, moflex};
 use citrustool_archive::members;
 use citrustool_texture::cbmd;
 
@@ -39,6 +39,8 @@ pub enum Holder {
     CriBank,
     /// A CRI cue sheet (ACB) in a container that keeps waves of its own.
     CriCue,
+    /// A video (MOFLEX): its sound, which is only read.
+    Video,
 }
 
 impl Holder {
@@ -52,10 +54,23 @@ impl Holder {
             b"CSTM" => Some(Holder::Stream),
             b"CSAR" => Some(Holder::Archive),
             _ if golf::is(head) => Some(Holder::Stream),
+            _ if moflex::is(head) => Some(Holder::Video),
+            _ => None,
+        }
+    }
+
+    /// Why the file `bytes` can only be played and saved, not changed; None when it can.
+    pub fn read_only(self, bytes: &[u8]) -> Option<String> {
+        match self {
+            Holder::Stream => cstm::writable(bytes).err().map(|e| e.to_string()),
+            Holder::Video => Some(VIDEO_ONLY_READ.into()),
             _ => None,
         }
     }
 }
+
+/// Said where a video's sound would be replaced.
+pub const VIDEO_ONLY_READ: &str = "the sound of a video cannot be replaced yet";
 
 /// What an import replaces in a stream with several tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -214,6 +229,12 @@ impl AudioItem {
         parts
     }
 
+    /// Whether its samples can be decoded: not a video's sound in a codec that is only named.
+    pub fn plays(&self) -> bool {
+        self.codec
+            .is_none_or(|c| c != moflex::Codec::Fast.name() && c != moflex::Codec::Other(0).name())
+    }
+
     /// The channel layout an import is converted to.
     pub fn layout(&self) -> Layout {
         Layout {
@@ -359,7 +380,7 @@ fn member_holder(bytes: &[u8]) -> Option<Holder> {
         Some(b"CWAR") => "member.bcwar",
         Some(b"CSTM") => "member.bcstm",
         Some(b"CSAR") => "member.bcsar",
-        _ if golf::is(bytes) => "member.bcstm",
+        _ if golf::is(bytes) || moflex::is(bytes) => "member",
         _ => "",
     };
     Holder::of(name, bytes)
@@ -580,6 +601,16 @@ impl AudioProject {
             Some(backup) => read_bounded(&self.inside(&backup, path)?),
             None => Ok(self.read(path)?.1),
         }
+    }
+
+    /// The bytes of any file of the RomFS, or of a member of a container: what a listing
+    /// ([`crate::score`]) is read from.
+    pub fn bytes(&self, path: &str) -> Result<Vec<u8>, AudioError> {
+        if members::is_member(&self.root, path) {
+            self.garc_paths(path)?;
+            return Ok(members::read(&self.root, path)?);
+        }
+        read_bounded(&self.checked_path(path)?)
     }
 
     /// The items of the file at `path`.
@@ -982,6 +1013,7 @@ impl AudioProject {
                     }
                     csar::replace(&bytes, &archive, &changes)?
                 }
+                Holder::Video => return Err(AudioError::Audio(VIDEO_ONLY_READ.into())),
                 Holder::CriBank | Holder::CriCue => {
                     let memory = match holder {
                         Holder::CriCue => cue_memory(&bytes)?,
@@ -1175,6 +1207,39 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
             Ok(vec![wave_item(path, "banner_sound".into(), None, &w)])
         }
         Holder::Wave => Ok(vec![wave_item(path, stem(), None, &cwav::read(bytes)?)]),
+        Holder::Video => {
+            let movie = moflex::read(bytes)?;
+            let several = movie.sounds().count() > 1;
+            let mut out = Vec::new();
+            for (i, sound) in movie.sounds().enumerate() {
+                let moflex::Kind::Sound {
+                    codec,
+                    rate,
+                    channels,
+                } = sound.kind
+                else {
+                    continue;
+                };
+                out.push(AudioItem {
+                    file: path.to_string(),
+                    wave: several.then_some((0, i)),
+                    name: if several {
+                        format!("{}/{i}", stem())
+                    } else {
+                        stem()
+                    },
+                    rate,
+                    channels,
+                    samples: u32::try_from(sound.samples()).unwrap_or(u32::MAX),
+                    looping: None,
+                    tracks: Vec::new(),
+                    track_volumes: Vec::new(),
+                    used_by: Vec::new(),
+                    codec: Some(codec.name()),
+                });
+            }
+            Ok(out)
+        }
         Holder::WaveArchive => cwar::waves(bytes)?
             .iter()
             .enumerate()
@@ -1278,6 +1343,14 @@ fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>
             Ok(cwav::decode(&warc[at..at + size])?.1)
         }
         (Holder::CriBank, Some((_, i))) => cri::decode(&cri::wave_at(bytes, i)?),
+        (Holder::Video, wave) => {
+            let movie = moflex::read(bytes)?;
+            let sound = movie
+                .sounds()
+                .nth(wave.map_or(0, |(_, i)| i))
+                .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+            movie.decode(bytes, sound)
+        }
         (Holder::CriCue, Some((_, i))) => cri::decode(&cri::wave_at(cue_memory(bytes)?, i)?),
         _ => Err(AudioError::NotAudio(item.key())),
     }
@@ -1406,6 +1479,70 @@ pub(crate) mod tests {
             assert_eq!(p.holder(rel).unwrap(), holder);
             assert!(!p.items(rel).unwrap().is_empty(), "{rel}");
         }
+    }
+
+    #[test]
+    fn a_video_gives_its_sound_and_is_not_written() {
+        use crate::folder;
+        use crate::testing::{SILENT_VIDEO, VIDEO, add_videos, moflex_with};
+        let dir = sample();
+        add_videos(dir.path());
+        let p = AudioProject::open(dir.path()).unwrap();
+        let holders: Vec<_> = p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        for path in [VIDEO, SILENT_VIDEO] {
+            assert!(holders.contains(&(path.to_string(), Holder::Video)));
+        }
+        assert_eq!(p.items(SILENT_VIDEO).unwrap(), []);
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert_eq!(item.facts_list(), "IMA-ADPCM, 2 channels, 32728 Hz, 0.3 s");
+        assert!(item.plays());
+        let pcm = p.pcm(&item).unwrap();
+        assert_eq!((pcm.len(), pcm[0].len()), (2, 10_240));
+        // it goes out with the music, and a changed WAV of it is refused with the reason
+        let music = folder::Filter {
+            prefix: Some("0000/romfs/Movie".into()),
+            streams: true,
+            ..folder::Filter::default()
+        };
+        let none = &citrus_core::output::Cancel::default();
+        let project_out = tempfile::tempdir().unwrap();
+        let out = project_out.path().join("wavs");
+        let report = folder::export(&p, &music, &out, none).unwrap();
+        assert_eq!((report.files, report.items), (2, 1), "{:?}", report.skipped);
+        let wav = walkdir(&out)
+            .into_iter()
+            .find(|f| f.extension().is_some_and(|e| e == "wav"));
+        std::fs::write(wav.unwrap(), wav::write(32_728, &pcm[..1], None)).unwrap();
+        let back = folder::import(&p, &out, true, None, none).unwrap();
+        assert_eq!(back.changes.len(), 0);
+        assert!(
+            back.refused[0].1.contains("cannot be replaced"),
+            "{:?}",
+            back.refused
+        );
+        let audio = to_audio(32_728, &pcm, None);
+        let before = std::fs::read(dir.path().join(VIDEO)).unwrap();
+        let err = p.replace(&item, &audio, &Edit::default()).unwrap_err();
+        assert_eq!(err.to_string(), VIDEO_ONLY_READ);
+        assert_eq!(std::fs::read(dir.path().join(VIDEO)).unwrap(), before);
+        assert!(p.source(&item).is_none(), "nothing is kept of it");
+        // sound in the codec that is only named
+        std::fs::write(dir.path().join(VIDEO), moflex_with(Some(0))).unwrap();
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert!(!item.plays());
+        let err = p.pcm(&item).unwrap_err().to_string();
+        assert!(err.contains("FastAudio is not supported"), "{err}");
+    }
+
+    fn walkdir(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            match e.path().is_dir() {
+                true => out.extend(walkdir(&e.path())),
+                false => out.push(e.path()),
+            }
+        }
+        out
     }
 
     #[test]

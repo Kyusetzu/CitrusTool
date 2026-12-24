@@ -334,6 +334,23 @@ enum ArchiveCommand {
 
 #[derive(Subcommand)]
 enum TextureCommand {
+    /// The icon file's settings (regions, age ratings, switches): shows them, changes them with --apply
+    Icon {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// Where the title starts, instead of where it does now: names as listed, or all
+        #[arg(long, value_name = "REGION", value_delimiter = ',')]
+        region: Vec<String>,
+        /// An age rating: an age, all, pending or none (may be given more than once)
+        #[arg(long, value_name = "BOARD=AGE")]
+        rating: Vec<String>,
+        /// A switch, as listed (may be given more than once)
+        #[arg(long, value_name = "SWITCH=on|off")]
+        switch: Vec<String>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
     /// List the project's texture files, or with FILE that file's textures
     List {
         #[arg(value_name = "PROJECT")]
@@ -998,6 +1015,14 @@ enum AudioCommand {
         #[arg(value_name = "FILE")]
         file: Option<String>,
     },
+    /// Show what a sequence plays, or a bank's instruments; of a sound archive, list both
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A BCSEQ or BCBNK file, a sound archive, or a sequence or bank in one as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
     /// Export music and effects as WAV files with an audio.toml for importing them back
     Export {
         #[arg(value_name = "PROJECT")]
@@ -1529,6 +1554,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
 fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     match command {
         AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
+        AudioCommand::Show { project, file } => audio_cmd::run_show(&project, &file),
         AudioCommand::Export {
             project,
             output,
@@ -1628,6 +1654,20 @@ fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
 
 fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
     match command {
+        TextureCommand::Icon {
+            project,
+            region,
+            rating,
+            switch,
+            apply,
+        } => {
+            let changes = texture_cmd::IconChanges {
+                regions: region,
+                ratings: rating,
+                switches: switch,
+            };
+            texture_cmd::run_icon(&project, &changes, apply)
+        }
         TextureCommand::List { project, file } => texture_cmd::run_list(&project, file.as_deref()),
         TextureCommand::Export {
             project,

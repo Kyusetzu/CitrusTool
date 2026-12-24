@@ -15,6 +15,7 @@ pub enum Category {
     Archive,
     Font,
     Sound,
+    Video,
     Shader,
     Effect,
     Code,
@@ -25,7 +26,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 14] = [
+    pub const ALL: [Category; 15] = [
         Category::Text,
         Category::Model,
         Category::Texture,
@@ -34,6 +35,7 @@ impl Category {
         Category::Archive,
         Category::Font,
         Category::Sound,
+        Category::Video,
         Category::Shader,
         Category::Effect,
         Category::Code,
@@ -53,6 +55,7 @@ impl Category {
             Category::Archive => "Archive",
             Category::Font => "Font",
             Category::Sound => "Sound",
+            Category::Video => "Video",
             Category::Shader => "Shader",
             Category::Effect => "Effect",
             Category::Code => "Code",
@@ -74,6 +77,7 @@ impl Category {
             Category::Archive => "archive",
             Category::Font => "font",
             Category::Sound => "sound",
+            Category::Video => "video",
             Category::Shader => "shader",
             Category::Effect => "effect",
             Category::Code => "code",
@@ -250,8 +254,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// is not readable. 7: Game Freak text by its header and size. 8: the BCH gate table of survey
 /// C (older versions' animations, 0x21 lights, 0x04 materials). 9: layouts and layout animations
 /// of their own (BCLYT, BCLAN, BFLYT, BFLAN), a CTPK's count of textures. 10: LCPK, GF model packs
-/// and textures, parameter tables, the streams of Mario Golf.
-pub const VERDICT_JUDGE: u32 = 10;
+/// and textures, parameter tables, the streams of Mario Golf. 11: archive fonts (BCFNA) and videos
+/// (MOFLEX).
+pub const VERDICT_JUDGE: u32 = 11;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -517,6 +522,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         b"MsgS" => FileKind::new(Category::Text, "MSBT"),
         b"MsgF" => FileKind::new(Category::Text, "MSBF"),
         b"CFNT" | b"CFNU" => FileKind::new(Category::Font, "BCFNT"),
+        b"CFNA" => FileKind::new(Category::Font, "BCFNA"),
         b"FFNT" => FileKind::new(Category::Font, "BFFNT"),
         b"CSTM" => FileKind::new(Category::Sound, "BCSTM"),
         b"CWAV" => FileKind::new(Category::Sound, "BCWAV"),
@@ -536,6 +542,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         }
         // Mario Golf's streams start with a checksum
         _ if citrustool_audio::golf::is(head) => FileKind::new(Category::Sound, "BCSTM"),
+        _ if citrustool_audio::moflex::is(head) => video(head),
         _ if citrustool_text::gftext::head_says_gf(head, len) => {
             FileKind::new(Category::Text, "GF text")
         }
@@ -555,6 +562,35 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
         },
     };
     Some(kind)
+}
+
+/// A MOFLEX by the list of streams at its start: "400 x 240 and 320 x 240, sound".
+fn video(head: &[u8]) -> FileKind {
+    use citrustool_audio::moflex::{Eyes, Kind, streams};
+    let mut kind = FileKind::new(Category::Video, "MOFLEX");
+    let streams = streams(head).unwrap_or_default();
+    let pictures: Vec<String> = streams
+        .iter()
+        .filter_map(|s| match s {
+            Kind::Video {
+                width,
+                height,
+                eyes,
+                ..
+            } => {
+                let eyes = if *eyes == Eyes::One { "" } else { " 3D" };
+                Some(format!("{width} x {height}{eyes}"))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut parts = vec![pictures.join(" and ")];
+    if streams.iter().any(|s| matches!(s, Kind::Sound { .. })) {
+        parts.push("sound".into());
+    }
+    parts.retain(|p| !p.is_empty());
+    kind.detail = (!parts.is_empty()).then(|| parts.join(", "));
+    kind
 }
 
 /// `kind` (an archive or a pack) with how many of its slots are empty in its detail, before a
@@ -896,6 +932,7 @@ pub const FORMATS: &[&str] = &[
     "MSBT",
     "MSBF",
     "BCFNT",
+    "BCFNA",
     "BFFNT",
     "BCLYT",
     "BCLAN",
@@ -909,6 +946,7 @@ pub const FORMATS: &[&str] = &[
     "BCSEQ",
     "BCGRP",
     "BCWSD",
+    "MOFLEX",
     "BCH",
     "SHBIN",
     "PTCL",
@@ -1364,7 +1402,10 @@ mod tests {
 
     #[test]
     fn known_formats_cover_detection() {
-        let heads: [&[u8]; 26] = [
+        let movie = citrustool_audio::testing::moflex_bytes(false);
+        let heads: [&[u8]; 28] = [
+            &movie,
+            b"CFNA",
             b"CGFX",
             b"darc\xff\xfe\x1c\x00",
             b"MsgStdBn",
@@ -1410,6 +1451,14 @@ mod tests {
         );
         let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
         assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
+        for (sound, says) in [
+            (true, "MOFLEX, 400 x 240 3D, sound"),
+            (false, "MOFLEX, 400 x 240 3D"),
+        ] {
+            let movie = citrustool_audio::testing::moflex_bytes(sound);
+            assert_eq!(kind("fs1.dat", &movie).unwrap().describe(), says);
+            assert_eq!(kind("fs1.dat", &movie[..16]).unwrap().describe(), "MOFLEX");
+        }
         let mut kinds: Vec<FileKind> = heads
             .iter()
             .map(|head| kind("x_LZ.bin", head).unwrap())
@@ -1958,9 +2007,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                15,
-                13,
-                10,
+                16,
+                14,
+                11,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \

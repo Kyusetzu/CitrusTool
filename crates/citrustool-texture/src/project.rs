@@ -39,6 +39,8 @@ pub enum Holder {
     Banner,
     /// A font (BCFNT): its glyph sheets.
     Font,
+    /// A font packed sheet by sheet (BCFNA): read, not written.
+    ArchiveFont,
     /// A file of particle effects (PTCL): their images.
     Ptcl,
     /// One image in a BCLIM of its own.
@@ -72,7 +74,7 @@ pub enum Holder {
 
 impl Holder {
     /// Every kind.
-    const ALL: [Holder; 21] = [
+    const ALL: [Holder; 22] = [
         Holder::Cgfx,
         Holder::Darc,
         Holder::PackedDarc,
@@ -80,6 +82,7 @@ impl Holder {
         Holder::Icon,
         Holder::Banner,
         Holder::Font,
+        Holder::ArchiveFont,
         Holder::Ptcl,
         Holder::Clim,
         Holder::Flim,
@@ -106,6 +109,7 @@ impl Holder {
             Holder::Icon => "icon",
             Holder::Banner => "banner",
             Holder::Font => "font",
+            Holder::ArchiveFont => "archive-font",
             Holder::Ptcl => "ptcl",
             Holder::Clim => "clim",
             Holder::Flim => "flim",
@@ -218,6 +222,7 @@ impl Holder {
         let by_magic = |b: &[u8]| match b.get(..4)? {
             b"SPBD" => Some(Holder::Ptcl),
             b"CFNT" => Some(Holder::Font),
+            b"CFNA" => Some(Holder::ArchiveFont),
             b"SMDH" => Some(Holder::Icon),
             b"CBMD" => Some(Holder::Banner),
             b"CGFX" => Some(Holder::Cgfx),
@@ -523,8 +528,8 @@ const VERDICT_TOOL: &str = "texture";
 /// the layouts an archive names) the kept verdicts are made by: bumped with any change to it, so
 /// verdicts of the version before are dropped. 2: an NDCF file's head is
 /// read as far as its deflate tables take ([`wrap::read_head`]). 3: BCH files hold textures.
-/// 4: CTPK packages hold textures. 5: GF textures.
-const VERDICT_JUDGE: u32 = 5;
+/// 4: CTPK packages hold textures. 5: GF textures. 6: archive fonts.
+const VERDICT_JUDGE: u32 = 6;
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
@@ -695,7 +700,7 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         // enough packed bytes for the first of the unpacked ones
         Holder::PackedCgfx => lz11::decompress_prefix(&packed_head(path, 0x100), 0x40)
             .is_ok_and(|head| cgfx_has(&head)),
-        Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
+        Holder::Icon | Holder::Banner | Holder::Font | Holder::ArchiveFont | Holder::Ptcl => true,
         Holder::Clim | Holder::Flim => read_bounded(path).is_ok_and(|b| layout_image(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
@@ -970,6 +975,11 @@ fn layout_replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
     } else {
         clim::replace(b, image)
     }
+}
+
+/// Why nothing goes into an archive font.
+fn read_only_font(path: &str) -> TextureError {
+    TextureError::Unsupported(format!("writing the archive font {path} (BCFNA)"))
 }
 
 /// The bytes for the disk of a file of `holder` stored as `original`: packed again with its codec
@@ -1500,6 +1510,14 @@ impl TextureProject {
             .ok_or_else(|| TextureError::NotTexture(path.to_string()))
     }
 
+    /// Refuses a file whose textures are only read.
+    pub fn writable(&self, path: &str) -> Result<(), TextureError> {
+        match self.holder(path)? {
+            Holder::ArchiveFont => Err(read_only_font(path)),
+            _ => Ok(()),
+        }
+    }
+
     /// The file at `path`, if the path is one of the RomFS and stays in the project.
     pub(crate) fn checked_path(&self, path: &str) -> Result<PathBuf, TextureError> {
         let refuse = || TextureError::NotTexture(path.to_string());
@@ -1608,6 +1626,7 @@ impl TextureProject {
         Ok(match holder {
             Holder::PackedIcon => (Holder::Icon, lz11::decompress(&bytes)?),
             Holder::PackedFont => (Holder::Font, lz11::decompress(&bytes)?),
+            Holder::ArchiveFont => (Holder::Font, bcfnt::plain(&bytes)?),
             Holder::PackedRawImage => (Holder::RawImage, lz11::decompress(&bytes)?),
             _ => (holder, bytes),
         })
@@ -1870,6 +1889,7 @@ impl TextureProject {
                 | Holder::PackedCgfx
                 | Holder::PackedIcon
                 | Holder::PackedFont
+                | Holder::ArchiveFont
                 | Holder::PackedRawImage
                 | Holder::PackedBch
                 | Holder::PackedCtpk
@@ -2095,6 +2115,9 @@ impl TextureProject {
         faces: &[Option<usize>],
     ) -> Result<(Vec<u8>, Vec<u8>), TextureError> {
         let (holder, bytes) = self.read(path)?;
+        if holder == Holder::ArchiveFont {
+            return Err(read_only_font(path));
+        }
         if !holder.is_bch() && faces.iter().any(Option::is_some) {
             return Err(TextureError::NotTexture(format!(
                 "{path}: faces are a BCH cube texture's"
@@ -2118,7 +2141,10 @@ impl TextureProject {
         let (holder, plain) = Self::unpacked(holder, bytes.clone())?;
         let out = match holder {
             // unpacked above
-            Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
+            Holder::PackedIcon
+            | Holder::PackedFont
+            | Holder::ArchiveFont
+            | Holder::PackedRawImage => {
                 return Err(TextureError::NotTexture(path.to_string()));
             }
             Holder::Bch | Holder::PackedBch => {
@@ -2343,11 +2369,44 @@ impl TextureProject {
         smdh::titles(&bytes)
     }
 
+    /// The settings in the icon file at `path`.
+    pub fn icon_settings(&self, path: &str) -> Result<smdh::Settings, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
+        if holder != Holder::Icon {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        smdh::settings(&bytes)
+    }
+
+    /// Writes settings to the icon file at `path`, keeping its original. False when nothing
+    /// changes.
+    pub fn save_icon_settings(
+        &self,
+        path: &str,
+        settings: &smdh::Settings,
+    ) -> Result<bool, TextureError> {
+        self.save_icon(path, |out| smdh::set_settings(out, settings))
+    }
+
     /// Writes names to the icon file at `path`, keeping its original. False when nothing changes.
     pub fn save_titles(
         &self,
         path: &str,
         changes: &[(usize, smdh::Title)],
+    ) -> Result<bool, TextureError> {
+        self.save_icon(path, |out| {
+            changes
+                .iter()
+                .try_for_each(|(language, title)| smdh::set_title(out, *language, title))
+        })
+    }
+
+    /// Changes the icon file at `path`, keeping its original. False when nothing changes.
+    fn save_icon(
+        &self,
+        path: &str,
+        change: impl FnOnce(&mut [u8]) -> Result<(), TextureError>,
     ) -> Result<bool, TextureError> {
         let (packed, bytes) = self.read(path)?;
         let (holder, plain) = Self::unpacked(packed, bytes.clone())?;
@@ -2356,9 +2415,7 @@ impl TextureProject {
         }
         let plain_before = plain.clone();
         let mut out = plain;
-        for (language, title) in changes {
-            smdh::set_title(&mut out, *language, title)?;
-        }
+        change(&mut out)?;
         // packing again may give other bytes for the same names
         if out == plain_before {
             return Ok(false);
@@ -2438,6 +2495,7 @@ impl TextureProject {
         match self.read(path)? {
             (Holder::Font, bytes) => Ok(bytes),
             (Holder::PackedFont, bytes) => lz11::decompress(&bytes),
+            (Holder::ArchiveFont, bytes) => bcfnt::plain(&bytes),
             _ => Err(TextureError::NotTexture(path.to_string())),
         }
     }
@@ -2479,6 +2537,7 @@ impl TextureProject {
     /// Writes what `font_with_widths` or `font_with_character` made.
     pub fn save_font(&self, path: &str, old: &[u8], new: &[u8]) -> Result<bool, TextureError> {
         match self.read(path)? {
+            (Holder::ArchiveFont, _) => Err(read_only_font(path)),
             (Holder::PackedFont, stored) => {
                 if lz11::decompress(&stored)? != old {
                     return Err(TextureError::format(
@@ -2606,7 +2665,7 @@ pub(crate) mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                5,
+                6,
                 "04:read/0x38 07:read/0x38 08:read/0x3c 20:read/0x3c 21:read/0x44 22:read/0x44"
             ),
             "the texture gate changed: bump VERDICT_JUDGE with it"
@@ -3048,6 +3107,34 @@ pub(crate) mod tests {
         assert_eq!(p.font_characters(path).unwrap().len(), 5);
         assert_eq!(p.images(path).unwrap().len(), 2);
         assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+    }
+
+    #[test]
+    fn an_archive_font_is_read_and_never_written() {
+        let path = "0000/romfs/font/f.bcfna";
+        let font = crate::testing::font_bytes(0x41);
+        let before = crate::testing::archive_font_bytes(&font);
+        let dir = project_with(&[(path, before.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::ArchiveFont);
+        let (entry, image) = p.images(path).unwrap().remove(0);
+        assert_eq!((entry.name.as_str(), entry.width), ("sheet_000", 16));
+        assert_eq!(image, bcfnt::sheet_image(&font, 0).unwrap());
+        assert_eq!(p.font_characters(path).unwrap().len(), 4);
+        assert!(p.stored(path).unwrap().packed);
+        let mut new = image.clone();
+        new.pixels[0] = [255, 255, 255, 0];
+        let why = p.replace(path, &[(entry, new)]).unwrap_err().to_string();
+        assert!(why.contains("writing the archive font"), "{why}");
+        assert!(p.writable(path).is_err());
+        let w = bcfnt::Widths {
+            left: 0,
+            glyph: 3,
+            advance: 4,
+        };
+        let (old, new) = p.font_with_widths(path, 1, w).unwrap();
+        assert!(p.save_font(path, &old, &new).is_err());
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
     }
 

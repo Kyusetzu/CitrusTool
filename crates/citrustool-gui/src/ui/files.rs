@@ -476,7 +476,11 @@ impl Rows<'_> {
         let own = node.kind.as_ref().map(|k| k.category).filter(|c| {
             matches!(
                 c,
-                Category::Font | Category::Effect | Category::Shader | Category::System
+                Category::Font
+                    | Category::Effect
+                    | Category::Shader
+                    | Category::System
+                    | Category::Video
             )
         });
         if own.is_some() {
@@ -742,6 +746,7 @@ fn symbol(node: &FileNode, rows: &Rows) -> Icon {
         Some(Category::Archive) => Icon::FolderZip,
         Some(Category::Font) => Icon::FontDownload,
         Some(Category::Sound) => Icon::VolumeUp,
+        Some(Category::Video) => Icon::Movie,
         Some(Category::Shader) => Icon::Gradient,
         Some(Category::Effect) => Icon::AutoAwesome,
         Some(Category::Code) => Icon::Code,
@@ -1124,7 +1129,17 @@ fn tag_look(
     } else if rows.audio.contains(&node.path) {
         (
             Some((r.audio_container, r.on_audio_container)),
-            Some("Editable audio: select the file to listen and replace it"),
+            Some(
+                if node
+                    .kind
+                    .as_ref()
+                    .is_some_and(|k| k.category == Category::Video)
+                {
+                    "A video: select the file to listen to its sound"
+                } else {
+                    "Editable audio: select the file to listen and replace it"
+                },
+            ),
         )
     } else if super::text::editable_text(rows.pane, &node.path)
         || super::text::holds_text(rows.pane, &node.path)

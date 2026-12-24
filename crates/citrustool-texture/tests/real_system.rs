@@ -283,6 +283,43 @@ fn every_banner_writes_back() {
     eprintln!("{banners} banners, {late} with a part past slot 13");
 }
 
+/// Every archive font reads as a font: each sheet unpacks to its size and each character it maps
+/// has its widths and a cell on a sheet. Changing one is refused.
+#[test]
+fn every_archive_font_reads() {
+    let (mut fonts, mut sheets, mut characters) = (0, 0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for root in any_projects() {
+        let project = TextureProject::open(&root).unwrap();
+        for file in project.files() {
+            if file.holder != citrustool_texture::project::Holder::ArchiveFont {
+                continue;
+            }
+            let packed = std::fs::read(root.join(&file.path)).unwrap();
+            if !seen.insert(packed.clone()) {
+                continue;
+            }
+            let at = format!("{}: {}", root.display(), file.path);
+            let plain = bcfnt::plain(&packed).unwrap_or_else(|e| panic!("{at}: {e}"));
+            let font = bcfnt::read(&plain).unwrap_or_else(|e| panic!("{at}: {e}"));
+            for (c, glyph, widths) in bcfnt::characters(&plain).unwrap() {
+                assert!(font.cell(glyph).is_some(), "{at}: {c:#x}");
+                assert!(widths.glyph <= font.cell_width, "{at}: {c:#x}");
+                characters += 1;
+            }
+            let images = project.images(&file.path).unwrap();
+            sheets += images.len();
+            let (entry, image) = images.into_iter().next().unwrap();
+            assert!(
+                project.replace(&file.path, &[(entry, image)]).is_err(),
+                "{at}"
+            );
+            fonts += 1;
+        }
+    }
+    eprintln!("{fonts} archive fonts, {sheets} sheets, {characters} characters");
+}
+
 /// Every font takes a character it lacks, finds it, and still finds each it had.
 #[test]
 fn every_font_finds_a_new_character() {

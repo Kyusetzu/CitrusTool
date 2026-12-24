@@ -83,6 +83,41 @@ pub struct Lut {
     /// The input is taken without its sign.
     pub absolute: bool,
     pub values: Vec<f32>,
+    /// From each value to the next, for the inputs between them.
+    pub steps: Vec<f32>,
+}
+
+impl Lut {
+    /// The table of these words: a value in the low 12 bits, the size of the step to the next in
+    /// the 11 above, and its sign.
+    pub fn of_words(absolute: bool, words: &[u32]) -> Lut {
+        let step = |w: &u32| {
+            let size = (w >> 12 & 0x7FF) as f32 / 2048.0;
+            if w >> 23 & 1 == 1 { -size } else { size }
+        };
+        Lut {
+            absolute,
+            values: words.iter().map(|w| (w & 0xFFF) as f32 / 4095.0).collect(),
+            steps: words.iter().map(step).collect(),
+        }
+    }
+
+    /// The value for a cosine: 256 entries, by the size alone or with the sign's half of them,
+    /// and in between by the entry's step.
+    pub fn at(&self, cosine: f32) -> f32 {
+        let (index, part) = if self.absolute {
+            let x = cosine.abs().min(1.0) * 256.0;
+            let index = x.floor().min(255.0);
+            (index as usize, x - index)
+        } else {
+            let x = cosine.clamp(-1.0, 1.0) * 128.0;
+            let index = x.floor().min(127.0);
+            // two's complement: 0..128 for positive, 128..256 for negative
+            ((index as i32).rem_euclid(256) as usize, x - index)
+        };
+        let value = self.values.get(index).copied().unwrap_or(1.0);
+        value + part * self.steps.get(index).copied().unwrap_or(0.0)
+    }
 }
 
 /// The light tables of a CGFX file, by "sampler/table". A table is stored as a PICA command that
@@ -111,13 +146,13 @@ fn lut(r: &Reader, t: usize) -> Option<Lut> {
     let (size, start) = (r.u32(t + 0xC)? as usize, r.pointer(t + 0x10)?);
     r.slice(start, size)?;
     let list = words(r, start, size / 4)?;
-    let mut values = Vec::with_capacity(256);
-    for (reg, value) in registers(&list) {
-        if reg & 0xFFF8 == 0x1C8 && values.len() < 256 {
-            values.push((value & 0xFFF) as f32 / 4095.0);
-        }
-    }
-    (values.len() == 256).then_some(Lut { absolute, values })
+    let table: Vec<u32> = registers(&list)
+        .into_iter()
+        .filter(|(reg, _)| reg & 0xFFF8 == 0x1C8)
+        .map(|(_, value)| value)
+        .take(256)
+        .collect();
+    (table.len() == 256).then(|| Lut::of_words(absolute, &table))
 }
 
 /// The table at `at` in a material's list of light tables.
@@ -1100,9 +1135,9 @@ fn material(r: &Reader, at: usize, name: String) -> Option<Material> {
     if let Some(shader) = r.pointer(at + 0x288) {
         let light_flags = r.u32(shader + 0x10)?;
         out.tables.clamp_highlight = light_flags & 1 != 0;
+        out.tables.geometric = [light_flags & 8 != 0, light_flags & 16 != 0];
         out.tables.fresnel_selector = (r.u32(shader + 0x18)? & 3) as u8;
         if let Some(list) = r.pointer(shader + 0x28) {
-            // bits 3 and 4 are the geometric factors
             if light_flags & 32 != 0 {
                 for c in 0..3 {
                     out.tables.reflection[c] = light_table(r, list, c);

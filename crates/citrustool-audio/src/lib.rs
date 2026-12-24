@@ -6,6 +6,7 @@
 pub mod acb;
 pub mod adx;
 pub mod awb;
+pub mod bank;
 mod bin;
 pub mod cri;
 pub mod csar;
@@ -20,8 +21,11 @@ pub mod golf;
 pub mod hca;
 pub mod ima;
 pub mod inspect;
+pub mod moflex;
 pub mod project;
 pub mod resample;
+pub mod score;
+pub mod seq;
 pub mod spectrum;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

@@ -262,10 +262,10 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
         },
         "BFLIM" if !citrustool::front::kinds::texture_reads(kind) => {}
         "CTPK" if !citrustool::front::kinds::holds_textures(kind) => {}
-        "BCLIM" | "BFLIM" | "BCFNT" | "PTCL" | "CTPK" | "GF texture" => {
+        "BCLIM" | "BFLIM" | "BCFNT" | "BCFNA" | "PTCL" | "CTPK" | "GF texture" => {
             view.texture_files.insert(path);
         }
-        "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" => {
+        "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" | "MOFLEX" => {
             view.audio_files.insert(path);
         }
         "Table" => {

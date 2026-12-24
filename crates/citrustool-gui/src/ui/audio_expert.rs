@@ -367,6 +367,9 @@ fn archive_view(
     });
 }
 
+/// The height of a sequence's or a bank's listing in the Sounds tab.
+const LISTING: f32 = 360.0;
+
 /// The tree column's width in the Sounds tab.
 const TREE: f32 = 300.0;
 
@@ -620,6 +623,11 @@ fn sound_detail(
         ui.add_space(10.0);
         relations(ui, roles, &d);
     }
+    if let Some((title, listing)) = &d.listing {
+        ui.add_space(10.0);
+        heading(ui, title);
+        super::audio::listing(ui, roles, "audio-sound-listing", listing, LISTING);
+    }
     let wave = d.item.filter(|&i| i == selected);
     if wave.is_some() {
         ui.add_space(8.0);
@@ -845,6 +853,10 @@ fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     facts(ui, roles, "audio-archive-counts", &counts);
     ui.add_space(10.0);
     heading(ui, "Writing back");
+    let outside = tree.map_or(0, |t| t.outside());
+    if outside > 0 {
+        ui.add(egui::Label::new(super::audio::outside_note(outside)).wrap());
+    }
     let line = if open.holder == Holder::Archive {
         "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt."
     } else {
@@ -2670,6 +2682,23 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_and_a_bank_show_their_listings() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        h.get_by_label("What it plays");
+        h.get_by_label("1 track, 120 BPM, 5 commands, 2 notes");
+        h.get_by_label("  0008  note C4, velocity 100, 48 ticks");
+        // the tree's row; the sequence's details name the bank too
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run();
+        h.get_by_label("Instruments");
+        h.get_by_label("Program 0:");
+        assert!(h.query_by_label("What it plays").is_none());
+    }
+
+    #[test]
     fn sound_details_and_groups() {
         let f = fixture();
         let mut h = archive_expert(&f, 0);
@@ -2998,6 +3027,17 @@ mod tests {
             for tab in ArchiveTab::ALL {
                 h.state_mut().audio_panes[0].archive_tab = tab;
                 save(&mut h, &format!("archive-{}", tab.label().to_lowercase()));
+            }
+            // what a sequence plays, and a bank's instruments
+            h.state_mut().audio_panes[0].archive_tab = ArchiveTab::Sounds;
+            h.run_steps(4);
+            for row in ["SE_SEQ", "BANK_A"] {
+                // a small window shows only the first rows
+                let Some(node) = h.query_all_by_label(row).next() else {
+                    continue;
+                };
+                node.click();
+                save(&mut h, &format!("archive-{}", row.to_lowercase()));
             }
         }
     }

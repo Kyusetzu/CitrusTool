@@ -16,8 +16,9 @@ use citrustool::front::audio::{
     holder_word, kind_word, length, read_only_line, replace_line, time,
 };
 use citrustool::front::text::count;
-use citrustool_audio::project::{AudioItem, Holder};
+use citrustool_audio::project::{AudioItem, Holder, VIDEO_ONLY_READ};
 use citrustool_audio::project::{Others, Placement, Target};
+use citrustool_audio::score::Listing;
 
 /// The Audio card.
 pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
@@ -634,6 +635,64 @@ pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     }
 }
 
+/// What an archive that keeps files in loose groups beside it can and cannot do.
+pub(super) fn outside_note(files: usize) -> String {
+    format!(
+        "{} of this archive in loose group files beside it, which are not read yet. The waves here can be played and exported, not replaced.",
+        if files == 1 {
+            "1 file lies".to_string()
+        } else {
+            format!("{files} files lie")
+        }
+    )
+}
+
+/// What a sequence plays or a bank's instruments, line by line, in a list `height` high.
+pub(super) fn listing(
+    ui: &mut Ui,
+    roles: &Roles,
+    id: &str,
+    listing: &Result<Listing, String>,
+    height: f32,
+) {
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(why) => {
+            ui.label(RichText::new(format!("It cannot be read: {why}")).color(roles.warning));
+            return;
+        }
+    };
+    ui.label(RichText::new(&listing.facts).color(roles.on_surface_variant));
+    ui.add_space(4.0);
+    let row = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::both()
+        .id_salt(id)
+        .max_height(height)
+        // as high as said also where the pane around it scrolls and has little room left
+        .min_scrolled_height(height)
+        .auto_shrink([false, true])
+        // the last row is empty: the bar for long lines lies there
+        .show_rows(ui, row, listing.lines.len() + 1, |ui, rows| {
+            for i in rows {
+                let line = listing.lines.get(i).map_or("", String::as_str);
+                ui.add(egui::Label::new(RichText::new(line).monospace()).extend());
+            }
+        });
+}
+
+/// A sequence or a bank in a file of its own.
+pub(super) fn score_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
+    let Some(pane) = state.audio_pane() else {
+        return false;
+    };
+    let score = pane.score(path);
+    let height = ui.available_height() - 60.0;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+    listing(ui, roles, "audio-score", score, height.max(120.0));
+    true
+}
+
 /// The simple view of an audio file in the Files view: for a file of several items their list
 /// on the left; the chosen item with a large play button, its waveform and time, Replace with
 /// my sound, Save as WAV and Restore original. False when it shows nothing.
@@ -659,9 +718,36 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     let Some((holder, total)) = pane.open.as_ref().map(|o| (o.holder, o.items.len())) else {
         return true;
     };
+    if total == 0 && holder == Holder::Video {
+        let t = crate::look::of(ui);
+        super::section_card(ui, t.roles.surface_container_lowest, |ui| {
+            ui.label(
+                RichText::new("Video")
+                    .small()
+                    .color(roles.on_surface_variant),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(&name).font(t.type_scale.headline_small.font()))
+                    .truncate(),
+            );
+            picture_lines(ui, roles, pane);
+            ui.label(RichText::new("It has no sound.").color(roles.on_surface_variant));
+        });
+        return true;
+    }
     if total == 0 {
         ui.label(RichText::new("This file has no audio.").color(roles.on_surface_variant));
         return true;
+    }
+    let outside = pane
+        .open
+        .as_ref()
+        .and_then(|o| o.tree.as_ref())
+        .map_or(0, |t| t.outside());
+    if outside > 0 {
+        let t = crate::look::of(ui);
+        widgets::info_card(ui, &t, &outside_note(outside));
+        ui.add_space(4.0);
     }
     let r = crate::look::of(ui).roles;
     let list = |ui: &mut Ui, pane: &mut AudioPane, player: &mut Player, rows: f32| {
@@ -730,6 +816,15 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     true
 }
 
+/// What a video shows, a line for each of its streams, and that its pictures are not drawn.
+fn picture_lines(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
+    let quiet = |text: String| RichText::new(text).color(roles.on_surface_variant);
+    for line in pane.open.iter().flat_map(|o| &o.pictures) {
+        ui.add(egui::Label::new(quiet(format!("Pictures: {line}"))).wrap());
+    }
+    ui.label(quiet("The pictures are not shown here yet.".into()));
+}
+
 /// Shows item `i`; what played of another item stops (nothing on screen would stop it).
 pub(super) fn choose_item(pane: &mut AudioPane, player: &mut Player, i: usize) {
     if pane.open.as_ref().is_some_and(|o| o.selected != i) {
@@ -786,11 +881,15 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
         return;
     };
     let stream = holder == Holder::Stream;
+    let video = holder == Holder::Video;
     ui.label(
         // one loop for the kind, the markers and the words: the item's
-        RichText::new(kind_word(stream, item.looping.is_some()))
-            .small()
-            .color(roles.on_surface_variant),
+        RichText::new(match video {
+            true => "Video, its sound",
+            false => kind_word(stream, item.looping.is_some()),
+        })
+        .small()
+        .color(roles.on_surface_variant),
     );
     let t = crate::look::of(ui);
     ui.add(
@@ -807,13 +906,23 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
         )
         .on_hover_text(item.used_by.join(", "));
     }
+    if video {
+        picture_lines(ui, roles, pane);
+    }
+    if !item.plays() {
+        let codec = item.codec.unwrap_or_default();
+        let why = format!("Its sound is stored as {codec}, which is not decoded yet.");
+        ui.label(RichText::new(why).color(roles.on_surface_variant));
+        return;
+    }
     ui.add_space(8.0);
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
     transport(ui, roles, pane, player, &item, height);
     ui.add_space(12.0);
     let read_only = (pane.open.as_ref())
         .and_then(|o| o.facts.as_ref())
-        .and_then(read_only_line);
+        .and_then(read_only_line)
+        .or_else(|| video.then(|| format!("It plays and goes out as a WAV; {VIDEO_ONLY_READ}.")));
     actions(ui, pane, player, &item, changed, read_only.as_deref());
     others_question(ui, roles, pane, player, &item);
     ui.add_space(8.0);
@@ -1094,6 +1203,79 @@ pub(super) mod tests {
         harness.get_by_label("Files (F)").click();
         harness.run();
         harness
+    }
+
+    #[test]
+    fn a_video_plays_its_sound_and_is_only_read() {
+        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos, moflex_with};
+        let f = fixture();
+        with_audio(&f);
+        let root = f.dir.path().join("project");
+        add_videos(&root);
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        let open = |h: &mut egui_kittest::Harness<'static, crate::state::GuiState>, path: &str| {
+            h.state_mut().open_files(Some(path.into()));
+            h.run_steps(4);
+        };
+        open(&mut h, VIDEO);
+        h.get_by_label("Video, its sound");
+        h.get_by_label_contains("Pictures: 400 x 240");
+        assert!(
+            h.get_by_label_contains("Replace with my sound")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            !h.get_by_label_contains("Save as WAV")
+                .accesskit_node()
+                .is_disabled()
+        );
+        let expert = h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Expert");
+        assert!(expert.accesskit_node().is_disabled(), "it has no such view");
+        open(&mut h, SILENT_VIDEO);
+        h.get_by_label("It has no sound.");
+        std::fs::write(root.join(VIDEO), moflex_with(Some(0))).unwrap();
+        open(&mut h, VIDEO);
+        h.get_by_label("Its sound is stored as FastAudio, which is not decoded yet.");
+        assert!(h.query_by_label_contains("Save as WAV").is_none());
+    }
+
+    #[test]
+    fn a_sequence_of_its_own_shows_its_listing_and_its_bytes() {
+        let f = fixture();
+        let own = "0000/romfs/Sound/own.bcseq";
+        with_audio(&f);
+        let at = f.dir.path().join("project").join(own);
+        std::fs::write(&at, citrustool_audio::testing::sample_sequence()).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("own.bcseq").click();
+        h.run();
+        h.get_by_label("1 track, 120 BPM, 8 commands, 2 notes");
+        h.get_by_label("SE_OTHER:");
+        // it has no expert view
+        assert_eq!(
+            super::super::single::mode_at(h.state(), &f.dir.path().join("project"), own),
+            (citrustool::front::path::View::Audio, None)
+        );
+        h.get_by_label("Bytes").click();
+        h.run();
+        assert!(h.query_by_label("SE_OTHER:").is_none());
+        h.get_by_label("Listing").click();
+        h.run();
+        // a damaged one says so
+        std::fs::write(&at, b"CSEQ broken").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&at)
+            .and_then(|f| f.set_modified(later))
+            .unwrap();
+        h.run();
+        h.get_by_label_contains("It cannot be read:");
     }
 
     #[test]
@@ -1969,11 +2151,13 @@ pub(super) mod tests {
         let f = fixture();
         with_audio(&f);
         with_wave(&f);
+        citrustool_audio::testing::add_videos(&f.dir.path().join("project"));
         for (look, theme, seed, size) in super::super::tests::looks() {
             for (file, png) in [
                 (STREAM, "stream"),
                 (WAVE, "loose-wave"),
                 (ARCHIVE, "archive"),
+                (citrustool_audio::testing::VIDEO, "video"),
             ] {
                 let mut h = gpu_file(&f, file, (theme, seed, size));
                 h.state_mut().audio_panes[0].open.as_mut().unwrap().cursor = Some(5_000);

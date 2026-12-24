@@ -356,26 +356,134 @@ pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[&[u32]]) -> Vec<u8> {
     )
 }
 
-/// A CBNK whose wave table names `waves` (wave archive ID, index).
+/// A CBNK whose wave table names `waves` (wave archive ID, index), with one program that plays
+/// the first wave.
 pub fn cbnk_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
-    wave_table_file(b"CBNK", 0x5800, waves)
+    let region = BankRegion {
+        upto: 127,
+        wave: 0,
+        volume: 127,
+        pitch: 1.0,
+        group: 0,
+    };
+    bank_bytes(waves, &[Some(vec![region])])
 }
 
-fn wave_table_file(magic: &[u8; 4], kind: u16, waves: &[(u32, u32)]) -> Vec<u8> {
+/// A region of a synthetic bank: the highest key it takes (the lowest is after the one before).
+#[derive(Debug, Clone, Copy)]
+pub struct BankRegion {
+    pub upto: u8,
+    pub wave: u32,
+    pub volume: u8,
+    pub pitch: f32,
+    pub group: u8,
+}
+
+/// A CBNK of `programs`; `None` is an empty one.
+pub fn bank_bytes(waves: &[(u32, u32)], programs: &[Option<Vec<BankRegion>>]) -> Vec<u8> {
+    let reference = |kind: u16, to: u32| {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend([0, 0]);
+        out.extend(to.to_le_bytes());
+        out
+    };
     let mut table = (waves.len() as u32).to_le_bytes().to_vec();
     for (w, i) in waves {
         table.extend_from_slice(&w.to_le_bytes());
         table.extend_from_slice(&i.to_le_bytes());
     }
-    let mut payload = vec![0u8; 0x10];
-    payload[..2].copy_from_slice(&0x0100u16.to_le_bytes());
-    put_u32(&mut payload, 4, 0x10);
+    let velocity_region = |r: &BankRegion| {
+        let mut v = r.wave.to_le_bytes().to_vec();
+        v.extend(0x21Fu32.to_le_bytes());
+        v.extend([60, 0, 0, 0, r.volume, 0, 0, 0, 64, 0, 0, 0]);
+        v.extend(r.pitch.to_le_bytes());
+        v.extend([0, r.group, 0, 0]);
+        // the envelope: a reference without a kind after these words, its values after that
+        v.extend(32u32.to_le_bytes());
+        v.extend(reference(0, 8));
+        v.extend([127, 126, 125, 0, 124, 0, 0, 0]);
+        v
+    };
+    let instruments: Vec<(u16, Vec<u8>)> = programs
+        .iter()
+        .map(|p| {
+            let Some(regions) = p else {
+                return (0x5903, Vec::new());
+            };
+            let keys: Vec<(u16, Vec<u8>)> = regions
+                .iter()
+                .map(|r| {
+                    // a table of one for every velocity
+                    let mut k = reference(0x6000, 8);
+                    k.extend(reference(0x5902, 8));
+                    k.extend(velocity_region(r));
+                    (0x5901, k)
+                })
+                .collect();
+            let mut out = reference(0x6001, 8);
+            out.extend((regions.len() as u32).to_le_bytes());
+            out.extend(regions.iter().map(|r| r.upto));
+            out.resize(out.len().div_ceil(4) * 4, 0);
+            // the references count from the table, which starts 8 bytes in
+            let bounds = out.len() - 8 - 4;
+            let refs = ref_table(&keys);
+            for (i, _) in keys.iter().enumerate() {
+                let to = u32::from_le_bytes(refs[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+                out.extend(reference(0x5901, to + bounds as u32));
+            }
+            out.extend_from_slice(&refs[4 + 8 * keys.len()..]);
+            (0x5900, out)
+        })
+        .collect();
+    let mut programs = ref_table(&instruments);
+    for (i, (kind, _)) in instruments.iter().enumerate() {
+        if *kind == 0x5903 {
+            put_u32(&mut programs, 8 + 8 * i, u32::MAX);
+        }
+    }
+    let mut payload = reference(0x0100, 0x10);
+    payload.extend(reference(0x0101, 0x10 + table.len() as u32));
     payload.extend(table);
+    payload.extend(programs);
     container(
-        magic,
+        b"CBNK",
         0x0100_0000,
-        &[(kind, named_block(b"INFO", 8, &payload))],
+        &[(0x5800, named_block(b"INFO", 8, &payload))],
     )
+}
+
+/// A CSEQ of the command stream `stream` with `labels` (name, place), in the order given by name.
+pub fn cseq_bytes(stream: &[u8], labels: &[(&str, u32)]) -> Vec<u8> {
+    let mut sorted = labels.to_vec();
+    sorted.sort();
+    let entries: Vec<(u16, Vec<u8>)> = sorted
+        .iter()
+        .map(|(name, at)| {
+            let mut e = 0x1F00u32.to_le_bytes().to_vec();
+            e.extend(at.to_le_bytes());
+            e.extend((name.len() as u32).to_le_bytes());
+            e.extend(name.as_bytes());
+            e.push(0);
+            (0x5100, e)
+        })
+        .collect();
+    container(
+        b"CSEQ",
+        0x0101_0000,
+        &[
+            (0x5000, named_block(b"DATA", 8, stream)),
+            (0x5001, named_block(b"LABL", 8, &ref_table(&entries))),
+        ],
+    )
+}
+
+/// The sequence of the synthetic archive: a tempo, a program, two notes, a jump back.
+pub fn sample_sequence() -> Vec<u8> {
+    let stream = [
+        0xC1, 100, 0xFF, // a sound of its own before the archive's
+        0xE1, 0, 120, 0x81, 0, 60, 100, 48, 64, 90, 48, 0x89, 0, 0, 8, 0xFF,
+    ];
+    cseq_bytes(&stream, &[("SE_OTHER", 0), ("SE_SEQ", 3)])
 }
 
 /// The parts of a synthetic sound archive.
@@ -387,7 +495,7 @@ pub struct ArchiveSpec {
     pub extra_sounds: usize,
 }
 
-/// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
+/// A sound archive: a sequence "SE_SEQ" ([`sample_sequence`]) playing bank "BANK_A" (wave archive 0), a wave sound
 /// "SE_WAVE" playing wave 0 of wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`,
 /// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (waves 1 and 0) of the same CWSD,
 /// group "GROUP_A" embedding wave archives 0
@@ -428,6 +536,8 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         top.push(extra);
     }
     top.push(&group_b);
+    let sequence = sample_sequence();
+    top.push(&sequence);
     let (payload, at) = pack(&top);
     // where warc 0 lies inside the group, from FILE + 8
     let inner = crate::csar::test_group_offsets(&group);
@@ -459,7 +569,9 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         files.push(file_entry(Some((at[3 + i], extra.len()))));
     }
     let group_b_file = files.len() as u32;
-    files.push(file_entry(Some((at[top.len() - 1], group_b.len()))));
+    files.push(file_entry(Some((at[top.len() - 2], group_b.len()))));
+    let sequence_file = files.len() as u32;
+    files.push(file_entry(Some((at[top.len() - 1], sequence.len()))));
     // file, kind, name, player, volume, priority; flags: name, pan, priority and actor player
     let sound = |(file, kind, name, player, volume, priority): (u32, u16, u32, u32, u8, u8),
                  detail: Vec<u8>|
@@ -478,15 +590,20 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         (0x2200, e)
     };
     let seq_detail = {
-        let mut d = vec![0u8; 8];
+        // its banks' table, the tracks, the flags, where it starts, the priority
+        let mut d = vec![0u8; 24];
         d[..2].copy_from_slice(&0x0100u16.to_le_bytes());
-        put_u32(&mut d, 4, 8);
+        put_u32(&mut d, 4, 24);
+        put_u32(&mut d, 8, 1);
+        put_u32(&mut d, 12, 3);
+        put_u32(&mut d, 16, 3);
+        d[20] = 64;
         d.extend_from_slice(&1u32.to_le_bytes());
         d.extend_from_slice(&0x0300_0000u32.to_le_bytes());
         d
     };
     let mut sounds = vec![
-        sound((0x0400_0000, 0x2203, 0, 0, 100, 64), seq_detail),
+        sound((sequence_file, 0x2203, 0, 0, 100, 64), seq_detail),
         sound((2, 0x2202, 2, 0, 96, 64), wave_sound(0)),
         sound((5, 0x2201, 4, 1, 127, 32), vec![0u8; 8]),
         sound((2, 0x2202, 7, 0, 110, 70), wave_sound(2)),
@@ -623,6 +740,19 @@ pub fn sample_project() -> tempfile::TempDir {
     );
     write("0000/romfs/notes.txt", b"x");
     dir
+}
+
+/// Two videos of [`sample_project`]'s RomFS once [`add_videos`] put them there: one with sound,
+/// under a name that says nothing, and one without.
+pub const VIDEO: &str = "0000/romfs/Movie/fs1.dat";
+pub const SILENT_VIDEO: &str = "0000/romfs/Movie/intro.moflex";
+
+/// Puts [`VIDEO`] and [`SILENT_VIDEO`] into the project at `root`.
+pub fn add_videos(root: &std::path::Path) {
+    let movie = root.join(VIDEO);
+    std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+    std::fs::write(movie, moflex_bytes(true)).unwrap();
+    std::fs::write(root.join(SILENT_VIDEO), moflex_bytes(false)).unwrap();
 }
 
 /// Runs `f` on copies of `b` with every 4-byte field in `range` set to values that break sizes
@@ -1062,4 +1192,151 @@ pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
     std::fs::create_dir_all(full.parent().unwrap()).unwrap();
     std::fs::write(full, cpk).unwrap();
     dir
+}
+
+/// Bits, the highest of each byte first.
+#[derive(Default)]
+struct BitSink {
+    bytes: Vec<u8>,
+    left: u32,
+}
+
+impl BitSink {
+    fn put(&mut self, value: u64, bits: u32) {
+        for i in (0..bits).rev() {
+            if self.left == 0 {
+                self.bytes.push(0);
+                self.left = 8;
+            }
+            self.left -= 1;
+            *self.bytes.last_mut().unwrap() |= ((value >> i & 1) as u8) << self.left;
+        }
+    }
+    /// A small number behind as many zeros as its length says.
+    fn small(&mut self, value: u64) {
+        let n = if value < 2 { 0 } else { value.ilog2() };
+        self.put(1, n + 1);
+        self.put(value, n + 1);
+    }
+}
+
+/// A MOFLEX of 20 pictures of 400 x 240 for two eyes (`5000 + i` bytes `i` each, 33.4 ms a pair):
+/// with `sound` a tone and a silent channel of IMA-ADPCM in packets as long as they need, else
+/// without sound in packets of 4096 bytes.
+pub fn moflex_bytes(sound: bool) -> Vec<u8> {
+    moflex_with(sound.then_some(1))
+}
+
+/// [`moflex_bytes`] with sound in `codec` (the bytes stay IMA-ADPCM), or without.
+pub fn moflex_with(codec: Option<u8>) -> Vec<u8> {
+    use crate::ima::State;
+    const PACKET: usize = 4096;
+    let sound = codec.is_some();
+    let mut list = vec![3, 13, 0, 0, 0, 60, 0, 1, 1, 0x90, 0, 240, 1, 1, 0];
+    if let Some(codec) = codec {
+        list.extend_from_slice(&[2, 6, 1, codec, 0, 0x7F, 0xD7, 1]);
+    }
+    list.extend_from_slice(&[0, 0]);
+    // the frames in the order of their times: stream, key frame, time, bytes
+    let mut frames: Vec<(u8, bool, i64, Vec<u8>)> = (0..20u8)
+        .map(|i| {
+            let bytes = vec![i; 5000 + usize::from(i)];
+            (0, i < 1, 33_400 * i64::from(i / 2), bytes)
+        })
+        .collect();
+    if sound {
+        let channels = [tone(10_240, 32_728, 440.0, 9000.0), vec![0; 10_240]];
+        let mut states = [State::default(); 2];
+        for f in 0..10 {
+            let mut bytes: Vec<u8> = states
+                .iter()
+                .flat_map(|s| [s.step as u16, s.sample as i16 as u16])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            for block in 0..4 {
+                for (c, state) in states.iter_mut().enumerate() {
+                    let from = 1024 * f + 256 * block;
+                    let mut nibble = |want: i16| {
+                        let far = |n: u8| {
+                            let mut s = *state;
+                            i32::from(s.next_added(n)).abs_diff(want.into())
+                        };
+                        let best = (0..16).min_by_key(|&n| far(n)).unwrap();
+                        state.next_added(best);
+                        best
+                    };
+                    bytes.extend(
+                        channels[c][from..from + 256]
+                            .chunks_exact(2)
+                            .map(|p| nibble(p[0]) | nibble(p[1]) << 4),
+                    );
+                }
+            }
+            frames.push((1, true, f as i64 * 1024 * 1_000_000 / 32_728, bytes));
+        }
+        frames.sort_by_key(|f| f.2);
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut time = 0;
+    let begin = |out: &mut Vec<u8>, at: Option<i64>| {
+        let start = out.len();
+        if let Some(at) = at {
+            let word = (at as u64).to_be_bytes();
+            let sum = word
+                .chunks_exact(2)
+                .fold(0xAAAA, |s, w| s ^ u16::from_be_bytes([w[0], w[1]]));
+            out.extend_from_slice(b"L2");
+            out.extend_from_slice(&sum.to_be_bytes());
+            out.extend_from_slice(&word);
+            out.extend_from_slice(&(PACKET as u16 - 1).to_be_bytes());
+            out.extend_from_slice(&list);
+        }
+        out.push(8 | u8::from(sound));
+        start
+    };
+    let end = |out: &mut Vec<u8>, start: usize| {
+        if out.len() < start + PACKET {
+            out.push(0);
+            if !sound {
+                // what is left holds old bytes
+                out.resize(start + PACKET, 0x55);
+            }
+        }
+    };
+    for (i, (stream, key, at, bytes)) in frames.iter().enumerate() {
+        if i == 0 {
+            time = 1;
+            start = begin(&mut out, Some(time));
+        } else if i % 8 == 0 {
+            end(&mut out, start);
+            time = at + 40;
+            start = begin(&mut out, Some(time));
+        }
+        let mut left = &bytes[..];
+        while !left.is_empty() {
+            let room = (start + PACKET).saturating_sub(out.len() + 12);
+            if room < 16 {
+                end(&mut out, start);
+                start = begin(&mut out, None);
+                continue;
+            }
+            let (piece, rest) = left.split_at(left.len().min(room));
+            left = rest;
+            let mut head = BitSink::default();
+            head.small(u64::from(*stream));
+            head.put(u64::from(rest.is_empty()), 1);
+            if rest.is_empty() {
+                head.small(u64::from(!key));
+                head.put(u64::from(*at < time), 1);
+                head.put(1, 1);
+                head.put(at.abs_diff(time), 28);
+            }
+            head.put(piece.len() as u64 - 1, 13);
+            out.extend_from_slice(&head.bytes);
+            out.extend_from_slice(piece);
+        }
+    }
+    end(&mut out, start);
+    out
 }

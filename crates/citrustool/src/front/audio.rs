@@ -24,6 +24,7 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::WaveArchive => "Wave archive",
         Holder::CriBank => "Wave bank",
         Holder::CriCue => "Cue sheet",
+        Holder::Video => "Video",
     }
 }
 

@@ -1,0 +1,243 @@
+//! Listings of what sequences play and of the instruments they play with: a loose BCSEQ or
+//! BCBNK, or a sequence sound or a bank of a sound archive.
+
+use std::collections::HashMap;
+
+use crate::csar::{self, Archive, SoundKind};
+use crate::{AudioError, bank, seq};
+
+/// A listing as front ends show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// "3 tracks, 120 BPM, 214 commands, 96 notes".
+    pub facts: String,
+    pub lines: Vec<String>,
+}
+
+/// A sequence sound or a bank of a sound archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub bank: bool,
+    /// Its facts, or why it does not read.
+    pub facts: Result<String, String>,
+}
+
+/// Whether a file with this start has a listing of its own.
+pub fn is_score(head: &[u8]) -> bool {
+    seq::is_sequence(head) || bank::is_bank(head)
+}
+
+/// The listing of a whole BCSEQ or BCBNK.
+pub fn of_file(b: &[u8]) -> Result<Listing, AudioError> {
+    if bank::is_bank(b) {
+        return Ok(bank_listing(&bank::read(b)?, &HashMap::new()));
+    }
+    let s = seq::read(b)?;
+    let all: Vec<usize> = (0..s.commands.len()).collect();
+    Ok(sequence_listing(&s, &all))
+}
+
+fn sequence_listing(s: &seq::Sequence, commands: &[usize]) -> Listing {
+    let names = s.names();
+    Listing {
+        facts: s.facts(commands),
+        lines: s
+            .rows(commands)
+            .into_iter()
+            .map(|r| s.text(r, &names))
+            .collect(),
+    }
+}
+
+/// `names`: what a wave of a wave archive is called, by the archive's place and its own.
+fn bank_listing(b: &bank::Bank, names: &HashMap<(usize, usize), String>) -> Listing {
+    let name = |warc: u32, i: u32| {
+        let warc = (warc & 0x00FF_FFFF) as usize;
+        names
+            .get(&(warc, i as usize))
+            .cloned()
+            .unwrap_or_else(|| format!("WARC_{warc}/{i:03}"))
+    };
+    Listing {
+        facts: b.facts(),
+        lines: b.lines(&name),
+    }
+}
+
+/// Why a sequence or a bank of the archive has no bytes.
+pub fn missing(a: &Archive) -> AudioError {
+    AudioError::Audio(if a.outside() > 0 {
+        "it lies in a loose group file beside the archive, which is not read yet".into()
+    } else {
+        "the archive has no file for it".into()
+    })
+}
+
+fn bytes<'a>(a: &Archive, b: &'a [u8], file: u32) -> Result<&'a [u8], AudioError> {
+    a.file(b, file)
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| missing(a))
+}
+
+/// What the sequence `file` plays from `start` on.
+pub fn sequence(file: &[u8], start: u32) -> Result<Listing, AudioError> {
+    let s = seq::read(file)?;
+    let commands = s.reached(start);
+    if commands.is_empty() {
+        return Err(AudioError::Audio(
+            "it starts where its sequence has no command".into(),
+        ));
+    }
+    Ok(sequence_listing(&s, &commands))
+}
+
+/// The instruments of the bank `file`; `names` as [`wave_names`] gives them.
+pub fn instruments(
+    file: &[u8],
+    names: &HashMap<(usize, usize), String>,
+) -> Result<Listing, AudioError> {
+    Ok(bank_listing(&bank::read(file)?, names))
+}
+
+/// What each wave of the archive is called, by its wave archive's place and its own.
+pub fn wave_names(a: &Archive, b: &[u8]) -> HashMap<(usize, usize), String> {
+    a.waves(b)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| ((w.archive, w.index), w.name))
+        .collect()
+}
+
+fn named(name: &Option<String>, what: &str, n: usize) -> String {
+    name.clone().unwrap_or_else(|| format!("{what} {n}"))
+}
+
+/// The archive's sequence sounds, then its banks.
+pub fn entries(b: &[u8]) -> Result<Vec<Entry>, AudioError> {
+    let a = csar::read(b)?;
+    // many sounds share one sequence: each is read once
+    let mut read: HashMap<u32, Result<seq::Sequence, String>> = HashMap::new();
+    let mut out = Vec::new();
+    for (n, s) in a.sounds.iter().enumerate() {
+        if s.kind != SoundKind::Sequence {
+            continue;
+        }
+        let sequence = read.entry(s.file).or_insert_with(|| {
+            bytes(&a, b, s.file)
+                .and_then(seq::read)
+                .map_err(|e| e.to_string())
+        });
+        out.push(Entry {
+            name: named(&s.name, "sound", n),
+            bank: false,
+            facts: sequence
+                .as_ref()
+                .map(|q| q.facts(&q.reached(s.start.unwrap_or(0))))
+                .map_err(Clone::clone),
+        });
+    }
+    for (n, x) in a.banks.iter().enumerate() {
+        out.push(Entry {
+            name: named(&x.name, "bank", n),
+            bank: true,
+            facts: bytes(&a, b, x.file)
+                .and_then(bank::read)
+                .map(|k| k.facts())
+                .map_err(|e| e.to_string()),
+        });
+    }
+    Ok(out)
+}
+
+/// The listing of the sequence sound or bank `name` of the sound archive `b`.
+pub fn find(b: &[u8], name: &str) -> Result<Listing, AudioError> {
+    let a = csar::read(b)?;
+    for (n, s) in a.sounds.iter().enumerate() {
+        if s.kind == SoundKind::Sequence && named(&s.name, "sound", n) == name {
+            return sequence(bytes(&a, b, s.file)?, s.start.unwrap_or(0));
+        }
+    }
+    for (n, x) in a.banks.iter().enumerate() {
+        if named(&x.name, "bank", n) == name {
+            return instruments(bytes(&a, b, x.file)?, &wave_names(&a, b));
+        }
+    }
+    Err(AudioError::Audio(format!(
+        "the archive has no sequence sound or bank called {name}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{ArchiveSpec, csar_bytes, cwar_bytes, sample_sequence, tone};
+
+    fn archive() -> Vec<u8> {
+        let wave = crate::cwav::write(
+            0x0201_0000,
+            16_000,
+            &[tone(300, 16_000, 200.0, 9000.0)],
+            None,
+        )
+        .unwrap();
+        let warc = cwar_bytes(&[wave.clone(), wave]);
+        csar_bytes(&ArchiveSpec {
+            wave_archives: vec![warc.clone(), warc],
+            extra_sounds: 0,
+        })
+    }
+
+    #[test]
+    fn a_sound_archive_lists_what_its_sequences_play_and_with_what() {
+        let b = archive();
+        let all = entries(&b).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "SE_SEQ");
+        assert_eq!(
+            all[0].facts.as_deref(),
+            Ok("1 track, 120 BPM, 5 commands, 2 notes")
+        );
+        assert!(all[1].bank);
+        assert_eq!(all[1].facts.as_deref(), Ok("1 program, 1 region, 2 waves"));
+        // the sound's own part, not the sequence's other sound
+        let l = find(&b, "SE_SEQ").unwrap();
+        assert_eq!(
+            l.lines,
+            [
+                "SE_SEQ:",
+                "  0003  tempo 120 BPM",
+                "  0006  program 0",
+                "  0008  note C4, velocity 100, 48 ticks",
+                "  000B  note E4, velocity 90, 48 ticks",
+                "  000E  jump to 0008",
+            ]
+        );
+        let l = find(&b, "BANK_A").unwrap();
+        assert_eq!(l.lines[0], "Program 0:");
+        assert!(l.lines[1].starts_with("  all keys: BANK_A/000, original key C4"));
+        assert!(find(&b, "SE_WAVE").is_err(), "a wave sound has no listing");
+    }
+
+    #[test]
+    fn a_loose_sequence_lists_whole() {
+        let l = of_file(&sample_sequence()).unwrap();
+        assert_eq!(l.lines.len(), 10, "{:?}", l.lines);
+        assert_eq!(l.lines[0], "SE_OTHER:");
+        assert!(of_file(b"CSTM").is_err());
+    }
+
+    #[test]
+    fn a_cut_archive_says_where_its_sequence_is() {
+        let mut b = archive();
+        // the sequence is the archive's last file
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        let all = entries(&b).unwrap();
+        assert_eq!(
+            all[0].facts.as_ref().unwrap_err(),
+            "it lies in a loose group file beside the archive, which is not read yet"
+        );
+        assert!(all[1].facts.is_ok());
+    }
+}

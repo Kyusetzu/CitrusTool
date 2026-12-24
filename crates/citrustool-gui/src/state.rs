@@ -646,10 +646,12 @@ pub struct GuiState {
     pub emitters: Option<crate::model::OpenEmitters>,
     /// The Files view shows a particle file's emitters, not its images.
     pub emitter_tab: bool,
-    /// The Files view shows the icon file's names, not its pictures.
-    pub icon_names: bool,
+    /// What the Files view shows of the icon file.
+    pub icon_tab: crate::texture::IconTab,
     /// The Files view shows the banner's sound, not its model.
     pub banner_sound: bool,
+    /// A sequence's or a bank's view shows its bytes, not its listing.
+    pub score_bytes: bool,
     /// The file views that open in expert, for the session.
     pub expert_views: std::collections::BTreeSet<citrustool::front::path::View>,
     /// The Textures card's fields and results.
@@ -821,8 +823,9 @@ impl GuiState {
             shader_counts: Default::default(),
             emitters: None,
             emitter_tab: false,
-            icon_names: false,
+            icon_tab: crate::texture::IconTab::default(),
             banner_sound: false,
+            score_bytes: false,
             expert_views: std::collections::BTreeSet::new(),
             texture_card: Default::default(),
             texture_job: false,

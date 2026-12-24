@@ -13,6 +13,7 @@ use citrustool_audio::edit::{self, Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter, ImportReport};
 use citrustool_audio::inspect::{Levels, Section, StreamFacts};
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
+use citrustool_audio::score::Listing;
 use citrustool_audio::spectrum::Spectrogram;
 use citrustool_audio::wav::Audio;
 
@@ -168,6 +169,8 @@ pub struct OpenAudio {
     pub facts: Option<StreamFacts>,
     /// A stream's or a wave's sections, regions and first bytes (read with `facts`).
     pub file: Option<FileFacts>,
+    /// A video's pictures, one line for each of its streams.
+    pub pictures: Vec<String>,
     /// The expert's "Snap to block": a loop start moved by hand lands on a block.
     pub snap: bool,
     /// The spectrogram of the selected item, running or done.
@@ -246,7 +249,15 @@ pub struct AudioPane {
     stream_users: Option<Arc<Mutex<Option<StreamUsers>>>>,
     /// How an item is decoded ([`AudioProject::pcm`]; tests put in their own).
     pub decoder: Decoder,
+    /// The sequence or bank last listed: its path, when it was changed, the listing.
+    score: Option<Score>,
 }
+
+type Score = (
+    String,
+    Option<std::time::SystemTime>,
+    Result<Listing, String>,
+);
 
 /// Decodes an item's samples as the file holds them now.
 pub type Decoder = fn(&AudioProject, &AudioItem) -> Result<Vec<Vec<i16>>, String>;
@@ -271,6 +282,7 @@ impl AudioPane {
             log_scale: true,
             stream_users: None,
             decoder: decode,
+            score: None,
         })
     }
 
@@ -280,6 +292,24 @@ impl AudioPane {
         std::fs::metadata(self.project.join(file))
             .and_then(|m| m.modified())
             .ok()
+    }
+
+    /// The listing of the BCSEQ or BCBNK at `path`, read again when it changed on disk.
+    pub fn score(&mut self, path: &str) -> &Result<Listing, String> {
+        let stamp = self.stamp(path);
+        let kept = self
+            .score
+            .take()
+            .filter(|(p, s, _)| p == path && *s == stamp);
+        let score = kept.unwrap_or_else(|| {
+            let listing = self
+                .audio
+                .bytes(path)
+                .and_then(|b| citrustool_audio::score::of_file(&b))
+                .map_err(|e| e.to_string());
+            (path.to_string(), stamp, listing)
+        });
+        &self.score.insert(score).2
     }
 
     /// Shows the file at `path`, read again when it changed on disk.
@@ -306,6 +336,10 @@ impl AudioPane {
                     .as_deref()
                     .and_then(citrustool_audio::inspect::stream_facts);
                 let file = bytes.as_deref().map(FileFacts::of);
+                let pictures = (bytes.as_deref())
+                    .filter(|_| holder == Holder::Video)
+                    .and_then(|b| citrustool_audio::moflex::read(b).ok())
+                    .map_or_else(Vec::new, |m| m.pictures());
                 let mut open = OpenAudio {
                     path: path.to_string(),
                     holder,
@@ -331,6 +365,7 @@ impl AudioPane {
                     source_wave: None,
                     facts,
                     file,
+                    pictures,
                     snap: false,
                     spectrum: None,
                     played: None,

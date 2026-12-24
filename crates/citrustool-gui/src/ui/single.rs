@@ -302,6 +302,13 @@ fn simple(
         Some(node) if !node.dir && is_audio(&node.path) => {
             super::audio::pane(ui, p, state, &node.path)
         }
+        Some(node) if !node.dir && is_score(node) => {
+            let tabs = [(false, "Listing"), (true, "Bytes")];
+            widgets::segmented(ui, &t, &tabs, &mut state.score_bytes);
+            ui.add_space(4.0);
+            // its bytes show as any file's that no tool reads
+            !state.score_bytes && super::audio::score_pane(ui, p, state, &node.path)
+        }
         Some(node) if !node.dir => super::text::pane(ui, p, state, &node.path),
         _ => false,
     };
@@ -367,6 +374,18 @@ fn is_ptcl(node: &FileNode) -> bool {
     }
 }
 
+/// Whether the file is a sequence or a bank: its listing shows, and its bytes.
+fn is_score(node: &FileNode) -> bool {
+    node.kind
+        .as_ref()
+        .is_some_and(|k| matches!(k.format, "BCSEQ" | "BCBNK"))
+}
+
+/// Whether the file is a video: its simple view is all there is.
+fn is_video(node: &FileNode) -> bool {
+    node.kind.as_ref().is_some_and(|k| k.format == "MOFLEX")
+}
+
 /// The tool whose pane shows `node`: the same decisions, in the same order, as [`simple`]
 /// makes. Of the sub-tabs only the archive's (text or images) changes the tool; the others
 /// pick the expert view ([`mode_of`]).
@@ -405,7 +424,7 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         View::Model
     } else if texture {
         View::Texture
-    } else if audio {
+    } else if audio || is_score(node) {
         View::Audio
     } else if text.is_some_and(|t| t.entry(path).is_some()) {
         View::Text
@@ -497,7 +516,7 @@ pub(super) fn mode_of(
                 })
             }
         }
-        View::Audio => Some(View::Audio),
+        View::Audio => (!is_score(node) && !is_video(node)).then_some(View::Audio),
         View::Plain | View::Bytes | View::Code => None,
     };
     // a file its tool cannot read shows why in the simple view

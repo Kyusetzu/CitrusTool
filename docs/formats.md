@@ -29,9 +29,10 @@ A file type you need is missing? [Ask for it](#asking-for-a-file-type).
 | CRR | `.crr` | Show, verify | | |
 | Game code | ExeFS `.code`, `code.bin` | Decompress (BLZ) | ARM ELF for Ghidra | |
 | Code modules (CRO) | `.cro` | | ARM ELF for Ghidra | |
+| Names of the game's own functions (CRS) | `static.crs` | | As symbols in the ELF of the game code | |
 | Homebrew | `.elf` | | | New CXI project from an ELF, built as CIA |
 | Mods | | | LayeredFS folder for Luma3DS or AzaharPlus | Only the changed files |
-| Icon and names (SMDH) | `icon.bin` | Icon, names in every language | PNG | Icon, names |
+| Icon and names (SMDH) | `icon.bin` | Icon, names in every language, age ratings, regions and flags | PNG | Icon, names, ratings, regions, flags |
 | Banner (CBMD) | `banner.bin` | Model, textures, sound | Like models, textures, sound | Textures, sound |
 | Seed database | `seeddb.bin` | Seeds for seed-encrypted titles | | |
 
@@ -82,6 +83,7 @@ All 14 PICA200 pixel formats, ETC1 and ETC1A4 included (encoded by CitrusTool it
 | GF textures | Inside the GARC archives and model packs of Pokémon Sun/Moon, Ultra Sun/Moon | Every mip level | PNG | PNG of the same size |
 | Layouts BCLYT, BCLAN | `.bclyt`, `.bclan` in a DARC, SARC, NARC or an archive inside one, the e-manual (`.bcma`) included | Both screens drawn, animations played | PNG | Pane positions, sizes, colours, visibility |
 | Fonts | `.bcfnt`, packed `.bcfnz` | Glyph sheets, glyph widths | PNG | Glyph sheets as PNG (not in packed fonts) |
+| Archive fonts (BCFNA) | `.bcfna`, inside archives too | Glyph sheets, glyph widths | PNG | |
 | Particle images | Effect files | Images | PNG | PNG |
 | Raw images, save icon | | Image | PNG | PNG (packed ones are read only) |
 | Animal Crossing: New Leaf patterns | Pattern files | With the game's colour table | PNG | PNG |
@@ -94,7 +96,9 @@ A whole folder of textures can be exported to PNGs and imported back in one go, 
 |---|---|---|---|---|
 | BCSTM (streams) | `.bcstm` | Play, waveform, loop points | WAV | WAV, FLAC, OGG or MP3, with trim, volume and loop, the IMA-ADPCM songs of Mario Golf: World Tour and Mario Tennis Open included (not into streams with regions) |
 | BCWAV, BCWAR | `.bcwav`, `.bcwar` | Play | WAV | Same import as above |
-| BCSAR (sound archive) | `.bcsar` | Sounds, groups, play each | WAV | Same import as above |
+| BCSAR (sound archive) | `.bcsar` | Sounds, groups, play each | WAV | Same import as above (not in archives that go on in loose group files, as Mario Kart 7's) |
+| Sequences and instruments (BCSEQ, BCBNK) | `.bcseq`, `.bcbnk`, usually inside a BCSAR | What a sequence plays, command by command; the waves, keys and envelopes of a bank | | |
+| Videos (MOFLEX) | `.moflex`, Mario Sports Superstars `fs1.dat` and so on | Picture size, rate, length, 3D; the sound plays where it is IMA-ADPCM (not in FastAudio, as in Mario & Luigi: Paper Jam) | Sound as WAV | |
 | CRI HCA, ADX | `.hca`, `.adx` | Play | WAV | Same import as above |
 | CRI AWB, ACB | `.awb`, `.acb` (usually inside CPK) | Wave banks and cue sheets with cue names | WAV | Same import; the cue sheet is updated with its bank |
 

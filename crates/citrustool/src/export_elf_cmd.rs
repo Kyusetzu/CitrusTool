@@ -127,8 +127,13 @@ pub(crate) fn export_elf_text(
             )?
         }
     };
+    let names = match summary.names {
+        0 => String::new(),
+        1 => ", 1 name from static.crs".to_string(),
+        n => format!(", {n} names from static.crs"),
+    };
     Ok(format!(
-        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}\n",
+        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}{names}\n",
         output.display(),
         summary.bytes,
         summary.text,

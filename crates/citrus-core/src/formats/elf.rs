@@ -10,6 +10,7 @@ const PAGE: u64 = 0x1000;
 const EHDR_LEN: usize = 52;
 const PHDR_LEN: usize = 32;
 const SHDR_LEN: usize = 40;
+const SYM_LEN: usize = 16;
 /// Where the code starts in the ELF file (page-aligned, so segment offsets match vaddrs mod 0x1000).
 const CODE_OFFSET: u64 = PAGE;
 const EM_ARM: u16 = 40;
@@ -22,6 +23,13 @@ fn bad() -> FormatError {
 
 fn to_u32(value: u64) -> Result<u32, FormatError> {
     u32::try_from(value).map_err(|_| bad())
+}
+
+/// A name for a place in the code: Thumb functions have the lowest bit of their address set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub address: u32,
 }
 
 /// One loadable part of the code: where it lies in `code.bin` and in memory.
@@ -41,6 +49,16 @@ struct Part {
 /// segments (text R+X, rodata R, data R+W with BSS), entry at the text address, and the
 /// sections `.text`, `.rodata`, `.data`, `.bss` and `.shstrtab`.
 pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, FormatError> {
+    build_arm_elf_named(code, exheader, &[])
+}
+
+/// Like [`build_arm_elf`], with `symbols` in a symbol table (`.symtab` and `.strtab`): functions
+/// in the text, objects elsewhere. Those outside the code set are left out.
+pub fn build_arm_elf_named(
+    code: &[u8],
+    exheader: &ExHeader,
+    symbols: &[Symbol],
+) -> Result<Vec<u8>, FormatError> {
     let (text, rodata, data) = (exheader.text, exheader.rodata, exheader.data);
     let pages = |n: u32| u64::from(n).checked_mul(PAGE).ok_or_else(bad);
     let rodata_offset = pages(text.pages)?;
@@ -114,13 +132,43 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
     let names: Vec<u32> = parts.iter().map(|p| name_at(p.name)).collect();
     let bss_name = name_at(".bss");
     let shstrtab_name = name_at(".shstrtab");
+    // an ELF without names has no table for them
+    let table_names = (!symbols.is_empty()).then(|| (name_at(".symtab"), name_at(".strtab")));
+    // the sections a name can lie in, by number: text, rodata, data, bss
+    let spans = [
+        (text.address, text.size, 1u16),
+        (rodata.address, rodata.size, 2),
+        (data.address, data.size, 3),
+        (bss_address, exheader.bss_size, 4),
+    ];
+    let mut symtab = vec![0u8; if symbols.is_empty() { 0 } else { SYM_LEN }];
+    let mut strtab = vec![0u8; symtab.len().min(1)];
+    for s in symbols {
+        // the end of a part has names of its own
+        let within = |&(from, size, _): &(u32, u32, u16)| {
+            s.address >= from && u64::from(s.address) <= u64::from(from) + u64::from(size)
+        };
+        let Some(&(.., section)) = spans.iter().find(|p| within(p)) else {
+            continue;
+        };
+        symtab.extend_from_slice(&to_u32(strtab.len() as u64)?.to_le_bytes());
+        symtab.extend_from_slice(&s.address.to_le_bytes());
+        symtab.extend_from_slice(&[0; 4]);
+        // global; a function or an object
+        symtab.extend_from_slice(&[if section == 1 { 0x12 } else { 0x11 }, 0]);
+        symtab.extend_from_slice(&section.to_le_bytes());
+        strtab.extend_from_slice(s.name.as_bytes());
+        strtab.push(0);
+    }
 
     let code_end = CODE_OFFSET.checked_add(code.len() as u64).ok_or_else(bad)?;
     let shstrtab_offset = to_u32(code_end)?;
-    let shoff = to_u32((code_end + shstrtab.len() as u64).next_multiple_of(4))?;
+    let symtab_offset = to_u32((code_end + shstrtab.len() as u64).next_multiple_of(4))?;
+    let strtab_offset = to_u32(u64::from(symtab_offset) + symtab.len() as u64)?;
+    let shoff = to_u32((u64::from(strtab_offset) + strtab.len() as u64).next_multiple_of(4))?;
     let file_offset = |part: &Part| to_u32(CODE_OFFSET + part.code_offset);
 
-    let mut elf = Vec::with_capacity(shoff as usize + 6 * SHDR_LEN);
+    let mut elf = Vec::with_capacity(shoff as usize + 8 * SHDR_LEN);
     elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0]);
     elf.resize(16, 0);
     let put16 = |elf: &mut Vec<u8>, v: u16| elf.extend_from_slice(&v.to_le_bytes());
@@ -136,7 +184,7 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
     put16(&mut elf, PHDR_LEN as u16);
     put16(&mut elf, parts.len() as u16);
     put16(&mut elf, SHDR_LEN as u16);
-    put16(&mut elf, 6);
+    put16(&mut elf, if table_names.is_some() { 8 } else { 6 });
     put16(&mut elf, 5);
     for part in &parts {
         for value in [
@@ -155,6 +203,9 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
     elf.resize(CODE_OFFSET as usize, 0);
     elf.extend_from_slice(code);
     elf.extend_from_slice(&shstrtab);
+    elf.resize(symtab_offset as usize, 0);
+    elf.extend_from_slice(&symtab);
+    elf.extend_from_slice(&strtab);
     elf.resize(shoff as usize, 0);
 
     let section = |elf: &mut Vec<u8>, fields: [u32; 10]| {
@@ -208,6 +259,29 @@ pub fn build_arm_elf(code: &[u8], exheader: &ExHeader) -> Result<Vec<u8>, Format
             0,
         ],
     );
+    if let Some((symtab_name, strtab_name)) = table_names {
+        let (symbols, names) = (symtab.len() as u32, strtab.len() as u32);
+        // SHT_SYMTAB: its names are in section 7, the globals start at 1
+        section(
+            &mut elf,
+            [
+                symtab_name,
+                2,
+                0,
+                0,
+                symtab_offset,
+                symbols,
+                7,
+                1,
+                4,
+                SYM_LEN as u32,
+            ],
+        );
+        section(
+            &mut elf,
+            [strtab_name, 3, 0, 0, strtab_offset, names, 0, 0, 1, 0],
+        );
+    }
     Ok(elf)
 }
 
@@ -490,6 +564,52 @@ mod tests {
         assert_eq!(u16_at(&elf, 0x12), 40);
         assert_eq!(u32_at(&elf, 0x18), 0x100000);
         assert_eq!(u32_at(&elf, 0x24), 0x0500_0000);
+    }
+
+    #[test]
+    fn names_go_into_a_symbol_table() {
+        let named = |name: &str, address| Symbol {
+            name: name.to_string(),
+            address,
+        };
+        let symbols = [
+            named("arm", 0x10_0010),
+            named("thumb", 0x10_0021),
+            named("table", 0x10_2004),
+            named("value", 0x10_3008),
+            named("empty", 0x10_3018),
+            named("nowhere", 0x20_0000),
+        ];
+        let plain = build_arm_elf(&code(), &exheader()).unwrap();
+        let elf = build_arm_elf_named(&code(), &exheader(), &symbols).unwrap();
+        assert_eq!(segments(&elf), segments(&plain));
+        let sections = u32_at(&elf, 0x20) as usize;
+        assert_eq!((u16_at(&elf, 0x30), u16_at(&elf, 0x32)), (8, 5));
+        let (table, text) = (sections + 6 * 40, sections + 7 * 40);
+        assert_eq!((u32_at(&elf, table + 4), u32_at(&elf, table + 24)), (2, 7));
+        let (from, size) = (u32_at(&elf, table + 16) as usize, u32_at(&elf, table + 20));
+        let names = u32_at(&elf, text + 16) as usize;
+        let got: Vec<(String, u32, u8, u16)> = (1..size as usize / 16)
+            .map(|i| {
+                let at = from + 16 * i;
+                let name = names + u32_at(&elf, at) as usize;
+                let end = name + elf[name..].iter().position(|&b| b == 0).unwrap();
+                (
+                    String::from_utf8(elf[name..end].to_vec()).unwrap(),
+                    u32_at(&elf, at + 4),
+                    elf[at + 12],
+                    u16_at(&elf, at + 14),
+                )
+            })
+            .collect();
+        let want = [
+            ("arm", 0x10_0010, 0x12, 1),
+            ("thumb", 0x10_0021, 0x12, 1),
+            ("table", 0x10_2004, 0x11, 2),
+            ("value", 0x10_3008, 0x11, 3),
+            ("empty", 0x10_3018, 0x11, 4),
+        ];
+        assert_eq!(got, want.map(|(n, a, i, s)| (n.to_string(), a, i, s)));
     }
 
     #[test]

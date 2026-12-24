@@ -6,10 +6,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
+use citrustool_audio::csar;
 use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
 
-use citrustool_audio::project::{Others, Placement, Target};
+use citrustool_audio::moflex;
+use citrustool_audio::project::{Holder, Others, Placement, Target};
+use citrustool_audio::score;
 
 use crate::front::audio::{
     export_summary, holder_word, import_summary, open, parse_range, tracks_line,
@@ -27,7 +30,12 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
     let mut out = String::new();
     match file {
         Some(file) => {
-            let items = project.items(file)?;
+            let (holder, bytes, items) = project.read_items(file)?;
+            if holder == Holder::Video {
+                for line in moflex::read(&bytes)?.pictures() {
+                    out.push_str(&format!("{:<40} {line}\n", "pictures"));
+                }
+            }
             for i in &items {
                 out.push_str(&format!("{:<40} {}", i.name, i.facts()));
                 if let Some(line) = tracks_line(&i.tracks, &i.track_volumes) {
@@ -44,6 +52,13 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
                 out.push('\n');
             }
             out.push_str(&format!("{}\n", count(items.len(), "item", "items")));
+            let outside = csar::read(&bytes).map_or(0, |a| a.outside());
+            if outside > 0 {
+                out.push_str(&format!(
+                    "{} in loose group files beside the archive, not read yet: its waves can be exported, not replaced\n",
+                    count(outside, "file more", "files more")
+                ));
+            }
         }
         None => {
             let files = project.files();
@@ -66,6 +81,50 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
 
 pub fn run_list(dir: &Path, file: Option<&str>) -> Result<()> {
     print(list_audio(dir, file)?)
+}
+
+/// What the sequence `target` plays or the instruments of the bank `target`: a file of its own,
+/// or PATH#NAME in a sound archive. A sound archive alone lists its sequences and banks.
+pub fn show_audio(dir: &Path, target: &str) -> Result<String> {
+    let project = open(dir)?;
+    let (path, name) = match target.split_once('#') {
+        Some((path, name)) => (path, Some(name)),
+        None => (target, None),
+    };
+    let bytes = project.bytes(path)?;
+    let archive = bytes.starts_with(b"CSAR");
+    let listing = match name {
+        Some(name) if archive => score::find(&bytes, name)?,
+        Some(_) => bail!("{path} is not a sound archive, so it has no {target}"),
+        None if archive => {
+            let entries = score::entries(&bytes)?;
+            let mut out = String::new();
+            for e in &entries {
+                let kind = if e.bank { "Bank" } else { "Sequence" };
+                let facts = match &e.facts {
+                    Ok(facts) => facts.clone(),
+                    Err(why) => format!("not read: {why}"),
+                };
+                out.push_str(&format!("{kind:<9} {:<32} {facts}\n", e.name));
+            }
+            let banks = entries.iter().filter(|e| e.bank).count();
+            out.push_str(&format!(
+                "{}, {}\n",
+                count(entries.len() - banks, "sequence", "sequences"),
+                count(banks, "bank", "banks")
+            ));
+            return Ok(out);
+        }
+        None if score::is_score(&bytes) => score::of_file(&bytes)?,
+        None => bail!("{path} is neither a sequence, a bank nor a sound archive"),
+    };
+    let mut out = listing.lines.join("\n");
+    out.push_str(&format!("\n{}\n", listing.facts));
+    Ok(out)
+}
+
+pub fn run_show(dir: &Path, target: &str) -> Result<()> {
+    print(show_audio(dir, target)?)
 }
 
 /// What an export takes.
@@ -274,6 +333,62 @@ mod tests {
         let waves = list_audio(dir.path(), Some(ARCHIVE)).unwrap();
         assert!(waves.contains("BANK_A/000"), "{waves}");
         assert!(waves.contains("used by BANK_A, SE_SEQ"), "{waves}");
+    }
+
+    #[test]
+    fn a_video_lists_its_pictures_and_its_sound() {
+        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos};
+        let dir = sample_project();
+        add_videos(dir.path());
+        let files = list_audio(dir.path(), None).unwrap();
+        assert!(
+            files.contains("Video          0000/romfs/Movie/fs1.dat"),
+            "{files}"
+        );
+        let one = list_audio(dir.path(), Some(VIDEO)).unwrap();
+        let lines: Vec<String> = (one.lines())
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "pictures 400 x 240, 29.9 pictures a second, 0.3 s, 3D, left eye first",
+                "fs1 IMA-ADPCM · 2 channels · 32,728 Hz · 0.3 s",
+                "1 item"
+            ]
+        );
+        let silent = list_audio(dir.path(), Some(SILENT_VIDEO)).unwrap();
+        assert!(silent.ends_with("0 items\n"), "{silent}");
+    }
+
+    #[test]
+    fn show_lists_sequences_and_banks() {
+        let dir = sample_project();
+        let all = show_audio(dir.path(), ARCHIVE).unwrap();
+        assert!(
+            all.contains("Sequence  SE_SEQ") && all.contains("1 track, 120 BPM"),
+            "{all}"
+        );
+        assert!(all.ends_with("1 sequence, 1 bank\n"), "{all}");
+        let one = show_audio(dir.path(), &format!("{ARCHIVE}#SE_SEQ")).unwrap();
+        assert!(one.contains("  0003  tempo 120 BPM\n"), "{one}");
+        let bank = show_audio(dir.path(), &format!("{ARCHIVE}#BANK_A")).unwrap();
+        assert!(bank.contains("all keys: BANK_A/000"), "{bank}");
+        assert!(show_audio(dir.path(), &format!("{ARCHIVE}#NOTHING")).is_err());
+        assert!(show_audio(dir.path(), STREAM).is_err());
+        // a sequence in a file of its own
+        let own = "0000/romfs/Sound/own.bcseq";
+        std::fs::write(
+            dir.path().join(own),
+            citrustool_audio::testing::sample_sequence(),
+        )
+        .unwrap();
+        let own = show_audio(dir.path(), own).unwrap();
+        assert!(
+            own.starts_with("SE_OTHER:\n") && own.ends_with("8 commands, 2 notes\n"),
+            "{own}"
+        );
+        assert!(show_audio(dir.path(), "../citrus.toml").is_err());
     }
 
     #[test]

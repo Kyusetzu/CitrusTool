@@ -739,6 +739,84 @@ pub fn font_bytes_of(first: u16, count: u16) -> Vec<u8> {
     b
 }
 
+/// `font` (of [`font_bytes`]) as a BCFNA: its sheets packed one by one, behind a block of parts.
+pub fn archive_font_bytes(font: &[u8]) -> Vec<u8> {
+    let word = |at: usize| u32::from_le_bytes(font[at..at + 4].try_into().unwrap()) as usize;
+    let (size, count) = (word(0x40), usize::from(font[0x44]));
+    let (sheets, rest) = (word(0x50), word(0x50) + size * count);
+    const GLGR: usize = 0x18;
+    let mut b = b"CFNA".to_vec();
+    b.extend_from_slice(&font[4..0x10]);
+    b.extend((word(0x10) as u32 + 1).to_le_bytes());
+    b.extend(b"GLGR");
+    b.extend((GLGR as u32).to_le_bytes());
+    b.resize(0x14 + GLGR, 0);
+    b.extend_from_slice(&font[0x14..0x54]);
+    for sheet in font[sheets..rest].chunks_exact(size) {
+        let packed = huffman_bytes(sheet);
+        b.extend((packed.len() as u32).to_le_bytes());
+        b.extend(packed);
+    }
+    let end = b.len();
+    b.extend_from_slice(&font[rest..]);
+    let mut put = |at: usize, v: usize| b[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    let (finf, tglp) = (0x14 + GLGR, 0x34 + GLGR);
+    put(finf + 0x10, tglp + 8);
+    for (mut from, mut to, next_at) in [(0x28, finf + 0x14, 4), (0x2C, finf + 0x18, 8)] {
+        while word(from) != 0 {
+            let (block, new) = (word(from), word(from) - rest + end);
+            put(to, new);
+            (from, to) = (block + next_at, new + next_at);
+        }
+    }
+    put(tglp + 4, end - tglp);
+    put(tglp + 0x1C, tglp + 0x20);
+    b[tglp + 0x13] |= 0x80;
+    let n = b.len() as u32;
+    b[12..16].copy_from_slice(&n.to_le_bytes());
+    b
+}
+
+/// `data` in the Huffman form of a BCFNA's sheets, with a tree that has a leaf at each step.
+pub fn huffman_bytes(data: &[u8]) -> Vec<u8> {
+    let mut symbols: Vec<u8> = data.to_vec();
+    symbols.sort_unstable();
+    symbols.dedup();
+    while symbols.len() < 2 {
+        symbols.push(symbols.first().map_or(0, |s| !s));
+    }
+    let last = symbols.len() - 1;
+    let mut out = (0x28 | (data.len() as u32) << 8).to_le_bytes().to_vec();
+    let mut tree = vec![0, if last == 1 { 0xC0 } else { 0x80 }];
+    for (i, s) in symbols[..last].iter().enumerate() {
+        let next = match i + 1 {
+            i if i == last => symbols[last],
+            i if i + 1 == last => 0xC0,
+            _ => 0x80,
+        };
+        tree.extend([*s, next]);
+    }
+    tree.resize(tree.len().next_multiple_of(4), 0);
+    tree[0] = (tree.len() / 2 - 1) as u8;
+    out.extend(tree);
+    let mut bits = Vec::new();
+    for b in data {
+        let i = symbols.iter().position(|s| s == b).unwrap_or(last);
+        bits.extend(std::iter::repeat_n(true, i));
+        if i < last {
+            bits.push(false);
+        }
+    }
+    for chunk in bits.chunks(32) {
+        let word = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |w, (i, b)| w | u32::from(*b) << (31 - i));
+        out.extend(word.to_le_bytes());
+    }
+    out
+}
+
 /// An SMDH with empty names and black icons.
 pub fn smdh_bytes() -> Vec<u8> {
     let mut b = vec![0u8; crate::smdh::LEN];

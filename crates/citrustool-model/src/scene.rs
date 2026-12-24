@@ -311,6 +311,8 @@ pub struct LightTables {
     pub fresnel_selector: u8,
     /// No highlight on faces turned away from the light.
     pub clamp_highlight: bool,
+    /// Whether each highlight is weakened by how light and viewer stand to the surface.
+    pub geometric: [bool; 2],
 }
 
 /// A material.

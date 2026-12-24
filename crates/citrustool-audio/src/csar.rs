@@ -31,6 +31,8 @@ pub struct Sound {
     pub file: u32,
     /// The banks a sequence plays with.
     pub banks: Vec<u32>,
+    /// Where a sequence sound starts in its sequence's stream.
+    pub start: Option<u32>,
     /// The player's ID (`u32::MAX` when it does not read).
     pub player: u32,
     /// Of 127.
@@ -69,6 +71,8 @@ pub enum FileData {
     Internal(Option<(usize, usize)>),
     /// A path outside the archive (a stream).
     External(String),
+    /// Past the archive's end: a title that cuts its archive keeps these in loose group files.
+    Outside,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,27 +138,32 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
         return Err(r.bad("not a little-endian CSAR file"));
     }
     let mut blocks = HashMap::new();
+    let table_len = 0x14 + 12 * usize::from(r.u16(0x10)?);
     for i in 0..usize::from(r.u16(0x10)?).min(8) {
         let at = 0x14 + 12 * i;
-        blocks.insert(r.u16(at)?, (r.usize(at + 4)?, r.usize(at + 8)?, at));
+        // a block that is not there keeps its row, without a place
+        if r.u32(at + 4)? != u32::MAX {
+            blocks.insert(r.u16(at)?, (r.usize(at + 4)?, r.usize(at + 8)?, at));
+        }
     }
-    let (Some(&strg), Some(&info), Some(&file)) = (
-        blocks.get(&0x2000),
-        blocks.get(&0x2001),
-        blocks.get(&0x2002),
-    ) else {
-        return Err(r.bad("missing its STRG, INFO or FILE block"));
+    let (Some(&info), Some(&file)) = (blocks.get(&0x2001), blocks.get(&0x2002)) else {
+        return Err(r.bad("missing its INFO or FILE block"));
     };
-    // names
-    let sbase = strg.0 + 8;
-    let (_, table) = r
-        .reference(sbase, sbase)?
-        .ok_or_else(|| r.bad("no string table"))?;
-    let count = r.usize(table)?;
+    // names; an archive can come without any
+    let (table, count) = match blocks.get(&0x2000) {
+        None => (0, 0),
+        Some(strg) => {
+            let sbase = strg.0 + 8;
+            let (_, table) = r
+                .reference(sbase, sbase)?
+                .ok_or_else(|| r.bad("no string table"))?;
+            (table, r.usize(table)?)
+        }
+    };
     if count > 1_000_000 {
         return Err(r.bad("an impossible string table"));
     }
-    let mut strings = Vec::with_capacity(count);
+    let mut strings = Vec::with_capacity(count.min(b.len() / 12));
     for i in 0..count {
         let e = table + 4 + 12 * i;
         let (at, size) = (table + r.usize(e + 4)?, r.usize(e + 8)?);
@@ -215,6 +224,10 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             kind,
             file: r.u32(s)?,
             banks,
+            start: match (kind, detail) {
+                (SoundKind::Sequence, Some((_, d))) => r.u32(d + 16).ok(),
+                _ => None,
+            },
             player: r.u32(s + 4).unwrap_or(u32::MAX),
             volume: r.get::<1>(s + 8).ok().map(|v| v[0]),
             priority: priority.map(|p| p[0]),
@@ -258,6 +271,7 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
         })
         .collect();
     let payload = file.0 + 8;
+    let stated = r.usize(0xC)?;
     let mut files = Vec::new();
     for e in list(0x2106)? {
         let Some((kind, at)) = r.reference(e, e)? else {
@@ -271,11 +285,21 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
             0x220C => {
                 let (offset, size) = (r.u32(at + 4)?, r.usize(at + 8)?);
                 let data = (offset != u32::MAX).then_some((payload + offset as usize, size));
-                if let Some((o, s)) = data {
-                    r.get::<0>(o.checked_add(s).ok_or_else(|| r.bad("a huge file"))?)?;
+                let end = match data {
+                    Some((o, s)) => o.checked_add(s).ok_or_else(|| r.bad("a huge file"))?,
+                    None => 0,
+                };
+                // an archive cut on purpose states its full size and ends between two files
+                let cut = data.is_some_and(|(o, _)| o >= b.len()) && end <= stated;
+                if end > b.len() && !cut {
+                    return Err(r.bad("a file past the end"));
                 }
                 FileEntry {
-                    data: FileData::Internal(data),
+                    data: if end > b.len() {
+                        FileData::Outside
+                    } else {
+                        FileData::Internal(data)
+                    },
                     record: Some(at + 4),
                 }
             }
@@ -317,7 +341,7 @@ pub fn read(b: &[u8]) -> Result<Archive, AudioError> {
         files,
         file_block: (file.0, file.1),
         file_record: file.2,
-        file_last: file.0 >= 0x14 + 12 * blocks.len()
+        file_last: file.0 >= table_len
             && blocks
                 .values()
                 .all(|b| b.0 == file.0 || b.0 + b.1 <= file.0),
@@ -403,13 +427,21 @@ impl Archive {
             .and_then(|e| b.get(e.at..e.at + e.size))
     }
 
+    /// How many of its files lie past its end, in loose group files beside it.
+    pub fn outside(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.data == FileData::Outside)
+            .count()
+    }
+
     /// The paths of the streams the archive names.
     pub fn streams(&self) -> Vec<&str> {
         self.files
             .iter()
             .filter_map(|f| match &f.data {
                 FileData::External(p) => Some(p.as_str()),
-                FileData::Internal(_) => None,
+                FileData::Internal(_) | FileData::Outside => None,
             })
             .collect()
     }
@@ -610,7 +642,11 @@ fn as_indices(waves: Vec<(u32, u32)>) -> Vec<(usize, usize)> {
 }
 
 /// The wave table of a CBNK or CWSD (`magic`, its INFO block `kind`): (wave archive ID, index).
-fn wave_table(b: &[u8], magic: &[u8; 4], kind: u16) -> Result<Vec<(u32, u32)>, AudioError> {
+pub(crate) fn wave_table(
+    b: &[u8],
+    magic: &[u8; 4],
+    kind: u16,
+) -> Result<Vec<(u32, u32)>, AudioError> {
     let r = Reader::new("CBNK/CWSD", b);
     let base = info_base(&r, magic, kind)?;
     let (_, t) = r
@@ -632,6 +668,12 @@ pub fn replace(
     if !archive.file_last {
         return Err(AudioError::Unsupported(
             "a sound archive whose FILE block is not last".into(),
+        ));
+    }
+    // the loose groups may hold copies of what changes
+    if archive.outside() > 0 {
+        return Err(AudioError::Unsupported(
+            "changing a sound archive that continues in loose group files".into(),
         ));
     }
     for id in changes.keys() {
@@ -925,6 +967,40 @@ mod tests {
         );
         assert_eq!(waves[0].used_by, ["BANK_A", "SE_SEQ"]);
         assert!(waves[4].used_by.is_empty());
+    }
+
+    #[test]
+    fn an_archive_without_names_reads_and_is_rebuilt() {
+        let mut b = csar_bytes(&spec());
+        // its STRG row stays, without a place
+        assert_eq!(b[0x14..0x16], [0x00, 0x20]);
+        b[0x18..0x20].fill(0xFF);
+        let a = read(&b).unwrap();
+        assert_eq!(a.sounds.len(), 5);
+        assert!(a.sounds.iter().all(|s| s.name.is_none()));
+        assert_eq!(a.waves(&b).unwrap()[0].name, "WARC_0/000");
+        let id = a.wave_archives[0].file;
+        let new = warc(900, 500.0);
+        let out = replace(&b, &a, &HashMap::from([(id, new.clone())])).unwrap();
+        assert_eq!(read(&out).unwrap().file(&out, id).unwrap(), new);
+        assert_eq!(out[0x18..0x20], [0xFF; 8]);
+    }
+
+    #[test]
+    fn an_archive_cut_on_purpose_reads_and_is_not_written() {
+        let mut b = csar_bytes(&spec());
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        let a = read(&b).unwrap();
+        assert_eq!(a.outside(), 1);
+        assert_eq!(a.waves(&b).unwrap().len(), 6);
+        let id = a.wave_archives[0].file;
+        let same = a.file(&b, id).unwrap().to_vec();
+        assert!(replace(&b, &a, &HashMap::from([(id, same)])).is_err());
+        // cut without the header saying so, it is broken
+        let len = (b.len() as u32).to_le_bytes();
+        b[0xC..0x10].copy_from_slice(&len);
+        assert!(read(&b).is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::AudioError;
 use crate::edit::Edit;
 use crate::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
-use crate::{cstm, wav};
+use crate::wav;
 
 /// The manifest's file name in an export folder.
 pub const MANIFEST: &str = "audio.toml";
@@ -196,7 +196,7 @@ pub fn export(
             return Err(AudioError::Cancelled);
         }
         let kind_wanted = match file.holder {
-            Holder::Stream | Holder::CriBank => filter.streams,
+            Holder::Stream | Holder::CriBank | Holder::Video => filter.streams,
             Holder::Archive
             | Holder::Banner
             | Holder::Wave
@@ -375,10 +375,7 @@ pub fn import(
             let (holder, bytes, list) = project
                 .read_items(&record.file)
                 .map_err(|e| e.to_string())?;
-            let why = (holder == Holder::Stream)
-                .then(|| cstm::writable(&bytes).err())
-                .flatten();
-            Ok((list, why.map(|e| e.to_string())))
+            Ok((list, holder.read_only(&bytes)))
         });
         let item = match list {
             Ok((_, Some(why))) => {

@@ -34,11 +34,23 @@ impl State {
     }
 
     pub(crate) fn next(&mut self, nibble: u8) -> i16 {
-        let size = i32::from(nibble & 7);
-        let step = (2 * size + 1) * STEPS[self.step];
+        let step = (2 * i32::from(nibble & 7) + 1) * STEPS[self.step];
         // signed before the shift, so a step down rounds away from zero
         let step = if nibble & 8 != 0 { -step } else { step };
-        self.sample = (self.sample + (step >> 3)).clamp(-0x8000, 0x7FFF);
+        self.moved(nibble, step >> 3)
+    }
+
+    /// [`State::next`] with the parts of the step rounded one by one, as videos have it.
+    pub(crate) fn next_added(&mut self, nibble: u8) -> i16 {
+        let step = STEPS[self.step];
+        let part = |bit: u8, down: i32| if nibble & bit != 0 { step >> down } else { 0 };
+        let by = (step >> 3) + part(4, 0) + part(2, 1) + part(1, 2);
+        self.moved(nibble, if nibble & 8 != 0 { -by } else { by })
+    }
+
+    fn moved(&mut self, nibble: u8, by: i32) -> i16 {
+        let size = nibble & 7;
+        self.sample = (self.sample + by).clamp(-0x8000, 0x7FFF);
         let at = self.step as i32 + MOVES[size as usize];
         self.step = at.clamp(0, STEPS.len() as i32 - 1) as usize;
         self.sample as i16

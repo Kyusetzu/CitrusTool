@@ -975,7 +975,7 @@ impl Frame<'_> {
                 3 => nl,
                 _ => 1.0,
             };
-            Some(lut_value(lut, cosine) * table.scale)
+            Some(lut.at(cosine) * table.scale)
         };
         let t = &material.tables;
         let d0 = read(&t.distribution0);
@@ -1000,6 +1000,13 @@ impl Frame<'_> {
         } else {
             1.0
         };
+        // min(1, N·L / |L + V|²) for each highlight that asks for it
+        let sum = add(l, view);
+        let geometric = match dot(sum, sum) {
+            0.0 => 0.0,
+            size => (nl.max(0.0) / size).min(1.0),
+        };
+        let weak = t.geometric.map(|on| if on { geometric } else { 1.0 });
         let mut primary = [0.0, 0.0, 0.0, material.diffuse[3]];
         let mut secondary = [0.0, 0.0, 0.0, 1.0];
         for i in 0..3 {
@@ -1007,10 +1014,10 @@ impl Frame<'_> {
                 + material.ambient[i] * ambient
                 + material.diffuse[i] * lit * s.light_color[i])
                 .clamp(0.0, 1.0);
-            let first = material.specular[i] * d0.unwrap_or(1.0);
+            let first = material.specular[i] * d0.unwrap_or(1.0) * weak[0];
             // a reflection takes the light's own colour, not the material's second highlight
             let own = reflection[i].unwrap_or(material.specular2[i]);
-            let second = own * d1.unwrap_or(1.0);
+            let second = own * d1.unwrap_or(1.0) * weak[1];
             let shine = if s.specular { s.highlight } else { 0.0 };
             secondary[i] =
                 ((first + second) * highlight * shine * s.light_strength * s.light_color[i])
@@ -1134,17 +1141,6 @@ impl Frame<'_> {
             }
         }
     }
-}
-
-/// A table's value for a cosine: 256 entries, by the size alone or with the sign's half of them.
-fn lut_value(lut: &Lut, cosine: f32) -> f32 {
-    let at = if lut.absolute {
-        (cosine.abs() * 256.0) as usize
-    } else {
-        // two's complement: 0..128 for positive, 128..256 for negative
-        ((cosine.clamp(-1.0, 0.996) * 128.0).floor() as i32).rem_euclid(256) as usize
-    };
-    lut.values.get(at.min(255)).copied().unwrap_or(1.0)
 }
 
 fn factor_of(factor: Factor, src: [f32; 4], dst: [f32; 4], constant: [f32; 4]) -> [f32; 4] {
@@ -2144,17 +2140,33 @@ mod tests {
         let by_size = Lut {
             absolute: true,
             values: values.clone(),
+            steps: vec![1.0; 256],
         };
-        assert_eq!(lut_value(&by_size, 0.5), 128.0);
-        assert_eq!(lut_value(&by_size, -0.5), 128.0);
-        assert_eq!(lut_value(&by_size, 1.0), 255.0);
+        assert_eq!(by_size.at(0.5), 128.0);
+        assert_eq!(by_size.at(-0.5), 128.0);
+        assert_eq!(by_size.at(1.0), 256.0, "the last entry and its step");
+        assert_eq!(
+            by_size.at(0.5 + 0.25 / 256.0),
+            128.25,
+            "between two entries"
+        );
         let signed = Lut {
             absolute: false,
             values,
+            steps: vec![1.0; 256],
         };
-        assert_eq!(lut_value(&signed, 0.5), 64.0);
-        assert_eq!(lut_value(&signed, -0.5), 192.0);
-        assert_eq!(lut_value(&signed, -1.0), 128.0);
+        assert_eq!(signed.at(0.5), 64.0);
+        assert_eq!(signed.at(-0.5), 192.0);
+        assert_eq!(signed.at(-1.0), 128.0);
+        assert_eq!(signed.at(1.0), 128.0, "entry 127 and its step");
+        assert_eq!(signed.at(-0.25 / 128.0), 255.75);
+    }
+
+    #[test]
+    fn a_tables_words_hold_values_and_signed_steps() {
+        let lut = Lut::of_words(true, &[0x40_0FFF, 0xC0_0000]);
+        assert_eq!(lut.values, [1.0, 0.0]);
+        assert_eq!(lut.steps, [0.5, -0.5]);
     }
 
     #[test]
@@ -2266,6 +2278,39 @@ mod tests {
         assert_eq!(middle(&off)[0], 0);
     }
 
+    /// Seen and lit from the front, L + V is twice L, and the factor a quarter; one factor leaves
+    /// the other highlight alone.
+    #[test]
+    fn a_geometric_factor_weakens_its_own_highlight() {
+        let mut m = square();
+        m.materials[0].specular = [0.4, 0.0, 0.0, 1.0];
+        m.materials[0].specular2 = [0.0, 0.4, 0.0, 1.0];
+        m.materials[0].fragment_lighting = true;
+        m.materials[0].stages[0].color_sources = [Source::FragmentSecondary; 3];
+        let s = Settings {
+            highlight: 1.0,
+            headlight: true,
+            ..flat()
+        };
+        let mut middle = |geometric| {
+            m.materials[0].tables.geometric = geometric;
+            let [r, g, ..] =
+                render(&m, &Textures::default(), &front(&m), &s, 32, 32).pixels[16 * 32 + 16];
+            (r, g)
+        };
+        let (full, _) = middle([false, false]);
+        let near = |a: u8, b: f32| (f32::from(a) - b).abs() <= 2.0;
+        let quarter = f32::from(full) / 4.0;
+        for (geometric, first, second) in [
+            ([false, false], f32::from(full), f32::from(full)),
+            ([true, false], quarter, f32::from(full)),
+            ([false, true], f32::from(full), quarter),
+        ] {
+            let (r, g) = middle(geometric);
+            assert!(near(r, first) && near(g, second), "{geometric:?}: {r} {g}");
+        }
+    }
+
     /// With a reflection table the light's own colour shines, not the material's second one:
     /// the games leave that black on such materials.
     #[test]
@@ -2289,6 +2334,7 @@ mod tests {
         let lut = Lut {
             absolute: true,
             values: vec![1.0; 256],
+            steps: vec![0.0; 256],
         };
         t.luts.insert(table.key.clone(), lut);
         let middle = |m: &Model| render(m, &t, &front(m), &s, 32, 32).pixels[16 * 32 + 16];

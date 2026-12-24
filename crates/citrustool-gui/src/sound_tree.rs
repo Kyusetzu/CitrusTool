@@ -8,6 +8,7 @@ use citrustool::front::text::count;
 use citrustool_audio::csar::{self, Archive, FileData, SoundKind};
 use citrustool_audio::cwar;
 use citrustool_audio::project::{AudioItem, Holder};
+use citrustool_audio::score::{self, Listing};
 
 /// Bytes of a wave's start the Sounds tab shows.
 pub const WAVE_HEAD: usize = 32;
@@ -104,6 +105,8 @@ pub struct Detail {
     /// The item (wave) that Play, Replace the wave and Save as WAV act on.
     pub item: Option<usize>,
     pub note: Option<&'static str>,
+    /// What a sequence plays, or a bank's instruments: its heading and the listing.
+    pub listing: Option<(&'static str, Result<Listing, String>)>,
 }
 
 /// A wave's size and first bytes.
@@ -121,6 +124,8 @@ pub struct SoundTree {
     users: HashMap<(usize, usize), Vec<usize>>,
     waves: HashMap<(usize, usize), WaveBytes>,
     item_of: HashMap<(usize, usize), usize>,
+    /// The sequences and the banks, by file.
+    scores: HashMap<u32, Vec<u8>>,
     pub rows: Vec<TreeRow>,
     /// Rows per kind (rows under others not counted).
     pub counts: Vec<(TreeKind, usize)>,
@@ -188,6 +193,7 @@ pub fn sound_tree(holder: Holder, bytes: &[u8], items: &[AudioItem]) -> Option<S
         users: HashMap::new(),
         waves: HashMap::new(),
         item_of,
+        scores: HashMap::new(),
         rows: Vec::new(),
         counts: Vec::new(),
         chosen: None,
@@ -260,6 +266,15 @@ fn archive_rows(tree: &mut SoundTree, bytes: &[u8], items: &[AudioItem]) -> Opti
             .or_else(|| w.name.clone())
             .unwrap_or_else(|| format!("WARC_{i}"));
         tree.labels.push(label);
+    }
+    let sequences = a.sounds.iter().filter(|s| s.kind == SoundKind::Sequence);
+    for file in sequences
+        .map(|s| s.file)
+        .chain(a.banks.iter().map(|b| b.file))
+    {
+        if let Some(bytes) = a.file(bytes, file) {
+            tree.scores.entry(file).or_insert_with(|| bytes.to_vec());
+        }
     }
     // each CWSD read once, however many sounds it holds
     tree.sound_wave = a
@@ -662,6 +677,12 @@ impl SoundTree {
                         d.note = Some(
                             "A sequence plays notes through its banks; it is not played here.",
                         );
+                        d.listing = Some((
+                            "What it plays",
+                            self.score(a, s.file)
+                                .and_then(|b| score::sequence(b, s.start.unwrap_or(0)))
+                                .map_err(|e| e.to_string()),
+                        ));
                     }
                 }
             }
@@ -690,6 +711,17 @@ impl SoundTree {
                     .collect();
                 d.facts.push(("Played by", list_or_none(&players)));
                 d.groups = self.groups_of(b.file);
+                let names = self
+                    .item_of
+                    .iter()
+                    .filter_map(|(&at, &i)| Some((at, items.get(i)?.name.clone())))
+                    .collect();
+                d.listing = Some((
+                    "Instruments",
+                    self.score(a, b.file)
+                        .and_then(|b| score::instruments(b, &names))
+                        .map_err(|e| e.to_string()),
+                ));
             }
             Source::WaveArchive(n) => {
                 let w = a.wave_archives.get(n)?;
@@ -742,6 +774,20 @@ impl SoundTree {
             Source::OwnWave(_) => {}
         }
         Some(d)
+    }
+
+    /// The bytes of the sequence or bank `file`.
+    fn score(&self, a: &Archive, file: u32) -> Result<&[u8], citrustool_audio::AudioError> {
+        self.scores
+            .get(&file)
+            .filter(|b| !b.is_empty())
+            .map(Vec::as_slice)
+            .ok_or_else(|| score::missing(a))
+    }
+
+    /// How many of the archive's files lie in loose group files beside it.
+    pub fn outside(&self) -> usize {
+        self.archive.as_ref().map_or(0, Archive::outside)
     }
 
     /// What the File tab says section `name` holds.
@@ -840,6 +886,28 @@ mod tests {
         assert_eq!(d.item, None);
         assert!(d.facts.contains(&("Wave", "not found".into())));
         assert!(d.note.unwrap().contains("cannot be played or replaced"));
+    }
+
+    #[test]
+    fn a_sequence_and_a_bank_list_what_they_hold() {
+        let b = archive();
+        let mut t = sound_tree(Holder::Archive, &b, &[]).unwrap();
+        t.chosen = t.rows.iter().position(|r| r.source == Source::Sound(0));
+        let (title, listing) = t.detail(&[]).unwrap().listing.clone().unwrap();
+        assert_eq!(title, "What it plays");
+        assert!(
+            listing
+                .unwrap()
+                .lines
+                .contains(&"  0003  tempo 120 BPM".to_string())
+        );
+        t.chosen = t.rows.iter().position(|r| r.source == Source::Bank(0));
+        let (title, listing) = t.detail(&[]).unwrap().listing.clone().unwrap();
+        assert_eq!(title, "Instruments");
+        assert_eq!(listing.unwrap().lines[0], "Program 0:");
+        // a wave sound has none
+        t.chosen = t.rows.iter().position(|r| r.source == Source::Sound(1));
+        assert!(t.detail(&[]).unwrap().listing.is_none());
     }
 
     #[test]

@@ -1587,6 +1587,12 @@ fn lighting(
         2 => "additive",
         _ => "subtractive",
     };
+    let geometric = match m.tables.geometric {
+        [false, false] => "off",
+        [true, false] => "first highlight",
+        [false, true] => "second highlight",
+        [true, true] => "both highlights",
+    };
     let fresnel = match (m.tables.fresnel.is_some(), m.tables.fresnel_selector) {
         (false, _) | (_, 0) => "off",
         (_, 1) => "primary alpha",
@@ -1609,6 +1615,7 @@ fn lighting(
             ),
             ("Layer", format!("{}, {layer}", m.layer)),
             ("Fresnel", fresnel.to_string()),
+            ("Geometric factor", geometric.to_string()),
         ],
     );
     for ((name, table), (_, line)) in tables.into_iter().zip(plots) {

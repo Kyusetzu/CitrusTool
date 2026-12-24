@@ -179,20 +179,7 @@ pub fn luts(bytes: &[u8]) -> Result<Vec<(String, Lut)>, ModelError> {
         .into_iter()
         .filter_map(|(_, item)| item.ok())
         .flatten()
-        .map(|(key, t)| {
-            let values = t
-                .words
-                .iter()
-                .map(|w| (w & 0xFFF) as f32 / 4095.0)
-                .collect();
-            (
-                key,
-                Lut {
-                    absolute: false,
-                    values,
-                },
-            )
-        })
+        .map(|(key, t)| (key, Lut::of_words(false, &t.words)))
         .collect())
 }
 
