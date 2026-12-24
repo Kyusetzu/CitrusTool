@@ -150,6 +150,9 @@ fn plain_pane(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, path: &str) -> bo
                 citrustool_text::plain::Encoding::Tree => "Parameters as YAML: a value marked &1 \
                      stands at every *1 too, and changes there with it"
                     .into(),
+                citrustool_text::plain::Encoding::Course => "Course layout as tables: rows can be \
+                     changed, added and removed; the [sections] and the column names stay"
+                    .into(),
                 encoding => format!("Plain text, {}", encoding.name()),
             })
             .color(roles.on_surface_variant),

@@ -910,7 +910,8 @@ impl TextProject {
         Ok(Some(backup))
     }
 
-    /// Whether the file or member at `path` is a parameter table or tree, by its content.
+    /// Whether the file or member at `path` is a table, a parameter tree or a course layout, by its
+    /// content.
     fn is_data(&self, path: &str) -> bool {
         if members::is_member(&self.root, path) {
             return self
@@ -921,12 +922,18 @@ impl TextProject {
             use std::io::Read;
             let mut head = Vec::new();
             let len = f.metadata().map_or(0, |m| m.len());
-            (&mut f).take(0x40).read_to_end(&mut head).is_ok()
-                && Encoding::of_data(&head, len).is_some()
+            if (&mut f).take(0x40).read_to_end(&mut head).is_err() {
+                return false;
+            }
+            // at most 64 KiB then
+            if table::needs_all(&head, len) && f.take(len).read_to_end(&mut head).is_err() {
+                return false;
+            }
+            Encoding::of_data(&head, len).is_some()
         })
     }
 
-    /// The parameter tables and trees inside the archives of the project. GARCs are left out: no title is known
+    /// The tables, parameter trees and course layouts inside the archives of the project. GARCs are left out: no title is known
     /// to keep one there, and walking them takes a minute (the file tree tells one all the same).
     fn tables_inside(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -943,6 +950,9 @@ impl TextProject {
                             out.push(m.address.to_string());
                             return members::Step::Skip;
                         }
+                        if table::needs_all(m.head, m.len) {
+                            return members::Step::Whole;
+                        }
                         members::Step::Enter
                     });
                 }
@@ -951,8 +961,8 @@ impl TextProject {
         out
     }
 
-    /// The plain text files: loose `.txt`, packed XML, parameter tables and trees. This looks into the head
-    /// of each file. Tables inside archives only when [`Self::leave_nested_to_tree`] was not
+    /// The plain text files: loose `.txt`, packed XML, tables, parameter trees and course
+    /// layouts. This looks into the head of each file. Tables inside archives only when [`Self::leave_nested_to_tree`] was not
     /// asked for: the file tree tells them then.
     pub fn plain_files(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1037,11 +1047,9 @@ impl TextProject {
                 .filter(|p| self.is_data(p))
                 .and_then(|p| self.read(p).ok());
             if let Some((bytes, kind)) = bytes.and_then(|b| data_of(&b).map(|kind| (b, kind))) {
-                let text = match kind {
-                    Encoding::Tree => crate::byml::to_yaml(&bytes)?,
-                    _ => table::to_csv(&bytes)?,
-                };
-                return Ok((text, kind, false, bytes));
+                if let Some(text) = kind.text_of(&bytes) {
+                    return Ok((text?, kind, false, bytes));
+                }
             }
             return Err(TextError::NotText(path.to_string()));
         }

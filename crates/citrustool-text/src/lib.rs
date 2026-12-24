@@ -6,6 +6,7 @@
 pub mod bcfnt;
 pub mod byml;
 pub mod checks;
+pub mod course;
 pub mod csv_io;
 pub mod diff;
 pub mod flow;

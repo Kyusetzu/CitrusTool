@@ -799,12 +799,17 @@ pub fn to_yaml(b: &[u8]) -> Result<String, TextError> {
 /// `text` as a file in place of `old`. Refused when `old` is laid out in a way this would not
 /// write again.
 pub fn from_yaml(old: &[u8], text: &str) -> Result<Vec<u8>, TextError> {
-    if read(old)?.write()? != old {
+    let before = read(old)?;
+    if before.write()? != old {
         return Err(TextError::Unsupported(
             "writing a BYML that is laid out in another way".into(),
         ));
     }
-    parse(text)?.write()
+    let new = parse(text)?;
+    if new.root.is_none() && before.root.is_some() {
+        return Err(bad("the text is empty; the game needs its parameters"));
+    }
+    new.write()
 }
 
 #[cfg(test)]
@@ -834,6 +839,17 @@ Objects:
 
     fn sample() -> Vec<u8> {
         parse(SAMPLE).unwrap().write().unwrap()
+    }
+
+    #[test]
+    fn an_empty_text_does_not_empty_a_file() {
+        let b = sample();
+        for text in ["", "\n\n", "# only a note\n", "---\n"] {
+            let why = from_yaml(&b, text).unwrap_err().to_string();
+            assert!(why.contains("the text is empty"), "{why}");
+        }
+        let empty = Tree::default().write().unwrap();
+        assert_eq!(from_yaml(&empty, "").unwrap(), empty);
     }
 
     #[test]

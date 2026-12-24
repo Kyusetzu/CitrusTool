@@ -589,8 +589,8 @@ enum HexCommand {
 
 #[derive(Subcommand)]
 enum PlainCommand {
-    /// The plain text files, the parameter tables (shown and set as CSV) and the parameter trees
-    /// (BYML, shown and set as YAML)
+    /// The plain text files, the tables (shown and set as CSV), the parameter trees (BYML, shown and
+    /// set as YAML) and the course layouts (KMP, shown and set as a table per section)
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
@@ -1107,8 +1107,8 @@ enum TextCommand {
     /// Conversation flows (MSBF): their nodes and where they go
     #[command(subcommand)]
     Flow(FlowCommand),
-    /// Plain text files: loose `.txt`, packed XML, parameter tables as CSV, and parameters
-    /// (BYML) as YAML
+    /// Plain text files: loose `.txt`, packed XML, tables as CSV, parameters (BYML) as YAML, and
+    /// course layouts (KMP) as tables
     #[command(subcommand)]
     Plain(PlainCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply

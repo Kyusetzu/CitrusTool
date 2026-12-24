@@ -268,7 +268,7 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
         "BCSTM" | "BCWAV" | "BCWAR" | "BCSAR" | "MOFLEX" => {
             view.audio_files.insert(path);
         }
-        "Table" | "BYML" => {
+        "Table" | "BYML" | "KMP" => {
             view.plain_files.insert(path);
         }
         "MSBT" | "GF text" => {

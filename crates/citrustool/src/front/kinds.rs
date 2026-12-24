@@ -255,8 +255,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// C (older versions' animations, 0x21 lights, 0x04 materials). 9: layouts and layout animations
 /// of their own (BCLYT, BCLAN, BFLYT, BFLAN), a CTPK's count of textures. 10: LCPK, GF model packs
 /// and textures, parameter tables, the streams of Mario Golf. 11: archive fonts (BCFNA) and videos
-/// (MOFLEX).
-pub const VERDICT_JUDGE: u32 = 12;
+/// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
+/// pictures as tables, course layouts (KMP).
+pub const VERDICT_JUDGE: u32 = 13;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -505,6 +506,7 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
             k
         }
         _ if citrustool_text::byml::is_byml(head, len) => FileKind::new(Category::Text, "BYML"),
+        _ if citrustool_text::course::is_course(head, len) => FileKind::new(Category::Text, "KMP"),
         b"darc" if citrustool_archive::darc::is_darc(head) => darc(head),
         b"SARC" => sarc(head)?,
         b"NARC" if citrustool_archive::narc::is_narc(head, len) => {
@@ -964,6 +966,7 @@ pub const FORMATS: &[&str] = &[
     "GF texture",
     "Table",
     "BYML",
+    "KMP",
     "CRO",
     "CRS",
     "CRR",
@@ -1457,6 +1460,15 @@ mod tests {
             (k.category, k.describe().as_str()),
             (Category::Text, "BYML")
         );
+        let hits = citrustool_text::testing::hits_bytes(&[1, 2, 3, 4, 5, 6, 7, 9], 4);
+        let k = kind("a.bin", &hits).unwrap();
+        assert_eq!(
+            (k.category, k.describe().as_str()),
+            (Category::Text, "Table, 8 rows, 4 columns")
+        );
+        let course = citrustool_text::testing::course_bytes(3100);
+        let k = kind("a.kmp", &course).unwrap();
+        assert_eq!((k.category, k.describe().as_str()), (Category::Text, "KMP"));
         let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
         assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
         for (sound, says) in [
@@ -1487,6 +1499,8 @@ mod tests {
         kinds.push(kind("cup_list", &[0; 0x800]).unwrap());
         let cia = cia_head(0xA00, 0x350, 0xB34, 0x100, 0);
         kinds.push(detect_bytes("x", &cia, &[], 0x4000).unwrap());
+        let course = citrustool_text::testing::course_bytes(3100);
+        kinds.push(kind("x", &course).unwrap());
         kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
         for codec in [
             citrustool_archive::lz10::compress,
@@ -2016,9 +2030,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                17,
-                15,
-                12,
+                18,
+                16,
+                13,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
                  20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
