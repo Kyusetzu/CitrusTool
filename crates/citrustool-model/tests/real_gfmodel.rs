@@ -78,6 +78,13 @@ fn check(project: &ModelProject, at: &str, b: &[u8], counts: &Counts) {
                     };
                     add(format!("{what} in {folder}"), 1);
                 }
+                // the matrix the file holds, beside the one its scale, turn and shift give
+                for map in m.materials.iter().flat_map(|m| m.maps.iter().flatten()) {
+                    let made = map.computed_matrix();
+                    let mut all = made.iter().flatten().zip(map.matrix.iter().flatten());
+                    let same = all.all(|(a, b)| (a - b).abs() < 1e-3 * b.abs().max(1.0));
+                    add(format!("texture transforms as computed {same}"), 1);
+                }
                 let textures = project.textures(at, &[m], None).unwrap();
                 let names = m.texture_names();
                 if names.iter().any(|n| !textures.map.contains_key(n)) {

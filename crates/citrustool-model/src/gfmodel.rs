@@ -421,7 +421,7 @@ fn material(b: &[u8], textures: &[String]) -> Result<Read, ModelError> {
                 scale: [su, sv],
                 rotation,
                 translation: [tu, tv],
-                transform_style: 1,
+                transform_style: TextureMap::GAME_FREAK,
                 matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 wrap_u: cgfx::wrap(wrap_u),
                 wrap_v: cgfx::wrap(wrap_v),

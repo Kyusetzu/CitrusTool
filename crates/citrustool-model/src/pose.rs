@@ -725,6 +725,15 @@ mod tests {
         assert_eq!(map.computed_matrix(), [[2.0, 0.0, -0.5], [0.0, 1.0, -0.5]]);
         map.transform_style = 2;
         assert_eq!(map.computed_matrix(), [[2.0, 0.0, -1.0], [0.0, 1.0, 0.5]]);
+        map.transform_style = crate::scene::TextureMap::GAME_FREAK;
+        assert_eq!(map.computed_matrix(), [[2.0, 0.0, -0.5], [0.0, 1.0, -0.5]]);
+        // a quarter turn, as the games' files hold it
+        map.rotation = std::f32::consts::FRAC_PI_2;
+        map.translation = [0.0, 0.25];
+        let want = [[0.0, -1.0, -0.75], [2.0, 0.0, 0.0]];
+        for (row, want) in map.computed_matrix().iter().zip(want) {
+            assert!(near(*row, want), "{row:?}");
+        }
     }
 
     #[test]
