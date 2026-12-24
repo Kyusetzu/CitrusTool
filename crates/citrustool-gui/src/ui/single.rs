@@ -211,13 +211,7 @@ fn simple(
     }
     let shown = match &node {
         Some(node) if wants_text => super::text::archive_pane(ui, p, state, &node.path, &members),
-        Some(node)
-            if !node.dir
-                && node
-                    .kind
-                    .as_ref()
-                    .is_some_and(|k| k.category == Category::Shader) =>
-        {
+        Some(node) if !node.dir && node.kind.as_ref().is_some_and(is_program) => {
             super::model::shader_pane(ui, p, state, &node.path)
         }
         Some(node) if !node.dir && is_texture(&node.path) && is_ptcl(node) => {
@@ -369,6 +363,11 @@ fn simple(
     }
 }
 
+/// Whether the file is a shader program the shader view shows; other shaders open in hex.
+fn is_program(kind: &citrustool::front::kinds::FileKind) -> bool {
+    kind.category == Category::Shader && kind.format == "SHBIN"
+}
+
 /// Whether the file is a PTCL (particle effects): by its kind, which its magic gives, whatever
 /// its name; by its name while its kind is not known yet.
 fn is_ptcl(node: &FileNode) -> bool {
@@ -406,11 +405,7 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         && (!(layout || texture || model) || text.is_some_and(|t| t.archive_text))
     {
         View::Text
-    } else if node
-        .kind
-        .as_ref()
-        .is_some_and(|k| k.category == Category::Shader)
-    {
+    } else if node.kind.as_ref().is_some_and(is_program) {
         View::Model
     } else if texture && is_ptcl(node) {
         View::Texture
@@ -489,10 +484,7 @@ pub(super) fn mode_of(
             (!icon && !emitters).then_some(View::Texture)
         }
         View::Model => {
-            let shader = node
-                .kind
-                .as_ref()
-                .is_some_and(|k| k.category == Category::Shader);
+            let shader = node.kind.as_ref().is_some_and(is_program);
             if shader || !view.model_files.contains(path) && !path.ends_with("/exefs/banner.bin") {
                 // a shader, or what models use
                 None

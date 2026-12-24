@@ -10,7 +10,6 @@ use citrustool_model::bch_write;
 use citrustool_model::export::{AlphaOut, Format, Options, Target, Up, export, export_with};
 use citrustool_model::gltf_in;
 use citrustool_model::import::{ImportOptions, import};
-use citrustool_model::kcl::ONLY_READ;
 use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
@@ -245,7 +244,7 @@ pub fn export_models(
                 }
                 let found = choices
                     .iter()
-                    .find(|c| &c.name == wanted)
+                    .find(|c| is_named(c, wanted))
                     .ok_or_else(|| anyhow!("no animation {wanted} fits {}", model.name))?;
                 chosen_ones.push(found.clone());
             }
@@ -286,6 +285,16 @@ pub fn run_export_all(
     print(batch_summary(&report, out))
 }
 
+/// Whether `wanted` names the animation: by its name, or as `NAME@FILE` where several files have
+/// one of that name.
+fn is_named(info: &AnimationInfo, wanted: &str) -> bool {
+    let of = |(name, file): (&str, &str)| {
+        let rest = info.file.strip_suffix(file);
+        info.name == name && rest.is_some_and(|r| r.is_empty() || r.ends_with(['/', ':']))
+    };
+    info.name == wanted || wanted.rsplit_once('@').is_some_and(of)
+}
+
 /// The animation a name asks for, among what can play on the model.
 fn chosen_animation(
     project: &ModelProject,
@@ -297,7 +306,7 @@ fn chosen_animation(
     let choices = index.for_model(model, file, &project.animations_near(file));
     let info = choices
         .iter()
-        .find(|c| c.name == name)
+        .find(|c| is_named(c, name))
         .cloned()
         .ok_or_else(|| anyhow!("no animation {name} fits {}: see `model anims`", model.name))?;
     let list = project
@@ -394,7 +403,9 @@ pub fn edit_model(
             let done = bch_write::edit_noted(&bytes, &name, edits)?;
             (done.bytes, done.notes)
         }
-        Some(SceneKind::Kcl) => bail!("{file}: {ONLY_READ}"),
+        Some(kind) if kind.only_read().is_some() => {
+            bail!("{file}: {}", kind.only_read().unwrap_or_default())
+        }
         _ => (patch::edit(&bytes, &name, edits)?, Vec::new()),
     };
     let mut what = format!(
@@ -470,7 +481,9 @@ pub fn import_model(
     };
     let done = match SceneKind::of(&bytes) {
         Some(SceneKind::Bch) => bch_write::import(&bytes, &name, &read, &options)?,
-        Some(SceneKind::Kcl) => bail!("{file}: {ONLY_READ}"),
+        Some(kind) if kind.only_read().is_some() => {
+            bail!("{file}: {}", kind.only_read().unwrap_or_default())
+        }
         _ => import(&bytes, &name, &read, &options)?,
     };
     let mut text = import_summary(&done.report);
@@ -992,6 +1005,75 @@ mod tests {
     }
 
     #[test]
+    fn a_name_can_say_which_file_it_is_of() {
+        let mut info = AnimationInfo::default();
+        info.file = "0000/romfs/a/0/9/4::0005::3".into();
+        info.name = "Motion 3".into();
+        for good in [
+            "Motion 3",
+            "Motion 3@3",
+            "Motion 3@0005::3",
+            "Motion 3@a/0/9/4::0005::3",
+            "Motion 3@0000/romfs/a/0/9/4::0005::3",
+        ] {
+            assert!(is_named(&info, good), "{good}");
+        }
+        for bad in [
+            "Motion 4",
+            "Motion 4@3",
+            "Motion 3@0006::3",
+            "Motion 3@5::3",
+        ] {
+            assert!(!is_named(&info, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pokemon_plays_the_motions_beside_it_and_is_not_changed() {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_model::testing::{GfCurve, gf_anim, gf_anim_bones, gf_model, gf_shader};
+        let mut arm = [const { GfCurve::Rest }; 9];
+        arm[7] = GfCurve::Is(5.0);
+        let bones = [("Arm", false, arm)];
+        let moves = |frames| gf_anim(frames, true, &[gf_anim_bones(frames, &bones)]);
+        let entries = [
+            pack_bytes(
+                b"PC",
+                4,
+                &[&gf_model("Fs", "skin"), &gf_shader("Fs", true, 0)],
+            ),
+            pack_bytes(b"PB", 4, &[&moves(4)]),
+            pack_bytes(b"PK", 4, &[&moves(9)]),
+        ];
+        let entries: Vec<_> = entries.into_iter().map(|b| vec![(0, b, 0)]).collect();
+        let garc = garc_bytes(0x0400, 4, &entries);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/0/0/1", garc)]));
+        let path = "0000/romfs/a/0/0/1::0000::0";
+        let text = list_animations(dir.path(), path, None).unwrap();
+        assert!(text.contains("Root: 2 animations"), "{text}");
+        assert!(
+            text.contains("Motion 0: 9 frames, loops, skeleton (in a/0/0/1::0002::0)"),
+            "{text}"
+        );
+        let models = ModelProject::open(dir.path()).unwrap();
+        let model = &models.models(path).unwrap()[0];
+        let chosen = |name| {
+            let index = models.animation_index();
+            chosen_animation(&models, &index, model, path, name).map(|c| c.0.frames)
+        };
+        assert_eq!(chosen("Motion 0").unwrap(), 4.0);
+        assert_eq!(chosen("Motion 0@0002::0").unwrap(), 9.0);
+        assert!(chosen("Motion 0@0003::0").is_err());
+        let edits = Edits {
+            shown: vec![("Body".to_string(), false)],
+            ..Edits::default()
+        };
+        let why = edit_model(dir.path(), path, None, &edits, true).unwrap_err();
+        let only = citrustool_model::gfmodel::ONLY_READ;
+        assert!(why.to_string().contains(only), "{why}");
+    }
+
+    #[test]
     fn a_collision_file_is_listed_and_not_changed() {
         let path = "0000/romfs/Boo.kcl";
         let ground = citrustool_model::testing::kcl_bytes(true);
@@ -1004,7 +1086,10 @@ mod tests {
             ..Edits::default()
         };
         let why = edit_model(dir.path(), path, None, &edits, true).unwrap_err();
-        assert!(why.to_string().contains(ONLY_READ), "{why}");
+        assert!(
+            why.to_string().contains(citrustool_model::kcl::ONLY_READ),
+            "{why}"
+        );
     }
 
     #[test]

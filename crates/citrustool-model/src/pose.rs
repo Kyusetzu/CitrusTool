@@ -106,12 +106,19 @@ fn move_bones(bones: &mut [Bone], animations: &[&Animation], frame: f32) -> bool
                 let bone = &mut bones[i];
                 match &element.value {
                     Value::Transform(t) => {
+                        if let Some(q) = t.axis_at(frame) {
+                            bone.rotation = euler(&quaternion_matrix(q));
+                            moved = true;
+                        }
                         let parts = [
                             (&t.scale, &mut bone.scale),
                             (&t.rotation, &mut bone.rotation),
                             (&t.translation, &mut bone.translation),
                         ];
                         for (axes, target) in parts {
+                            if t.half_axis && std::ptr::eq(axes, &t.rotation) {
+                                continue;
+                            }
                             for (curve, slot) in axes.iter().zip(target.iter_mut()) {
                                 if let Some(curve) = curve {
                                     *slot = curve.at(frame);
@@ -238,6 +245,12 @@ pub(crate) fn material_path(path: &str) -> Option<(&str, &str)> {
     Some((name, rest.strip_prefix('.')?))
 }
 
+/// The name in `MeshNodeVisibilities["name"].rest`.
+pub(crate) fn mesh_node(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("MeshNodeVisibilities[\"")?;
+    rest.split_once("\"]").map(|(name, _)| name)
+}
+
 /// `Prefix[i].rest` into its parts.
 fn indexed<'a>(path: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
     let rest = path.strip_prefix(prefix)?.strip_prefix('[')?;
@@ -340,11 +353,7 @@ fn animate_visibility(out: &mut Model, animation: &Animation, frame: f32) {
                     mesh.visible = visible;
                 }
             }
-        } else if let Some(node) = name
-            .strip_prefix("MeshNodeVisibilities[\"")
-            .and_then(|r| r.split_once("\"]"))
-            .map(|(n, _)| n)
-        {
+        } else if let Some(node) = mesh_node(name) {
             for mesh in out.meshes.iter_mut().filter(|m| m.name == node) {
                 mesh.visible = visible;
             }
@@ -386,10 +395,7 @@ pub fn fit(model: &Model, animation: &Animation) -> f32 {
                 if let Some((i, _)) = indexed(&e.name, "Meshes") {
                     i < model.meshes.len()
                 } else {
-                    e.name
-                        .strip_prefix("MeshNodeVisibilities[\"")
-                        .and_then(|r| r.split_once("\"]"))
-                        .is_some_and(|(n, _)| model.meshes.iter().any(|m| m.name == n))
+                    mesh_node(&e.name).is_some_and(|n| model.meshes.iter().any(|m| m.name == n))
                 }
             }
             Kind::Camera | Kind::Light => false,
@@ -457,7 +463,7 @@ mod tests {
                 value: Value::Transform(Box::new(Transform {
                     scale,
                     rotation: turn,
-                    translation: Default::default(),
+                    ..Transform::default()
                 })),
             }],
         }

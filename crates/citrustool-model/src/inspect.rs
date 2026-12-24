@@ -4,8 +4,8 @@
 use crate::anim::{Animation, Curve, Flags, Kind, Value};
 use crate::bin::Reader;
 use crate::cgfx::data_block;
-use crate::kcl;
 use crate::scene::Model;
+use crate::{gfmodel, kcl};
 
 /// A stretch of a file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,18 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     };
     let r = Reader::new(bytes);
     let Ok(data) = data_block(&r) else {
-        return kcl::places(bytes).map_or_else(whole, |p| collision(p, bytes.len()));
+        if let Some(p) = kcl::places(bytes) {
+            return collision(p, bytes.len());
+        }
+        let gf = |(name, offset, size)| Section {
+            name,
+            offset,
+            size: Some(size),
+            count: None,
+            kinds: Vec::new(),
+        };
+        return gfmodel::places(bytes)
+            .map_or_else(whole, |list| list.into_iter().map(gf).collect());
     };
     // a size the file states, if it stays inside the file
     let within = |offset: usize, size: Option<u32>| {
@@ -309,9 +320,10 @@ pub fn tracks(animation: &Animation) -> Vec<Track> {
                 }
             }
             Value::Transform(t) => {
+                let turn = if t.half_axis { "half turn" } else { "rotate" };
                 for (word, axes) in [
                     ("scale", &t.scale),
-                    ("rotate", &t.rotation),
+                    (turn, &t.rotation),
                     ("translate", &t.translation),
                 ] {
                     for (axis, curve) in XYZW.iter().zip(axes) {

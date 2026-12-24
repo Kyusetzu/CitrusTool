@@ -8,7 +8,7 @@ use citrus_core::output::{Cancel, lies_inside};
 use citrustool_archive::verdicts::{Stamp, Verdicts};
 use citrustool_archive::{members, wrap};
 use citrustool_h3d as h3d;
-use citrustool_texture::{bch as texture_bch, cbmd, cgfx as texture_cgfx, lz11, pica};
+use citrustool_texture::{bch as texture_bch, cbmd, cgfx as texture_cgfx, gftex, lz11, pica};
 use serde::Deserialize;
 
 use crate::ModelError;
@@ -18,7 +18,9 @@ use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
-use crate::{bch, cgfx, div, gfmotion, kcl};
+use crate::{bch, cgfx, div, gfanim, gfmodel, gfmotion, kcl};
+
+mod gf;
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -101,6 +103,8 @@ pub struct AnimationInfo {
     bones: Vec<String>,
     /// The materials it changes.
     materials: Vec<String>,
+    /// The meshes it shows and hides, where it names them.
+    meshes: Vec<String>,
 }
 
 /// The project's animations, without their curves.
@@ -201,8 +205,11 @@ impl AnimationIndex {
             )
         });
         let own = out.iter().take_while(|a| a.file == file).count();
+        let has_mesh = |m: &String| model.meshes.iter().any(|x| &x.name == m);
         let suits = |a: &&AnimationInfo| {
-            a.bones.iter().any(has_bone) || a.materials.iter().any(has_material)
+            a.bones.iter().any(has_bone)
+                || a.materials.iter().any(has_material)
+                || a.meshes.iter().any(has_mesh)
         };
         out.splice(own..own, near.iter().filter(suits));
         out.into_iter().cloned().collect()
@@ -246,6 +253,9 @@ fn together(path: &str, animations: Vec<Animation>) -> Vec<AnimationInfo> {
                         info.materials.push(m.to_string());
                     }
                 }
+                Kind::Visibility => info
+                    .meshes
+                    .extend(pose::mesh_node(&e.name).map(str::to_string)),
                 _ => {}
             }
         }
@@ -270,6 +280,8 @@ pub struct ModelProject {
     /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]): the
     /// [`Facts`] of each file, opened by the first file read.
     verdicts: std::sync::Mutex<Option<Verdicts>>,
+    /// Where GF models find what they take from another archive.
+    gf: std::sync::Mutex<gf::Entries>,
     /// How often a top file was unpacked for its members.
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
@@ -289,42 +301,48 @@ type KeptHead = (
 /// [`bch::may_hold_models`]), and whether it is a support file, once asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts {
-    cgfx: bool,
-    bch: bool,
-    kcl: bool,
+    kind: Option<SceneKind>,
     models: bool,
     support: Option<bool>,
 }
 
 impl Facts {
-    /// The two bytes a kept verdict holds of them.
+    /// The kinds by their numbers in a kept verdict, from 1 on.
+    const KINDS: [SceneKind; 4] = [
+        SceneKind::Cgfx,
+        SceneKind::Bch,
+        SceneKind::Kcl,
+        SceneKind::Gf,
+    ];
+
+    /// The three bytes a kept verdict holds of them.
     fn encode(self) -> Vec<u8> {
+        let kind = Facts::KINDS.iter().position(|k| Some(*k) == self.kind);
         vec![
-            u8::from(self.cgfx)
-                | u8::from(self.models) << 1
-                | u8::from(self.bch) << 2
-                | u8::from(self.kcl) << 3,
+            kind.map_or(0, |k| k as u8 + 1),
+            u8::from(self.models),
             self.support.map_or(2, u8::from),
         ]
     }
 
     /// What a kept verdict's bytes say ([`Self::encode`]); None for bytes that are none.
     fn decode(b: &[u8]) -> Option<Facts> {
-        let [flags, support] = *b else {
+        let [kind, models, support] = *b else {
             return None;
         };
-        let support = match support {
-            0 => Some(false),
-            1 => Some(true),
-            2 => None,
-            _ => return None,
+        let kind = match kind {
+            0 => None,
+            n => Some(*Facts::KINDS.get(usize::from(n) - 1)?),
         };
-        let [cgfx, models, bch, kcl] = [1, 2, 4, 8].map(|bit| flags & bit != 0);
-        let kinds = [cgfx, bch, kcl].into_iter().filter(|&k| k).count();
-        (flags < 16 && kinds < 2 && (kinds == 1 || !models && support.is_none())).then_some(Facts {
-            cgfx,
-            bch,
-            kcl,
+        let flag = |v: u8| (v < 2).then_some(v == 1);
+        let support = if support == 2 {
+            None
+        } else {
+            Some(flag(support)?)
+        };
+        let models = flag(models)?;
+        (kind.is_some() || !models && support.is_none()).then_some(Facts {
+            kind,
             models,
             support,
         })
@@ -344,8 +362,9 @@ const VERDICT_TOOL: &str = "model";
 /// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
 /// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
 /// alone is no support file. 9: the gate table of survey C (older versions' animations, 0x21
-/// lights, 0x04 materials). 10: collision files (KCL), [`Facts::kcl`].
-const VERDICT_JUDGE: u32 = 11;
+/// lights, 0x04 materials). 10: collision files (KCL). 12: GF models, and [`Facts::kind`] as one
+/// number.
+const VERDICT_JUDGE: u32 = 12;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -408,6 +427,8 @@ pub enum SceneKind {
     Bch,
     /// Only read ([`crate::kcl`]).
     Kcl,
+    /// A model of Pokémon Sun to Ultra Moon; only read ([`crate::gfmodel`]).
+    Gf,
 }
 
 impl SceneKind {
@@ -419,8 +440,29 @@ impl SceneKind {
             Some(SceneKind::Bch)
         } else if kcl::places(bytes).is_some() {
             Some(SceneKind::Kcl)
+        } else if gfmodel::is_model(bytes) {
+            Some(SceneKind::Gf)
         } else {
             None
+        }
+    }
+
+    /// Whether a file of this kind that starts as `head` may hold models that read.
+    fn may_hold_models(self, head: &[u8]) -> bool {
+        match self {
+            SceneKind::Cgfx => cgfx::may_hold_models(head),
+            SceneKind::Bch => bch::may_hold_models(head),
+            SceneKind::Kcl => true,
+            SceneKind::Gf => gfmodel::reads(head),
+        }
+    }
+
+    /// Why a file of this kind is never written; none for one that is.
+    pub fn only_read(self) -> Option<&'static str> {
+        match self {
+            SceneKind::Cgfx | SceneKind::Bch => None,
+            SceneKind::Kcl => Some(kcl::ONLY_READ),
+            SceneKind::Gf => Some(gfmodel::ONLY_READ),
         }
     }
 }
@@ -487,7 +529,7 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
 pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::animations(bytes),
-        Some(SceneKind::Kcl) => Ok(Vec::new()),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => anim::animations(bytes),
     }
 }
@@ -496,7 +538,7 @@ pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
 /// ([`bch::read_animations`]), each once with what keeps it from playing.
 fn animation_names(bytes: &[u8]) -> Vec<String> {
     if SceneKind::of(bytes) != Some(SceneKind::Bch) {
-        return anim::animations(bytes)
+        return animations_of(bytes)
             .unwrap_or_default()
             .into_iter()
             .map(|a| a.name)
@@ -517,10 +559,13 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// What plays of the plain bytes of a file or member: a model file's animations
+/// What plays of the plain bytes of the file or member at `at`: a model file's animations
 /// ([`animations_of`]), the motions of Pokémon X to Alpha Sapphire, or what lies together in
-/// one of their packs ([`gfmotion`]).
-fn animations_in(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+/// one of their packs ([`gfmotion`]), or those of Pokémon Sun to Ultra Moon ([`gfanim`]).
+fn animations_in(at: &str, bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+    if gfanim::is_motions(bytes, bytes.len() as u64) {
+        return gfanim::animations(at, bytes);
+    }
     if gfmotion::is_motions(bytes, bytes.len() as u64) {
         return gfmotion::animations(bytes);
     }
@@ -536,6 +581,25 @@ fn parts(bytes: &[u8]) -> Vec<&[u8]> {
     }
 }
 
+/// Whether the plain bytes of the entry `at` of an archive are a file with models, or a pack
+/// with one at any depth.
+fn holds_models(at: &str, bytes: &[u8]) -> bool {
+    let models = |head: &[u8]| SceneKind::of(head).is_some_and(|k| k.may_hold_models(head));
+    if models(bytes) {
+        return true;
+    }
+    let mut found = false;
+    members::walk_in(at, bytes, &mut |m| {
+        found |= models(m.head);
+        if found {
+            members::Step::Skip
+        } else {
+            members::Step::Enter
+        }
+    });
+    found
+}
+
 /// How many entries after a model's own are looked through for what belongs to it: a Pokémon's
 /// textures and motions fill eight.
 const NEAR: usize = 16;
@@ -545,6 +609,7 @@ pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::models(bytes),
         Some(SceneKind::Kcl) => Ok(vec![kcl::read(bytes)?.model(None)]),
+        Some(SceneKind::Gf) => Ok(vec![gfmodel::model(bytes, &BTreeMap::new())?]),
         _ => cgfx::models(bytes),
     }
 }
@@ -554,6 +619,7 @@ pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::model_names(bytes),
         Some(SceneKind::Kcl) => Ok(vec![kcl::NAME.to_string()]),
+        Some(SceneKind::Gf) => Ok(vec![gfmodel::name(bytes)?]),
         _ => cgfx::model_names(bytes),
     }
 }
@@ -563,6 +629,7 @@ pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::luts(bytes),
         Some(SceneKind::Kcl) => Ok(Vec::new()),
+        Some(SceneKind::Gf) => gfmodel::luts(bytes),
         _ => cgfx::luts(bytes),
     }
 }
@@ -571,7 +638,7 @@ pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
 pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::lights(bytes),
-        Some(SceneKind::Kcl) => Ok(Vec::new()),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => light::lights(bytes),
     }
 }
@@ -580,7 +647,7 @@ pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
 pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::cameras(bytes),
-        Some(SceneKind::Kcl) => Ok(Vec::new()),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => light::cameras(bytes),
     }
 }
@@ -590,16 +657,17 @@ pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError
 pub fn shaders_of(bytes: &[u8]) -> usize {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::shaders(bytes).map_or(0, |s| s.len()),
-        Some(SceneKind::Kcl) => 0,
+        Some(SceneKind::Kcl | SceneKind::Gf) => 0,
         _ => crate::shader::programs(bytes).len(),
     }
 }
 
-/// The textures of a model file's plain bytes, CGFX or BCH.
+/// The textures of a model file's plain bytes, CGFX or BCH, or the one of a GF texture.
 fn textures_of(bytes: &[u8]) -> Option<Vec<texture_cgfx::CgfxTexture>> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => texture_bch::textures(bytes).ok(),
-        Some(SceneKind::Kcl) => None,
+        Some(SceneKind::Kcl | SceneKind::Gf) => None,
+        None if gftex::is_texture(bytes) == Some(true) => gftex::textures(bytes).ok(),
         _ => texture_cgfx::textures(bytes).ok(),
     }
 }
@@ -820,6 +888,7 @@ impl ModelProject {
             last_top: std::sync::Mutex::default(),
             heads: std::sync::Mutex::default(),
             verdicts: std::sync::Mutex::default(),
+            gf: std::sync::Mutex::default(),
             #[cfg(test)]
             unpacks: Default::default(),
         })
@@ -829,7 +898,7 @@ impl ModelProject {
     /// project's lists read before while the file stays as it is ([`Self::heads`]), else read.
     fn head(&self, rel: &str, full: &Path) -> Option<Vec<u8>> {
         let facts = self.facts(rel, full);
-        if !facts.cgfx && !facts.bch {
+        if !matches!(facts.kind, Some(SceneKind::Cgfx | SceneKind::Bch)) {
             return None;
         }
         let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
@@ -866,14 +935,8 @@ impl ModelProject {
                 let head = head_of(full, rel.rsplit('/').next().unwrap_or(rel));
                 let kind = head.as_deref().and_then(SceneKind::of);
                 let facts = Facts {
-                    cgfx: kind == Some(SceneKind::Cgfx),
-                    bch: kind == Some(SceneKind::Bch),
-                    kcl: kind == Some(SceneKind::Kcl),
-                    models: head.as_ref().is_some_and(|h| match kind {
-                        Some(SceneKind::Bch) => bch::may_hold_models(h),
-                        Some(SceneKind::Kcl) => true,
-                        _ => cgfx::may_hold_models(h),
-                    }),
+                    kind,
+                    models: (head.as_ref().zip(kind)).is_some_and(|(h, k)| k.may_hold_models(h)),
                     support: None,
                 };
                 self.keep(rel, full, stamp, facts);
@@ -1015,7 +1078,7 @@ impl ModelProject {
                 let name = p.rsplit('/').next().unwrap_or(p);
                 let full = self.root.join(p);
                 let facts = self.facts(p, &full);
-                if !facts.cgfx && !facts.bch {
+                if !matches!(facts.kind, Some(SceneKind::Cgfx | SceneKind::Bch)) {
                     return false;
                 }
                 if let Some(support) = facts.support {
@@ -1024,7 +1087,7 @@ impl ModelProject {
                 let Some(head) = self.head(p, &full) else {
                     return false;
                 };
-                if facts.bch {
+                if facts.kind == Some(SceneKind::Bch) {
                     // a BCH without models that holds animations it reads; light tables
                     // alone make none, as the file view opens such a file in hex
                     let compat = head.get(4).copied().unwrap_or(0);
@@ -1105,9 +1168,10 @@ impl ModelProject {
     /// What a CGFX file holds for models besides models, by name.
     pub fn support(&self, path: &str) -> Result<Support, ModelError> {
         if let Some(b) = self.member_bytes(path)?
-            && gfmotion::is_motions(&b, b.len() as u64)
+            && (gfmotion::is_motions(&b, b.len() as u64) || gfanim::is_motions(&b, b.len() as u64))
         {
-            let motions = gfmotion::animations(&b)?;
+            // a motion's bones, materials and meshes are one
+            let motions = together(path, animations_in(path, &b)?);
             return Ok(Support {
                 animations: motions.into_iter().map(|a| a.name).collect(),
                 ..Support::default()
@@ -1190,7 +1254,7 @@ impl ModelProject {
             }
             return match scene_bytes("", bytes).ok_or_else(refuse)? {
                 (SceneKind::Bch, _) => Err(read_only()),
-                (SceneKind::Kcl, _) => Err(refuse()),
+                (SceneKind::Kcl | SceneKind::Gf, _) => Err(refuse()),
                 (_, b) => Ok(b),
             };
         }
@@ -1204,7 +1268,7 @@ impl ModelProject {
         let bytes = self.read(path)?;
         match SceneKind::of(&bytes) {
             Some(SceneKind::Bch) => Err(read_only()),
-            Some(SceneKind::Kcl) => Err(refuse()),
+            Some(SceneKind::Kcl | SceneKind::Gf) => Err(refuse()),
             _ => Ok(bytes),
         }
     }
@@ -1279,18 +1343,13 @@ impl ModelProject {
                 let known = match kind {
                     SceneKind::Cgfx => cgfx::models_known(m.head).is_some(),
                     SceneKind::Bch => bch::models_known(m.head).is_some(),
-                    SceneKind::Kcl => true,
+                    SceneKind::Kcl | SceneKind::Gf => true,
                 };
                 if m.short && !m.whole && !known {
                     return members::Step::More;
                 }
                 // the head settles it: a dictionary past it counts as models
-                let models = match kind {
-                    SceneKind::Cgfx => cgfx::may_hold_models(m.head),
-                    SceneKind::Bch => bch::may_hold_models(m.head),
-                    SceneKind::Kcl => true,
-                };
-                if models {
+                if kind.may_hold_models(m.head) {
                     found.push(m.address.to_string());
                 }
                 members::Step::Skip
@@ -1310,7 +1369,14 @@ impl ModelProject {
 
     /// The names of the models in the file at `path`.
     pub fn model_names(&self, path: &str) -> Result<Vec<String>, ModelError> {
-        model_names_of(&self.read(path)?)
+        let bytes = self.read(path)?;
+        match gf::name(path) {
+            Some(name) if SceneKind::of(&bytes) == Some(SceneKind::Gf) => {
+                gfmodel::name(&bytes)?;
+                Ok(vec![name])
+            }
+            _ => model_names_of(&bytes),
+        }
     }
 
     /// The models of the file at `path`.
@@ -1319,10 +1385,12 @@ impl ModelProject {
     }
 
     /// [`models_of`] the file at `path`, whose plain bytes are `bytes`: a collision file's
-    /// surfaces are named by the table beside it.
+    /// surfaces are named by the table beside it, a GF model is drawn with the shaders beside it.
     pub fn models_in(&self, path: &str, bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
-        if SceneKind::of(bytes) != Some(SceneKind::Kcl) {
-            return models_of(bytes);
+        match SceneKind::of(bytes) {
+            Some(SceneKind::Kcl) => {}
+            Some(SceneKind::Gf) => return Ok(vec![self.gf_model(path, bytes)?]),
+            _ => return models_of(bytes),
         }
         let rows = path
             .strip_suffix(".kcl")
@@ -1547,8 +1615,9 @@ impl ModelProject {
             return Ok(None);
         }
         let kind = SceneKind::of(&now);
-        if [kind, SceneKind::of(cgfx)].contains(&Some(SceneKind::Kcl)) {
-            return Err(ModelError::Export(kcl::ONLY_READ.into()));
+        let either = [kind, SceneKind::of(cgfx)].into_iter().flatten();
+        if let Some(why) = either.into_iter().find_map(SceneKind::only_read) {
+            return Err(ModelError::Export(why.into()));
         }
         let bch = kind == Some(SceneKind::Bch);
         if members::is_member(&self.root, path) {
@@ -1749,19 +1818,30 @@ impl ModelProject {
         if !members::is_member(&self.root, path) {
             return out;
         }
-        let Some(place) = address::split(path) else {
-            return out;
-        };
         let is_pack = |b: &[u8]| citrustool_archive::pack::pack(b).is_some();
-        if place.segments.len() > 1
+        if address::split(path).is_some_and(|p| p.segments.len() > 1)
             && let Some(up) = address::parent(path)
             && let Ok(Some(bytes)) = self.member_bytes(up)
             && is_pack(&bytes)
         {
             out.push((up.to_string(), bytes));
         }
-        let Some((entry, _)) = address::garc_entry(&place.segments[0]) else {
-            return out;
+        self.after(path, &mut |at, bytes| {
+            out.push((at, bytes));
+            true
+        });
+        out
+    }
+
+    /// Shows `visit` the entries of the archive that follow the one the model at `path` is in,
+    /// with their addresses and plain bytes, up to the next model or until it says no more.
+    fn after(&self, path: &str, visit: &mut dyn FnMut(String, Vec<u8>) -> bool) {
+        use citrustool_archive::address;
+        let Some(place) = address::split(path) else {
+            return;
+        };
+        let Some((entry, _)) = (place.segments.first()).and_then(|s| address::garc_entry(s)) else {
+            return;
         };
         let mut left = MAX_FILE;
         for next in entry + 1..=entry + NEAR {
@@ -1772,28 +1852,28 @@ impl ModelProject {
             let Ok(Some(bytes)) = self.member_bytes(&at) else {
                 break;
             };
-            let models = |b: &&[u8]| match SceneKind::of(b) {
-                Some(SceneKind::Cgfx) => cgfx::may_hold_models(b),
-                Some(SceneKind::Bch) => bch::may_hold_models(b),
-                Some(SceneKind::Kcl) => true,
-                None => false,
-            };
             let Some(rest) = left.checked_sub(bytes.len() as u64) else {
                 break;
             };
-            if parts(&bytes).iter().any(models) {
+            if holds_models(&at, &bytes) {
                 break;
             }
             left = rest;
-            out.push((at, bytes));
+            if !visit(at, bytes) {
+                break;
+            }
         }
-        out
     }
 
-    /// The animations that lie beside the model at `path` ([`Self::near`]).
+    /// The animations that lie beside the model at `path` ([`Self::near`]), a GF model's motions
+    /// by its own rules ([`gf`]).
     pub fn animations_near(&self, path: &str) -> Vec<AnimationInfo> {
+        let gf = |b: Vec<u8>| SceneKind::of(&b) == Some(SceneKind::Gf);
+        if self.member_bytes(path).is_ok_and(|b| b.is_some_and(gf)) {
+            return self.gf_motions(path);
+        }
         (self.near(path).into_iter())
-            .flat_map(|(at, bytes)| together(&at, animations_in(&bytes).unwrap_or_default()))
+            .flat_map(|(at, bytes)| together(&at, animations_in(&at, &bytes).unwrap_or_default()))
             .collect()
     }
 
@@ -1802,7 +1882,7 @@ impl ModelProject {
         let member = self
             .member_bytes(path)?
             .filter(|b| SceneKind::of(b).is_none());
-        let mut list = match member.map(|b| animations_in(&b)) {
+        let mut list = match member.map(|b| animations_in(path, &b)) {
             Some(Ok(list)) => list,
             _ => animations_of(&self.read(path)?)?,
         };
@@ -1868,6 +1948,11 @@ impl ModelProject {
         let own = self.read(path)?;
         decode_textures(&own, &names, &mut out);
         decode_tables(&own, &keys, &mut out);
+        if SceneKind::of(&own) == Some(SceneKind::Gf) {
+            for bytes in self.gf_beside(path, &own, more)?.textures.values() {
+                decode_textures(bytes, &names, &mut out);
+            }
+        }
         // a Pokémon's lie in the entries after its model's; the first are its usual colours
         if names.iter().any(|n| !out.map.contains_key(n)) {
             for (_, bytes) in self.near(path) {
@@ -2978,7 +3063,7 @@ mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                11,
+                12,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
                  20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \

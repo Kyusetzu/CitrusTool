@@ -665,6 +665,7 @@ fn animation(
                     scale: axes(0)?,
                     rotation: axes(3)?,
                     translation: axes(6)?,
+                    half_axis: false,
                 }))
             }
             (Kind::Skeletal, h3d::H3dValue::Baked(b)) => {
@@ -795,7 +796,7 @@ pub fn may_hold_models(head: &[u8]) -> bool {
 }
 
 /// A colour word (R in the low byte) as RGBA.
-fn rgba(c: u32) -> [f32; 4] {
+pub(crate) fn rgba(c: u32) -> [f32; 4] {
     c.to_le_bytes().map(|b| f32::from(b) / 255.0)
 }
 
@@ -1117,6 +1118,15 @@ pub(crate) fn material(h: &H3dMaterial) -> Material {
 /// on, every scale 1, white diffuse and ambient, depth test and write on. A display choice that
 /// claims nothing about the file; the model's note says its materials are not read yet.
 fn display(m: &mut Material) {
+    m.stages = display_stages(m.maps[0].is_some());
+    m.diffuse = [1.0; 4];
+    m.ambient = [1.0; 4];
+    m.depth_test = true;
+    m.depth_write = true;
+}
+
+/// The stages of [`display`]: texture 0 × vertex colour, or the vertex colour alone.
+pub(crate) fn display_stages(texture: bool) -> [Stage; 6] {
     use crate::scene::{Combine, Source};
     let pass = Stage {
         color_sources: [Source::Previous; 3],
@@ -1126,7 +1136,7 @@ fn display(m: &mut Material) {
         ..Stage::default()
     };
     let mut first = pass;
-    if m.maps[0].is_some() {
+    if texture {
         first.color_sources = [Source::Texture(0), Source::Primary, Source::Previous];
         first.alpha_sources = first.color_sources;
         first.color_combine = Combine::Modulate;
@@ -1135,41 +1145,47 @@ fn display(m: &mut Material) {
         first.color_sources = [Source::Primary; 3];
         first.alpha_sources = [Source::Primary; 3];
     }
-    m.stages = [first, pass, pass, pass, pass, pass];
-    m.diffuse = [1.0; 4];
-    m.ambient = [1.0; 4];
-    m.depth_test = true;
-    m.depth_write = true;
+    [first, pass, pass, pass, pass, pass]
+}
+
+/// Combiner stage `s` from the five words the GPU takes for it (sources, operands, combine,
+/// constant, scale) and the register that says which stages fill the buffer (0x0E0).
+pub(crate) fn stage(words: [u32; 5], s: usize, update: u32) -> Stage {
+    let [sources, operands, combine, constant, scale] = words;
+    let mut out = Stage {
+        color_scale: cgfx::scale(scale),
+        alpha_scale: cgfx::scale(scale >> 16),
+        color_combine: cgfx::combine(combine),
+        alpha_combine: cgfx::combine(combine >> 16),
+        constant: rgba(constant),
+        constant_source: usize::MAX,
+        buffer_color: s < 4 && update & (1 << (8 + s)) != 0,
+        buffer_alpha: s < 4 && update & (1 << (12 + s)) != 0,
+        ..Stage::default()
+    };
+    for i in 0..3 {
+        out.color_sources[i] = cgfx::source(sources >> (4 * i));
+        out.alpha_sources[i] = cgfx::source(sources >> (16 + 4 * i));
+        out.color_operands[i] = cgfx::color_operand(operands >> (4 * i));
+        out.alpha_operands[i] = cgfx::alpha_operand(operands >> (12 + 4 * i));
+    }
+    out
 }
 
 /// A material from its parameters (survey §6).
 fn parameters(name: &str, h: &H3dParams) -> Material {
     let reg = |r: u16| h.register(r);
     let update = reg(0x0E0).unwrap_or(0);
-    let mut stages = [Stage::default(); 6];
-    for (s, stage) in stages.iter_mut().enumerate() {
+    let stages = std::array::from_fn(|s| {
         let st = &h.stages[s];
+        let words = [st.sources, st.operands, st.combine, st.constant, st.scale];
         let nibble = (h.selector >> (4 * s) & 0xF) as usize;
-        let mut out = Stage {
-            color_scale: cgfx::scale(st.scale),
-            alpha_scale: cgfx::scale(st.scale >> 16),
-            color_combine: cgfx::combine(st.combine),
-            alpha_combine: cgfx::combine(st.combine >> 16),
-            constant: rgba(st.constant),
+        Stage {
             // the selector's number of a constant; nothing that follows another colour
             constant_source: if nibble <= 5 { nibble } else { usize::MAX },
-            buffer_color: s < 4 && update & (1 << (8 + s)) != 0,
-            buffer_alpha: s < 4 && update & (1 << (12 + s)) != 0,
-            ..Stage::default()
-        };
-        for i in 0..3 {
-            out.color_sources[i] = cgfx::source(st.sources >> (4 * i));
-            out.alpha_sources[i] = cgfx::source(st.sources >> (16 + 4 * i));
-            out.color_operands[i] = cgfx::color_operand(st.operands >> (4 * i));
-            out.alpha_operands[i] = cgfx::alpha_operand(st.operands >> (12 + 4 * i));
+            ..stage(words, s, update)
         }
-        *stage = out;
-    }
+    });
     let mut blend = Blend {
         enabled: reg(0x100).is_some_and(|v| v >> 8 & 1 == 1),
         src: Factor::One,

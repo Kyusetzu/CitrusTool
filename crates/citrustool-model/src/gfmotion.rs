@@ -273,6 +273,7 @@ fn motions(b: &[u8]) -> Result<BTreeMap<usize, Animation>, ModelError> {
                     scale,
                     rotation,
                     translation,
+                    half_axis: false,
                 })),
             })
             .collect();

@@ -259,7 +259,8 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
 /// pictures as tables, course layouts (KMP). 14: collision (KCL). 15: 2D
 /// bundles. 16: motions of Pokémon games, visibility animations read in every version of BCH.
-pub const VERDICT_JUDGE: u32 = 16;
+/// 17: models, shaders and motions of Pokémon Sun to Ultra Moon.
+pub const VERDICT_JUDGE: u32 = 17;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -542,6 +543,22 @@ pub fn detect_bytes(name: &str, head: &[u8], tail: &[u8], len: u64) -> Option<Fi
             let mut k = FileKind::new(Category::Model, "KCL");
             let n = citrustool_model::kcl::triangles(head)?;
             k.detail = counts(&[(n as u32, "triangle", "triangles")]);
+            k
+        }
+        _ if citrustool_model::gfmodel::is_model(head) => {
+            let mut k = FileKind::new(Category::Model, "GF model");
+            if !citrustool_model::gfmodel::reads(head) {
+                k.detail = Some("not read yet".into());
+            }
+            k
+        }
+        _ if citrustool_model::gfmodel::is_shader(head) => {
+            FileKind::new(Category::Shader, "GF shader")
+        }
+        _ if citrustool_model::gfanim::is_motions(head, len) => {
+            let mut k = FileKind::new(Category::Animation, "GF motions");
+            let n = citrustool_model::gfanim::count(head, len)?;
+            k.detail = counts(&[(n as u32, "motion", "motions")]);
             k
         }
         _ if citrustool_model::gfmotion::is_motions(head, len) => {
@@ -973,6 +990,8 @@ pub const FORMATS: &[&str] = &[
     "BCH",
     "KCL",
     "GF motions",
+    "GF model",
+    "GF shader",
     "SHBIN",
     "PTCL",
     "Yaz0",
@@ -1512,6 +1531,31 @@ mod tests {
             (Category::Animation, "GF motions, 1 motion, 2 bones")
         );
         assert!(kind("a.bin", &moves[..moves.len() - 4]).is_none());
+        let mut model = citrustool_model::testing::gf_model("Fs", "skin");
+        let g = kind("a.bin", &model).unwrap();
+        assert_eq!(
+            (g.category, g.describe().as_str()),
+            (Category::Model, "GF model")
+        );
+        model[..4].copy_from_slice(&0x1504_1213u32.to_le_bytes());
+        let g = kind("a.bin", &model).unwrap();
+        assert_eq!(g.describe(), "GF model, not read yet");
+        let later = citrustool_model::testing::gf_anim(3, false, &[]);
+        let later = citrustool_model::testing::gf_anims(&[None, Some(later.clone()), Some(later)]);
+        let g = kind("a.bin", &later).unwrap();
+        assert_eq!(
+            (g.category, g.describe().as_str()),
+            (Category::Animation, "GF motions, 2 motions")
+        );
+        let g = kind(
+            "a.bin",
+            &citrustool_model::testing::gf_shader("Fs", true, 0),
+        )
+        .unwrap();
+        assert_eq!(
+            (g.category, g.describe().as_str()),
+            (Category::Shader, "GF shader")
+        );
         let golf = b"\x24\xA6\x71\x99CSTM\xFF\xFE\x40\x00";
         assert_eq!(kind("a.bin", golf).unwrap().format, "BCSTM");
         for (sound, says) in [
@@ -1547,6 +1591,10 @@ mod tests {
         let ground = citrustool_model::testing::kcl_bytes(false);
         kinds.push(kind("x", &ground).unwrap());
         kinds.push(kind("x", &gf_moves()).unwrap());
+        let model = citrustool_model::testing::gf_model("Fs", "skin");
+        kinds.push(kind("x", &model).unwrap());
+        let shader = citrustool_model::testing::gf_shader("Fs", true, 0);
+        kinds.push(kind("x", &shader).unwrap());
         kinds.extend([FileKind::system(), FileKind::code(), FileKind::empty()]);
         for codec in [
             citrustool_archive::lz10::compress,
@@ -2075,9 +2123,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                21,
-                19,
-                16,
+                22,
+                20,
+                17,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
                  20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \

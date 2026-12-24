@@ -49,7 +49,7 @@ pub use lut::{H3dLut, luts};
 pub use material::{H3dCoord, H3dMaterial, H3dParams, H3dStage};
 pub use model::{
     H3dAttribute, H3dBox, H3dDraw, H3dDrawPlace, H3dMesh, H3dMeshPlaces, H3dModel, H3dSubmesh,
-    H3dSubmeshPlaces, H3dVertexLayout, models,
+    H3dSubmeshPlaces, H3dVertexLayout, models, vertex_layout,
 };
 pub use reloc::{Reloc, target};
 pub use sections::{Bch, Entry, Section, Slot, Support, support};

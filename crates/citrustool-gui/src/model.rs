@@ -293,8 +293,10 @@ pub struct Loaded {
     pub shaders: usize,
     /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
-    /// Nothing changes: a BCH whose material edits are not written (0x04), or a collision file
-    /// ([`OpenModel::fixed`]).
+    /// Why nothing of a file of this kind changes ([`SceneKind::only_read`]).
+    pub only_read: Option<&'static str>,
+    /// No material changes ([`OpenModel::fixed`]): a BCH whose material edits are not written
+    /// (0x04), or a file that is only read.
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -548,8 +550,10 @@ pub struct OpenModel {
     pub shaders: usize,
     /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
-    /// Nothing changes: a BCH whose material edits are not written (0x04), or a collision file
-    /// ([`OpenModel::fixed`]).
+    /// Why nothing of a file of this kind changes ([`SceneKind::only_read`]).
+    pub only_read: Option<&'static str>,
+    /// No material changes ([`OpenModel::fixed`]): a BCH whose material edits are not written
+    /// (0x04), or a file that is only read.
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -585,11 +589,7 @@ pub struct OpenModel {
 impl OpenModel {
     /// Why no material changes, where [`Self::materials_unread`] says so.
     pub fn fixed(&self) -> &'static str {
-        if self.bch {
-            NO_MATERIALS
-        } else {
-            citrustool_model::kcl::ONLY_READ
-        }
+        self.only_read.unwrap_or(NO_MATERIALS)
     }
 
     /// Chooses a part for the inspector and points the view at it: a bone (with the skeleton
@@ -903,8 +903,8 @@ fn load(
     // are not read yet
     let kind = SceneKind::of(&bytes);
     let bch = kind == Some(SceneKind::Bch);
-    let kcl = kind == Some(SceneKind::Kcl);
-    let materials_unread = kcl
+    let only_read = kind.and_then(SceneKind::only_read);
+    let materials_unread = only_read.is_some()
         || bch
             && (bytes.get(4) == Some(&0x04)
                 || list
@@ -916,7 +916,7 @@ fn load(
     } else {
         Vec::new()
     };
-    let shaders = if bch || kcl {
+    let shaders = if bch || only_read.is_some() {
         0
     } else {
         citrustool_model::shader::programs(&bytes).len()
@@ -933,6 +933,7 @@ fn load(
         similar,
         shaders,
         bch,
+        only_read,
         materials_unread,
         visibility_unread,
         without_bit,
@@ -975,6 +976,8 @@ fn holds(sections: &[citrustool_model::inspect::Section], head: &[u8]) -> Vec<St
                 DICTIONARIES.len()
             ),
             ("IMAG", _) => "texture data".into(),
+            // a list of another kind of file: its name says it
+            _ if sections.len() > 1 => String::new(),
             _ => "not a CGFX file this reads".into(),
         })
         .collect()
@@ -1131,6 +1134,7 @@ impl ModelPane {
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
             open.bch = loaded.bch;
+            open.only_read = loaded.only_read;
             open.materials_unread = loaded.materials_unread;
             open.visibility_unread = loaded.visibility_unread;
             open.without_bit = loaded.without_bit;
@@ -1278,6 +1282,7 @@ impl ModelPane {
             reads: 0,
             shaders: loaded.shaders,
             bch: loaded.bch,
+            only_read: loaded.only_read,
             materials_unread: loaded.materials_unread,
             visibility_unread: loaded.visibility_unread,
             without_bit: loaded.without_bit,
@@ -1395,8 +1400,8 @@ impl ModelPane {
             ));
             return;
         }
-        if !open.bch && open.materials_unread {
-            open.status = Some(Status::Error(open.fixed().to_string()));
+        if let Some(why) = open.only_read {
+            open.status = Some(Status::Error(why.to_string()));
             return;
         }
         let options = open.import_options;
@@ -2190,6 +2195,28 @@ pub(crate) mod tests {
         pane.start_import(&dir.path().join("any.glb"));
         assert_eq!(why(&pane), citrustool_model::kcl::ONLY_READ);
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), ground);
+    }
+
+    #[test]
+    fn a_model_of_the_later_pokemon_games_is_viewed_and_not_changed() {
+        use citrustool_model::testing::{gf_model, project};
+        let path = "0000/romfs/a.bin";
+        let dir = project(&std::collections::BTreeMap::from([(
+            path,
+            gf_model("Fs", "skin"),
+        )]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.models[0].meshes.len(), 1);
+        assert!(!open.bch && open.materials_unread && open.shaders == 0);
+        let names: Vec<&str> = open.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["gfmodel", "material Skin", "mesh Body"]);
+        assert!(open.section_holds.iter().all(String::is_empty));
+        pane.save_edits(false);
+        let status = &pane.open.as_ref().unwrap().status;
+        let only = citrustool_model::gfmodel::ONLY_READ;
+        assert!(matches!(status, Some(Status::Error(why)) if why == only));
     }
 
     #[test]

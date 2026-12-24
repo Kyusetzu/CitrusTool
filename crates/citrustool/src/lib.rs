@@ -60,6 +60,19 @@ impl std::io::Write for Stdout {
     }
 }
 
+/// The message of `err` and of what caused it, where the message does not say that already (the
+/// errors of the crates below include their causes).
+pub fn with_causes(err: &anyhow::Error) -> String {
+    let mut out = err.to_string();
+    for cause in err.chain().skip(1) {
+        let cause = cause.to_string();
+        if !out.contains(&cause) {
+            out = format!("{out}: {cause}");
+        }
+    }
+    out
+}
+
 /// Whether `err` is [`StdoutClosed`], on its own or inside an I/O error.
 pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {

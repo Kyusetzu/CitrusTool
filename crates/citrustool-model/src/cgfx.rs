@@ -911,7 +911,7 @@ fn shape_pieces(
 
 /// The (register, value) pairs of a PICA command list: a value, then a header with the register
 /// and how many more values follow, padded to 8 bytes.
-fn registers(words: &[u32]) -> Vec<(u16, u32)> {
+pub(crate) fn registers(words: &[u32]) -> Vec<(u16, u32)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < words.len() {

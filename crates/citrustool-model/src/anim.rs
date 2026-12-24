@@ -328,12 +328,30 @@ impl Baked {
     }
 }
 
-/// A bone's curves: its scale, its Euler rotation and its translation.
+/// A bone's curves: its scale, its rotation and its translation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Transform {
     pub scale: Axes,
     pub rotation: Axes,
     pub translation: Axes,
+    /// The rotation is an axis as long as half the angle, not Euler angles. An axis without a
+    /// curve is 0 then.
+    pub half_axis: bool,
+}
+
+impl Transform {
+    /// The rotation at `frame` as X, Y, Z, W, where it is an axis ([`Self::half_axis`]) and turns.
+    pub fn axis_at(&self, frame: f32) -> Option<[f32; 4]> {
+        if !self.half_axis || self.rotation.iter().all(Option::is_none) {
+            return None;
+        }
+        let v = (self.rotation.each_ref()).map(|c| c.as_ref().map_or(0.0, |c| c.at(frame)));
+        let half = v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let (sin, cos) = half.sin_cos();
+        // sin(x) / x is 1 at 0
+        let part = if half > 1e-6 { sin / half } else { 1.0 };
+        Some([v[0] * part, v[1] * part, v[2] * part, cos])
+    }
 }
 
 /// What an element holds.
@@ -501,6 +519,7 @@ fn transform(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value
         scale: part(0)?,
         rotation: part(3)?,
         translation: part(7)?,
+        half_axis: false,
     })))
 }
 
@@ -924,7 +943,9 @@ mod tests {
             scale,
             rotation,
             translation,
+            half_axis,
         } = &**t;
+        assert!(!half_axis);
         assert_eq!(scale[0].as_ref().unwrap().at(4.0), 3.0);
         assert!(scale[1].is_none() && scale[2].is_none());
         assert!(rotation[0].is_none() && rotation[1].is_none());

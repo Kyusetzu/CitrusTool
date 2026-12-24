@@ -60,16 +60,26 @@ pub fn is_texture(head: &[u8]) -> Option<bool> {
     Some(word(0x10)?.checked_sub(pixels) == Some((PIXELS - SECTION) as u32))
 }
 
+/// The name of the GF texture that starts as `head` (0x68 bytes tell), as [`textures`] gives it.
+pub fn name(head: &[u8]) -> Option<String> {
+    if is_texture(head) != Some(true) {
+        return None;
+    }
+    let name = head.get(NAME..NAME + NAME_LEN)?;
+    let end = name.iter().position(|&c| c == 0).unwrap_or(NAME_LEN);
+    let name = String::from_utf8_lossy(&name[..end]).into_owned();
+    Some(match name.strip_suffix(".tga") {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => name,
+    })
+}
+
 /// The one texture of the GF texture `b`, named as the game names it without `.tga`.
 pub fn textures(b: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
     if is_texture(b) != Some(true) {
         return Err(bad("no GF texture header"));
     }
-    let name = b
-        .get(NAME..NAME + NAME_LEN)
-        .ok_or_else(|| bad("the header is cut short"))?;
-    let end = name.iter().position(|&c| c == 0).unwrap_or(NAME_LEN);
-    let name = String::from_utf8_lossy(&name[..end]).into_owned();
+    let name = name(b).ok_or_else(|| bad("the header is cut short"))?;
     let code = u16_at(b, 0x6C)?;
     let format =
         format_of(code).ok_or_else(|| bad(format!("{name}: no texture format {code:#x}")))?;
@@ -88,10 +98,6 @@ pub fn textures(b: &[u8]) -> Result<Vec<CgfxTexture>, TextureError> {
     if b.len() < PIXELS + size {
         return Err(bad(format!("{name}: its data lies outside the file")));
     }
-    let name = match name.strip_suffix(".tga") {
-        Some(stem) if !stem.is_empty() => stem.to_string(),
-        _ => name,
-    };
     Ok(vec![CgfxTexture {
         name,
         width,

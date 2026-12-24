@@ -118,8 +118,10 @@ CitrusTool itself.
 | CGFX animations | `.bcres` and animation files | Skeletal, material and visibility animations played | glTF, FBX, COLLADA, SMD, animated PNG | |
 | BCH models (versions 0x04, 0x07, 0x08, 0x20, 0x21, 0x22) | `.bch` and inside archives | 3D view, skeleton, materials, lights, fog | Same formats as CGFX | Material colours, blend and texture transforms (not 0x04), visibility (0x22); meshes from glTF in place (0x22, 0x21, 0x07, 0x04, 0x20; growing only in 0x22) |
 | Collision (KCL) | Mario Kart 7 and Super Mario 3D Land: `.kcl`, in the archives of courses, stages and objects | 3D view with a colour per surface; what the surfaces are (`.pa` beside it) | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL, a material per surface | |
+| GF models, GF shaders | Pokémon Sun, Moon, Ultra Sun and Ultra Moon: inside the GARC archives and model packs | 3D view with skeleton, materials, light tables and the textures and shaders that lie beside the model; the motions beside it played | glTF/GLB, FBX, COLLADA, OBJ, USD, SMD, PLY, STL | |
 | BCH animations | `.bch` | Skeletal, material (colours, moving and changing textures) and visibility animations played | Same as CGFX | Animation keys |
 | GF motions | Pokémon X, Y, Omega Ruby and Alpha Sapphire, in the packs beside the models | Skeletal animations played on the models they lie beside, a Pokémon's with their names | With the model, as CGFX | |
+| GF motions | Pokémon Sun, Moon, Ultra Sun and Ultra Moon, beside the GF models | Skeletal, material (colours, moving textures) and visibility animations played on the models they lie beside | With the model, as CGFX | |
 | Shaders, emitters | `.bcsdr`, effect files | Names and settings | | |
 
 Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders.

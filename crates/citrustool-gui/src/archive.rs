@@ -245,7 +245,9 @@ fn route_one(view: &mut FilesView, node: &FileNode, darcs: &BTreeSet<&str>) {
             if citrustool::front::kinds::bch_unreadable(kind)
                 || kind.category == Category::Model
                     && !citrustool::front::kinds::holds_models(kind) => {}
-        "KCL" => {
+        // of a version that is not read: hex
+        "GF model" if kind.detail.is_some() => {}
+        "KCL" | "GF model" => {
             view.model_files.insert(path);
         }
         "GF motions" => {

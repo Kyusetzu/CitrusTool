@@ -780,7 +780,8 @@ enum ModelCommand {
         #[arg(long)]
         all: bool,
         /// An animation to go with the skeleton (`model anims` shows the names), or `all` for all
-        /// that fit; can be given more than once. glTF, FBX, COLLADA and SMD hold them
+        /// that fit; can be given more than once, as NAME@FILE where several files have one of
+        /// that name. glTF, FBX, COLLADA and SMD hold them
         #[arg(long, conflicts_with = "all")]
         animation: Vec<String>,
         /// Hold the model still at this frame of the first --animation, for any format
@@ -863,7 +864,8 @@ enum ModelCommand {
         /// Pixels drawn per pixel shown, across: 1 to 4
         #[arg(long, default_value_t = 2)]
         antialias: usize,
-        /// An animation, by the name `model anims` shows
+        /// An animation, by the name `model anims` shows, as NAME@FILE where several files have
+        /// one of that name
         #[arg(long)]
         animation: Option<String>,
         /// The frame of the animation to draw
@@ -2064,8 +2066,7 @@ fn main() -> ExitCode {
         // the reader of the output has seen enough (`citrustool files | head`)
         Err(err) if is_stdout_closed(&err) => ExitCode::SUCCESS,
         Err(err) => {
-            // Top-level message only: core errors already include their cause.
-            eprintln!("error: {err}");
+            eprintln!("error: {}", citrustool::with_causes(&err));
             if is_cancelled(&err) {
                 // The shell convention: 128 + the signal number.
                 ExitCode::from(signals::exit_code())
