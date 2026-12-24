@@ -11,7 +11,6 @@ use super::audio::{
 };
 use super::expert::tab_bar;
 use super::expert::{bytes_text, hex_lines};
-use super::not_yet_inline;
 use super::texture_expert::{facts, heading};
 use crate::audio::{ArchiveTab, AudioPane, Listen, StreamTab, frequency_at, level_colour, listen};
 use crate::icons::Icon;
@@ -20,7 +19,7 @@ use crate::scheme::Roles;
 use crate::sound_tree::{Detail, TreeLine, grouped};
 use crate::theme::MEDIUM;
 use crate::widgets;
-use citrustool::front::audio::{holder_word, loop_block_note, time};
+use citrustool::front::audio::{holder_word, loop_block_note, time, writing_back};
 use citrustool::front::text::count;
 use citrustool_audio::inspect::Levels;
 use citrustool_audio::project::{AudioItem, Holder, Placement, Target};
@@ -249,7 +248,7 @@ pub(super) fn expert(
         if tabbed {
             stream_tabs(ui, roles, pane, player, changed, threads);
         } else if archive {
-            archive_tabs(ui, roles, pane, player, changed);
+            archive_tabs(ui, roles, pane, player, changed, threads);
         } else {
             ui.add_space(8.0);
             archive_view(ui, roles, pane, player, changed);
@@ -367,6 +366,9 @@ fn archive_view(
     });
 }
 
+/// The height of a sequence's or a bank's listing in the Sounds tab.
+const LISTING: f32 = 360.0;
+
 /// The tree column's width in the Sounds tab.
 const TREE: f32 = 300.0;
 
@@ -377,6 +379,7 @@ fn archive_tabs(
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
+    threads: bool,
 ) {
     let r = crate::look::of(ui).roles;
     let tabs = ArchiveTab::ALL.map(|t| (t, t.label()));
@@ -396,14 +399,17 @@ fn archive_tabs(
                     tree_column(ui, roles, pane, player);
                 } else {
                     scroll_card(ui, "audio-sound-detail", |ui| {
-                        sound_detail(ui, roles, pane, player, changed)
+                        sound_detail(ui, roles, pane, player, changed, threads)
                     });
                 }
             });
         }
-        ArchiveTab::File => one_card(ui, "audio-archive-file", |ui| {
-            archive_file_tab(ui, roles, pane)
-        }),
+        ArchiveTab::File => {
+            pane.leave_song(player);
+            one_card(ui, "audio-archive-file", |ui| {
+                archive_file_tab(ui, roles, pane, threads)
+            })
+        }
     }
 }
 
@@ -563,6 +569,7 @@ fn tree_column(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Pl
     };
     tree.chosen = Some(c);
     let item = tree.detail(&open.items).and_then(|d| d.item);
+    pane.leave_song(player);
     match item {
         Some(i) => choose_item(pane, player, i),
         // nothing on screen would stop what played
@@ -578,7 +585,10 @@ fn sound_detail(
     pane: &mut AudioPane,
     player: &mut Player,
     changed: bool,
+    threads: bool,
 ) {
+    // a sequence whose archive changed under it stops, whatever shows now
+    pane.step_song(player);
     let Some(open) = pane.open.as_mut() else {
         return;
     };
@@ -597,7 +607,7 @@ fn sound_detail(
         .get(chosen)
         .map(|r| r.name.clone())
         .unwrap_or_default();
-    let selected = open.selected;
+    let (selected, path) = (open.selected, open.path.clone());
     let Some(d) = tree.detail(&open.items).cloned() else {
         return;
     };
@@ -610,6 +620,12 @@ fn sound_detail(
         .truncate(),
     );
     ui.add_space(4.0);
+    if let Some((_, Ok(listing))) = &d.listing
+        && !listing.bank
+    {
+        super::audio::song(ui, roles, pane, player, &name, threads);
+        ui.add_space(10.0);
+    }
     if ui.available_width() > 640.0 {
         ui.columns(2, |c| {
             sound_facts(&mut c[0], roles, &d);
@@ -620,12 +636,22 @@ fn sound_detail(
         ui.add_space(10.0);
         relations(ui, roles, &d);
     }
+    if let Some((title, listing)) = &d.listing {
+        ui.add_space(10.0);
+        heading(ui, title);
+        super::audio::listing(ui, roles, "audio-sound-listing", listing, LISTING);
+        if let Ok(listing) = listing {
+            super::audio::save_midi(ui, pane, &path, Some(&name), listing.bank);
+            status_line(ui, roles, &pane.status);
+        }
+    }
     let wave = d.item.filter(|&i| i == selected);
     if wave.is_some() {
         ui.add_space(8.0);
         let key = pane.item().map(AudioItem::key);
         let playing = player.playing().is_some_and(|(k, _)| Some(k) == key);
         let (mut play, mut replace, mut save, mut restore) = (false, false, false, false);
+        let only_read = super::audio::only_read(pane);
         let t = crate::look::of(ui);
         ui.horizontal_wrapped(|ui| {
             play = ui
@@ -637,10 +663,14 @@ fn sound_detail(
                 .on_hover_text("Listen to the wave as the file holds it now")
                 .clicked();
             replace = ui
-                .add(widgets::filled(&t, "Replace the wave").icon(Icon::Upload))
+                .add_enabled(
+                    only_read.is_none(),
+                    widgets::filled(&t, "Replace the wave").icon(Icon::Upload),
+                )
                 .on_hover_text(
                     "Choose a WAV, FLAC, OGG or MP3: it keeps the wave's slot and ID, and the groups that embed it are rebuilt",
                 )
+                .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
                 .clicked();
             save = ui
                 .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
@@ -695,7 +725,7 @@ fn sound_detail(
     }
 }
 
-/// A chosen row's facts, the pan as not read yet, and its note.
+/// A chosen row's facts and its note.
 fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
     egui::Grid::new("audio-sound-facts")
         .num_columns(2)
@@ -705,11 +735,6 @@ fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
                 ui.label(RichText::new(*key).color(roles.on_surface_variant));
                 ui.label(value);
                 ui.end_row();
-                if *key == "Volume" && d.pan {
-                    ui.label(RichText::new("Pan").color(roles.on_surface_variant));
-                    not_yet_inline(ui, "Not read yet");
-                    ui.end_row();
-                }
             }
         });
     if let Some(note) = d.note {
@@ -722,7 +747,12 @@ fn sound_facts(ui: &mut Ui, roles: &Roles, d: &Detail) {
 fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
     heading(ui, "In groups");
     if d.groups.is_empty() {
-        ui.label(RichText::new("No group holds it.").color(roles.on_surface_variant));
+        let line = if d.more_groups {
+            "No group here holds it; a loose group file that is not in this project may."
+        } else {
+            "No group holds it."
+        };
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
     } else {
         egui::Grid::new("audio-sound-groups")
             .num_columns(2)
@@ -779,11 +809,41 @@ fn relations(ui: &mut Ui, roles: &Roles, d: &Detail) {
 
 /// The File tab of a sound archive or a wave archive: sections and what they hold, the counts
 /// per kind, what writing back keeps, and the first bytes.
-fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane) {
+fn archive_file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
+    let writes_midi = pane.midi_runs();
     archive_file_facts(ui, roles, pane);
     ui.add_space(10.0);
     heading(ui, "WAV folder");
     transfer(ui, roles, pane);
+    let tree = pane.open.as_ref().and_then(|o| o.tree.as_ref());
+    if tree.is_some_and(|t| t.sequences() > 0)
+        && let Some(folder) = pane.midi_folder()
+    {
+        ui.add_space(10.0);
+        heading(ui, "MIDI folder");
+        let t = crate::look::of(ui);
+        if writes_midi {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Writing the MIDI folder…").color(roles.on_surface_variant),
+                );
+                if ui.add(widgets::text(&t, "Cancel")).clicked() {
+                    pane.stop_midi();
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        } else if ui
+            .add(widgets::tonal(&t, "Export MIDI").icon(Icon::Download))
+            .on_hover_text(format!(
+                "Write every sequence as a MIDI file, and the banks they play with as SoundFonts (SF2), to {}",
+                folder.display()
+            ))
+            .clicked()
+        {
+            pane.export_midi(threads);
+        }
+    }
 }
 
 fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
@@ -845,7 +905,10 @@ fn archive_file_facts(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     facts(ui, roles, "audio-archive-counts", &counts);
     ui.add_space(10.0);
     heading(ui, "Writing back");
-    let line = if open.holder == Holder::Archive {
+    let outside = tree.map_or(0, |t| t.outside());
+    let line = if outside > 0 {
+        &super::audio::outside_note(outside, tree.is_some_and(|t| t.cut()))
+    } else if open.holder == Holder::Archive {
         "IDs never change; a replaced wave keeps its slot; groups that embed it are rebuilt."
     } else {
         "IDs never change; a replaced wave keeps its slot."
@@ -967,7 +1030,7 @@ fn expert_detail(
     {
         player.seek(at);
     }
-    let block = pane.block_samples().map(|b| b as usize);
+    let block = pane.loop_step().map(|b| b as usize);
     let mut snap_on = pane.open.as_ref().is_some_and(|o| o.snap);
     let snap = &mut snap_on;
     let Some(form) = pane.form() else {
@@ -1050,7 +1113,7 @@ fn expert_detail(
     }
     ui.add(
         egui::Label::new(
-            RichText::new(loop_block_note(pane.block_samples()))
+            RichText::new(loop_block_note(pane.loop_step()))
                 .small()
                 .color(roles.on_surface_variant),
         )
@@ -1063,6 +1126,7 @@ fn expert_detail(
     let mut reset = false;
     let mut import = false;
     let mut restore = false;
+    let only_read = super::audio::only_read(pane);
     ui.horizontal_wrapped(|ui| {
         if let Some(a) = listen_button(
             ui,
@@ -1101,10 +1165,14 @@ fn expert_detail(
             .on_hover_text("Forget the markers and gain you set here")
             .clicked();
         import = ui
-            .add(widgets::tonal(&t, "Import file…").icon(Icon::Upload))
+            .add_enabled(
+                only_read.is_none(),
+                widgets::tonal(&t, "Import file…").icon(Icon::Upload),
+            )
             .on_hover_text(
                 "Replace the item with a WAV, FLAC, OGG or MP3: converted to its rate and channels",
             )
+            .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
             .clicked();
         if changed && whole_file {
             restore = ui
@@ -1116,8 +1184,12 @@ fn expert_detail(
     others_question(ui, roles, pane, player, &item);
     ui.add_space(6.0);
     if ui
-        .add(widgets::filled(&t, "Apply edits").icon(Icon::Save))
+        .add_enabled(
+            only_read.is_none(),
+            widgets::filled(&t, "Apply edits").icon(Icon::Save),
+        )
         .on_hover_text("Write the trim, loop and gain into the file")
+        .on_disabled_hover_text(only_read.as_deref().unwrap_or_default())
         .clicked()
     {
         apply = true;
@@ -1609,18 +1681,6 @@ fn regions(ui: &mut Ui, roles: &Roles, pane: &AudioPane) {
     }
 }
 
-/// What writing back keeps of a stream (`stream`) or a wave.
-fn writing_back(stream: bool) -> &'static str {
-    if stream {
-        "Writing back keeps the codec, the rate, the channels, the tracks and the block size. A \
-         loop start between blocks moves to the next block start, and the seek table and each \
-         channel's ADPCM state are worked out anew."
-    } else {
-        "Writing back keeps the rate and the channels; each channel's ADPCM state is worked out \
-         anew."
-    }
-}
-
 /// The File tab: sections, blocks and seek table, header, what writing back keeps, what plays
 /// the file, and its first bytes.
 fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
@@ -1701,7 +1761,11 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     }
     ui.add_space(10.0);
     heading(ui, "Header");
-    let head = &file.head;
+    let mut head = &file.head[..];
+    if citrustool_audio::golf::is(head) {
+        // behind its checksum
+        head = &head[4..];
+    }
     let magic = head
         .get(..4)
         .filter(|m| m.iter().all(u8::is_ascii_graphic))
@@ -1721,9 +1785,12 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     rows.push(("Kind", holder_word(open.holder).to_string()));
     rows.push(("Size", bytes_text(file.size)));
     facts(ui, roles, "audio-expert-header", &rows);
-    ui.add_space(10.0);
-    heading(ui, "Writing back");
-    ui.add(egui::Label::new(writing_back(stream)).wrap());
+    let facts_here = open.facts.as_ref().filter(|_| stream);
+    if facts_here.is_some() || !stream {
+        ui.add_space(10.0);
+        heading(ui, "Writing back");
+        ui.add(egui::Label::new(writing_back(facts_here)).wrap());
+    }
     ui.add_space(10.0);
     heading(ui, "Played by");
     match &played {
@@ -1749,7 +1816,7 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, threads: bool) {
     }
     ui.add_space(10.0);
     heading(ui, "Bytes, start of file");
-    hex_lines(ui, head, 16, 8);
+    hex_lines(ui, &file.head, 16, 8);
 }
 
 #[cfg(test)]
@@ -2042,25 +2109,9 @@ mod tests {
     }
 
     #[test]
-    fn a_note_inside_a_row_is_compact() {
+    fn the_tree_stands_beside_its_bar() {
         let f = fixture();
-        let mut h = archive_expert(&f, 0);
-        h.get_all_by_label("SE_WAVE").next().unwrap().click();
-        h.run();
-        let note = h.get_by_label("Not read yet").rect();
-        let shapes = &h.output().shapes;
-        let secondary = super::super::tests::roles_in(&h.ctx, h.ctx.theme()).secondary_container;
-        let card = super::super::tests::painted_rects(shapes)
-            .into_iter()
-            .find(|(rect, c)| *c == secondary && rect.contains_rect(note))
-            .expect("its container");
-        assert!(card.0.height() <= 22.0, "{:?}", card.0);
-    }
-
-    #[test]
-    fn not_read_yet_stands_on_its_line_and_the_tree_beside_its_bar() {
-        let f = fixture();
-        let mut h = archive_expert(&f, 0);
+        let h = archive_expert(&f, 0);
         let filter = h.get_by_label("Filter").rect();
         let row = h.get_by_label("STRM_X").rect();
         let gutter = crate::theme::SCROLL_GUTTER;
@@ -2068,11 +2119,6 @@ mod tests {
             row.right() <= filter.right() - gutter + 0.5,
             "{row:?} {filter:?}"
         );
-        h.get_all_by_label("SE_WAVE").next().unwrap().click();
-        h.run();
-        let off = h.get_by_label("Not read yet").rect().center().y
-            - h.get_by_label("Pan").rect().center().y;
-        assert!(off.abs() < 1.5, "{off}");
     }
 
     #[test]
@@ -2237,6 +2283,26 @@ mod tests {
         ctrl_tab(&mut h, false);
         h.get_by_label("Regions");
         h.get_by_label("This stream has no regions.");
+    }
+
+    /// The file's bytes begin with its checksum, as the sections say.
+    #[test]
+    fn a_mario_golf_file_shows_its_first_bytes() {
+        let f = fixture();
+        let mut h = files_harness(&f);
+        h.set_size(egui::vec2(1440.0, 900.0));
+        h.run();
+        let path = f.dir.path().join("project").join(STREAM);
+        let golf = citrustool_audio::golf::wrapped(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(&path, &golf).unwrap();
+        h.get_by_label("town.bcstm").click();
+        h.run();
+        expert(&mut h);
+        ctrl_tab(&mut h, true);
+        assert_eq!(tab(&h), StreamTab::File);
+        let first: Vec<String> = golf[..8].iter().map(|b| format!("{b:02X}")).collect();
+        h.get_by_label_contains(&format!("0000  {}", first.join(" ")));
+        h.get_by_label("Checksum");
     }
 
     #[test]
@@ -2554,7 +2620,7 @@ mod tests {
 
     /// game.bcsar (with `extra` more wave sounds) in the expert view of a 1440 × 900 window.
     fn archive_expert(f: &Fixture, extra: usize) -> H {
-        use citrustool_audio::testing::{ARCHIVE, ArchiveSpec, csar_bytes, cwar_bytes};
+        use citrustool_audio::testing::{ArchiveSpec, csar_bytes, cwar_bytes};
         super::super::audio::tests::with_audio(f);
         let project = f.dir.path().join("project");
         // waves that loop from sample 50 to their end
@@ -2585,6 +2651,8 @@ mod tests {
         expert(&mut h);
         h
     }
+
+    use citrustool_audio::testing::ARCHIVE;
 
     const WAR: &str = "0000/romfs/Sound/menu.bcwar";
 
@@ -2655,6 +2723,348 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_and_a_bank_show_their_listings() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        h.get_by_label("What it plays");
+        h.get_by_label("1 track, 120 BPM, 5 commands, 2 notes");
+        h.get_by_label("  0008  note C4, velocity 100, 48 ticks");
+        h.get_by_label("Save as MIDI");
+        // the tree's row; the sequence's details name the bank too
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run();
+        h.get_by_label("Instruments");
+        h.get_by_label("Program 0:");
+        h.get_by_label("Save as SoundFont");
+        assert!(h.query_by_label("What it plays").is_none());
+    }
+
+    #[test]
+    fn sequences_are_saved_as_midi_with_their_soundfont() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let out = f.dir.path().join("mine.mid");
+        let font = f.dir.path().join("mine.sf2");
+        let pane = &mut h.state_mut().audio_panes[0];
+        let path = pane.open.as_ref().unwrap().path.clone();
+        pane.save_midi(&path, Some("SE_SEQ"), &out);
+        assert!(std::fs::read(&out).unwrap().starts_with(b"MThd"));
+        assert!(std::fs::read(&font).unwrap().starts_with(b"RIFF"));
+        // a SoundFont that is there already is not written over
+        std::fs::write(&font, b"mine").unwrap();
+        pane.save_midi(&path, Some("SE_SEQ"), &out);
+        assert_eq!(std::fs::read(&font).unwrap(), b"mine");
+        assert_eq!(
+            pane.status,
+            Some(crate::state::Status::Info(
+                "Saved mine.mid; mine.sf2 was there already and stays".into()
+            ))
+        );
+        let folder = pane.midi_folder().unwrap();
+        assert!(folder.starts_with(f.dir.path()));
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File;
+        h.run();
+        // below the archive's facts
+        h.get_by_label("Export MIDI").scroll_to_me();
+        h.run();
+        h.get_by_label("Export MIDI").click();
+        h.run();
+        assert!(folder.join("SE_SEQ.mid").is_file() && folder.join("BANK_A.sf2").is_file());
+        // once more: the folder may hold what was made from them
+        h.get_by_label("Export MIDI").click();
+        h.run();
+        h.get_by_label_contains("is not empty: move or delete it first");
+        // off the UI thread the button gives way until the folder is written
+        std::fs::remove_dir_all(&folder).unwrap();
+        h.state_mut().model_threads = true;
+        h.get_by_label("Export MIDI").click();
+        h.run_steps(1);
+        let start = std::time::Instant::now();
+        while h.state_mut().audio_panes[0].midi_runs() {
+            assert!(start.elapsed().as_secs() < 60, "the export hangs");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(3);
+        h.get_by_label_contains("Wrote 1 sequence and 1 SoundFont to ");
+        assert!(folder.join("songs.txt").is_file());
+    }
+
+    #[test]
+    fn a_sequence_plays_and_is_saved_as_wav() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        assert!(h.query_by_label("Waveform of the sequence").is_none());
+        let playing = |h: &H| h.state().player.playing().map(|(k, _)| k);
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some_and(|k| k.starts_with("song ") && k.ends_with("#SE_SEQ")));
+        h.get_by_label("Waveform of the sequence");
+        // Pause keeps the place
+        h.get_by_label("Pause").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
+        assert!(
+            h.state().audio_panes[0]
+                .song("SE_SEQ")
+                .unwrap()
+                .cursor
+                .is_some()
+        );
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some());
+        // another row: nothing on screen would stop it
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
+        assert!(h.query_by_label("Waveform of the sequence").is_none());
+
+        let out = f.dir.path().join("mine.wav");
+        let state = h.state_mut();
+        state.audio_panes[0].save_song("SE_SEQ", &out, &mut state.player, false);
+        let wav = std::fs::read(&out).unwrap();
+        let wav = citrustool_audio::wav::read(&wav).unwrap();
+        assert_eq!(wav.channels.len(), 2);
+        assert!(wav.channels[0].iter().any(|v| *v != 0.0));
+        // saving does not play it
+        assert!(playing(&h).is_none());
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        // what it did stands under its own buttons, once
+        assert!(h.state().audio_panes[0].status.is_none());
+        let said = h.get_by_label("Saved SE_SEQ as mine.wav").rect();
+        assert!(said.top() < h.get_by_label("Save as MIDI").rect().top());
+        // the archive changes while it plays: nothing there would stop it any more
+        h.get_by_label("Play").click();
+        h.run_steps(3);
+        assert!(playing(&h).is_some());
+        let archive = f.dir.path().join("project").join(ARCHIVE);
+        let file = std::fs::File::options().write(true).open(archive).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9);
+        file.set_modified(later).unwrap();
+        h.run_steps(3);
+        assert!(playing(&h).is_none());
+        // the File tab and the simple view have no control for it
+        for leave in [0, 1] {
+            let state = h.state_mut();
+            state.audio_panes[0].toggle_song("SE_SEQ", &mut state.player, false);
+            assert!(playing(&h).is_some());
+            match leave {
+                0 => h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File,
+                _ => h.state_mut().audio_panes[0].expert = false,
+            }
+            h.run_steps(3);
+            assert!(playing(&h).is_none());
+        }
+        h.get_by_label("Its 1 sequence plays under Expert, Sounds.");
+    }
+
+    #[test]
+    fn a_sequence_to_be_saved_is_worked_out_though_its_view_is_left() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let sung = || citrustool_audio::synth::Heard {
+            channels: vec![vec![100; 50]; 2],
+            looped: None,
+            notes: Vec::new(),
+            faded: false,
+        };
+        type Leave = fn(&mut H);
+        let leaves: [Leave; 4] = [
+            |h| h.get_all_by_label("BANK_A").next().unwrap().click(),
+            |h| h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File,
+            |h| h.state_mut().open_files(Some(WAR.into())),
+            |h| h.state_mut().back_to_the_path(),
+        ];
+        for (i, leave) in leaves.into_iter().enumerate() {
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            let out = f.dir.path().join(format!("left{i}.wav"));
+            let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+            h.run_steps(3);
+            leave(&mut h);
+            h.run_steps(3);
+            assert!(!slot.0.is_cancelled() && h.state().is_busy(), "{i}");
+            *slot.1.lock().unwrap() = Some(Ok(sung()));
+            // the window goes on counting, whatever it shows
+            crate::close_step(h.state_mut(), false);
+            assert!(out.is_file() && !h.state().is_busy(), "{i}");
+            // and says what came of it
+            h.run_steps(2);
+            h.get_by_label(&format!("Saved SE_SEQ as left{i}.wav"));
+            // nor does it begin to play then
+            assert!(h.state().player.playing().is_none());
+        }
+        // back at its row it shows again, and Cancel means the save too
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+        h.run_steps(3);
+        let out = f.dir.path().join("never.wav");
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("Working out how it sounds…");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(slot.0.is_cancelled() && !h.state().is_busy());
+        assert!(!out.exists());
+        // one that cannot be saved says so, wherever one is
+        for leave in leaves {
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.state_mut().status = None;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+            leave(&mut h);
+            h.run_steps(3);
+            *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+            crate::close_step(h.state_mut(), false);
+            h.run_steps(3);
+            h.get_by_label("Not saved as never.wav: it plays no note");
+            // also for whoever comes back when the window has long said something else
+            h.state_mut().status = None;
+            h.state_mut().open_files(Some(ARCHIVE.into()));
+            h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::Sounds;
+            h.run_steps(3);
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            h.get_by_label("Not saved as never.wav: it plays no note");
+            // under no other row, and gone once it is played
+            h.get_all_by_label("BANK_A").next().unwrap().click();
+            h.run_steps(3);
+            assert!(h.query_by_label_contains("Not saved").is_none());
+            let state = h.state_mut();
+            state.audio_panes[0].toggle_song("SE_SEQ", &mut state.player, false);
+            state.player.stop();
+            h.get_all_by_label("SE_SEQ").next().unwrap().click();
+            h.run_steps(3);
+            assert!(h.query_by_label_contains("Not saved").is_none());
+        }
+        // it takes the place of nothing else that is said there
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out.clone()));
+        h.get_all_by_label("BANK_A").next().unwrap().click();
+        h.run_steps(3);
+        let other = crate::state::Status::Error("Not exported: no room".into());
+        h.state_mut().audio_panes[0].status = Some(other.clone());
+        *slot.1.lock().unwrap() = Some(Ok(sung()));
+        crate::close_step(h.state_mut(), false);
+        assert_eq!(h.state().audio_panes[0].status, Some(other));
+        h.state_mut().audio_panes[0].status = None;
+        std::fs::remove_file(&out).unwrap();
+        // while an action runs it waits for its end
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.run_steps(3);
+        h.get_all_by_label("SE_SEQ").next().unwrap().click();
+        h.run_steps(3);
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", Some(out));
+        h.state_mut().back_to_the_path();
+        h.run_steps(3);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        h.state_mut().run_now = false;
+        h.state_mut().start("verify", move |_| {
+            wait.recv().ok();
+            anyhow::bail!("not now")
+        });
+        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+        crate::close_step(h.state_mut(), false);
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("Not saved").is_none());
+        go.send(()).unwrap();
+        for _ in 0..2000 {
+            if h.state().running().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.state_mut().tick();
+        }
+        h.run_steps(2);
+        h.get_by_label("verify: failed. Not saved as never.wav: it plays no note");
+    }
+
+    #[test]
+    fn a_pause_before_the_samples_are_ready_keeps_the_place() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        let state = h.state_mut();
+        let pane = &mut state.audio_panes[0];
+        for _ in 0..3 {
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            pane.seek_song(9_000, &mut state.player);
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            assert_eq!(pane.song("SE_SEQ").unwrap().cursor, Some(9_000));
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            pane.toggle_song("SE_SEQ", &mut state.player, false);
+            assert_eq!(pane.song("SE_SEQ").unwrap().cursor, Some(9_000));
+        }
+    }
+
+    #[test]
+    fn a_sequence_being_worked_out_shows_and_stops() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.get_by_label("SE_SEQ").click();
+        h.run();
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", None);
+        h.run_steps(3);
+        h.get_by_label("Working out how it sounds…");
+        assert!(h.query_by_label("Play").is_none());
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(slot.0.is_cancelled());
+        h.get_by_label("Play");
+        // one that cannot be played says why
+        let slot = h.state_mut().audio_panes[0].song_waiting("SE_SEQ", None);
+        *slot.1.lock().unwrap() = Some(Err("it plays no note".into()));
+        h.run_steps(3);
+        h.get_by_label("Cannot play: it plays no note");
+        assert!(h.state().player.playing().is_none());
+        // off the UI thread
+        h.state_mut().audio_panes[0].song = None;
+        h.state_mut().model_threads = true;
+        h.run_steps(3);
+        h.get_by_label("Play").click();
+        let start = std::time::Instant::now();
+        while h.state().player.playing().is_none() {
+            assert!(start.elapsed().as_secs() < 60, "it hangs");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_running_midi_export_shows_and_stops() {
+        let f = fixture();
+        let mut h = archive_expert(&f, 0);
+        h.state_mut().audio_panes[0].archive_tab = crate::audio::ArchiveTab::File;
+        let slot = h.state_mut().audio_panes[0].midi_waiting();
+        h.run_steps(3);
+        assert!(h.query_by_label("Export MIDI").is_none());
+        h.get_by_label("Writing the MIDI folder…").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(slot.0.is_cancelled());
+        *slot.1.lock().unwrap() = Some(crate::state::Status::Info("Stopped".into()));
+        h.run_steps(3);
+        h.get_by_label("Export MIDI");
+        h.get_by_label("Stopped");
+    }
+
+    #[test]
     fn sound_details_and_groups() {
         let f = fixture();
         let mut h = archive_expert(&f, 0);
@@ -2676,7 +3086,7 @@ mod tests {
         }
         h.get_by_label("Priority");
         h.get_by_label("Pan");
-        h.get_by_label("Not read yet");
+        h.get_by_label("as a balance, the middle at -3 dB");
         // Play, Replace and Save act on the wave the sound plays
         assert_eq!(chosen_item(&h).wave, Some((1, 0)));
         h.get_by_label("Replace the wave");
@@ -2983,6 +3393,22 @@ mod tests {
             for tab in ArchiveTab::ALL {
                 h.state_mut().audio_panes[0].archive_tab = tab;
                 save(&mut h, &format!("archive-{}", tab.label().to_lowercase()));
+            }
+            // what a sequence plays, and a bank's instruments
+            h.state_mut().audio_panes[0].archive_tab = ArchiveTab::Sounds;
+            h.run_steps(4);
+            for row in ["SE_SEQ", "BANK_A"] {
+                // a small window shows only the first rows
+                let Some(node) = h.query_all_by_label(row).next() else {
+                    continue;
+                };
+                node.click();
+                if row == "SE_SEQ" {
+                    h.run_steps(4);
+                    let state = h.state_mut();
+                    state.audio_panes[0].toggle_song(row, &mut state.player, false);
+                }
+                save(&mut h, &format!("archive-{}", row.to_lowercase()));
             }
         }
     }

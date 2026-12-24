@@ -10,6 +10,7 @@ use citrustool_texture::combine::{combine, input};
 use citrustool_texture::pica::Rgba;
 
 use crate::cgfx::Lut;
+use crate::fog::Fog;
 
 use crate::scene::{
     AlphaTest, Combine, Cull, Factor, LightTable, MapRole, Mapping, Material, Mesh, Model, Source,
@@ -220,6 +221,9 @@ pub struct Settings {
     pub environment_maps: bool,
     /// Shape the light through the material's own tables, as the game does.
     pub game_lighting: bool,
+    /// The scene's fog, over the materials that ask for it; over all of a model where none does.
+    /// Mario Kart 7's courses come with fogs, and no material of theirs asks.
+    pub fog: Option<Fog>,
     pub filter: Filter,
     pub mip_bias: f32,
     pub alpha: AlphaMode,
@@ -275,6 +279,7 @@ impl Default for Settings {
             normal_maps: true,
             environment_maps: true,
             game_lighting: true,
+            fog: None,
             filter: Filter::Material,
             mip_bias: 0.0,
             alpha: AlphaMode::Material,
@@ -799,6 +804,10 @@ struct Frame<'a> {
     light: V3,
     right: V3,
     up: V3,
+    /// The way the camera looks.
+    forward: V3,
+    /// Whether no material asks for fog, so that each takes it.
+    all_foggy: bool,
 }
 
 /// The six combiner stages of `material` for one fragment.
@@ -975,15 +984,20 @@ impl Frame<'_> {
                 3 => nl,
                 _ => 1.0,
             };
-            Some(lut_value(lut, cosine) * table.scale)
+            Some(lut.at(cosine) * table.scale)
         };
         let t = &material.tables;
-        let d0 = read(&t.distribution0);
-        let d1 = read(&t.distribution1);
+        // a highlight whose table no file holds stays away: without its shape it would cover
+        // the whole surface. One without a table is even
+        let shape = |table: &Option<LightTable>| read(table).unwrap_or(f32::from(table.is_none()));
+        let d0 = shape(&t.distribution0);
+        let d1 = shape(&t.distribution1);
+        // green and blue without a table of their own take the red one's value
+        let red = read(&t.reflection[0]);
         let reflection = [
-            read(&t.reflection[0]),
-            read(&t.reflection[1]),
-            read(&t.reflection[2]),
+            red,
+            read(&t.reflection[1]).or(red),
+            read(&t.reflection[2]).or(red),
         ];
         let fresnel = read(&t.fresnel);
         let lit = nl.max(0.0) * s.light_strength;
@@ -998,6 +1012,13 @@ impl Frame<'_> {
         } else {
             1.0
         };
+        // min(1, N·L / |L + V|²) for each highlight that asks for it
+        let sum = add(l, view);
+        let geometric = match dot(sum, sum) {
+            0.0 => 0.0,
+            size => (nl.max(0.0) / size).min(1.0),
+        };
+        let weak = t.geometric.map(|on| if on { geometric } else { 1.0 });
         let mut primary = [0.0, 0.0, 0.0, material.diffuse[3]];
         let mut secondary = [0.0, 0.0, 0.0, 1.0];
         for i in 0..3 {
@@ -1005,8 +1026,13 @@ impl Frame<'_> {
                 + material.ambient[i] * ambient
                 + material.diffuse[i] * lit * s.light_color[i])
                 .clamp(0.0, 1.0);
-            let first = material.specular[i] * d0.unwrap_or(1.0);
-            let second = material.specular2[i] * d1.unwrap_or(1.0) * reflection[i].unwrap_or(1.0);
+            let first = material.specular[i] * d0 * weak[0];
+            // a reflection takes the light's own colour, not the material's second highlight; one
+            // whose table no file holds stays away
+            let named = t.reflection[i].is_some() || t.reflection[0].is_some();
+            let even = if named { 0.0 } else { material.specular2[i] };
+            let own = reflection[i].unwrap_or(even);
+            let second = own * d1 * weak[1];
             let shine = if s.specular { s.highlight } else { 0.0 };
             secondary[i] =
                 ((first + second) * highlight * shine * s.light_strength * s.light_color[i])
@@ -1080,14 +1106,18 @@ impl Frame<'_> {
                         *v = (f.color[i] * fragment[i]).clamp(0.0, 1.0);
                     }
                 }
-                run_stages(
+                let out = run_stages(
                     &material.stages,
                     material.buffer_color,
                     primary,
                     fragment,
                     secondary,
                     &maps,
-                )
+                );
+                match s.fog.filter(|_| material.fog || self.all_foggy) {
+                    Some(fog) => fog.over(out, dot(sub(f.world, self.eye), self.forward)),
+                    None => out,
+                }
             }
             Shading::Textured | Shading::Unlit => {
                 let bumped = self.bumped(material, f, n, lod);
@@ -1132,17 +1162,6 @@ impl Frame<'_> {
     }
 }
 
-/// A table's value for a cosine: 256 entries, by the size alone or with the sign's half of them.
-fn lut_value(lut: &Lut, cosine: f32) -> f32 {
-    let at = if lut.absolute {
-        (cosine.abs() * 256.0) as usize
-    } else {
-        // two's complement: 0..128 for positive, 128..256 for negative
-        ((cosine.clamp(-1.0, 0.996) * 128.0).floor() as i32).rem_euclid(256) as usize
-    };
-    lut.values.get(at.min(255)).copied().unwrap_or(1.0)
-}
-
 fn factor_of(factor: Factor, src: [f32; 4], dst: [f32; 4], constant: [f32; 4]) -> [f32; 4] {
     let one = |c: [f32; 4]| [1.0 - c[0], 1.0 - c[1], 1.0 - c[2], 1.0 - c[3]];
     match factor {
@@ -1183,7 +1202,10 @@ fn blended(equation: u8, source: f32, target: f32, plain_source: f32, plain_targ
 struct Band<'a> {
     top: usize,
     width: usize,
+    /// What the game's frame holds, its alpha too, which only blending reads.
     color: &'a mut [[f32; 4]],
+    /// How much of each pixel the model hides, for a picture without a background.
+    cover: &'a mut [f32],
     depth: &'a mut [f32],
 }
 
@@ -1333,9 +1355,20 @@ fn fill(band: &mut Band, tri: &Tri, frame: &Frame) {
                     color[3],
                     dst[3],
                 );
+                // what it keeps of the frame shows through it, also where the frame is a factor
+                // of its own colour; what it adds to the frame is there, and so is all light the
+                // frame holds by now
+                let tints = mode.equation == 0 && mode.src == Factor::DstColor;
+                let kept = (0..3).fold(1.0, |least: f32, i| {
+                    least.min(df[i] + if tints { color[i] } else { 0.0 })
+                });
+                let there = (0..3).fold(0.0, |most: f32, i| most.max(color[i] * sf[i]).max(o[i]));
+                let cover = 1.0 - (1.0 - band.cover[at]) * kept;
+                band.cover[at] = cover.max(there).clamp(0.0, 1.0);
                 o
             } else {
-                [color[0], color[1], color[2], 1.0]
+                band.cover[at] = 1.0;
+                color
             };
             band.color[at] = out;
             if depth_write {
@@ -1575,10 +1608,10 @@ fn has_edge(t: &[u32], a: u32, b: u32) -> bool {
 fn draw_line(
     line: &Line,
     transform: &Transform,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     thick: usize,
     color: &mut [[f32; 4]],
+    cover: &mut [f32],
     depth: &[f32],
 ) {
     let (mut a, mut b) = (transform.clip(line.from), transform.clip(line.to));
@@ -1639,8 +1672,9 @@ fn draw_line(
                     d[0] + (line.color[0] - d[0]) * a,
                     d[1] + (line.color[1] - d[1]) * a,
                     d[2] + (line.color[2] - d[2]) * a,
-                    d[3].max(a),
+                    d[3],
                 ];
+                cover[at] = 1.0 - (1.0 - cover[at]) * (1.0 - a);
             }
         }
     }
@@ -1665,7 +1699,7 @@ fn background(settings: &Settings, w: usize, h: usize, shown_scale: usize) -> Ve
                     };
                     [v, v, v, 1.0]
                 }
-                Background::Transparent => [0.0; 4],
+                Background::Transparent => [0.0, 0.0, 0.0, 1.0],
             };
         }
     }
@@ -1676,7 +1710,16 @@ fn background(settings: &Settings, w: usize, h: usize, shown_scale: usize) -> Ve
 /// for what lies under marks over the picture.
 pub fn background_image(settings: &Settings, width: usize, height: usize) -> Image {
     let color = background(settings, width, height, 1);
-    finish(&color, width, width, height, 1, settings)
+    let cover = vec![uncovered(settings); color.len()];
+    finish(&color, &cover, width, width, height, 1, settings)
+}
+
+/// How much a pixel shows before anything is drawn on it.
+fn uncovered(settings: &Settings) -> f32 {
+    match settings.background {
+        Background::Transparent => 0.0,
+        _ => 1.0,
+    }
 }
 
 /// Draws `model` into a picture of `width`×`height`.
@@ -1707,6 +1750,8 @@ pub fn render(
         light: norm([sy * cp, sp, cy * cp]),
         right: transform.right,
         up: transform.up,
+        forward: transform.forward,
+        all_foggy: !model.materials.iter().any(|m| m.fog),
     };
     let mut tris = Vec::new();
     if settings.shading != Shading::Wireframe {
@@ -1759,6 +1804,7 @@ pub fn render(
         }
     }
     let mut color = background(settings, w, h, k);
+    let mut cover = vec![uncovered(settings); w * h];
     let mut depth = vec![1.0f32; w * h];
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -1766,8 +1812,9 @@ pub fn render(
     let band_rows = h.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         let (tris, frame) = (&tris, &frame);
-        for (i, (c, d)) in color
+        for (i, ((c, v), d)) in color
             .chunks_mut(band_rows * w)
+            .zip(cover.chunks_mut(band_rows * w))
             .zip(depth.chunks_mut(band_rows * w))
             .enumerate()
         {
@@ -1776,6 +1823,7 @@ pub fn render(
                     top: i * band_rows,
                     width: w,
                     color: c,
+                    cover: v,
                     depth: d,
                 };
                 for tri in tris {
@@ -1785,14 +1833,15 @@ pub fn render(
         }
     });
     for line in overlay_lines(model, &order, settings) {
-        draw_line(&line, &transform, w, h, k, &mut color, &depth);
+        draw_line(&line, &transform, (w, h), k, &mut color, &mut cover, &depth);
     }
-    finish(&color, w, width, height, k, settings)
+    finish(&color, &cover, w, width, height, k, settings)
 }
 
 /// Shrinks the drawn picture to its shown size and applies exposure and gamma.
 fn finish(
     color: &[[f32; 4]],
+    cover: &[f32],
     w: usize,
     width: usize,
     height: usize,
@@ -1806,12 +1855,13 @@ fn finish(
             let mut sum = [0.0f32; 4];
             for sy in 0..k {
                 for sx in 0..k {
-                    let c = color[(y * k + sy) * w + x * k + sx];
-                    // what shows of a covered sample counts, not of an empty one
-                    sum[0] += c[0] * c[3];
-                    sum[1] += c[1] * c[3];
-                    sum[2] += c[2] * c[3];
-                    sum[3] += c[3];
+                    let at = (y * k + sy) * w + x * k + sx;
+                    // over nothing the colour is there by as much as it covers already
+                    let c = color[at];
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                    sum[3] += cover[at];
                 }
             }
             let a = sum[3] / (k * k) as f32;
@@ -2079,6 +2129,7 @@ mod tests {
             role: MapRole::Base,
             mapping: Mapping::Uv,
             uv_set: 0,
+            coordinate: 0,
             scale: [1.0; 2],
             rotation: 0.0,
             translation: [0.0; 2],
@@ -2135,22 +2186,40 @@ mod tests {
     }
 
     #[test]
-    fn a_light_table_is_read_by_size_or_with_its_sign() {
+    fn a_light_table_is_read_from_zero_or_with_the_sign() {
         let values: Vec<f32> = (0..256).map(|i| i as f32).collect();
         let by_size = Lut {
             absolute: true,
             values: values.clone(),
+            steps: vec![1.0; 256],
         };
-        assert_eq!(lut_value(&by_size, 0.5), 128.0);
-        assert_eq!(lut_value(&by_size, -0.5), 128.0);
-        assert_eq!(lut_value(&by_size, 1.0), 255.0);
+        assert_eq!(by_size.at(0.5), 128.0);
+        assert_eq!(by_size.at(-0.5), 0.0, "the light is behind");
+        assert_eq!(by_size.at(f32::NAN), 0.0);
+        assert_eq!(by_size.at(1.0), 256.0, "the last entry and its step");
+        assert_eq!(
+            by_size.at(0.5 + 0.25 / 256.0),
+            128.25,
+            "between two entries"
+        );
         let signed = Lut {
             absolute: false,
             values,
+            steps: vec![1.0; 256],
         };
-        assert_eq!(lut_value(&signed, 0.5), 64.0);
-        assert_eq!(lut_value(&signed, -0.5), 192.0);
-        assert_eq!(lut_value(&signed, -1.0), 128.0);
+        assert_eq!(signed.at(0.5), 64.0);
+        assert_eq!(signed.at(f32::NAN), 0.0);
+        assert_eq!(signed.at(-0.5), 192.0);
+        assert_eq!(signed.at(-1.0), 128.0);
+        assert_eq!(signed.at(1.0), 128.0, "entry 127 and its step");
+        assert_eq!(signed.at(-0.25 / 128.0), 255.75);
+    }
+
+    #[test]
+    fn a_tables_words_hold_values_and_signed_steps() {
+        let lut = Lut::of_words(true, &[0x40_0FFF, 0xC0_0000]);
+        assert_eq!(lut.values, [1.0, 0.0]);
+        assert_eq!(lut.steps, [0.5, -0.5]);
     }
 
     #[test]
@@ -2187,6 +2256,117 @@ mod tests {
         assert_eq!(blended(2, 0.5, 0.25, 1.0, 1.0), 0.0);
         assert_eq!(blended(3, 0.5, 0.25, 0.75, 0.5), 0.5);
         assert_eq!(blended(4, 0.5, 0.25, 0.75, 0.5), 0.75);
+    }
+
+    #[test]
+    fn a_fog_colours_the_materials_that_ask_or_all_where_none_does() {
+        // two squares side by side, a material each, wholly in the fog
+        let mut m = square();
+        m.materials.push(m.materials[0].clone());
+        let mut other = m.meshes[0].clone();
+        other.material = 1;
+        for at in &mut other.positions {
+            at[0] += 4.0;
+        }
+        m.meshes.push(other);
+        let s = Settings {
+            shading: Shading::Material,
+            background: Background::Solid([0.0; 3]),
+            fog: Some(Fog {
+                kind: crate::fog::FogKind::Linear,
+                color: [0.0, 1.0, 0.0],
+                start: -2.0,
+                end: -1.0,
+                density: 1.0,
+            }),
+            ..flat()
+        };
+        let green = |m: &Model| {
+            let p = render(m, &Textures::default(), &front(m), &s, 64, 32).pixels;
+            let is = |half: usize| {
+                let mut side = (0..p.len()).filter(|i| (i % 64) / 32 == half);
+                side.any(|i| p[i] == [0, 255, 0, 255])
+            };
+            (is(0), is(1))
+        };
+        assert_eq!(green(&m), (true, true));
+        m.materials[1].fog = true;
+        assert_eq!(green(&m), (false, true));
+    }
+
+    #[test]
+    fn what_shows_is_not_the_alpha_a_material_writes() {
+        // a red square whose combiner leaves alpha 0
+        let mut m = square();
+        let red = Stage {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            constant: [1.0, 0.0, 0.0, 0.0],
+            color_sources: [Source::Constant; 3],
+            alpha_sources: [Source::Constant; 3],
+            ..Stage::default()
+        };
+        m.materials[0].stages = [red; 6];
+        m.materials[0].blend = crate::scene::Blend {
+            enabled: true,
+            src: Factor::One,
+            dst: Factor::Zero,
+            src_alpha: Factor::One,
+            dst_alpha: Factor::Zero,
+            ..Default::default()
+        };
+        let middle = |m: &Model, background| {
+            let s = Settings {
+                shading: Shading::Material,
+                background,
+                ..flat()
+            };
+            render(m, &Textures::default(), &front(m), &s, 32, 32).pixels[16 * 32 + 16]
+        };
+        for background in [Background::Gradient, Background::Transparent] {
+            assert_eq!(middle(&m, background), [255, 0, 0, 255]);
+        }
+        // half see-through: half red over a background, red that covers half without one
+        for s in &mut m.materials[0].stages {
+            s.constant[3] = 0.5;
+        }
+        m.materials[0].blend.src = Factor::SrcAlpha;
+        m.materials[0].blend.dst = Factor::OneMinusSrcAlpha;
+        let black = Background::Solid([0.0; 3]);
+        assert_eq!(middle(&m, black), [128, 0, 0, 255]);
+        assert_eq!(middle(&m, Background::Transparent), [255, 0, 0, 128]);
+        // light added to the frame is there without a background too
+        m.materials[0].blend.src = Factor::One;
+        m.materials[0].blend.dst = Factor::One;
+        for s in &mut m.materials[0].stages {
+            s.constant = [0.5, 0.0, 0.0, 0.0];
+        }
+        assert_eq!(middle(&m, black), [128, 0, 0, 255]);
+        assert_eq!(middle(&m, Background::Transparent), [255, 0, 0, 128]);
+        // two such lights, one before the other, add up
+        for s in &mut m.materials[0].stages {
+            s.constant = [0.4, 0.4, 0.4, 0.0];
+        }
+        m.materials[0].depth_write = false;
+        let mut two = m.clone();
+        let mut front = two.meshes[0].clone();
+        front.positions.iter_mut().for_each(|p| p[2] += 0.01);
+        two.meshes.push(front);
+        assert_eq!(middle(&two, black), [204, 204, 204, 255]);
+        let alone = middle(&two, Background::Transparent);
+        assert_eq!(alone, [255, 255, 255, 204]);
+        // a colour the frame is taken times: white changes nothing, grey takes half away
+        m.materials[0].blend.src = Factor::DstColor;
+        m.materials[0].blend.dst = Factor::Zero;
+        for (grey, over_white, alone) in [(1.0, 255, 0), (0.5, 128, 128)] {
+            for s in &mut m.materials[0].stages {
+                s.constant = [grey, grey, grey, 1.0];
+            }
+            let white = middle(&m, Background::Solid([1.0; 3]));
+            assert_eq!(white[..3], [over_white; 3]);
+            let without = middle(&m, Background::Transparent);
+            assert_eq!(without, [0, 0, 0, alone]);
+        }
     }
 
     #[test]
@@ -2260,6 +2440,87 @@ mod tests {
         let middle = |s: &Settings| render(&m, &t, &c, s, 32, 32).pixels[16 * 32 + 16];
         assert!(middle(&on)[0] > 0);
         assert_eq!(middle(&off)[0], 0);
+    }
+
+    /// Seen and lit from the front, L + V is twice L, and the factor a quarter; one factor leaves
+    /// the other highlight alone.
+    #[test]
+    fn a_geometric_factor_weakens_its_own_highlight() {
+        let mut m = square();
+        m.materials[0].specular = [0.4, 0.0, 0.0, 1.0];
+        m.materials[0].specular2 = [0.0, 0.4, 0.0, 1.0];
+        m.materials[0].fragment_lighting = true;
+        m.materials[0].stages[0].color_sources = [Source::FragmentSecondary; 3];
+        let s = Settings {
+            highlight: 1.0,
+            headlight: true,
+            ..flat()
+        };
+        let mut middle = |geometric| {
+            m.materials[0].tables.geometric = geometric;
+            let [r, g, ..] =
+                render(&m, &Textures::default(), &front(&m), &s, 32, 32).pixels[16 * 32 + 16];
+            (r, g)
+        };
+        let (full, _) = middle([false, false]);
+        let near = |a: u8, b: f32| (f32::from(a) - b).abs() <= 2.0;
+        let quarter = f32::from(full) / 4.0;
+        for (geometric, first, second) in [
+            ([false, false], f32::from(full), f32::from(full)),
+            ([true, false], quarter, f32::from(full)),
+            ([false, true], f32::from(full), quarter),
+        ] {
+            let (r, g) = middle(geometric);
+            assert!(near(r, first) && near(g, second), "{geometric:?}: {r} {g}");
+        }
+    }
+
+    /// With a reflection table the light's own colour shines, not the material's second one:
+    /// the games leave that black on such materials.
+    #[test]
+    fn a_reflection_shines_on_a_material_without_a_second_highlight() {
+        let mut m = square();
+        let material = &mut m.materials[0];
+        material.specular = [0.0; 4];
+        material.specular2 = [0.0; 4];
+        material.fragment_lighting = true;
+        material.stages[0].color_sources = [Source::FragmentSecondary; 3];
+        let table = LightTable {
+            key: "set/red".into(),
+            input: 2,
+            scale: 1.0,
+        };
+        let s = Settings {
+            highlight: 1.0,
+            ..flat()
+        };
+        let mut t = Textures::default();
+        let lut = Lut {
+            absolute: true,
+            values: vec![1.0; 256],
+            steps: vec![0.0; 256],
+        };
+        t.luts.insert(table.key.clone(), lut);
+        let middle = |m: &Model| render(m, &t, &front(m), &s, 32, 32).pixels[16 * 32 + 16];
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
+        m.materials[0].tables.reflection[0] = Some(table);
+        let lit = middle(&m);
+        assert!(lit[0] > 0, "{lit:?}");
+        // one whose table is in no file does not give way to an even second highlight
+        m.materials[0].specular2 = [0.5; 4];
+        m.materials[0].tables.reflection[0].as_mut().unwrap().key = "set/nowhere".into();
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
+        m.materials[0].specular2 = [0.0; 4];
+        // the first highlight: even without a table, away when its table is in no file
+        m.materials[0].tables.reflection[0] = None;
+        m.materials[0].specular = [0.5; 4];
+        assert!(middle(&m)[0] > 0);
+        m.materials[0].tables.distribution0 = Some(LightTable {
+            key: "set/nowhere".into(),
+            input: 2,
+            scale: 1.0,
+        });
+        assert_eq!(middle(&m)[..3], [0, 0, 0]);
     }
 
     #[test]

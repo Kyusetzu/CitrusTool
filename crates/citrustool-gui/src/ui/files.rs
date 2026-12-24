@@ -152,6 +152,12 @@ pub(super) fn sync_writes(ui: &Ui, state: &mut GuiState, project: &std::path::Pa
             written.extend(path);
         }
     }
+    for t in state.texts.iter_mut().filter(|t| ours(&t.project)) {
+        if let Some(path) = t.wrote.take() {
+            wrote = true;
+            written.push(path);
+        }
+    }
     for path in written {
         state.wrote_member(&path);
     }
@@ -295,20 +301,27 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
         // not while the leave question waits: the expert view would show the file being left
         return;
     }
-    // a DARC's own image or layout is one of the DARC's entries in its tool: the DARC opens
+    // a DARC's own image and an archive's own layout are entries of the archive in its tool: the
+    // archive opens
     let darc = state
         .files
         .as_ref()
-        .and_then(|view| darc_of_own_member(view, path).map(|d| (d, view)));
-    state.go_to_image = darc.and_then(|(darc, view)| {
-        let image = crate::archive::find(&view.tree, path)
-            .and_then(|n| n.kind.as_ref())
-            .is_some_and(|k| matches!(k.format, "BCLIM" | "BFLIM"));
+        .and_then(|view| archive_of_own_member(view, path).map(|d| (d, view)));
+    let entry = darc.and_then(|(darc, view)| {
+        let format = crate::archive::find(&view.tree, path)?
+            .kind
+            .as_ref()?
+            .format;
         let inner = path
             .strip_prefix(darc)?
             .strip_prefix(citrustool_archive::address::JOIN)?;
-        image.then(|| (darc.to_string(), inner.to_string()))
+        Some((format, (darc.to_string(), inner.to_string())))
     });
+    (state.go_to_image, state.go_to_layout) = match entry {
+        Some(("BCLIM" | "BFLIM", at)) => (Some(at), None),
+        Some(("BCLYT", at)) => (None, Some(at)),
+        _ => (None, None),
+    };
     let path = darc.map_or(path, |(d, _)| d).to_string();
     let path = path.as_str();
     if let Some(view) = state.files.as_mut() {
@@ -319,10 +332,10 @@ fn choose(state: &mut GuiState, project: &std::path::Path, path: &str, expert: b
     }
 }
 
-/// The DARC holding `path` when `path` is one of its own images, layouts or layout animations
-/// that no tool takes by itself, and the DARC opens in CitrusTool-Texture (its images) or as a
-/// layout.
-fn darc_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Option<&'a str> {
+/// The archive holding `path` when `path` is one of its own entries that no tool takes by itself:
+/// a DARC's images, layouts or layout animations when the DARC opens in CitrusTool-Texture (its
+/// images) or as a layout, any other container's layouts and layout animations.
+fn archive_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Option<&'a str> {
     let darc = citrustool_archive::address::parent(path)?;
     let in_tool = |p: &str| view.texture_files.contains(p) || view.layout_files.contains(p);
     let member = crate::archive::find(&view.tree, path)?;
@@ -331,22 +344,37 @@ fn darc_of_own_member<'a>(view: &crate::state::FilesView, path: &'a str) -> Opti
         || view.model_files.contains(path)
         || view.support_files.contains(path)
         || view.text_members.contains_key(path);
-    // its images, and the layouts and animations its layout lists (no kind of their own); any
+    // its images, and the layouts and animations its layout lists (a broken one by its name); any
     // other member stays itself and opens in hex
     let lower = path.to_ascii_lowercase();
-    let image = match &member.kind {
-        Some(k) => matches!(k.format, "BCLIM" | "BFLIM"),
-        None => lower.ends_with(".bclyt") || lower.ends_with(".bclan"),
+    let (image, layout) = match &member.kind {
+        Some(k) => (
+            matches!(k.format, "BCLIM" | "BFLIM"),
+            matches!(k.format, "BCLYT" | "BCLAN"),
+        ),
+        None => (
+            false,
+            lower.ends_with(".bclyt") || lower.ends_with(".bclan"),
+        ),
     };
     let is_darc = crate::archive::find(&view.tree, darc)
         .and_then(|n| n.kind.as_ref())
         .is_some_and(|k| k.format == "DARC");
-    (is_darc && in_tool(darc) && !taken && image).then_some(darc)
+    let entry = (is_darc && in_tool(darc) && (image || layout))
+        || (layout && view.layout_files.contains(darc));
+    (entry && !taken).then_some(darc)
 }
 
+/// A module of the game's code.
 pub(super) fn is_module(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("/romfs/") && (lower.ends_with(".cro") || lower.ends_with(".crs"))
+    lower.contains("/romfs/") && lower.ends_with(".cro")
+}
+
+/// The list of names in the game's own code that comes with the modules; it holds no code.
+pub(super) fn is_name_list(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/romfs/") && lower.ends_with(".crs")
 }
 
 /// Writes the CRO at `path` as an ELF, outside the project only.
@@ -455,7 +483,11 @@ impl Rows<'_> {
         let own = node.kind.as_ref().map(|k| k.category).filter(|c| {
             matches!(
                 c,
-                Category::Font | Category::Effect | Category::Shader | Category::System
+                Category::Font
+                    | Category::Effect
+                    | Category::Shader
+                    | Category::System
+                    | Category::Video
             )
         });
         if own.is_some() {
@@ -721,6 +753,7 @@ fn symbol(node: &FileNode, rows: &Rows) -> Icon {
         Some(Category::Archive) => Icon::FolderZip,
         Some(Category::Font) => Icon::FontDownload,
         Some(Category::Sound) => Icon::VolumeUp,
+        Some(Category::Video) => Icon::Movie,
         Some(Category::Shader) => Icon::Gradient,
         Some(Category::Effect) => Icon::AutoAwesome,
         Some(Category::Code) => Icon::Code,
@@ -1103,7 +1136,17 @@ fn tag_look(
     } else if rows.audio.contains(&node.path) {
         (
             Some((r.audio_container, r.on_audio_container)),
-            Some("Editable audio: select the file to listen and replace it"),
+            Some(
+                if node
+                    .kind
+                    .as_ref()
+                    .is_some_and(|k| k.category == Category::Video)
+                {
+                    "A video: select the file to listen to its sound"
+                } else {
+                    "Editable audio: select the file to listen and replace it"
+                },
+            ),
         )
     } else if super::text::editable_text(rows.pane, &node.path)
         || super::text::holds_text(rows.pane, &node.path)
@@ -1296,6 +1339,13 @@ mod tests {
             crate::state::Status::Info(_)
         ));
         assert_eq!(&std::fs::read(&elf).unwrap()[..4], b"\x7fELF");
+        // the list of names beside the modules holds no code
+        std::fs::write(project.join("0000/romfs/static.crs"), &cro).unwrap();
+        h.state_mut()
+            .open_files(Some("0000/romfs/static.crs".into()));
+        h.run_steps(4);
+        assert!(h.query_by_label("Module for Ghidra…").is_none());
+        h.get_by_label_contains("Names in the game's code");
         let inside = project.join("a.elf");
         assert!(matches!(
             super::module_export(&project, module, &inside),

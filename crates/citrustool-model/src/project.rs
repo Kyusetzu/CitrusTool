@@ -1,24 +1,27 @@
 //! The models of an unpacked project: which files hold them, reading them, and finding their
 //! textures, which often live in other files (found by name, the nearest file first).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use citrus_core::output::{Cancel, lies_inside};
 use citrustool_archive::verdicts::{Stamp, Verdicts};
 use citrustool_archive::{members, wrap};
 use citrustool_h3d as h3d;
-use citrustool_texture::{bch as texture_bch, cbmd, cgfx as texture_cgfx, lz11, pica};
+use citrustool_texture::{bch as texture_bch, cbmd, cgfx as texture_cgfx, gftex, lz11, pica};
 use serde::Deserialize;
 
 use crate::ModelError;
 use crate::anim::{self, Animation, Kind};
 use crate::export::{Clip, Options, export, safe_name};
+use crate::fog::{self, Fog};
 use crate::light::{self, Light};
 use crate::pose;
 use crate::render::{Camera, Texture, Textures};
 use crate::scene::Model;
-use crate::{bch, cgfx};
+use crate::{bch, cgfx, div, gfanim, gfmodel, gfmotion, kcl};
+
+mod gf;
 
 /// A file larger than this is not a model file of a 3DS game.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -48,9 +51,43 @@ pub struct TextureIndex {
 }
 
 impl TextureIndex {
+    /// Takes in what the file at `path` holds.
+    fn add(&mut self, path: &str, bytes: &[u8]) {
+        for texture in texture_names(bytes) {
+            let files = self.by_name.entry(texture).or_default();
+            files.push(path.to_string());
+        }
+        for (key, _) in luts_of(bytes).unwrap_or_default() {
+            self.tables.entry(key).or_default().push(path.to_string());
+        }
+    }
+
+    /// The file nearest to `near` that holds the texture or table.
+    fn nearest<'a>(
+        files: &'a HashMap<String, Vec<String>>,
+        name: &str,
+        near: &str,
+    ) -> Option<&'a String> {
+        (files.get(name)?.iter()).max_by_key(|f| shared_folders(f, near))
+    }
+
     /// The files holding the texture of this name, by path from the project's root.
     pub fn files(&self, name: &str) -> &[String] {
         self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The light table that takes the place of `wanted` ("set/table") where no file holds the set:
+    /// the one of the same name in another set, and the file with it nearest to `folder`. Happy
+    /// Home Designer's materials name sets of their own (`Lut_furniture`), and its files hold
+    /// every table those name in one set for the whole game.
+    fn stand_in(&self, wanted: &str, folder: &str) -> Option<(&String, &String)> {
+        let name = |k: &str| k.rsplit_once('/').map(|(_, n)| n.to_string());
+        let table = name(wanted)?;
+        let key = (self.tables.keys())
+            .filter(|k| name(k).as_ref() == Some(&table))
+            .min()?;
+        let files = self.tables.get(key)?;
+        Some((key, files.iter().max_by_key(|f| shared_folders(f, folder))?))
     }
 
     /// The texture of the project whose name is most like this one, and a file that holds it; for a
@@ -76,16 +113,31 @@ impl TextureIndex {
 }
 
 /// What an animation plays with: ACNL keeps a face's material animation beside its body's, as
-/// `name_e1`, and starts both. Without a body of that name in the file it stands alone.
+/// `name_e1`, and Super Mario 3D Land a body's material animations as `name.cmtpa`, `name.cmcla`
+/// and `name.cmtsa` (after the files they were made from); the game starts them together. Without
+/// another one of that name in the file it stands alone.
 fn body_of<'a>(name: &'a str, names: &[&str]) -> &'a str {
-    match name.rsplit_once("_e") {
-        Some((base, n))
-            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && names.contains(&base) =>
-        {
-            base
-        }
-        _ => name,
+    if let Some((base, n)) = name.rsplit_once("_e")
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && names.contains(&base)
+    {
+        return base;
     }
+    let Some(at) = name.rfind('.').filter(|&at| ends_a_body(&name[at..])) else {
+        return name;
+    };
+    let base = &name[..at];
+    let with = |n: &&str| *n != name && n.strip_prefix(base).is_some_and(ends_a_body);
+    if names.iter().any(with) { base } else { name }
+}
+
+/// Whether this is what follows a body's name in the name of what plays with it, or nothing.
+fn ends_a_body(rest: &str) -> bool {
+    rest.is_empty()
+        || rest
+            .strip_prefix(".cm")
+            .is_some_and(|r| r.len() == 3 && r.ends_with('a'))
 }
 
 /// One animation of a project, or what plays together under its name: a file's skeleton, material
@@ -101,15 +153,18 @@ pub struct AnimationInfo {
     bones: Vec<String>,
     /// The materials it changes.
     materials: Vec<String>,
+    /// The meshes it shows and hides, where it names them.
+    meshes: Vec<String>,
 }
 
 /// The project's animations, without their curves.
 #[derive(Debug, Clone, Default)]
 pub struct AnimationIndex {
     list: Vec<AnimationInfo>,
-    /// The files with lights, and with cameras.
+    /// The files with lights, with cameras and with fogs.
     lights: Vec<LightSet>,
     cameras: Vec<FileCamera>,
+    fogs: Vec<FileFog>,
 }
 
 /// A file's lights, which light a scene together.
@@ -129,11 +184,67 @@ pub struct FileCamera {
     pub fov: f32,
 }
 
-fn by_nearness<T>(list: &[T], file: impl Fn(&T) -> &str, near: &str) -> Vec<T>
+/// One fog of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileFog {
+    pub file: String,
+    pub name: String,
+    pub fog: Fog,
+}
+
+/// What lies with a model in its archive.
+#[derive(Debug, Clone, Default)]
+pub struct Near {
+    /// The motions beside a Pokémon's model, which are its own.
+    pub sure: Vec<AnimationInfo>,
+    /// What all files of its archive hold, its own among them.
+    around: std::sync::Arc<Around>,
+}
+
+impl Near {
+    /// That its archive holds more than was looked through, for the reader.
+    pub fn note(&self) -> Option<String> {
+        self.around.cut.then(|| {
+            format!(
+                "its archive holds more than {} MiB of model files: what lies in the last of them \
+                 is not listed",
+                AROUND >> 20
+            )
+        })
+    }
+
+    /// The files of the archive that hold the texture of this name.
+    pub fn texture_files(&self, name: &str) -> &[String] {
+        self.around.textures.files(name)
+    }
+}
+
+/// What the model files of one archive hold.
+#[derive(Debug, Clone, Default)]
+struct Around {
+    textures: TextureIndex,
+    animations: AnimationIndex,
+    /// The archive holds more than was looked through.
+    cut: bool,
+}
+
+/// See [`ModelProject::around`]: what was found last.
+#[derive(Debug)]
+struct KeptAround {
+    /// The archive or member looked through.
+    key: String,
+    /// The archive's size and time then.
+    state: (u64, Option<std::time::SystemTime>),
+    /// The files looked at.
+    looked_at: HashSet<String>,
+    found: std::sync::Arc<Around>,
+}
+
+fn by_nearness<T>(lists: [&[T]; 2], file: impl Fn(&T) -> &str, near: &str) -> Vec<T>
 where
     T: Clone,
 {
-    let mut out: Vec<&T> = list.iter().collect();
+    let mut out: Vec<&T> = lists.into_iter().flatten().collect();
     out.sort_by_cached_key(|t| {
         (
             file(t) != near,
@@ -145,14 +256,52 @@ where
 }
 
 impl AnimationIndex {
-    /// The project's sets of lights, those nearest to `file` first.
-    pub fn light_sets(&self, file: &str) -> Vec<LightSet> {
-        by_nearness(&self.lights, |l| &l.file, file)
+    /// Takes in what the file at `path` holds.
+    fn add(&mut self, path: &str, bytes: &[u8]) {
+        let lights = lights_of(bytes).unwrap_or_default();
+        if !lights.is_empty() {
+            self.lights.push(LightSet {
+                file: path.to_string(),
+                lights: lights.into_iter().map(|(_, l)| l).collect(),
+            });
+        }
+        for (name, camera, fov) in cameras_of(bytes).unwrap_or_default() {
+            self.cameras.push(FileCamera {
+                file: path.to_string(),
+                name,
+                camera,
+                fov,
+            });
+        }
+        for (name, fog) in fogs_of(bytes).unwrap_or_default() {
+            self.fogs.push(FileFog {
+                file: path.to_string(),
+                name,
+                fog,
+            });
+        }
+        if let Ok(animations) = animations_of(bytes) {
+            self.list.extend(together(path, animations));
+        }
     }
 
-    /// The project's cameras, those nearest to `file` first.
-    pub fn cameras(&self, file: &str) -> Vec<FileCamera> {
-        by_nearness(&self.cameras, |c| &c.file, file)
+    /// The sets of lights of the project and of the model's archive, those nearest to its `file`
+    /// first.
+    pub fn light_sets(&self, file: &str, near: &Near) -> Vec<LightSet> {
+        let around = &near.around.animations.lights;
+        by_nearness([&self.lights, around], |l| &l.file, file)
+    }
+
+    /// The cameras, as [`Self::light_sets`].
+    pub fn cameras(&self, file: &str, near: &Near) -> Vec<FileCamera> {
+        let around = &near.around.animations.cameras;
+        by_nearness([&self.cameras, around], |c| &c.file, file)
+    }
+
+    /// The fogs, as [`Self::light_sets`].
+    pub fn fogs(&self, file: &str, near: &Near) -> Vec<FileFog> {
+        let around = &near.around.animations.fogs;
+        by_nearness([&self.fogs, around], |f| &f.file, file)
     }
 
     pub fn len(&self) -> usize {
@@ -163,15 +312,17 @@ impl AnimationIndex {
         self.list.is_empty()
     }
 
-    /// What can play on this model of the file at `file`: its file's own first, then other files'
-    /// by how near they lie. From another file an animation must suit the model: most of what it
-    /// names exists here, and a skeleton's moves more than a bone or two of it.
-    pub fn for_model(&self, model: &Model, file: &str) -> Vec<AnimationInfo> {
+    /// What can play on this model of the file at `file`: its file's own first, then what lies
+    /// `near` ([`ModelProject::animations_near`]), then other files' by how near they lie. From
+    /// another file an animation must suit the model: most of what it names exists here, and a
+    /// skeleton's moves more than a bone or two of it.
+    pub fn for_model(&self, model: &Model, file: &str, near: &Near) -> Vec<AnimationInfo> {
         let has_bone = |b: &String| model.bones.iter().any(|x| &x.name == b);
         let has_material = |m: &String| model.materials.iter().any(|x| &x.name == m);
         let mut out: Vec<&AnimationInfo> = self
             .list
             .iter()
+            .chain(&near.around.animations.list)
             .filter(|a| {
                 let bones = a.bones.iter().filter(|b| has_bone(b)).count();
                 let materials = a.materials.iter().filter(|m| has_material(m)).count();
@@ -194,8 +345,63 @@ impl AnimationIndex {
                 a.name.clone(),
             )
         });
+        let own = out.iter().take_while(|a| a.file == file).count();
+        let has_mesh = |m: &String| model.meshes.iter().any(|x| &x.name == m);
+        let suits = |a: &&AnimationInfo| {
+            a.bones.iter().any(has_bone)
+                || a.materials.iter().any(has_material)
+                || a.meshes.iter().any(has_mesh)
+        };
+        out.splice(own..own, near.sure.iter().filter(suits));
         out.into_iter().cloned().collect()
     }
+}
+
+/// `animations` of the file at `path` as what plays together under one name each.
+fn together(path: &str, animations: Vec<Animation>) -> Vec<AnimationInfo> {
+    let names: Vec<String> = animations.iter().map(|a| a.name.clone()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut list: Vec<AnimationInfo> = Vec::new();
+    for a in animations {
+        if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
+            continue;
+        }
+        let base = body_of(&a.name, &names);
+        let at = list.iter().position(|i| i.name == base);
+        let info = match at {
+            Some(at) => &mut list[at],
+            None => {
+                list.push(AnimationInfo {
+                    file: path.to_string(),
+                    name: base.to_string(),
+                    ..AnimationInfo::default()
+                });
+                list.last_mut().expect("just pushed")
+            }
+        };
+        info.frames = info.frames.max(a.frames);
+        info.looping |= a.looping;
+        if !info.kinds.contains(&a.kind) {
+            info.kinds.push(a.kind);
+        }
+        for e in &a.elements {
+            match a.kind {
+                Kind::Skeletal => info.bones.push(e.name.clone()),
+                Kind::Material => {
+                    if let Some((m, _)) = pose::material_path(&e.name)
+                        && !info.materials.iter().any(|x| x == m)
+                    {
+                        info.materials.push(m.to_string());
+                    }
+                }
+                Kind::Visibility => info
+                    .meshes
+                    .extend(pose::mesh_node(&e.name).map(str::to_string)),
+                _ => {}
+            }
+        }
+    }
+    list
 }
 
 /// One project's models.
@@ -215,6 +421,12 @@ pub struct ModelProject {
     /// The verdicts kept from earlier listings ([`citrustool_archive::verdicts`]): the
     /// [`Facts`] of each file, opened by the first file read.
     verdicts: std::sync::Mutex<Option<Verdicts>>,
+    /// Where GF models find what they take from another archive.
+    gf: std::sync::Mutex<gf::Entries>,
+    /// What the files of the archive hold that was looked through last ([`Self::around`]).
+    last_around: std::sync::Mutex<Option<KeptAround>>,
+    /// [`AROUND`], less in tests.
+    around_limit: u64,
     /// How often a top file was unpacked for its members.
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
@@ -234,37 +446,48 @@ type KeptHead = (
 /// [`bch::may_hold_models`]), and whether it is a support file, once asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts {
-    cgfx: bool,
-    bch: bool,
+    kind: Option<SceneKind>,
     models: bool,
     support: Option<bool>,
 }
 
 impl Facts {
-    /// The two bytes a kept verdict holds of them.
+    /// The kinds by their numbers in a kept verdict, from 1 on.
+    const KINDS: [SceneKind; 4] = [
+        SceneKind::Cgfx,
+        SceneKind::Bch,
+        SceneKind::Kcl,
+        SceneKind::Gf,
+    ];
+
+    /// The three bytes a kept verdict holds of them.
     fn encode(self) -> Vec<u8> {
+        let kind = Facts::KINDS.iter().position(|k| Some(*k) == self.kind);
         vec![
-            u8::from(self.cgfx) | u8::from(self.models) << 1 | u8::from(self.bch) << 2,
+            kind.map_or(0, |k| k as u8 + 1),
+            u8::from(self.models),
             self.support.map_or(2, u8::from),
         ]
     }
 
     /// What a kept verdict's bytes say ([`Self::encode`]); None for bytes that are none.
     fn decode(b: &[u8]) -> Option<Facts> {
-        let [flags, support] = *b else {
+        let [kind, models, support] = *b else {
             return None;
         };
-        let support = match support {
-            0 => Some(false),
-            1 => Some(true),
-            2 => None,
-            _ => return None,
+        let kind = match kind {
+            0 => None,
+            n => Some(*Facts::KINDS.get(usize::from(n) - 1)?),
         };
-        let (cgfx, models, bch) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
-        let scene = cgfx || bch;
-        (flags < 8 && !(cgfx && bch) && (scene || !models && support.is_none())).then_some(Facts {
-            cgfx,
-            bch,
+        let flag = |v: u8| (v < 2).then_some(v == 1);
+        let support = if support == 2 {
+            None
+        } else {
+            Some(flag(support)?)
+        };
+        let models = flag(models)?;
+        (kind.is_some() || !models && support.is_none()).then_some(Facts {
+            kind,
             models,
             support,
         })
@@ -284,8 +507,9 @@ const VERDICT_TOOL: &str = "model";
 /// support file. 7: the gate table reads 0x21, 0x07, 0x08, 0x20 and 0x04 as survey B's table 9
 /// says, and a BCH of animations it lists alone is a support file. 8: a BCH of light tables
 /// alone is no support file. 9: the gate table of survey C (older versions' animations, 0x21
-/// lights, 0x04 materials).
-const VERDICT_JUDGE: u32 = 9;
+/// lights, 0x04 materials). 10: collision files (KCL). 12: GF models, and [`Facts::kind`] as one
+/// number.
+const VERDICT_JUDGE: u32 = 12;
 
 /// What the verdict of a container's members with models is kept under: its path and this
 /// (no path holds a NUL byte).
@@ -341,11 +565,15 @@ struct LastTop {
 const BANNER: &str = "exefs/banner.bin";
 const BANNER_HEAD: usize = 0x88;
 
-/// The two kinds of model files: CGFX and BCH.
+/// The kinds of model files: CGFX, BCH, and the collision a game keeps beside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
     Cgfx,
     Bch,
+    /// Only read ([`crate::kcl`]).
+    Kcl,
+    /// A model of Pokémon Sun to Ultra Moon; only read ([`crate::gfmodel`]).
+    Gf,
 }
 
 impl SceneKind {
@@ -355,8 +583,31 @@ impl SceneKind {
             Some(SceneKind::Cgfx)
         } else if h3d::is_bch(bytes) {
             Some(SceneKind::Bch)
+        } else if kcl::places(bytes).is_some() {
+            Some(SceneKind::Kcl)
+        } else if gfmodel::is_model(bytes) {
+            Some(SceneKind::Gf)
         } else {
             None
+        }
+    }
+
+    /// Whether a file of this kind that starts as `head` may hold models that read.
+    fn may_hold_models(self, head: &[u8]) -> bool {
+        match self {
+            SceneKind::Cgfx => cgfx::may_hold_models(head),
+            SceneKind::Bch => bch::may_hold_models(head),
+            SceneKind::Kcl => true,
+            SceneKind::Gf => gfmodel::reads(head),
+        }
+    }
+
+    /// Why a file of this kind is never written; none for one that is.
+    pub fn only_read(self) -> Option<&'static str> {
+        match self {
+            SceneKind::Cgfx | SceneKind::Bch => None,
+            SceneKind::Kcl => Some(kcl::ONLY_READ),
+            SceneKind::Gf => Some(gfmodel::ONLY_READ),
         }
     }
 }
@@ -370,7 +621,9 @@ fn scene_magic(b: &[u8]) -> bool {
 /// header: a CGFX that states `len` as its size, or a BCH all of whose sections lie in `b` (and
 /// within the raw prefix of a BLZ footer, if it ends in one). Such a file is no BLZ.
 fn plain_scene(b: &[u8], len: u64) -> bool {
-    wrap::plain_sound(b, len) || (b.len() as u64 == len && texture_bch::plain_sound(b))
+    wrap::plain_sound(b, len)
+        || (b.len() as u64 == len && texture_bch::plain_sound(b))
+        || kcl::is_kcl(b, len)
 }
 
 /// A model file's kind and plain bytes: CGFX or BCH as it is, unpacked from LZ10 or LZ11
@@ -391,7 +644,8 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
     }
     if let Some((wrap::Wrap::Blz, inner)) = wrap::head(&bytes, bytes.len(), 16) {
         let n = wrap::unpacked_len(wrap::Wrap::Blz, &bytes);
-        let sound = scene_magic(&inner) && n.is_some_and(|n| wrap::inner_sound(&inner, n));
+        let sound =
+            scene_magic(&inner) && n.is_some_and(|n| wrap::inner_sound(wrap::Wrap::Blz, &inner, n));
         return if sound {
             lz11::decompress(&bytes).ok().and_then(kind)
         } else {
@@ -420,6 +674,7 @@ pub fn scene_bytes(name: &str, bytes: Vec<u8>) -> Option<(SceneKind, Vec<u8>)> {
 pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::animations(bytes),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => anim::animations(bytes),
     }
 }
@@ -428,7 +683,7 @@ pub fn animations_of(bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
 /// ([`bch::read_animations`]), each once with what keeps it from playing.
 fn animation_names(bytes: &[u8]) -> Vec<String> {
     if SceneKind::of(bytes) != Some(SceneKind::Bch) {
-        return anim::animations(bytes)
+        return animations_of(bytes)
             .unwrap_or_default()
             .into_iter()
             .map(|a| a.name)
@@ -441,8 +696,6 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
     for (name, what) in read.listed {
         // only what keeps a whole animation from playing
         let why = match what.as_str() {
-            "visibility: not played yet" => "not played yet",
-            w if w.starts_with("slot ") && w.ends_with(": not played yet") => "not played yet",
             w if w.ends_with(": not read yet") => "not read yet",
             _ => continue,
         };
@@ -451,10 +704,74 @@ fn animation_names(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// What plays of the plain bytes of the file or member at `at`: a model file's animations
+/// ([`animations_of`]), the motions of Pokémon X to Alpha Sapphire, or what lies together in
+/// one of their packs ([`gfmotion`]), or those of Pokémon Sun to Ultra Moon ([`gfanim`]).
+fn animations_in(at: &str, bytes: &[u8]) -> Result<Vec<Animation>, ModelError> {
+    if gfanim::is_motions(bytes, bytes.len() as u64) {
+        return gfanim::animations(at, bytes);
+    }
+    if gfmotion::is_motions(bytes, bytes.len() as u64) {
+        return gfmotion::animations(bytes);
+    }
+    gfmotion::in_pack(bytes).map_or_else(|| animations_of(bytes), Ok)
+}
+
+/// The files in the plain bytes of an entry of a Game Freak archive: a pack's members, else the
+/// entry itself.
+fn parts(bytes: &[u8]) -> Vec<&[u8]> {
+    match citrustool_archive::pack::pack(bytes) {
+        Some(p) => p.members.into_iter().map(|r| &bytes[r]).collect(),
+        None => vec![bytes],
+    }
+}
+
+/// Whether the plain bytes of the entry `at` of an archive are a file with models, or a pack
+/// with one at any depth.
+fn holds_models(at: &str, bytes: &[u8]) -> bool {
+    let models = |head: &[u8]| SceneKind::of(head).is_some_and(|k| k.may_hold_models(head));
+    if models(bytes) {
+        return true;
+    }
+    let mut found = false;
+    members::walk_in(at, bytes, &mut |m| {
+        found |= models(m.head);
+        if found {
+            members::Step::Skip
+        } else {
+            members::Step::Enter
+        }
+    });
+    found
+}
+
+/// What the model of the collision file at `path` is called: as the file, which says of what
+/// course or stage it is; the file has no name in it.
+fn ground(path: &str) -> String {
+    let file = path.rsplit(['/', ':']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    match stem {
+        "" => kcl::NAME.to_string(),
+        // an entry of an archive without names
+        n if n.bytes().all(|c| c.is_ascii_digit()) => format!("{} {n}", kcl::NAME),
+        _ => stem.to_string(),
+    }
+}
+
+/// How many entries after a model's own are looked through for what belongs to it: a Pokémon's
+/// textures and motions fill eight.
+const NEAR: usize = 16;
+
+/// How many plain bytes of the files around a model in its archive are looked through
+/// ([`ModelProject::around`]). The largest archives, the fields of Mario & Luigi, hold 800 MiB.
+const AROUND: u64 = 1 << 30;
+
 /// The models of a model file's plain bytes, CGFX or BCH.
 pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::models(bytes),
+        Some(SceneKind::Kcl) => Ok(vec![kcl::read(bytes)?.model(None)]),
+        Some(SceneKind::Gf) => Ok(vec![gfmodel::model(bytes, &BTreeMap::new())?]),
         _ => cgfx::models(bytes),
     }
 }
@@ -463,6 +780,8 @@ pub fn models_of(bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
 pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::model_names(bytes),
+        Some(SceneKind::Kcl) => Ok(vec![kcl::NAME.to_string()]),
+        Some(SceneKind::Gf) => Ok(vec![gfmodel::name(bytes)?]),
         _ => cgfx::model_names(bytes),
     }
 }
@@ -471,6 +790,8 @@ pub fn model_names_of(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
 pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::luts(bytes),
+        Some(SceneKind::Kcl) => Ok(Vec::new()),
+        Some(SceneKind::Gf) => gfmodel::luts(bytes),
         _ => cgfx::luts(bytes),
     }
 }
@@ -479,7 +800,17 @@ pub fn luts_of(bytes: &[u8]) -> Result<Vec<(String, cgfx::Lut)>, ModelError> {
 pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::lights(bytes),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => light::lights(bytes),
+    }
+}
+
+/// The fogs of a model file's plain bytes, CGFX or BCH.
+pub fn fogs_of(bytes: &[u8]) -> Result<Vec<(String, Fog)>, ModelError> {
+    match SceneKind::of(bytes) {
+        Some(SceneKind::Bch) => bch::fogs(bytes),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
+        _ => fog::fogs(bytes),
     }
 }
 
@@ -487,6 +818,7 @@ pub fn lights_of(bytes: &[u8]) -> Result<Vec<(String, Light)>, ModelError> {
 pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::cameras(bytes),
+        Some(SceneKind::Kcl | SceneKind::Gf) => Ok(Vec::new()),
         _ => light::cameras(bytes),
     }
 }
@@ -496,14 +828,17 @@ pub fn cameras_of(bytes: &[u8]) -> Result<Vec<(String, Camera, f32)>, ModelError
 pub fn shaders_of(bytes: &[u8]) -> usize {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => bch::shaders(bytes).map_or(0, |s| s.len()),
+        Some(SceneKind::Kcl | SceneKind::Gf) => 0,
         _ => crate::shader::programs(bytes).len(),
     }
 }
 
-/// The textures of a model file's plain bytes, CGFX or BCH.
+/// The textures of a model file's plain bytes, CGFX or BCH, or the one of a GF texture.
 fn textures_of(bytes: &[u8]) -> Option<Vec<texture_cgfx::CgfxTexture>> {
     match SceneKind::of(bytes) {
         Some(SceneKind::Bch) => texture_bch::textures(bytes).ok(),
+        Some(SceneKind::Kcl | SceneKind::Gf) => None,
+        None if gftex::is_texture(bytes) == Some(true) => gftex::textures(bytes).ok(),
         _ => texture_cgfx::textures(bytes).ok(),
     }
 }
@@ -601,10 +936,11 @@ fn bch_whole(path: &str, raw: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, 
     Ok(lz11::repack(raw, out)?)
 }
 
-/// How many folders two paths share, counted from the root.
+/// How many folders and archives two paths share, counted from the root.
 fn shared_folders(a: &str, b: &str) -> usize {
-    a.split('/')
-        .zip(b.split('/'))
+    let folders = |p| str::split(p, ['/', ':']);
+    folders(a)
+        .zip(folders(b))
         .take_while(|(x, y)| x == y)
         .count()
 }
@@ -671,6 +1007,43 @@ fn texture_names(bytes: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The members of the container at `up` that start as a `.div` ([`div`]).
+fn divs(root: &Path, up: &str) -> Result<Vec<String>, ModelError> {
+    let mut around = members::open_container(root, up)?;
+    let mut out = Vec::new();
+    for m in around.members.clone() {
+        if m.is_addressable() && around.stored_part(&m, 0, 4)? == div::MAGIC {
+            out.push(format!("{up}::{}", m.segment));
+        }
+    }
+    Ok(out)
+}
+
+/// What has to go back as unpacked together with the member at `path`, by whichever tool: for a
+/// course model its `.div` ([`div`]), when that is not as unpacked. The original archive tells
+/// which one it is.
+pub fn goes_back_with(root: &Path, path: &str) -> Vec<String> {
+    let found = || {
+        let (up, _) = path.rsplit_once("::")?;
+        let file = path.split("::").next()?;
+        let original = members::first_original(root, file).ok()??;
+        // the kept file lies in its folder as the file does in the project
+        let base = original.ancestors().nth(file.split('/').count())?;
+        let divs = divs(base, up).ok().filter(|d| !d.is_empty())?;
+        let model = members::read(base, path).ok()?;
+        let model = div::of_model(&model).ok()?;
+        divs.into_iter().find_map(|at| {
+            let then = members::read(base, &at).ok()?;
+            if div::read(&then).as_ref() != Some(&model) {
+                return None;
+            }
+            let now = members::read(root, &at).ok()?;
+            Some((now != then).then_some(at))
+        })?
+    };
+    found().into_iter().collect()
+}
+
 impl ModelProject {
     pub fn open(root: &Path) -> Result<ModelProject, ModelError> {
         let not_project = || {
@@ -687,6 +1060,9 @@ impl ModelProject {
             last_top: std::sync::Mutex::default(),
             heads: std::sync::Mutex::default(),
             verdicts: std::sync::Mutex::default(),
+            gf: std::sync::Mutex::default(),
+            last_around: std::sync::Mutex::default(),
+            around_limit: AROUND,
             #[cfg(test)]
             unpacks: Default::default(),
         })
@@ -696,7 +1072,7 @@ impl ModelProject {
     /// project's lists read before while the file stays as it is ([`Self::heads`]), else read.
     fn head(&self, rel: &str, full: &Path) -> Option<Vec<u8>> {
         let facts = self.facts(rel, full);
-        if !facts.cgfx && !facts.bch {
+        if !matches!(facts.kind, Some(SceneKind::Cgfx | SceneKind::Bch)) {
             return None;
         }
         let lock = || self.heads.lock().unwrap_or_else(|e| e.into_inner());
@@ -733,12 +1109,8 @@ impl ModelProject {
                 let head = head_of(full, rel.rsplit('/').next().unwrap_or(rel));
                 let kind = head.as_deref().and_then(SceneKind::of);
                 let facts = Facts {
-                    cgfx: kind == Some(SceneKind::Cgfx),
-                    bch: kind == Some(SceneKind::Bch),
-                    models: head.as_ref().is_some_and(|h| match kind {
-                        Some(SceneKind::Bch) => bch::may_hold_models(h),
-                        _ => cgfx::may_hold_models(h),
-                    }),
+                    kind,
+                    models: (head.as_ref().zip(kind)).is_some_and(|(h, k)| k.may_hold_models(h)),
                     support: None,
                 };
                 self.keep(rel, full, stamp, facts);
@@ -880,7 +1252,7 @@ impl ModelProject {
                 let name = p.rsplit('/').next().unwrap_or(p);
                 let full = self.root.join(p);
                 let facts = self.facts(p, &full);
-                if !facts.cgfx && !facts.bch {
+                if !matches!(facts.kind, Some(SceneKind::Cgfx | SceneKind::Bch)) {
                     return false;
                 }
                 if let Some(support) = facts.support {
@@ -889,19 +1261,21 @@ impl ModelProject {
                 let Some(head) = self.head(p, &full) else {
                     return false;
                 };
-                if facts.bch {
-                    // a BCH without models that holds animations it reads or lists; light tables
+                if facts.kind == Some(SceneKind::Bch) {
+                    // a BCH without models that holds animations it reads; light tables
                     // alone make none, as the file view opens such a file in hex
                     let compat = head.get(4).copied().unwrap_or(0);
                     let holds = |slot: h3d::Slot| {
-                        (h3d::support(compat, slot) == h3d::Support::Read
-                            || h3d::animation_listing(compat, slot).is_some())
+                        h3d::support(compat, slot) == h3d::Support::Read
                             && h3d::head_count(&head, slot).is_some_and(|n| n > 0)
                     };
-                    let support = !facts.models
-                        && [h3d::Slot::Raw(8), h3d::Slot::Raw(9)]
-                            .into_iter()
-                            .any(holds);
+                    // which slot a header of 14 leaves out is not known: 10 is not read there
+                    let last = if h3d::head_slots(&head) == Some(15) {
+                        10
+                    } else {
+                        9
+                    };
+                    let support = !facts.models && (8..=last).map(h3d::Slot::Raw).any(holds);
                     self.learn_support(p, &full, support);
                     return support;
                 }
@@ -967,6 +1341,16 @@ impl ModelProject {
 
     /// What a CGFX file holds for models besides models, by name.
     pub fn support(&self, path: &str) -> Result<Support, ModelError> {
+        if let Some(b) = self.member_bytes(path)?
+            && (gfmotion::is_motions(&b, b.len() as u64) || gfanim::is_motions(&b, b.len() as u64))
+        {
+            // a motion's bones, materials and meshes are one
+            let motions = together(path, animations_in(path, &b)?);
+            return Ok(Support {
+                animations: motions.into_iter().map(|a| a.name).collect(),
+                ..Support::default()
+            });
+        }
         let bytes = self.read(path)?;
         Ok(Support {
             animations: animation_names(&bytes),
@@ -984,6 +1368,11 @@ impl ModelProject {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(n, ..)| n)
+                .collect(),
+            fogs: fogs_of(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(n, _)| n)
                 .collect(),
             shaders: shaders_of(&bytes),
         })
@@ -1044,6 +1433,7 @@ impl ModelProject {
             }
             return match scene_bytes("", bytes).ok_or_else(refuse)? {
                 (SceneKind::Bch, _) => Err(read_only()),
+                (SceneKind::Kcl | SceneKind::Gf, _) => Err(refuse()),
                 (_, b) => Ok(b),
             };
         }
@@ -1055,10 +1445,11 @@ impl ModelProject {
             }
         }
         let bytes = self.read(path)?;
-        if SceneKind::of(&bytes) == Some(SceneKind::Bch) {
-            return Err(read_only());
+        match SceneKind::of(&bytes) {
+            Some(SceneKind::Bch) => Err(read_only()),
+            Some(SceneKind::Kcl | SceneKind::Gf) => Err(refuse()),
+            _ => Ok(bytes),
         }
-        Ok(bytes)
     }
 
     /// Writes what `shader_bytes` gave, changed. False when nothing changes.
@@ -1067,7 +1458,8 @@ impl ModelProject {
             return Ok(false);
         }
         if members::is_member(&self.root, path) {
-            return self.save_member(path, bytes);
+            self.save_member(path, bytes)?;
+            return Ok(true);
         }
         if !bytes.starts_with(b"DVLB") {
             self.save(path, bytes)?;
@@ -1130,16 +1522,13 @@ impl ModelProject {
                 let known = match kind {
                     SceneKind::Cgfx => cgfx::models_known(m.head).is_some(),
                     SceneKind::Bch => bch::models_known(m.head).is_some(),
+                    SceneKind::Kcl | SceneKind::Gf => true,
                 };
                 if m.short && !m.whole && !known {
                     return members::Step::More;
                 }
                 // the head settles it: a dictionary past it counts as models
-                let models = match kind {
-                    SceneKind::Cgfx => cgfx::may_hold_models(m.head),
-                    SceneKind::Bch => bch::may_hold_models(m.head),
-                };
-                if models {
+                if kind.may_hold_models(m.head) {
                     found.push(m.address.to_string());
                 }
                 members::Step::Skip
@@ -1159,12 +1548,49 @@ impl ModelProject {
 
     /// The names of the models in the file at `path`.
     pub fn model_names(&self, path: &str) -> Result<Vec<String>, ModelError> {
-        model_names_of(&self.read(path)?)
+        let bytes = self.read(path)?;
+        match gf::name(path) {
+            Some(name) if SceneKind::of(&bytes) == Some(SceneKind::Gf) => {
+                gfmodel::name(&bytes)?;
+                Ok(vec![name])
+            }
+            _ if SceneKind::of(&bytes) == Some(SceneKind::Kcl) => {
+                kcl::read(&bytes)?;
+                Ok(vec![ground(path)])
+            }
+            _ => model_names_of(&bytes),
+        }
     }
 
     /// The models of the file at `path`.
     pub fn models(&self, path: &str) -> Result<Vec<Model>, ModelError> {
-        models_of(&self.read(path)?)
+        self.models_in(path, &self.read(path)?)
+    }
+
+    /// [`models_of`] the file at `path`, whose plain bytes are `bytes`: a collision file's
+    /// surfaces are named by the table beside it, a GF model is drawn with the shaders beside it.
+    pub fn models_in(&self, path: &str, bytes: &[u8]) -> Result<Vec<Model>, ModelError> {
+        match SceneKind::of(bytes) {
+            Some(SceneKind::Kcl) => {}
+            Some(SceneKind::Gf) => return Ok(vec![self.gf_model(path, bytes)?]),
+            _ => return models_of(bytes),
+        }
+        let rows = path
+            .strip_suffix(".kcl")
+            .and_then(|stem| self.beside(&format!("{stem}.pa")))
+            .and_then(|b| kcl::Rows::read(&b));
+        let mut model = kcl::read(bytes)?.model(rows.as_ref());
+        model.name = ground(path);
+        Ok(vec![model])
+    }
+
+    /// The bytes of a small file or member that need not be there.
+    fn beside(&self, path: &str) -> Option<Vec<u8>> {
+        if members::is_member(&self.root, path) {
+            return self.member_bytes(path).ok()?;
+        }
+        let full = self.inside(&self.root.join(path), path).ok()?;
+        full.is_file().then(|| read_bounded(&full).ok())?
     }
 
     /// What of the BCH at `path` does not read, item by item with why ([`bch::unread`]); none
@@ -1199,9 +1625,59 @@ impl ModelProject {
         }))
     }
 
+    /// The `.div` beside the model at `path` ([`div`]) and what it has to be once the model `was`
+    /// is `now`; none when nothing moved. Which one it is the original archive tells: the one
+    /// made from the model there.
+    fn culling(
+        &self,
+        path: &str,
+        was: &[u8],
+        now: &[u8],
+    ) -> Result<Option<(String, Vec<u8>)>, ModelError> {
+        let Some((up, _)) = path.rsplit_once("::") else {
+            return Ok(None);
+        };
+        let beside = divs(&self.root, up)?;
+        if beside.is_empty() {
+            return Ok(None);
+        }
+        let (Ok(before), after) = (div::of_model(was), div::of_model(now)) else {
+            return Ok(None);
+        };
+        if after.as_ref().is_ok_and(|a| *a == before) {
+            return Ok(None);
+        }
+        let after = after?;
+        // an archive changed for the first time is its own original
+        let kept = |at: &str| match self.original_member(at) {
+            Ok(Some(b)) => Some(b),
+            Ok(None) => members::read(&self.root, at).ok(),
+            Err(_) => None,
+        };
+        let Some(model) = kept(path).and_then(|b| div::of_model(&b).ok()) else {
+            return Ok(None);
+        };
+        Ok(beside
+            .into_iter()
+            .find(|at| kept(at).and_then(|b| div::read(&b)).as_ref() == Some(&model))
+            .map(|at| (at, div::write(&after))))
+    }
+
+    /// The member at `at` as its archive's kept original has it; none when none is kept.
+    fn original_member(&self, at: &str) -> Result<Option<Vec<u8>>, ModelError> {
+        let file = at.split_once("::").map_or(at, |(f, _)| f);
+        let Some(original) = members::first_original(&self.root, file)? else {
+            return Ok(None);
+        };
+        // the kept file lies in its folder as the file does in the project
+        let base = original.ancestors().nth(file.split('/').count());
+        Ok(base.map(|base| members::read(base, at)).transpose()?)
+    }
+
     /// Writes `bytes` as the GARC member at `path`; the archive's first change keeps it. A BCH
-    /// member takes BCH bytes only, and keeps what follows its extent.
-    fn save_member(&self, path: &str, bytes: &[u8]) -> Result<bool, ModelError> {
+    /// member takes BCH bytes only, and keeps what follows its extent. The address of the `.div`
+    /// that changed with it, if one did ([`ModelProject::culling`]).
+    fn save_member(&self, path: &str, bytes: &[u8]) -> Result<Option<String>, ModelError> {
         self.member_paths(path)?;
         let raw = self.member_bytes(path)?;
         let now = raw.clone().and_then(|b| scene_bytes("", b));
@@ -1217,9 +1693,26 @@ impl ModelProject {
                 )));
             }
             let out = bch_whole(path, raw, old, bytes)?;
-            return Ok(members::write(&self.root, path, &out)?);
+            members::write(&self.root, path, &out)?;
+            return Ok(None);
         }
-        Ok(members::write(&self.root, path, bytes)?)
+        let beside = match &now {
+            Some((_, old)) => self.culling(path, old, bytes)?,
+            None => None,
+        };
+        let Some((at, div)) = beside else {
+            members::write(&self.root, path, bytes)?;
+            return Ok(None);
+        };
+        // in one write: the archive never holds the one without the other
+        let both = BTreeMap::from([(path.to_string(), bytes.to_vec()), (at.clone(), div)]);
+        members::write_all(
+            &self.root,
+            &both,
+            members::Keep::Original,
+            &wrap::no_progress,
+        )?;
+        Ok(Some(at))
     }
 
     /// Writes a changed BCH (its extent, as [`ModelProject::read`] gave it) at `path`, keeping
@@ -1299,15 +1792,21 @@ impl ModelProject {
 
     /// Writes a changed CGFX or BCH file at `path`, packed as the file there is. The first
     /// change keeps the original. The same bytes change nothing. A BCH is its extent as
-    /// [`ModelProject::read`] gives it: what follows the extent stays.
-    pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<(), ModelError> {
+    /// [`ModelProject::read`] gives it: what follows the extent stays. Meshes that moved take
+    /// the course's `.div` beside the model along ([`div`]): its address then.
+    pub fn save(&self, path: &str, cgfx: &[u8]) -> Result<Option<String>, ModelError> {
         let now = self.read(path)?;
         if now == cgfx {
-            return Ok(());
+            return Ok(None);
         }
-        let bch = SceneKind::of(&now) == Some(SceneKind::Bch);
+        let kind = SceneKind::of(&now);
+        let either = [kind, SceneKind::of(cgfx)].into_iter().flatten();
+        if let Some(why) = either.into_iter().find_map(SceneKind::only_read) {
+            return Err(ModelError::Export(why.into()));
+        }
+        let bch = kind == Some(SceneKind::Bch);
         if members::is_member(&self.root, path) {
-            return self.save_member(path, cgfx).map(|_| ());
+            return self.save_member(path, cgfx);
         }
         if bch {
             if SceneKind::of(cgfx) != Some(SceneKind::Bch) {
@@ -1318,7 +1817,7 @@ impl ModelProject {
                     "{path}: the changed BCH would not read back"
                 )));
             }
-            return self.save_bch(path, &now, cgfx);
+            return self.save_bch(path, &now, cgfx).map(|()| None);
         }
         let target = self.inside(&self.root.join(path), path)?;
         let raw = read_bounded(&target)?;
@@ -1346,7 +1845,8 @@ impl ModelProject {
         if members::first_original(&self.root, path)?.is_none() {
             self.write_file(&backup, &raw, false)?;
         }
-        self.write_file(&target, &out, true)
+        self.write_file(&target, &out, true)?;
+        Ok(None)
     }
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
@@ -1357,7 +1857,8 @@ impl ModelProject {
         }
         if members::is_member(&self.root, path) {
             self.member_paths(path)?;
-            return Ok(members::restore(&self.root, path)?);
+            let beside = goes_back_with(&self.root, path);
+            return Ok(members::restore_with(&self.root, path, &beside)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(path), path)?;
@@ -1430,111 +1931,201 @@ impl ModelProject {
 
     /// Which files hold which textures (reads every texture file of the project).
     pub fn texture_index(&self) -> TextureIndex {
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        let mut tables: HashMap<String, Vec<String>> = HashMap::new();
-        for path in self.paths() {
-            let name = path.rsplit('/').next().unwrap_or(&path);
-            if !path_may_hold(&self.root.join(&path), name) {
-                continue;
-            }
-            let Ok(bytes) = self.read(&path) else {
-                continue;
-            };
-            for texture in texture_names(&bytes) {
-                by_name.entry(texture).or_default().push(path.clone());
-            }
-            for (key, _) in luts_of(&bytes).unwrap_or_default() {
-                tables.entry(key).or_default().push(path.clone());
-            }
-        }
-        TextureIndex { by_name, tables }
+        let mut index = TextureIndex::default();
+        self.each_scene(&mut |path, bytes| index.add(path, bytes));
+        index
     }
 
     /// Which files hold which animations (reads every file that can hold some).
     pub fn animation_index(&self) -> AnimationIndex {
-        let mut list: Vec<AnimationInfo> = Vec::new();
-        let (mut lights, mut cameras) = (Vec::new(), Vec::new());
+        let mut index = AnimationIndex::default();
+        self.each_scene(&mut |path, bytes| index.add(path, bytes));
+        index
+    }
+
+    /// Shows `take` every loose file that can be a scene, with its plain bytes.
+    fn each_scene(&self, take: &mut dyn FnMut(&str, &[u8])) {
         for path in self.paths() {
             let name = path.rsplit('/').next().unwrap_or(&path);
-            if !path_may_hold(&self.root.join(&path), name) {
-                continue;
+            if path_may_hold(&self.root.join(&path), name)
+                && let Ok(bytes) = self.read(&path)
+            {
+                take(&path, &bytes);
             }
-            let Ok(bytes) = self.read(&path) else {
-                continue;
-            };
-            let found: Vec<Light> = lights_of(&bytes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, l)| l)
-                .collect();
-            if !found.is_empty() {
-                lights.push(LightSet {
-                    file: path.clone(),
-                    lights: found,
-                });
+        }
+    }
+
+    /// What the files hold that lie with the model at `path` in its archive, at any depth, up to
+    /// [`AROUND`] bytes of them; of an archive that only numbers its entries, which holds the
+    /// whole game's, just the model's own. Nothing for a loose file.
+    fn around(&self, path: &str) -> std::sync::Arc<Around> {
+        use citrustool_archive::address;
+        let place = (address::split(path)).filter(|_| members::is_member(&self.root, path));
+        let Some(place) = place else {
+            return std::sync::Arc::default();
+        };
+        let numbered = (place.segments.first()).is_some_and(|s| address::garc_entry(s).is_some());
+        let key = if numbered { path } else { &place.file };
+        let stat = std::fs::metadata(self.root.join(&place.file));
+        let state = stat.map_or((0, None), |s| (s.len(), s.modified().ok()));
+        let mut last = self.last_around.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = Around::default();
+        let mut looked_at = HashSet::from([path.to_string()]);
+        let mut walk = !numbered;
+        if let Some(kept) = last.as_ref().filter(|l| l.key == key && l.state == state) {
+            if !kept.found.cut || kept.looked_at.contains(path) {
+                return kept.found.clone();
             }
-            for (name, camera, fov) in cameras_of(&bytes).unwrap_or_default() {
-                cameras.push(FileCamera {
-                    file: path.clone(),
-                    name,
-                    camera,
-                    fov,
-                });
-            }
-            let Ok(animations) = animations_of(&bytes) else {
-                continue;
-            };
-            let first = list.len();
-            let names: Vec<String> = animations.iter().map(|a| a.name.clone()).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            for a in animations {
-                if !matches!(a.kind, Kind::Skeletal | Kind::Material | Kind::Visibility) {
-                    continue;
+            // only its own is to be added to what is there
+            found = Around::clone(&kept.found);
+            looked_at.extend(kept.looked_at.iter().cloned());
+            walk = false;
+        }
+        let mut take = |at: &str, bytes: &[u8]| {
+            found.textures.add(at, bytes);
+            found.animations.add(at, bytes);
+        };
+        // its own first, so that it is there however much the others hold
+        if let Ok(own) = self.read(path) {
+            take(path, &own);
+        }
+        let mut left = self.around_limit;
+        let mut cut = found.cut;
+        let mut counted = String::new();
+        if walk {
+            let _ = members::walk(&self.root, &place.file, &mut |m| {
+                if m.address == path
+                    || !matches!(
+                        SceneKind::of(m.head),
+                        Some(SceneKind::Cgfx | SceneKind::Bch)
+                    )
+                {
+                    return members::Step::Enter;
                 }
-                let base = body_of(&a.name, &names);
-                let at = list[first..].iter().position(|i| i.name == base);
-                let info = match at {
-                    Some(at) => &mut list[first + at],
-                    None => {
-                        list.push(AnimationInfo {
-                            file: path.clone(),
-                            name: base.to_string(),
-                            ..AnimationInfo::default()
-                        });
-                        list.last_mut().expect("just pushed")
-                    }
-                };
-                info.frames = info.frames.max(a.frames);
-                info.looping |= a.looping;
-                if !info.kinds.contains(&a.kind) {
-                    info.kinds.push(a.kind);
+                // once each, whether it shows whole at once (unpacked just now) or by its head
+                if counted != m.address {
+                    let Some(rest) = left.checked_sub(m.len) else {
+                        cut = true;
+                        return members::Step::Skip;
+                    };
+                    left = rest;
                 }
-                for e in &a.elements {
-                    match a.kind {
-                        Kind::Skeletal => info.bones.push(e.name.clone()),
-                        Kind::Material => {
-                            if let Some((m, _)) = pose::material_path(&e.name)
-                                && !info.materials.iter().any(|x| x == m)
-                            {
-                                info.materials.push(m.to_string());
-                            }
+                if !m.whole {
+                    counted = m.address.to_string();
+                    return members::Step::Whole;
+                }
+                looked_at.insert(m.address.to_string());
+                take(m.address, m.head);
+                members::Step::Skip
+            });
+        }
+        found.cut = cut;
+        let found = std::sync::Arc::new(found);
+        *last = Some(KeptAround {
+            key: key.to_string(),
+            state,
+            looked_at,
+            found: found.clone(),
+        });
+        found
+    }
+
+    /// What belongs to the model at `path` and lies beside it, in the archives of Pokémon games:
+    /// the pack it is a member of, then the entries after its own up to the next model. Each with
+    /// its address and plain bytes.
+    fn near(&self, path: &str) -> Vec<(String, Vec<u8>)> {
+        use citrustool_archive::address;
+        let mut out = Vec::new();
+        if !members::is_member(&self.root, path) {
+            return out;
+        }
+        let is_pack = |b: &[u8]| citrustool_archive::pack::pack(b).is_some();
+        if address::split(path).is_some_and(|p| p.segments.len() > 1)
+            && let Some(up) = address::parent(path)
+            && let Ok(Some(bytes)) = self.member_bytes(up)
+            && is_pack(&bytes)
+        {
+            out.push((up.to_string(), bytes));
+        }
+        self.after(path, &mut |at, bytes| {
+            out.push((at, bytes));
+            true
+        });
+        out
+    }
+
+    /// Shows `visit` the entries of the archive that follow the one the model at `path` is in,
+    /// with their addresses and plain bytes, up to the next model or until it says no more.
+    fn after(&self, path: &str, visit: &mut dyn FnMut(String, Vec<u8>) -> bool) {
+        use citrustool_archive::address;
+        let Some(place) = address::split(path) else {
+            return;
+        };
+        let Some((entry, _)) = (place.segments.first()).and_then(|s| address::garc_entry(s)) else {
+            return;
+        };
+        let mut left = MAX_FILE;
+        for next in entry + 1..=entry + NEAR {
+            let at = address::join(&address::Path {
+                file: place.file.clone(),
+                segments: vec![address::garc_segment(next, 0)],
+            });
+            let Ok(Some(bytes)) = self.member_bytes(&at) else {
+                break;
+            };
+            let Some(rest) = left.checked_sub(bytes.len() as u64) else {
+                break;
+            };
+            // a few Pokemon have the model of another form left over among their textures
+            if !bytes.starts_with(b"PT") && holds_models(&at, &bytes) {
+                break;
+            }
+            left = rest;
+            if !visit(at, bytes) {
+                break;
+            }
+        }
+    }
+
+    /// What lies with the model at `path` in its archive: the motions beside a Pokémon's
+    /// ([`Self::near`]; a GF model's by its own rules, [`gf`]), and what the files around it
+    /// hold, its own among them.
+    pub fn animations_near(&self, path: &str) -> Near {
+        let gf = |b: Vec<u8>| SceneKind::of(&b) == Some(SceneKind::Gf);
+        let around = self.around(path);
+        let mut sure = if self.member_bytes(path).is_ok_and(|b| b.is_some_and(gf)) {
+            self.gf_motions(path)
+        } else {
+            (self.near(path).into_iter())
+                .flat_map(|(at, bytes)| {
+                    together(&at, animations_in(&at, &bytes).unwrap_or_default())
+                })
+                .collect()
+        };
+        // a pack holds the model's own file too, whose animations are listed as that file's
+        let own = |a: &AnimationInfo| {
+            (around.animations.list.iter()).any(|b| {
+                b.file == path
+                    && *a
+                        == AnimationInfo {
+                            file: a.file.clone(),
+                            ..b.clone()
                         }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        AnimationIndex {
-            list,
-            lights,
-            cameras,
-        }
+            })
+        };
+        sure.retain(|a| !own(a));
+        Near { sure, around }
     }
 
     /// What plays together under this name in the file at `path`.
     pub fn animations(&self, path: &str, name: &str) -> Result<Vec<Animation>, ModelError> {
-        let bytes = self.read(path)?;
-        let mut list = animations_of(&bytes)?;
+        let member = self
+            .member_bytes(path)?
+            .filter(|b| SceneKind::of(b).is_none());
+        let mut list = match member.map(|b| animations_in(path, &b)) {
+            Some(Ok(list)) => list,
+            _ => animations_of(&self.read(path)?)?,
+        };
         let names: Vec<String> = list.iter().map(|a| a.name.clone()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         list.retain(|a| {
@@ -1597,51 +2188,92 @@ impl ModelProject {
         let own = self.read(path)?;
         decode_textures(&own, &names, &mut out);
         decode_tables(&own, &keys, &mut out);
-        // nearby files first: most games keep a model's textures in a folder next to it
-        let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
-        let missing: Vec<String> = names
-            .iter()
-            .filter(|n| !out.map.contains_key(*n))
-            .cloned()
-            .collect();
-        if let Some(index) = index {
-            let wanted: Vec<&String> = keys.iter().filter(|k| !out.luts.contains_key(*k)).collect();
-            let mut table_files: Vec<&String> = wanted
-                .iter()
-                .filter_map(|k| {
-                    index
-                        .tables
-                        .get(*k)?
-                        .iter()
-                        .max_by_key(|f| shared_folders(f, folder))
-                })
-                .collect();
-            table_files.sort();
-            table_files.dedup();
-            for file in table_files {
-                if let Ok(bytes) = self.read(file) {
-                    decode_tables(&bytes, &keys, &mut out);
-                }
+        if SceneKind::of(&own) == Some(SceneKind::Gf) {
+            for bytes in self.gf_beside(path, &own, more)?.textures.values() {
+                decode_textures(bytes, &names, &mut out);
             }
-            let mut files: Vec<&String> = missing
-                .iter()
-                .filter_map(|n| {
-                    index
-                        .by_name
-                        .get(n)?
-                        .iter()
-                        .max_by_key(|f| shared_folders(f, folder))
-                })
-                .collect();
-            files.sort();
-            files.dedup();
-            for file in files {
-                if let Ok(bytes) = self.read(file) {
-                    decode_textures(&bytes, &missing, &mut out);
+        }
+        // a Pokémon's lie in the entries after its model's; the first are its usual colours
+        if names.iter().any(|n| !out.map.contains_key(n)) {
+            for (_, bytes) in self.near(path) {
+                for part in parts(&bytes) {
+                    decode_textures(part, &names, &mut out);
+                    decode_tables(part, &keys, &mut out);
                 }
             }
         }
+        // nearby files first: most games keep a model's textures in a folder next to it, or
+        // with it in its archive
+        if names.iter().any(|n| !out.map.contains_key(n))
+            || keys.iter().any(|k| !out.luts.contains_key(k))
+        {
+            let around = self.around(path);
+            let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
+            let places = [Some((&around.textures, path)), index.map(|i| (i, folder))];
+            for (index, near) in places.iter().flatten() {
+                self.fill_from(index, near, &names, &keys, &mut out);
+            }
+            // only what no file holds is taken from another set
+            for (index, near) in places.iter().flatten() {
+                self.fill_with_others(index, near, &keys, &mut out);
+            }
+        }
         Ok(out)
+    }
+
+    /// Adds the textures and tables still missing, each from the file nearest to `near`.
+    fn fill_from(
+        &self,
+        index: &TextureIndex,
+        near: &str,
+        names: &[String],
+        keys: &[String],
+        out: &mut Textures,
+    ) {
+        let files = |of: &HashMap<String, Vec<String>>, wanted: &[&String]| {
+            let mut files: Vec<String> = (wanted.iter())
+                .filter_map(|n| TextureIndex::nearest(of, n, near).cloned())
+                .collect();
+            files.sort();
+            files.dedup();
+            files
+        };
+        let wanted: Vec<&String> = keys.iter().filter(|k| !out.luts.contains_key(*k)).collect();
+        for file in files(&index.tables, &wanted) {
+            if let Ok(bytes) = self.read(&file) {
+                decode_tables(&bytes, keys, out);
+            }
+        }
+        let missing: Vec<&String> = names.iter().filter(|n| !out.map.contains_key(*n)).collect();
+        let files = files(&index.by_name, &missing);
+        let missing: Vec<String> = missing.into_iter().cloned().collect();
+        for file in files {
+            if let Ok(bytes) = self.read(&file) {
+                decode_textures(&bytes, &missing, out);
+            }
+        }
+    }
+
+    /// Adds for each table still missing the one that stands in for it ([`TextureIndex::stand_in`]).
+    fn fill_with_others(
+        &self,
+        index: &TextureIndex,
+        near: &str,
+        keys: &[String],
+        out: &mut Textures,
+    ) {
+        for wanted in keys {
+            if out.luts.contains_key(wanted) {
+                continue;
+            }
+            if let Some((key, file)) = index.stand_in(wanted, near)
+                && let Ok(bytes) = self.read(file)
+                && let Ok(tables) = luts_of(&bytes)
+                && let Some((_, table)) = tables.into_iter().find(|(k, _)| k == key)
+            {
+                out.luts.insert(wanted.clone(), table);
+            }
+        }
     }
 }
 
@@ -1702,6 +2334,7 @@ pub struct Support {
     pub light_tables: Vec<String>,
     pub lights: Vec<String>,
     pub cameras: Vec<String>,
+    pub fogs: Vec<String>,
     pub shaders: usize,
 }
 
@@ -1713,6 +2346,7 @@ impl Support {
             (self.light_tables.len(), "light table", "light tables"),
             (self.lights.len(), "light", "lights"),
             (self.cameras.len(), "camera", "cameras"),
+            (self.fogs.len(), "fog", "fogs"),
             (self.shaders, "shader", "shaders"),
         ]
         .into_iter()
@@ -1832,7 +2466,7 @@ fn path_may_hold(path: &Path, name: &str) -> bool {
     {
         return scene_magic(&inner)
             && wrap::unpacked_len(wrap::Wrap::Blz, &head)
-                .is_some_and(|n| wrap::inner_sound(&inner, n));
+                .is_some_and(|n| wrap::inner_sound(wrap::Wrap::Blz, &inner, n));
     }
     if is_banner(name, &head) || scene_magic(&head) {
         return true;
@@ -1978,6 +2612,18 @@ mod tests {
         models[0].materials[0].maps[0].as_mut().unwrap().texture = "elsewhere".into();
         let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
         assert!(t.map.is_empty(), "a name found nowhere stays out");
+        // a table of a set no file holds is the one of its name in another set
+        let wanted = "Lut_other/glow";
+        let table = models[0].materials[0].tables.distribution0.as_mut();
+        table.unwrap().key = wanted.into();
+        let t = p.textures(path, &[&models[0]], None).unwrap();
+        assert!(!t.luts.contains_key(wanted));
+        let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
+        assert!(t.luts.contains_key(wanted));
+        let table = models[0].materials[0].tables.distribution0.as_mut();
+        table.unwrap().key = "Lut_other/dark".into();
+        let t = p.textures(path, &[&models[0]], Some(&index)).unwrap();
+        assert!(!t.luts.contains_key("Lut_other/dark"));
         assert_eq!(shared_folders("a/b/c", "a/b/d"), 2);
     }
 
@@ -2038,6 +2684,17 @@ mod tests {
         assert_eq!(body_of("dance_e", &names), "dance_e");
         assert_eq!(body_of("dance", &names), "dance");
         assert_eq!(body_of("walk_e1", &names), "walk_e1");
+        // the parts of one name, with a skeleton's or without
+        let names = [
+            "run",
+            "run.cmtpa",
+            "hit.cmcla",
+            "hit.cmtsa",
+            "sit.cmtpa",
+            "v1.5",
+        ];
+        let bodies: Vec<&str> = names.iter().map(|n| body_of(n, &names)).collect();
+        assert_eq!(bodies, ["run", "run", "hit", "hit", "sit.cmtpa", "v1.5"]);
     }
 
     #[test]
@@ -2051,14 +2708,14 @@ mod tests {
         assert_eq!(index.len(), 3);
         let still = p.models("0000/romfs/a/still.bcres").unwrap().remove(0);
         let names: Vec<String> = index
-            .for_model(&still, "0000/romfs/a/still.bcres")
+            .for_model(&still, "0000/romfs/a/still.bcres", &Near::default())
             .into_iter()
             .map(|a| a.name)
             .collect();
         // another file's skeleton and material fit; "Meshes[0]" would fit anything
         assert_eq!(names, ["shine", "wave"]);
         let own: Vec<String> = index
-            .for_model(&still, "0000/romfs/a/thing.bcres")
+            .for_model(&still, "0000/romfs/a/thing.bcres", &Near::default())
             .into_iter()
             .map(|a| a.name)
             .collect();
@@ -2077,7 +2734,7 @@ mod tests {
             ..Model::default()
         };
         assert!(
-            index.for_model(&other, "x").is_empty(),
+            index.for_model(&other, "x", &Near::default()).is_empty(),
             "one bone of forty is no fit"
         );
         let list = p.animations("0000/romfs/a/thing.bcres", "wave").unwrap();
@@ -2085,7 +2742,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_bch_of_animations_alone_plays_slots_8_and_9() {
+    fn an_older_bch_of_animations_alone_plays() {
         use citrustool_h3d::testing::{animated_scene, scene};
         let mut only = animated_scene();
         only.models.clear();
@@ -2102,7 +2759,7 @@ mod tests {
             [
                 "wave",
                 "glow",
-                "blink (not played yet)",
+                "blink",
                 "lamp (not read yet)",
                 "eye (not read yet)",
                 "haze (not read yet)"
@@ -2130,16 +2787,16 @@ mod tests {
             [
                 "wave",
                 "glow",
-                "blink (not played yet)",
+                "blink",
                 "lamp (not read yet)",
                 "eye (not read yet)",
                 "haze (not read yet)"
             ]
         );
         let index = p.animation_index();
-        assert_eq!(index.len(), 2, "visibility is listed, not offered");
+        assert_eq!(index.len(), 3);
         let model = p.models("0000/romfs/m/thing.bch").unwrap().remove(0);
-        let found = index.for_model(&model, "0000/romfs/m/thing.bch");
+        let found = index.for_model(&model, "0000/romfs/m/thing.bch", &Near::default());
         let names: Vec<(&str, &str)> = found
             .iter()
             .map(|a| (a.file.as_str(), a.name.as_str()))
@@ -2167,11 +2824,11 @@ mod tests {
         ]));
         let p = ModelProject::open(dir.path()).unwrap();
         let index = p.animation_index();
-        let sets = index.light_sets("0000/romfs/near/thing.bcres");
+        let sets = index.light_sets("0000/romfs/near/thing.bcres", &Near::default());
         assert_eq!(sets[0].file, "0000/romfs/near/lit.bcres");
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[0].lights.len(), 3);
-        let cameras = index.cameras("0000/romfs/far/thing.bcres");
+        let cameras = index.cameras("0000/romfs/far/thing.bcres", &Near::default());
         assert_eq!(cameras[0].file, "0000/romfs/far/lit.bcres");
         assert_eq!(cameras[0].name, "shot");
     }
@@ -2693,19 +3350,16 @@ mod tests {
                 if h3d::support(compat, slot) == Support::Read {
                     read.push(format!("{compat:02x}:{k}"));
                 }
-                if let Some(l) = h3d::animation_listing(compat, slot) {
-                    read.push(format!("{compat:02x}:{k}{l:?}"));
-                }
             }
         }
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                9,
-                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10Items 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
-                 07:10Items 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10Headers 20:0 20:1 \
-                 20:2 20:3 20:8 20:9 20:10Items 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 22:0 22:1 \
-                 22:2 22:3 22:4 22:5 22:7 22:8 22:9"
+                12,
+                "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
+                 07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
+                 20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \
+                 22:3 22:4 22:5 22:7 22:8 22:9 22:10"
             ),
             "the gate table changed: bump VERDICT_JUDGE with it"
         );
@@ -2907,6 +3561,269 @@ mod tests {
         assert!(p.read("0000/romfs/../x::0000").is_err());
     }
 
+    /// An archive as Pokémon X has one of its Pokémon: a model's pack, its textures, its motions
+    /// with a named material animation, then the next model and what is that one's.
+    fn pokemon_project() -> tempfile::TempDir {
+        use crate::testing::{GfChannel, gf_motion, gf_motions};
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_h3d::testing::{animated_scene, bch_model, scene};
+        let turn = |frames| {
+            let mut c = vec![GfChannel::Rest; 7];
+            c.extend([GfChannel::Zero, GfChannel::Zero, GfChannel::Turn(1)]);
+            c.push(GfChannel::Rest);
+            gf_motion(frames, &c)
+        };
+        let moves = |frames: &[u16]| {
+            let motions: Vec<_> = frames.iter().map(|&f| Some(turn(f))).collect();
+            gf_motions(&[(0, "root"), (1, "arm")], &motions)
+        };
+        let mut glow = animated_scene();
+        glow.models.clear();
+        glow.luts.clear();
+        glow.animations.retain(|a| a.name == "glow");
+        let glow = scene(0x22, 15, &[], &glow);
+        let textures = scene(
+            0x22,
+            15,
+            &[("tex", 8, 8, 0, 1)],
+            &citrustool_h3d::testing::Scene::default(),
+        );
+        let model = pack_bytes(b"PC", 4, &[&bch_model()]);
+        let entries: Vec<Vec<u8>> = vec![
+            model.clone(),
+            // the second with a model left over
+            pack_bytes(b"PT", 4, &[&textures, &bch_model()]),
+            pack_bytes(b"PB", 4, &[&moves(&[12, 9]), b"", b"", &glow, b"", b"snd"]),
+            model,
+            pack_bytes(b"PB", 4, &[&moves(&[5])]),
+        ];
+        let entries: Vec<_> = entries.into_iter().map(|b| vec![(0, b, 0)]).collect();
+        project(&BTreeMap::from([(GARC, garc_bytes(0x0400, 4, &entries))]))
+    }
+
+    #[test]
+    fn what_lies_with_a_model_in_its_archive_belongs_to_it() {
+        use citrustool_archive::testing::{garc_bytes, narc_bytes, sarc_bytes};
+        let (animated, still) = (testing::cgfx_animated(), cgfx_model());
+        let (lit, textures) = (testing::cgfx_lit(), cgfx_textures_only());
+        let inner = sarc_bytes(false, 0x80, &[("lit.bcres", &lit)]);
+        let files: [(&str, &[u8]); 4] = [
+            ("animated.bcres", &animated),
+            ("inner.sarc", &inner),
+            ("still.bcres", &still),
+            ("textures.bcres", &textures),
+        ];
+        const FILE: &str = "0000/romfs/a/pack.narc";
+        let dir = project(&BTreeMap::from([
+            (FILE, narc_bytes(false, true, 0x80, &files)),
+            ("0000/romfs/loose.bcres", cgfx_model()),
+            (
+                GARC,
+                garc_bytes(
+                    0x0400,
+                    4,
+                    &[vec![(0, animated.clone(), 0)], vec![(0, still.clone(), 0)]],
+                ),
+            ),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let index = AnimationIndex::default();
+        let offered = |path: &str| {
+            let near = p.animations_near(path);
+            let model = p.models(path).unwrap().remove(0);
+            let list = index.for_model(&model, path, &near);
+            let said: Vec<String> = (list.iter())
+                .map(|a| format!("{}@{}", a.name, a.file.rsplit("::").next().unwrap()))
+                .collect();
+            (said, near)
+        };
+        // its own file's are all there, those of a file beside it as far as they suit
+        let (own, _) = offered(&format!("{FILE}::animated.bcres"));
+        assert_eq!(own.len(), 3, "{own:?}");
+        let still = format!("{FILE}::still.bcres");
+        let (beside, near) = offered(&still);
+        assert_eq!(beside, ["shine@animated.bcres", "wave@animated.bcres"]);
+        // lights, cameras and fogs of a file deeper in the archive
+        let lit = format!("{FILE}::inner.sarc::lit.bcres");
+        assert_eq!(index.fogs(&still, &near)[0].file, lit);
+        assert_eq!(index.light_sets(&still, &near)[0].file, lit);
+        assert_eq!(index.cameras(&still, &near)[0].file, lit);
+        // textures too, without the project's index
+        let mut model = p.models(&still).unwrap().remove(0);
+        let name = texture_names(&textures).remove(0);
+        model.materials[0].maps[0].as_mut().unwrap().texture = name.clone();
+        assert!(
+            near.texture_files(&name)
+                .contains(&format!("{FILE}::textures.bcres"))
+        );
+        let found = p.textures(&still, &[&model], None).unwrap();
+        assert!(found.map.contains_key(&name));
+        // a loose model gets nothing from the archive, one in a numbered archive its own only
+        assert!(offered("0000/romfs/loose.bcres").0.is_empty());
+        assert_eq!(offered(&format!("{GARC}::0000")).0.len(), 3);
+        assert!(offered(&format!("{GARC}::0001")).0.is_empty());
+        // of an archive with more than is looked through, each model has its own file's all the same
+        let mut p = ModelProject::open(dir.path()).unwrap();
+        p.around_limit = 0;
+        let offered = |path: &str| {
+            let near = p.animations_near(path);
+            index
+                .for_model(&p.models(path).unwrap()[0], path, &near)
+                .len()
+        };
+        assert_eq!(offered(&still), 0);
+        assert_eq!(offered(&format!("{FILE}::animated.bcres")), 3);
+        assert_eq!(offered(&still), 2, "what is there is kept");
+        assert!(p.animations_near(&still).note().is_some());
+        // a changed archive is looked through again
+        let one: [(&str, &[u8]); 1] = [("still.bcres", files[2].1)];
+        std::fs::write(dir.path().join(FILE), narc_bytes(false, true, 0x80, &one)).unwrap();
+        assert_eq!(offered(&still), 0);
+    }
+
+    #[test]
+    fn a_packed_archive_offers_the_same_each_time() {
+        use citrustool_archive::testing::narc_bytes;
+        // two files of 600 KiB, of which one fits; packed they take little
+        let mut large = testing::cgfx_animated();
+        large.resize(600 << 10, 0);
+        let packed = lz11::compress(&large);
+        let still = cgfx_model();
+        let files: [(&str, &[u8]); 3] = [
+            ("a.bcres", &packed),
+            ("b.bcres", &packed),
+            ("still.bcres", &still),
+        ];
+        let dir = project(&BTreeMap::from([(
+            "0000/romfs/a/pack.narc",
+            narc_bytes(false, true, 0x80, &files),
+        )]));
+        let offered = || {
+            let mut p = ModelProject::open(dir.path()).unwrap();
+            p.around_limit = 1 << 20;
+            let near = p.animations_near("0000/romfs/a/pack.narc::still.bcres");
+            assert!(near.note().is_some());
+            near.around.animations.list.len()
+        };
+        // unpacked on the first walk, from the walk cache on the second
+        assert_eq!((offered(), offered()), (3, 3));
+    }
+
+    #[test]
+    fn the_very_table_comes_before_one_of_another_set() {
+        use citrustool_archive::testing::narc_bytes;
+        let model = cgfx_model();
+        // the same table in a set of another name, with another first value
+        let mut exact = model.clone();
+        let names: Vec<usize> = (exact.windows(7).enumerate())
+            .filter(|(_, w)| *w == b"Lut_set")
+            .map(|(i, _)| i)
+            .collect();
+        for at in names {
+            exact[at..at + 7].copy_from_slice(b"Lut_alt");
+        }
+        // its second value, after the header of the command that loads them
+        let load = 0x0FFF_01C8u32.to_le_bytes();
+        let at = exact.windows(4).position(|w| w == load).unwrap() + 4;
+        exact[at] ^= 0xFF;
+        let table = |b: &[u8]| luts_of(b).unwrap().remove(0).1;
+        assert_ne!(table(&exact), table(&model));
+        const FILE: &str = "0000/romfs/a/pack.narc";
+        let dir = project(&BTreeMap::from([
+            (
+                FILE,
+                narc_bytes(false, true, 0x80, &[("m.bcres", &model[..])]),
+            ),
+            ("0000/romfs/a/tables.bcres", exact.clone()),
+        ]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{FILE}::m.bcres");
+        let mut m = p.models(&path).unwrap().remove(0);
+        let wanted = "Lut_alt/glow";
+        let asks = m.materials[0].tables.distribution0.as_mut().unwrap();
+        asks.key = wanted.into();
+        let index = p.texture_index();
+        let found = |index| p.textures(&path, &[&m], index).unwrap().luts[wanted].clone();
+        assert_eq!(found(Some(&index)), table(&exact));
+        assert_eq!(found(None), table(&model), "without it the archive's own");
+    }
+
+    #[test]
+    fn what_a_pack_holds_of_its_model_is_listed_once() {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_h3d::testing::{animated_scene, scene};
+        let both = scene(0x22, 15, &[], &animated_scene());
+        let pack = pack_bytes(b"PC", 4, &[&both]);
+        let entries = [vec![(0, pack, 0)]];
+        let dir = project(&BTreeMap::from([(GARC, garc_bytes(0x0400, 4, &entries))]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000::0");
+        let near = p.animations_near(&path);
+        let model = p.models(&path).unwrap().remove(0);
+        let list = AnimationIndex::default().for_model(&model, &path, &near);
+        let mut names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["blink", "glow", "wave"]);
+        assert!(list.iter().all(|a| a.file == path));
+    }
+
+    #[test]
+    fn what_follows_a_pokemons_model_is_its_own() {
+        let dir = pokemon_project();
+        let p = ModelProject::open(dir.path()).unwrap();
+        let path = format!("{GARC}::0000::0");
+        let near = p.animations_near(&path);
+        let said: Vec<(&str, &str, f32)> = (near.sure)
+            .iter()
+            .map(|a| {
+                (
+                    a.file.rsplit("::").next().unwrap(),
+                    a.name.as_str(),
+                    a.frames,
+                )
+            })
+            .collect();
+        // the next model's motion of 5 frames is not among them
+        assert_eq!(
+            said,
+            [("0002", "glow", 12.0), ("0002", "Motion 2", 9.0)],
+            "the first motion and its material animation play as one"
+        );
+        assert_eq!(near.sure[0].kinds, [Kind::Skeletal, Kind::Material]);
+        // its curves lie in a file of the pack, not in the pack: none is offered to be changed
+        let glow = p.animations(&near.sure[0].file, "glow").unwrap();
+        let glow = glow.iter().find(|a| a.kind == Kind::Material).unwrap();
+        let crate::anim::Value::Numbers(curves) = &glow.elements[0].value else {
+            panic!("{glow:?}")
+        };
+        assert!(curves.iter().flatten().all(|c| c.origin.is_none()));
+        let second = p.animations_near(&format!("{GARC}::0003::0"));
+        assert_eq!(second.sure.len(), 1);
+        assert_eq!(second.sure[0].frames, 5.0);
+        // both parts play under the name, and the model's texture comes from the entry between
+        let model = p.models(&path).unwrap().remove(0);
+        let glow = p.animations(&near.sure[0].file, "glow").unwrap();
+        assert_eq!(glow.len(), 2);
+        let clips: Vec<&Animation> = glow.iter().collect();
+        let posed = pose::apply(&model, &clips, 3.0);
+        let arm = posed.bones.iter().find(|b| b.name == "arm").unwrap();
+        assert_eq!(arm.rotation[2], std::f32::consts::FRAC_PI_2);
+        let textures = p.textures(&path, &[&model], None).unwrap();
+        assert!(textures.map.contains_key("tex"));
+        // offered for the model, those beside it first
+        let index = p.animation_index();
+        let list = index.for_model(&model, &path, &near);
+        let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["glow", "Motion 2"]);
+        // the motions' own file names them by their slots
+        let support = p.support(&format!("{GARC}::0002::0")).unwrap();
+        assert_eq!(support.animations, ["Motion 1", "Motion 2"]);
+        assert!(p.support(&format!("{GARC}::0002::5")).is_err());
+        // a loose model has nothing beside it
+        let loose = p.animations_near("0000/romfs/m.bch");
+        assert!(loose.sure.is_empty() && loose.around.animations.is_empty());
+    }
+
     #[test]
     fn model_saves_a_member_and_the_archive_rebuilds() {
         let dir = garc_project();
@@ -2931,6 +3848,82 @@ mod tests {
         p.save_shader(&format!("{GARC}::0000"), &changed_model())
             .unwrap();
         assert_eq!(p.read(&format!("{GARC}::0000")).unwrap(), changed_model());
+    }
+
+    /// The model with its first shape reaching further, as an import leaves it.
+    fn wider_model() -> Vec<u8> {
+        let model = cgfx_model();
+        let was = div::of_model(&model).unwrap();
+        let far = was[0].boxes[0][2].to_le_bytes();
+        (0..model.len() - 4)
+            .filter(|&at| model[at..at + 4] == far)
+            .find_map(|at| {
+                let mut wider = model.clone();
+                wider[at..at + 4].copy_from_slice(&50.0f32.to_le_bytes());
+                let now = div::of_model(&wider).ok()?;
+                (now[0].boxes[0][2] == 50.0).then_some(wider)
+            })
+            .expect("a vertex at the edge")
+    }
+
+    /// The course of Mario Kart 7 has its `.div` follow the model, and only its own.
+    #[test]
+    fn a_div_follows_its_model_and_goes_back_with_it() {
+        use citrustool_archive::testing::sarc_bytes;
+        let own = div::write(&div::of_model(&cgfx_model()).unwrap());
+        let mut other = div::read(&own).unwrap();
+        other[0].boxes[0][0] -= 1.0;
+        let sarc = sarc_bytes(
+            false,
+            0x80,
+            &[
+                ("a.div", &div::write(&other)[..]),
+                ("c.bcmdl", &cgfx_model()),
+                ("c.div", &own),
+                ("t.txt", b"text"),
+            ],
+        );
+        const SARC: &str = "0000/romfs/Course/c.szs";
+        let packed = citrustool_archive::yaz0::compress(&sarc);
+        let dir = project(&BTreeMap::from([(SARC, packed.clone())]));
+        let p = ModelProject::open(dir.path()).unwrap();
+        let at = |m: &str| format!("{SARC}::{m}");
+        let bytes = |m: &str| members::read(dir.path(), &at(m)).unwrap();
+        // a change that moves nothing leaves it alone
+        assert_eq!(p.save(&at("c.bcmdl"), &changed_model()).unwrap(), None);
+        assert_eq!(bytes("c.div"), own);
+        for _ in 0..2 {
+            let wide = wider_model();
+            assert_eq!(p.save(&at("c.bcmdl"), &wide).unwrap(), Some(at("c.div")));
+            assert_eq!(bytes("c.bcmdl"), wide);
+            assert_eq!(bytes("c.div"), div::write(&div::of_model(&wide).unwrap()));
+            assert_eq!(bytes("a.div"), div::write(&other));
+            // moved back by hand, or by its original
+            assert_eq!(
+                p.save(&at("c.bcmdl"), &cgfx_model()).unwrap(),
+                Some(at("c.div"))
+            );
+            assert_eq!(bytes("c.div"), own);
+        }
+        p.save(&at("c.bcmdl"), &wider_model()).unwrap();
+        assert!(p.restore(&at("c.bcmdl")).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(SARC)).unwrap(), packed);
+        assert!(!p.is_changed(&at("c.bcmdl")));
+        // the `.div` alone still changed, or no longer one: it goes back all the same
+        for broken in [div::write(&other), b"gone".to_vec()] {
+            p.save(&at("c.bcmdl"), &wider_model()).unwrap();
+            members::write(dir.path(), &at("c.div"), &broken).unwrap();
+            members::write(dir.path(), &at("c.bcmdl"), &cgfx_model()).unwrap();
+            assert_eq!(
+                goes_back_with(dir.path(), &at("c.bcmdl")),
+                [at("c.div")],
+                "for every tool"
+            );
+            assert!(goes_back_with(dir.path(), &at("t.txt")).is_empty());
+            assert!(p.restore(&at("c.bcmdl")).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(SARC)).unwrap(), packed);
+        }
+        assert!(goes_back_with(dir.path(), &at("c.bcmdl")).is_empty());
     }
 
     #[test]
@@ -3285,5 +4278,88 @@ mod tests {
             "{err}"
         );
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), lit);
+    }
+}
+
+#[cfg(test)]
+mod kcl_tests {
+    use super::*;
+    use crate::testing::kcl_bytes;
+
+    #[test]
+    fn collision_lists_and_reads_and_is_not_written() {
+        let ground = kcl_bytes(true);
+        let sarc = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("course.kcl", &ground[..]), ("other.bin", b"plain bytes")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("0000/romfs")).unwrap();
+        std::fs::write(root.join("citrus.toml"), "[[content]]\nfolder = \"0000\"\n").unwrap();
+        std::fs::write(root.join("0000/romfs/Boo.kcl"), &ground).unwrap();
+        std::fs::write(root.join("0000/romfs/race.szs"), &sarc).unwrap();
+        let project = ModelProject::open(root).unwrap();
+        let paths = ["0000/romfs/Boo.kcl", "0000/romfs/race.szs::course.kcl"];
+        // read, then from the kept verdicts
+        for _ in 0..2 {
+            assert_eq!(project.files(), paths);
+            assert!(project.support_files().is_empty());
+        }
+        for (path, name) in paths.into_iter().zip(["Boo", "course"]) {
+            assert_eq!(project.model_names(path).unwrap(), [name]);
+            let models = project.models(path).unwrap();
+            assert_eq!(models[0].name, name);
+            assert_eq!(models[0].meshes.len(), 3);
+            assert!(project.unread(path).unwrap().is_empty());
+            let why = project.save(path, b"CGFX").unwrap_err().to_string();
+            assert_eq!(why, kcl::ONLY_READ);
+        }
+        // nor does a model become one
+        let bytes = project.read(paths[0]).unwrap();
+        assert!(animations_of(&bytes).unwrap().is_empty());
+        assert!(luts_of(&bytes).unwrap().is_empty() && lights_of(&bytes).unwrap().is_empty());
+        assert_eq!(shaders_of(&bytes), 0);
+        assert_eq!(crate::inspect::sections(&bytes)[3].count, Some(4));
+        assert!(root.join("0000/romfs/Boo.kcl").metadata().unwrap().len() == ground.len() as u64);
+        assert!(!root.join(ORIGINALS).exists());
+    }
+
+    #[test]
+    fn the_table_beside_a_collision_file_is_found() {
+        let ground = kcl_bytes(false);
+        let table = crate::testing::pa_bytes(&[3; 300]);
+        let files = [("a.kcl", &ground[..]), ("a.pa", &table[..])];
+        let sarc = citrustool_archive::testing::sarc_bytes(false, 0x80, &files);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("0000/romfs")).unwrap();
+        std::fs::write(root.join("citrus.toml"), "[[content]]\nfolder = \"0000\"\n").unwrap();
+        for (name, b) in files {
+            std::fs::write(root.join("0000/romfs").join(name), b).unwrap();
+        }
+        std::fs::write(root.join("0000/romfs/race.szs"), &sarc).unwrap();
+        let project = ModelProject::open(root).unwrap();
+        for path in ["0000/romfs/a.kcl", "0000/romfs/race.szs::a.kcl"] {
+            let model = project.models(path).unwrap().remove(0);
+            assert_eq!(model.meshes[0].name, "sound 3");
+        }
+        std::fs::remove_file(root.join("0000/romfs/a.pa")).unwrap();
+        let model = project.models("0000/romfs/a.kcl").unwrap().remove(0);
+        assert_eq!(model.meshes[0].name, "Ground");
+        assert_eq!(super::ground("0000/romfs/a/0/1::0007::2"), "Collision 2");
+    }
+
+    #[test]
+    fn collision_exports_with_a_material_per_surface() {
+        let model = kcl::read(&kcl_bytes(true)).unwrap().model(None);
+        let out = tempfile::tempdir().unwrap();
+        let options = Options::default();
+        let report = export(&model, &Textures::default(), &options, &[], out.path()).unwrap();
+        let text = std::fs::read(&report.written[0]).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains("Ground_0x0100") || text.contains("Ground 0x0100"));
+        assert!(text.contains("baseColorFactor"));
     }
 }

@@ -230,7 +230,8 @@ pub fn save_noting(
 /// Puts the file back as it was before the hex editor's first change; false when it has none.
 pub fn restore(root: &Path, path: &str) -> Result<bool> {
     if member(root, path)? {
-        return Ok(members::restore(root, path)?);
+        let beside = citrustool_model::project::goes_back_with(root, path);
+        return Ok(members::restore_with(root, path, &beside)?);
     }
     // the hex editor's own original is the later one (made from the file as it was then), the
     // archive's original from member changes the earlier one: both go, the earlier last

@@ -14,14 +14,16 @@ use citrustool_model::light;
 use citrustool_model::patch::{self, ColorEdit, ColorSlot, Edits, MapEdit};
 use citrustool_model::pose;
 use citrustool_model::project::{
-    AnimationIndex, AnimationInfo, ModelProject, SceneKind, romfs_path,
+    AnimationIndex, AnimationInfo, ModelProject, Near, SceneKind, romfs_path,
 };
 use citrustool_model::render::{
     Background, Camera, Projection, Settings, Shading, Viewpoint, render,
 };
 use citrustool_model::scene::Model;
 
-use crate::front::model::{batch_summary, describe, export_summary, facts, import_summary};
+use crate::front::model::{
+    batch_summary, describe, export_summary, facts, import_summary, missing_textures,
+};
 use crate::front::text::count;
 
 fn print(text: String) -> Result<()> {
@@ -93,6 +95,8 @@ pub struct RenderFlags {
     pub animated: bool,
     /// Light it with the lights of this file instead of the viewer's.
     pub light_from: Option<String>,
+    /// Draw it in this fog of the project.
+    pub fog: Option<String>,
     /// Look through this camera of the project.
     pub camera: Option<String>,
 }
@@ -222,6 +226,11 @@ pub fn export_models(
     } else {
         project.animation_index()
     };
+    let near = if animation.names.is_empty() {
+        Near::default()
+    } else {
+        project.animations_near(file)
+    };
     for model in &models {
         let textures = project.textures(file, &[model], Some(&index))?;
         let folder = if several {
@@ -231,7 +240,7 @@ pub fn export_models(
         };
         let mut chosen_ones = Vec::new();
         if !animation.names.is_empty() {
-            let choices = everything.for_model(model, file);
+            let choices = everything.for_model(model, file, &near);
             for wanted in &animation.names {
                 if wanted == "all" {
                     chosen_ones.extend(choices.iter().cloned());
@@ -239,7 +248,7 @@ pub fn export_models(
                 }
                 let found = choices
                     .iter()
-                    .find(|c| &c.name == wanted)
+                    .find(|c| is_named(c, wanted))
                     .ok_or_else(|| anyhow!("no animation {wanted} fits {}", model.name))?;
                 chosen_ones.push(found.clone());
             }
@@ -280,6 +289,16 @@ pub fn run_export_all(
     print(batch_summary(&report, out))
 }
 
+/// Whether `wanted` names the animation: by its name, or as `NAME@FILE` where several files have
+/// one of that name.
+fn is_named(info: &AnimationInfo, wanted: &str) -> bool {
+    let of = |(name, file): (&str, &str)| {
+        let rest = info.file.strip_suffix(file);
+        info.name == name && rest.is_some_and(|r| r.is_empty() || r.ends_with(['/', ':']))
+    };
+    info.name == wanted || wanted.rsplit_once('@').is_some_and(of)
+}
+
 /// The animation a name asks for, among what can play on the model.
 fn chosen_animation(
     project: &ModelProject,
@@ -288,16 +307,34 @@ fn chosen_animation(
     file: &str,
     name: &str,
 ) -> Result<(AnimationInfo, Vec<Animation>)> {
-    let choices = index.for_model(model, file);
+    let choices = index.for_model(model, file, &project.animations_near(file));
     let info = choices
         .iter()
-        .find(|c| c.name == name)
+        .find(|c| is_named(c, name))
         .cloned()
         .ok_or_else(|| anyhow!("no animation {name} fits {}: see `model anims`", model.name))?;
     let list = project
         .animations(&info.file, &info.name)
         .with_context(|| format!("cannot read {}", info.file))?;
     Ok((info, list))
+}
+
+/// The names there are instead of one that was not found: the first few, those nearest first.
+fn others<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let mut list: Vec<&str> = Vec::new();
+    for name in names {
+        if !list.contains(&name.as_str()) {
+            list.push(name);
+        }
+    }
+    match list.len() {
+        0 => " here, nor any other".to_string(),
+        1..=8 => format!(" here; there are: {}", list.join(", ")),
+        n => format!(
+            " here; there are {n}, the nearest: {}",
+            list[..8].join(", ")
+        ),
+    }
 }
 
 fn write_png(out: &Path, png: &[u8]) -> Result<()> {
@@ -388,6 +425,9 @@ pub fn edit_model(
             let done = bch_write::edit_noted(&bytes, &name, edits)?;
             (done.bytes, done.notes)
         }
+        Some(kind) if kind.only_read().is_some() => {
+            bail!("{file}: {}", kind.only_read().unwrap_or_default())
+        }
         _ => (patch::edit(&bytes, &name, edits)?, Vec::new()),
     };
     let mut what = format!(
@@ -463,6 +503,9 @@ pub fn import_model(
     };
     let done = match SceneKind::of(&bytes) {
         Some(SceneKind::Bch) => bch_write::import(&bytes, &name, &read, &options)?,
+        Some(kind) if kind.only_read().is_some() => {
+            bail!("{file}: {}", kind.only_read().unwrap_or_default())
+        }
         _ => import(&bytes, &name, &read, &options)?,
     };
     let mut text = import_summary(&done.report);
@@ -476,7 +519,9 @@ pub fn import_model(
     if done.report.done.is_empty() {
         bail!("{text}Nothing to write");
     }
-    project.save(file, &done.bytes)?;
+    if let Some(div) = project.save(file, &done.bytes)? {
+        text.push_str(&format!("{}\n", citrustool_model::div::followed(&div)));
+    }
     text.push_str(&format!("Changed {file}; `model restore` puts it back.\n"));
     Ok(text)
 }
@@ -619,9 +664,13 @@ pub fn run_set_key(dir: &Path, file: &str, flags: &KeyFlags) -> Result<()> {
 pub fn list_animations(dir: &Path, file: &str, name: Option<&str>) -> Result<String> {
     let project = ModelProject::open(dir)?;
     let index = project.animation_index();
+    let near = project.animations_near(file);
     let mut out = String::new();
+    if let Some(note) = near.note() {
+        out.push_str(&format!("Note: {note}\n"));
+    }
     for model in chosen(&project, file, name)? {
-        let choices = index.for_model(&model, file);
+        let choices = index.for_model(&model, file, &near);
         out.push_str(&format!(
             "{}: {}\n",
             model.name,
@@ -659,7 +708,8 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         .next()
         .ok_or_else(|| anyhow!("{file} holds no model"))?;
     // it reads the whole project, so only when asked, and once
-    let everything = if flags.animation.is_some() || flags.camera.is_some() {
+    let wanted = [&flags.animation, &flags.camera, &flags.fog];
+    let everything = if wanted.iter().any(|w| w.is_some()) {
         project.animation_index()
     } else {
         AnimationIndex::default()
@@ -672,6 +722,16 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     let playing: Vec<&Animation> = animation.iter().flat_map(|(_, list)| list).collect();
     let more = pose::texture_names(&playing);
     let textures = project.textures_and(file, &[&model], &more, Some(&index))?;
+    let mut without = missing_textures(&model, &textures);
+    for name in &more {
+        if !textures.map.contains_key(name) && !without.contains(name) {
+            without.push(name.clone());
+        }
+    }
+    let without = match without.is_empty() {
+        true => String::new(),
+        false => format!("Textures found nowhere: {}\n", without.join(", ")),
+    };
     let mut settings = Settings {
         antialias: flags.antialias.clamp(1, 4),
         wireframe: flags.wireframe,
@@ -699,15 +759,23 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         let found: Vec<_> = found.into_iter().map(|(_, l)| l).collect();
         light::apply(&found, &mut settings);
     }
+    if let Some(name) = &flags.fog {
+        let fogs = everything.fogs(file, &project.animations_near(file));
+        let found = (fogs.iter().find(|f| &f.name == name))
+            .ok_or_else(|| anyhow!("no fog {name}{}", others(fogs.iter().map(|f| &f.name))))?;
+        settings.fog = Some(found.fog);
+    }
     let camera = Camera::framing(&posed);
     let camera = flags.view.map_or(camera, |v| camera.from(v));
     let camera = match &flags.camera {
         Some(name) => {
-            let cameras = everything.cameras(file);
-            let found = cameras
-                .iter()
-                .find(|c| &c.name == name)
-                .ok_or_else(|| anyhow!("the project holds no camera {name}"))?;
+            let cameras = everything.cameras(file, &project.animations_near(file));
+            let found = cameras.iter().find(|c| &c.name == name).ok_or_else(|| {
+                anyhow!(
+                    "no camera {name}{}",
+                    others(cameras.iter().map(|c| &c.name))
+                )
+            })?;
             settings.projection = Projection::Perspective(found.fov.to_degrees().clamp(5.0, 120.0));
             found.camera
         }
@@ -742,7 +810,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
         })?;
         write_png(out, &png)?;
         return Ok(format!(
-            "{}: {} of {} drawn to {}\n",
+            "{}: {} of {} drawn to {}\n{without}",
             model.name,
             count(frames, "frame", "frames"),
             info.name,
@@ -760,7 +828,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
             write_png(&out.join(format!("frame_{frame:04}.png")), &draw(&posed)?)?;
         }
         return Ok(format!(
-            "{}: {} of {} drawn to {}\n",
+            "{}: {} of {} drawn to {}\n{without}",
             model.name,
             count(frames, "frame", "frames"),
             info.name,
@@ -769,7 +837,7 @@ pub fn render_model(dir: &Path, file: &str, out: &Path, flags: &RenderFlags) -> 
     }
     write_png(out, &draw(&posed)?)?;
     Ok(format!(
-        "{}: {}\nDrawn to {}\n",
+        "{}: {}\n{without}Drawn to {}\n",
         model.name,
         facts(&model),
         out.display()
@@ -981,6 +1049,94 @@ mod tests {
     }
 
     #[test]
+    fn a_name_can_say_which_file_it_is_of() {
+        let mut info = AnimationInfo::default();
+        info.file = "0000/romfs/a/0/9/4::0005::3".into();
+        info.name = "Motion 3".into();
+        for good in [
+            "Motion 3",
+            "Motion 3@3",
+            "Motion 3@0005::3",
+            "Motion 3@a/0/9/4::0005::3",
+            "Motion 3@0000/romfs/a/0/9/4::0005::3",
+        ] {
+            assert!(is_named(&info, good), "{good}");
+        }
+        for bad in [
+            "Motion 4",
+            "Motion 4@3",
+            "Motion 3@0006::3",
+            "Motion 3@5::3",
+        ] {
+            assert!(!is_named(&info, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pokemon_plays_the_motions_beside_it_and_is_not_changed() {
+        use citrustool_archive::testing::{garc_bytes, pack_bytes};
+        use citrustool_model::testing::{GfCurve, gf_anim, gf_anim_bones, gf_model, gf_shader};
+        let mut arm = [const { GfCurve::Rest }; 9];
+        arm[7] = GfCurve::Is(5.0);
+        let bones = [("Arm", false, arm)];
+        let moves = |frames| gf_anim(frames, true, &[gf_anim_bones(frames, &bones)]);
+        let entries = [
+            pack_bytes(
+                b"PC",
+                4,
+                &[&gf_model("Fs", "skin"), &gf_shader("Fs", true, 0)],
+            ),
+            pack_bytes(b"PB", 4, &[&moves(4)]),
+            pack_bytes(b"PK", 4, &[&moves(9)]),
+        ];
+        let entries: Vec<_> = entries.into_iter().map(|b| vec![(0, b, 0)]).collect();
+        let garc = garc_bytes(0x0400, 4, &entries);
+        let dir = project(&BTreeMap::from([("0000/romfs/a/0/0/1", garc)]));
+        let path = "0000/romfs/a/0/0/1::0000::0";
+        let text = list_animations(dir.path(), path, None).unwrap();
+        assert!(text.contains("Root: 2 animations"), "{text}");
+        assert!(
+            text.contains("Motion 0: 9 frames, loops, skeleton (in a/0/0/1::0002::0)"),
+            "{text}"
+        );
+        let models = ModelProject::open(dir.path()).unwrap();
+        let model = &models.models(path).unwrap()[0];
+        let chosen = |name| {
+            let index = models.animation_index();
+            chosen_animation(&models, &index, model, path, name).map(|c| c.0.frames)
+        };
+        assert_eq!(chosen("Motion 0").unwrap(), 4.0);
+        assert_eq!(chosen("Motion 0@0002::0").unwrap(), 9.0);
+        assert!(chosen("Motion 0@0003::0").is_err());
+        let edits = Edits {
+            shown: vec![("Body".to_string(), false)],
+            ..Edits::default()
+        };
+        let why = edit_model(dir.path(), path, None, &edits, true).unwrap_err();
+        let only = citrustool_model::gfmodel::ONLY_READ;
+        assert!(why.to_string().contains(only), "{why}");
+    }
+
+    #[test]
+    fn a_collision_file_is_listed_and_not_changed() {
+        let path = "0000/romfs/Boo.kcl";
+        let ground = citrustool_model::testing::kcl_bytes(true);
+        let files = std::collections::BTreeMap::from([(path, ground)]);
+        let dir = citrustool_model::testing::project(&files);
+        let list = list_models(dir.path(), None).unwrap();
+        assert!(list.contains("Boo.kcl: Boo"), "{list}");
+        let edits = Edits {
+            shown: vec![("Ground 0x0100".to_string(), false)],
+            ..Edits::default()
+        };
+        let why = edit_model(dir.path(), path, None, &edits, true).unwrap_err();
+        assert!(
+            why.to_string().contains(citrustool_model::kcl::ONLY_READ),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn a_bch_is_no_shader_file_and_takes_no_shader_import() {
         use citrustool_archive::testing::rzpk_bytes;
         use citrustool_h3d::testing::bch_lit;
@@ -1087,7 +1243,8 @@ mod tests {
 
     #[test]
     fn model_edit_changes_a_bch_colour() {
-        use citrustool_h3d::testing::bch_model;
+        use citrustool_h3d::testing::{placed_scene, scene};
+        let bch_model = || scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &placed_scene());
         let file = "0000/romfs/a/m.bch";
         let dir = project(&BTreeMap::from([(file, bch_model())]));
         let edits = Edits {
@@ -1103,21 +1260,19 @@ mod tests {
         let model = project.models(file).unwrap().remove(0);
         let want = [0xFFu8, 0x80, 0x00, 0x40].map(|b| f32::from(b) / 255.0);
         assert_eq!(model.materials[0].diffuse, want);
-        // a stale stage constant is reported, a texture transform refused
         let blend = Edits {
             colors: vec![parse_color_edit("skin.blend=00FF00FF").unwrap()],
             ..Edits::default()
         };
         edit_model(dir.path(), file, None, &blend, false).unwrap();
         let maps = Edits {
-            maps: vec![parse_map_edit("skin.0=1,1,0,0,0").unwrap()],
+            maps: vec![parse_map_edit("skin.0=2,1,0,0.5,0").unwrap()],
             ..Edits::default()
         };
-        let err = edit_model(dir.path(), file, None, &maps, false).unwrap_err();
-        assert!(
-            err.to_string().contains("texture transforms: not read yet"),
-            "{err:#}"
-        );
+        edit_model(dir.path(), file, None, &maps, false).unwrap();
+        let model = project.models(file).unwrap().remove(0);
+        let map = model.materials[0].maps[0].as_ref().unwrap();
+        assert_eq!((map.scale, map.translation), ([2.0, 1.0], [0.5, 0.0]));
         assert!(project.restore(file).unwrap());
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bch_model());
     }
@@ -1286,6 +1441,7 @@ mod tests {
             sequence: false,
             animated: false,
             light_from: None,
+            fog: None,
             camera: None,
         };
         let text = render_model(dir.path(), FILE, &target, &flags).unwrap();
@@ -1317,6 +1473,7 @@ mod tests {
             sequence,
             animated: false,
             light_from: None,
+            fog: None,
             camera: None,
         }
     }
@@ -1462,6 +1619,19 @@ mod tests {
         asked.light_from = Some(FILE.into());
         let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
         assert!(e.to_string().contains("no light"));
+        asked.light_from = None;
+        // the fog starts behind the camera and the material asks for it
+        let model = dir.path().join(FILE);
+        let mut foggy = std::fs::read(&model).unwrap();
+        citrustool_model::testing::ask_for_fog(&mut foggy);
+        std::fs::write(&model, foggy).unwrap();
+        render_model(dir.path(), FILE, &plain, &asked).unwrap();
+        asked.fog = Some("haze".into());
+        render_model(dir.path(), FILE, &lit, &asked).unwrap();
+        assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&lit).unwrap());
+        asked.fog = Some("smoke".into());
+        let e = render_model(dir.path(), FILE, &lit, &asked).unwrap_err();
+        assert!(e.to_string().contains("no fog smoke here; there are: haze"));
     }
 
     #[test]

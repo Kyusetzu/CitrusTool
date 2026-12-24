@@ -4,10 +4,13 @@
 //! not make a CRO: the title's CRR holds their hashes, so a changed one would not load.
 
 use super::FormatError;
+use super::elf::Symbol;
 
 const MAGIC_AT: usize = 0x80;
 /// Where the module goes in the ELF: an address no zero looks like a reference to.
 const BASE: u32 = 0x0010_0000;
+/// The most bytes the names of a module may have in all: far above any title's.
+const MAX_NAMES: usize = 1 << 24;
 
 fn bad(what: &'static str) -> FormatError {
     FormatError::BadValue { what }
@@ -84,8 +87,14 @@ pub fn read(b: &[u8]) -> Result<Cro, FormatError> {
         .collect::<Result<Vec<_>, FormatError>>()?;
     let (at, count) = table(0xD0, 8)?;
     let mut exports = Vec::with_capacity(count);
+    let mut names = 0;
     for i in 0..count {
         let name = text_at(b, u32_at(b, at + 8 * i)? as usize);
+        // names can share their bytes
+        names += name.len();
+        if names > MAX_NAMES {
+            return Err(bad("names without end"));
+        }
         let (segment, offset) = tag(u32_at(b, at + 8 * i + 4)?);
         if segment < segments.len() {
             exports.push((name, segment, offset));
@@ -110,6 +119,26 @@ pub fn read(b: &[u8]) -> Result<Cro, FormatError> {
         exports,
         relocations,
     })
+}
+
+/// The names a CRS (`static.crs`) gives to places in the game's own code: it is a CRO without code,
+/// whose segments are addresses. `starts` are the addresses of the code's text, read-only data and
+/// data; a list made for other code is refused.
+pub fn static_names(b: &[u8], starts: [u32; 3]) -> Result<Vec<Symbol>, FormatError> {
+    let list = read(b)?;
+    let own = list.segments.iter().take(3).map(|s| s.offset);
+    if !own.eq(starts) {
+        return Err(bad("a list of names for other code"));
+    }
+    Ok(list
+        .exports
+        .into_iter()
+        .filter_map(|(name, segment, offset)| {
+            let s = list.segments[segment];
+            let address = s.offset.checked_add(offset)?;
+            (offset <= s.size).then_some(Symbol { name, address })
+        })
+        .collect())
 }
 
 fn put(out: &mut Vec<u8>, values: &[u32]) {
@@ -290,6 +319,52 @@ pub(crate) mod tests {
         b
     }
 
+    /// A CRS for the sample ExHeader's code set: names with their segment and offset.
+    pub(crate) fn crs_bytes(names: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x138];
+        b[0x80..0x84].copy_from_slice(b"CRO0");
+        let title = b.len() as u32;
+        b.extend_from_slice(b"|static|\0\0\0\0");
+        let segments = b.len() as u32;
+        for v in [
+            0x10_0000u32,
+            0xF00C,
+            0,
+            0x11_0000,
+            0x1234,
+            1,
+            0x11_2000,
+            0x456,
+            2,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let exports = b.len() as u32;
+        let mut text = exports + 8 * names.len() as u32;
+        for (name, segment, offset) in names {
+            b.extend_from_slice(&text.to_le_bytes());
+            b.extend_from_slice(&(offset << 4 | segment).to_le_bytes());
+            text += name.len() as u32 + 1;
+        }
+        for (name, ..) in names {
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+        }
+        let total = b.len() as u32;
+        for (at, v) in [
+            (0x90, total),
+            (0xC0, title),
+            (0xC8, segments),
+            (0xCC, 3),
+            (0xD0, exports),
+            (0xD4, names.len() as u32),
+            (0x128, total),
+        ] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
     #[test]
     fn a_cro_reads_with_its_tables() {
         let c = read(&cro_bytes()).unwrap();
@@ -333,7 +408,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_list_of_the_games_own_code_names_addresses() {
+        let crs = crs_bytes(&[
+            ("arm", 0, 0x10),
+            ("thumb", 0, 0x21),
+            ("table", 1, 4),
+            ("value", 2, 8),
+            ("far", 2, 0x9000),
+        ]);
+        let starts = [0x10_0000, 0x11_0000, 0x11_2000];
+        let names: Vec<(String, u32)> = static_names(&crs, starts)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.name, s.address))
+            .collect();
+        let want = [
+            ("arm", 0x10_0010),
+            ("thumb", 0x10_0021),
+            ("table", 0x11_0004),
+            ("value", 0x11_2008),
+        ];
+        assert_eq!(names, want.map(|(n, a)| (n.to_string(), a)));
+        assert!(static_names(&crs, [0x10_0000, 0x11_0000, 0x14_0000]).is_err());
+        assert!(static_names(&cro_bytes(), starts).is_err());
+    }
+
+    /// Many exports that share one long name would take far more memory than the file has.
+    #[test]
+    fn names_that_share_their_bytes_are_bounded() {
+        let mut b = crs_bytes(&[("x", 0, 0)]);
+        let long = b.len() as u32;
+        b.extend(vec![b'a'; 0x1_0000]);
+        b.push(0);
+        let at = b.len() as u32;
+        for _ in 0..1000 {
+            b.extend_from_slice(&long.to_le_bytes());
+            b.extend_from_slice(&[0; 4]);
+        }
+        b[0xD0..0xD4].copy_from_slice(&at.to_le_bytes());
+        b[0xD4..0xD8].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(read(&b).is_err());
+    }
+
+    #[test]
     fn damaged_files_are_errors_not_panics() {
+        let crs = crs_bytes(&[("arm", 0, 0x10), ("value", 2, 8)]);
+        for at in 0..crs.len() {
+            let _ = static_names(&crs[..at], [0x10_0000, 0x11_0000, 0x11_2000]);
+            let mut d = crs.clone();
+            d[at] ^= 0xFF;
+            let _ = static_names(&d, [0x10_0000, 0x11_0000, 0x11_2000]);
+        }
         let b = cro_bytes();
         for cut in 0..b.len() {
             let _ = elf_of(&b[..cut]);

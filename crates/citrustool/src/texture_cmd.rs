@@ -111,7 +111,7 @@ pub fn restore_texture(dir: &Path, file: &str) -> Result<String> {
         dir,
         file,
         "CitrusTool-Texture",
-        || project.restore(file),
+        || crate::front::texture::restore(&project, file),
     )?)
 }
 
@@ -158,6 +158,7 @@ pub fn run_font_width(
     apply: bool,
 ) -> Result<()> {
     let project = open(dir)?;
+    project.writable(file)?;
     let code = unit(c)?;
     let (_, index, now) = project
         .font_characters(file)?
@@ -188,6 +189,7 @@ pub fn run_font_add(
     apply: bool,
 ) -> Result<()> {
     let project = open(dir)?;
+    project.writable(file)?;
     let cell = folder::read_png(png)?;
     let widths = citrustool_texture::bcfnt::Widths {
         left,
@@ -201,9 +203,187 @@ pub fn run_font_add(
     print(changed_line(format!("{c}: added"), file, apply))
 }
 
+/// What `texture icon` changes: `REGION`s or "all", `BOARD=AGE`, `SWITCH=on|off`.
+#[derive(Debug, Default)]
+pub struct IconChanges {
+    pub regions: Vec<String>,
+    pub ratings: Vec<String>,
+    pub switches: Vec<String>,
+}
+
+/// The settings in the project's icon file; with changes, what they do, written with `apply`.
+pub fn icon(dir: &Path, changes: &IconChanges, apply: bool) -> Result<String> {
+    use citrustool_texture::smdh::{
+        BOARDS, EVERY_REGION, FLAGS_KNOWN, REGIONS, rating, rating_text,
+    };
+    let project = open(dir)?;
+    let path = project
+        .icon_path()
+        .ok_or_else(|| anyhow::anyhow!("this project has no icon file"))?;
+    let old = project.icon_settings(&path)?;
+    let mut new = old;
+    let named_regions = REGIONS.iter().fold(0, |bits, r| bits | r.0);
+    if !changes.regions.is_empty() {
+        // bits that are not named stay; "all" is more than the named ones
+        new.regions = match old.regions {
+            EVERY_REGION => 0,
+            bits => bits & !named_regions,
+        };
+        for name in changes.regions.iter().map(|n| n.trim()) {
+            new.regions |= if name.eq_ignore_ascii_case("all") {
+                EVERY_REGION
+            } else {
+                let known = REGIONS.iter().find(|r| r.1.eq_ignore_ascii_case(name));
+                known
+                    .ok_or_else(|| {
+                        let names = REGIONS.map(|r| r.1).join(", ");
+                        anyhow::anyhow!("{name} is none of: {names}, all")
+                    })?
+                    .0
+            };
+        }
+    }
+    let pair = |text: &str| -> Result<(String, String)> {
+        let (a, b) = text
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("{text} is not NAME=VALUE"))?;
+        Ok((a.trim().to_string(), b.trim().to_string()))
+    };
+    for text in &changes.ratings {
+        let (board, age) = pair(text)?;
+        let known = BOARDS.iter().find(|b| b.1.eq_ignore_ascii_case(&board));
+        let (at, ..) = known.ok_or_else(|| {
+            let names = BOARDS.map(|b| b.1).join(", ");
+            anyhow::anyhow!("{board} is none of: {names}")
+        })?;
+        new.ratings[*at] = rating(&age).ok_or_else(|| {
+            anyhow::anyhow!("{age} is no rating: write an age, all, pending or none")
+        })?;
+    }
+    for text in &changes.switches {
+        let (key, on) = pair(text)?;
+        let known = FLAGS_KNOWN
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case(&key));
+        let flag = known.ok_or_else(|| {
+            let names = FLAGS_KNOWN.map(|f| f.key).join(", ");
+            anyhow::anyhow!("{key} is none of: {names}")
+        })?;
+        match on.as_str() {
+            "on" => new.flags |= flag.bit,
+            "off" => new.flags &= !flag.bit,
+            _ => anyhow::bail!("{key}={on}: write on or off"),
+        }
+    }
+    let regions = match new.regions {
+        EVERY_REGION => "all".to_string(),
+        bits => REGIONS
+            .iter()
+            .filter(|r| bits & r.0 != 0)
+            .map(|r| r.1)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mut out = format!("{path}\nregions: {regions}\n");
+    if new.regions != EVERY_REGION && new.regions & !named_regions != 0 {
+        let rest = new.regions & !named_regions;
+        out.push_str(&format!("  not named: {rest:#x}\n"));
+    }
+    out.push_str("ratings:\n");
+    for (at, board, place) in BOARDS {
+        let text = rating_text(new.ratings[at]);
+        out.push_str(&format!("  {board}={text} ({place})\n"));
+    }
+    out.push_str("switches:\n");
+    let mut rest = new.flags;
+    for f in FLAGS_KNOWN {
+        let on = if new.flags & f.bit != 0 { "on" } else { "off" };
+        out.push_str(&format!("  {}={on} ({})\n", f.key, f.label));
+        rest &= !f.bit;
+    }
+    if rest != 0 {
+        out.push_str(&format!("  not named: {rest:#x}\n"));
+    }
+    let (major, minor) = new.eula;
+    out.push_str(&format!("user agreement: {major}.{minor}\n"));
+    if new.streetpass != 0 {
+        out.push_str(&format!("StreetPass ID: {:#x}\n", new.streetpass));
+    }
+    if new != old {
+        if apply {
+            project.save_icon_settings(&path, &new)?;
+        }
+        out.push_str(&changed_line("the settings change".into(), &path, apply));
+    } else if !(changes.regions.is_empty()
+        && changes.ratings.is_empty()
+        && changes.switches.is_empty())
+    {
+        out.push_str("nothing changes\n");
+    }
+    Ok(out)
+}
+
+pub fn run_icon(dir: &Path, changes: &IconChanges, apply: bool) -> Result<()> {
+    print(icon(dir, changes, apply)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icons_settings_show_and_change() {
+        let mut icon_file = citrustool_texture::testing::smdh_bytes();
+        icon_file[0x2028] = 1;
+        icon_file[0x2029] = 2;
+        let files = [("0000/exefs/icon.bin", icon_file.clone())];
+        let dir = citrustool_model::testing::project(&files.into());
+        let changes = |r: &[&str], a: &[&str], s: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|t| t.to_string()).collect();
+            IconChanges {
+                regions: list(r),
+                ratings: list(a),
+                switches: list(s),
+            }
+        };
+        let text = icon(dir.path(), &IconChanges::default(), false).unwrap();
+        assert!(
+            text.contains("  visible=on (Shown on the HOME Menu)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  not named: 0x200\n"), "{text}");
+        assert!(!text.contains("change"), "{text}");
+        let new = changes(&["japan", "Korea"], &["esrb=10"], &["visible=off", "3d=on"]);
+        let text = icon(dir.path(), &new, false).unwrap();
+        assert!(text.contains("regions: Japan, Korea\n"), "{text}");
+        assert!(text.contains("not written; --apply"), "{text}");
+        let file = dir.path().join("0000/exefs/icon.bin");
+        assert_eq!(std::fs::read(&file).unwrap(), icon_file);
+        icon(dir.path(), &new, true).unwrap();
+        let now = citrustool_texture::smdh::settings(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            (now.regions, now.flags, now.ratings[1]),
+            (0x21, 0x204, 0x8A)
+        );
+        let text = icon(dir.path(), &new, true).unwrap();
+        assert!(text.ends_with("nothing changes\n"), "{text}");
+        for bad in [
+            changes(&["Mars"], &[], &[]),
+            changes(&[], &["ESRB"], &[]),
+            changes(&[], &["ESRB=40"], &[]),
+            changes(&[], &[], &["visible=maybe"]),
+            changes(&[], &[], &["fast=on"]),
+        ] {
+            assert!(icon(dir.path(), &bad, true).is_err(), "{bad:?}");
+        }
+        assert!(
+            citrustool_texture::project::TextureProject::open(dir.path())
+                .unwrap()
+                .restore("0000/exefs/icon.bin")
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), icon_file);
+    }
 
     #[test]
     fn texture_list_names_a_bch_texture_that_does_not_read() {
@@ -306,5 +486,41 @@ mod tests {
             let top = file.split("::").next().unwrap();
             assert_eq!(&before(top), original, "{file}");
         }
+    }
+
+    fn icon_with_regions(regions: u8) -> tempfile::TempDir {
+        let mut b = citrustool_texture::testing::smdh_bytes();
+        b[0x2018] = regions;
+        let files = [("0000/exefs/icon.bin", b)];
+        citrustool_model::testing::project(&files.into())
+    }
+
+    #[test]
+    fn the_regions_as_printed_are_taken() {
+        let dir = icon_with_regions(0x21);
+        let text = icon(dir.path(), &IconChanges::default(), false).unwrap();
+        let line = text.lines().find(|l| l.starts_with("regions: ")).unwrap();
+        // as the command line hands it over: split at each comma
+        let regions = line["regions: ".len()..].split(',').map(String::from);
+        let changes = IconChanges {
+            regions: regions.collect(),
+            ..IconChanges::default()
+        };
+        let text = icon(dir.path(), &changes, false).unwrap();
+        assert!(text.contains("nothing changes"), "{text}");
+    }
+
+    #[test]
+    fn region_bits_without_a_name_show_and_stay() {
+        let dir = icon_with_regions(0x84);
+        let text = icon(dir.path(), &IconChanges::default(), false).unwrap();
+        assert!(text.contains("Europe\n  not named: 0x80\n"), "{text}");
+        let changes = IconChanges {
+            regions: vec!["Japan".into()],
+            ..IconChanges::default()
+        };
+        icon(dir.path(), &changes, true).unwrap();
+        let now = std::fs::read(dir.path().join("0000/exefs/icon.bin")).unwrap();
+        assert_eq!(now[0x2018], 0x81);
     }
 }

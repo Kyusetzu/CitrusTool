@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use citrus_core::output::Cancel;
 use citrustool_archive::container::{self, Kind};
 use citrustool_archive::verdicts::{Stamp, Verdicts};
 use citrustool_archive::{blz, members, wrap};
 use serde::Deserialize;
 
 use crate::pica::{self, Format, Rgba};
-use crate::{TextureError, bch, cgfx, clim, flim, lz11};
+use crate::{TextureError, bch, cgfx, clim, ctpk, flim, gftex, lz11};
 use crate::{bcfnt, cbmd, pattern, ptcl, smdh};
 
 /// Where the files as unpacked are kept, relative to the project.
@@ -38,6 +39,8 @@ pub enum Holder {
     Banner,
     /// A font (BCFNT): its glyph sheets.
     Font,
+    /// A font packed sheet by sheet (BCFNA): read, not written.
+    ArchiveFont,
     /// A file of particle effects (PTCL): their images.
     Ptcl,
     /// One image in a BCLIM of its own.
@@ -46,6 +49,8 @@ pub enum Holder {
     Flim,
     /// An LZ10- or LZ11-packed font (`.bcfnz`).
     PackedFont,
+    /// An LZ10- or LZ11-packed BCFNA: read, not written.
+    PackedArchiveFont,
     /// A `.ctpk` with no header: one square image of RGB565 and nothing else, as ACNL has them.
     RawImage,
     /// An LZ10- or LZ11-packed SMDH, as Tomodachi Life keeps its save data's icon.
@@ -59,11 +64,19 @@ pub enum Holder {
     /// A BCH behind a codec (LZ10, LZ11, BLZ, CX LH, Yaz0, NDCF, Camelot 0x60), packed again
     /// with it when written.
     PackedBch,
+    /// A CTPK: textures by name, written back in place at their size.
+    Ctpk,
+    /// A CTPK behind a codec, packed again with it when written.
+    PackedCtpk,
+    /// A GF texture: one texture by name, written back in place at its size.
+    GfTexture,
+    /// A GF texture behind a codec, packed again with it when written.
+    PackedGfTexture,
 }
 
 impl Holder {
     /// Every kind.
-    const ALL: [Holder; 17] = [
+    const ALL: [Holder; 23] = [
         Holder::Cgfx,
         Holder::Darc,
         Holder::PackedDarc,
@@ -71,16 +84,22 @@ impl Holder {
         Holder::Icon,
         Holder::Banner,
         Holder::Font,
+        Holder::ArchiveFont,
         Holder::Ptcl,
         Holder::Clim,
         Holder::Flim,
         Holder::PackedFont,
+        Holder::PackedArchiveFont,
         Holder::RawImage,
         Holder::PackedIcon,
         Holder::PackedRawImage,
         Holder::Pattern,
         Holder::Bch,
         Holder::PackedBch,
+        Holder::Ctpk,
+        Holder::PackedCtpk,
+        Holder::GfTexture,
+        Holder::PackedGfTexture,
     ];
 
     /// The name a kept verdict gives the kind: fixed, apart from the order of [`Self::ALL`].
@@ -93,16 +112,22 @@ impl Holder {
             Holder::Icon => "icon",
             Holder::Banner => "banner",
             Holder::Font => "font",
+            Holder::ArchiveFont => "archive-font",
             Holder::Ptcl => "ptcl",
             Holder::Clim => "clim",
             Holder::Flim => "flim",
             Holder::PackedFont => "packed-font",
+            Holder::PackedArchiveFont => "packed-archive-font",
             Holder::RawImage => "raw-image",
             Holder::PackedIcon => "packed-icon",
             Holder::PackedRawImage => "packed-raw-image",
             Holder::Pattern => "pattern",
             Holder::Bch => "bch",
             Holder::PackedBch => "packed-bch",
+            Holder::Ctpk => "ctpk",
+            Holder::PackedCtpk => "packed-ctpk",
+            Holder::GfTexture => "gf-texture",
+            Holder::PackedGfTexture => "packed-gf-texture",
         }
     }
 
@@ -180,8 +205,11 @@ impl Holder {
                 | Holder::PackedCgfx
                 | Holder::PackedDarc
                 | Holder::PackedFont
+                | Holder::PackedArchiveFont
                 | Holder::PackedRawImage
                 | Holder::PackedBch
+                | Holder::PackedCtpk
+                | Holder::PackedGfTexture
         )
     }
 
@@ -199,23 +227,21 @@ impl Holder {
         let by_magic = |b: &[u8]| match b.get(..4)? {
             b"SPBD" => Some(Holder::Ptcl),
             b"CFNT" => Some(Holder::Font),
+            b"CFNA" => Some(Holder::ArchiveFont),
             b"SMDH" => Some(Holder::Icon),
             b"CBMD" => Some(Holder::Banner),
             b"CGFX" => Some(Holder::Cgfx),
             b"BCH\0" => Some(Holder::Bch),
+            b"CTPK" => Some(Holder::Ctpk),
             b"darc" if crate::darc::is_darc(b) => Some(Holder::Darc),
+            _ if gftex::is_texture(b) == Some(true) => Some(Holder::GfTexture),
             _ => None,
         };
         if lower.starts_with("myd_") && lower.ends_with(".bin") {
             return Some(Holder::Pattern);
         }
-        if lower.ends_with(".ctpk") && !head.starts_with(b"CTPK") {
-            return Some(Holder::RawImage);
-        }
-        // 16 unpacked bytes hold a DARC's byte-order mark and header size and a CGFX's or CFNT's
-        // file size
         let size = usize::try_from(len).unwrap_or(usize::MAX);
-        let probe = wrap::head(head, size, 16);
+        let probe = wrap::head(head, size, TELLS);
         // BLZ leaves the start raw: its magic shows, but the file is packed. A BLZ probe only
         // comes from a whole file, so a BCH's own header can say it is plain
         let blz = matches!(probe, Some((wrap::Wrap::Blz, _)))
@@ -224,20 +250,29 @@ impl Holder {
         if !blz && let Some(holder) = by_magic(head) {
             return Some(holder);
         }
+        // some games name a raw image so
+        let raw = lower.ends_with(".ctpk").then_some(Holder::RawImage);
         // packed first: a packed file's last bytes may look like a footer
         if let Some((w, inner)) = probe {
-            let sound = wrap::unpacked_len(w, head).is_some_and(|n| wrap::inner_sound(&inner, n));
+            let sound =
+                wrap::unpacked_len(w, head).is_some_and(|n| wrap::inner_sound(w, &inner, n));
             let packed = match by_magic(&inner).filter(|_| sound) {
                 Some(Holder::Icon) => Some(Holder::PackedIcon),
                 Some(Holder::Cgfx) => Some(Holder::PackedCgfx),
                 Some(Holder::Darc) => Some(Holder::PackedDarc),
                 Some(Holder::Font) => Some(Holder::PackedFont),
+                Some(Holder::ArchiveFont) => Some(Holder::PackedArchiveFont),
                 Some(Holder::Bch) => Some(Holder::PackedBch),
+                Some(Holder::Ctpk) => Some(Holder::PackedCtpk),
+                Some(Holder::GfTexture) => Some(Holder::PackedGfTexture),
                 _ => None,
             };
             // a whole file must be that one stream (a chain of streams is no packed file)
             if packed.is_some() {
                 return packed.filter(|_| head.len() as u64 != len || wrap::detect(head).is_some());
+            }
+            if raw.is_some() {
+                return raw;
             }
             // a raw image has no magic: its size, and a name that says packed image
             let claimed = head
@@ -257,10 +292,23 @@ impl Holder {
                 return None;
             }
         }
+        if raw.is_some() {
+            return raw;
+        }
         match layout_footer(&tail(), len)? {
             b"CLIM" => Some(Holder::Clim),
             _ => Some(Holder::Flim),
         }
+    }
+
+    /// Whether it is a font of any kind.
+    pub fn is_font(self) -> bool {
+        matches!(self, Holder::Font | Holder::PackedFont) || self.is_archive_font()
+    }
+
+    /// Whether it is an archive font (BCFNA), plain or packed: read, not written.
+    pub fn is_archive_font(self) -> bool {
+        matches!(self, Holder::ArchiveFont | Holder::PackedArchiveFont)
     }
 
     /// Whether it holds textures by name in a CGFX.
@@ -273,10 +321,20 @@ impl Holder {
         matches!(self, Holder::Bch | Holder::PackedBch)
     }
 
-    /// Whether it holds textures by name in a model file (CGFX or BCH): no layouts, no images
-    /// of their own.
+    /// Whether it is a CTPK, plain or packed.
+    pub fn is_ctpk(self) -> bool {
+        matches!(self, Holder::Ctpk | Holder::PackedCtpk)
+    }
+
+    /// Whether it is a GF texture, plain or packed.
+    pub fn is_gf(self) -> bool {
+        matches!(self, Holder::GfTexture | Holder::PackedGfTexture)
+    }
+
+    /// Whether it holds textures by name (a model file, CGFX or BCH, a CTPK or a GF texture): no
+    /// layouts, no images of their own.
     pub fn by_name(self) -> bool {
-        self.is_cgfx() || self.is_bch()
+        self.is_cgfx() || self.is_bch() || self.is_ctpk() || self.is_gf()
     }
 }
 
@@ -321,8 +379,8 @@ pub struct TextureEntry {
     pub inner: Option<String>,
     /// The texture's name (a CGFX texture's, or the image file's name without `.bclim`/`.bflim`).
     pub name: String,
-    /// The texture's position in its file's texture list (0 where a file holds one picture or
-    /// names are unique): tells apart two textures of one name.
+    /// The texture's position in its file's texture list, a banner's in that of its part (0 where
+    /// a file holds one picture or names are unique): tells apart two textures of one name.
     pub index: usize,
     pub width: usize,
     pub height: usize,
@@ -345,6 +403,9 @@ impl TextureEntry {
         self.facts().replace(" · ", ", ")
     }
 }
+
+/// A texture, the face of a cube it is for (None for a whole texture) and its new pixels.
+pub type FaceChange = (TextureEntry, Option<usize>, Rgba);
 
 /// One texture file of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +533,10 @@ impl Judgement {
     }
 }
 
+/// How many plain bytes tell a kind: a GF texture's need the most (a DARC's byte-order mark and
+/// header size and a CGFX's or CFNT's file size lie within them).
+const TELLS: usize = gftex::TELLS;
+
 /// The tool name of the texture lists' kept verdicts.
 const VERDICT_TOOL: &str = "texture";
 
@@ -479,7 +544,8 @@ const VERDICT_TOOL: &str = "texture";
 /// the layouts an archive names) the kept verdicts are made by: bumped with any change to it, so
 /// verdicts of the version before are dropped. 2: an NDCF file's head is
 /// read as far as its deflate tables take ([`wrap::read_head`]). 3: BCH files hold textures.
-const VERDICT_JUDGE: u32 = 3;
+/// 4: CTPK packages hold textures. 5: GF textures. 6: archive fonts.
+const VERDICT_JUDGE: u32 = 7;
 
 pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> TextureError + '_ {
     move |source| TextureError::Io {
@@ -650,11 +716,15 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         // enough packed bytes for the first of the unpacked ones
         Holder::PackedCgfx => lz11::decompress_prefix(&packed_head(path, 0x100), 0x40)
             .is_ok_and(|head| cgfx_has(&head)),
-        Holder::Icon | Holder::Banner | Holder::Font | Holder::Ptcl => true,
+        Holder::Icon | Holder::Banner | Holder::Font | Holder::ArchiveFont | Holder::Ptcl => true,
         Holder::Clim | Holder::Flim => read_bounded(path).is_ok_and(|b| layout_image(&b).is_ok()),
         Holder::RawImage => std::fs::metadata(path).is_ok_and(|m| raw_side(m.len()).is_some()),
         // the head said so already
-        Holder::PackedIcon | Holder::PackedFont => true,
+        Holder::PackedIcon
+        | Holder::PackedFont
+        | Holder::PackedArchiveFont
+        | Holder::GfTexture
+        | Holder::PackedGfTexture => true,
         // the whole stream has to give the size the head promises
         Holder::PackedRawImage => read_bounded(path).is_ok_and(|b| holds_raw_image(&b)),
         Holder::Pattern => std::fs::metadata(path).is_ok_and(|m| m.len() == pattern::LEN as u64),
@@ -666,6 +736,9 @@ fn has_textures(path: &Path, holder: Holder) -> bool {
         // enough packed bytes for the unpacked head
         Holder::PackedBch => lz11::decompress_prefix(&packed_head(path, 0x200), bch::HEAD)
             .is_ok_and(|head| bch::has_textures(&head) == Some(true)),
+        Holder::Ctpk => ctpk::has_textures(&head_of(path, 0x40)) == Some(true),
+        Holder::PackedCtpk => lz11::decompress_prefix(&packed_head(path, 0x100), 0x40)
+            .is_ok_and(|head| ctpk::has_textures(&head) == Some(true)),
     }
 }
 
@@ -705,6 +778,10 @@ fn holds_by_head(head: &[u8], len: usize, holder: Holder) -> Option<bool> {
         Holder::PackedBch => lz11::decompress_prefix(head, bch::HEAD)
             .ok()
             .and_then(|h| bch::has_textures(&h)),
+        Holder::Ctpk => ctpk::has_textures(head),
+        Holder::PackedCtpk => lz11::decompress_prefix(head, 0x40)
+            .ok()
+            .and_then(|h| ctpk::has_textures(&h)),
         _ => Some(holds_textures(head, len, holder)),
     }
 }
@@ -718,6 +795,10 @@ fn holds_textures(bytes: &[u8], len: usize, holder: Holder) -> bool {
         Holder::Bch => bch::has_textures(bytes) == Some(true),
         Holder::PackedBch => lz11::decompress_prefix(bytes, bch::HEAD)
             .is_ok_and(|h| bch::has_textures(&h) == Some(true)),
+        Holder::Ctpk => ctpk::has_textures(bytes) == Some(true),
+        Holder::PackedCtpk => {
+            lz11::decompress_prefix(bytes, 0x40).is_ok_and(|h| ctpk::has_textures(&h) == Some(true))
+        }
         Holder::Clim | Holder::Flim => layout_image(bytes).is_ok(),
         Holder::RawImage => raw_side(len as u64).is_some(),
         Holder::PackedRawImage => holds_raw_image(bytes),
@@ -914,6 +995,11 @@ fn layout_replace(b: &[u8], image: &Rgba) -> Result<Vec<u8>, TextureError> {
     }
 }
 
+/// Why nothing goes into an archive font.
+fn read_only_font(path: &str) -> TextureError {
+    TextureError::Unsupported(format!("writing the archive font {path} (BCFNA)"))
+}
+
 /// The bytes for the disk of a file of `holder` stored as `original`: packed again with its codec
 /// if it was packed.
 pub(crate) fn lz_again(
@@ -926,16 +1012,23 @@ pub(crate) fn lz_again(
         | Holder::PackedCgfx
         | Holder::PackedIcon
         | Holder::PackedFont
+        | Holder::PackedArchiveFont
         | Holder::PackedRawImage
-        | Holder::PackedBch => lz11::repack(original, bytes)?,
+        | Holder::PackedBch
+        | Holder::PackedCtpk
+        | Holder::PackedGfTexture => lz11::repack(original, bytes)?,
         _ => bytes,
     })
 }
 
-/// The textures by name of a CGFX or BCH file of `holder`, its plain bytes `bytes`.
+/// The textures by name of a CGFX, BCH, CTPK or GF texture file of `holder`, its plain bytes `bytes`.
 fn named(holder: Holder, bytes: &[u8]) -> Result<Vec<cgfx::CgfxTexture>, TextureError> {
     if holder.is_bch() {
         bch::textures(bytes)
+    } else if holder.is_ctpk() {
+        ctpk::textures(bytes)
+    } else if holder.is_gf() {
+        gftex::textures(bytes)
     } else {
         cgfx::textures(bytes)
     }
@@ -1143,13 +1236,8 @@ impl TextureProject {
                 if known.layouts.is_none()
                     && let Some(archive) = &archive
                 {
-                    named = crate::darc::files(archive).ok().map(|files| {
-                        files
-                            .into_iter()
-                            .filter(|f| crate::layout_project::has_end(&f.path, ".bclyt"))
-                            .map(|f| f.path)
-                            .collect()
-                    });
+                    named = (crate::darc::files(archive).ok())
+                        .map(|files| crate::layout_project::darc_layouts(archive, &files));
                 }
                 archive
                     .and_then(|a| darc_images(&a).ok())
@@ -1190,17 +1278,27 @@ impl TextureProject {
 
     /// The project's texture files, by path.
     pub fn files(&self) -> Vec<TextureFile> {
-        self.listed(true)
+        self.listed(true, &Cancel::default())
+    }
+
+    /// [`Self::files`], unless `cancel` stops it first.
+    pub fn files_until(&self, cancel: &Cancel) -> Result<Vec<TextureFile>, TextureError> {
+        let files = self.listed(true, cancel);
+        if cancel.is_cancelled() {
+            return Err(TextureError::Cancelled);
+        }
+        Ok(files)
     }
 
     /// The project's own texture files, without those inside containers: what a front end lists
     /// when its file tree tells it the members (by their kinds) already.
     pub fn loose_files(&self) -> Vec<TextureFile> {
-        self.listed(false)
+        self.listed(false, &Cancel::default())
     }
 
     /// [`Self::files`], inside containers too when `inside` says so. Each file is read once.
-    fn listed(&self, inside: bool) -> Vec<TextureFile> {
+    /// Cut short once `cancel` says so.
+    fn listed(&self, inside: bool, cancel: &Cancel) -> Vec<TextureFile> {
         let mut out = Vec::new();
         let kept = members::kept_files(&self.root);
         for folder in &self.folders {
@@ -1214,6 +1312,11 @@ impl TextureProject {
                 paths.push(format!("{folder}/exefs/{file}"));
             }
             for path in paths {
+                if cancel.is_cancelled() {
+                    // what was judged so far stays known, and nothing not yet seen is forgotten
+                    self.save_verdicts(false);
+                    return out;
+                }
                 let full = self.root.join(&path);
                 let known = self.judgement(&path, &full);
                 let holder = known.holder;
@@ -1240,7 +1343,7 @@ impl TextureProject {
                     });
                 }
                 if walks {
-                    self.files_inside(&path, whole, &mut out);
+                    self.files_inside(&path, whole, cancel, &mut out);
                 }
             }
         }
@@ -1248,11 +1351,43 @@ impl TextureProject {
         out
     }
 
+    /// The texture files inside the project's GARCs that `enters` takes (given a GARC's path and
+    /// whether it changed), by address, and how many GARCs it left out. [`Self::files`] leaves
+    /// all of them out: a front end's file tree tells their members.
+    pub(crate) fn garc_files(
+        &self,
+        enters: &dyn Fn(&str, &dyn Fn() -> bool) -> bool,
+        cancel: &Cancel,
+    ) -> Result<(Vec<TextureFile>, usize), TextureError> {
+        let (mut out, mut left) = (Vec::new(), 0);
+        let kept = members::kept_files(&self.root);
+        for folder in &self.folders {
+            let mut paths = Vec::new();
+            let romfs = format!("{folder}/romfs");
+            walk(&self.root.join(&romfs), &romfs, &mut paths);
+            for path in paths {
+                if !head_of(&self.root.join(&path), 4).starts_with(b"CRAG") {
+                    continue;
+                }
+                if enters(&path, &|| self.changed_given(&path, kept.as_ref())) {
+                    self.files_inside(&path, false, cancel, &mut out);
+                } else {
+                    left += 1;
+                }
+                if cancel.is_cancelled() {
+                    return Err(TextureError::Cancelled);
+                }
+            }
+        }
+        Ok((out, left))
+    }
+
     /// The texture files inside the container `path` (a DARC read whole when `darc`), at any
     /// depth, by address: tables and heads read, a member whole only when its kind needs it. A
     /// DARC's own images are its entries and a DARC inside is one file: neither is gone into.
-    /// Whether a member changed is asked once for the container.
-    fn files_inside(&self, path: &str, darc: bool, out: &mut Vec<TextureFile>) {
+    /// Whether a member changed is asked once for the container. Nothing more is read once
+    /// `cancel` says so.
+    fn files_inside(&self, path: &str, darc: bool, cancel: &Cancel, out: &mut Vec<TextureFile>) {
         let mut found = Vec::new();
         let mut visit = |m: &members::Seen| {
             let inner = &m.address[path.len() + 2..];
@@ -1270,14 +1405,15 @@ impl TextureProject {
             };
             // a BLZ stream by its end: it matters for a holder, for a name that says packed (a
             // packed image is told by its name and its whole stream), or when the raw prefix is
-            // too short for the 16 unpacked bytes a kind is told by (with a longer one they are
-            // the head's, which shows no holder)
+            // too short for the unpacked bytes a kind is told by (with a longer one they are the
+            // head's, which shows no holder)
             let blz_end = (m.head.len() as u64) < m.len
-                && blz::footer(m.tail, m.len)
-                    .is_some_and(|f| holder.is_some() || f.prefix < 16 || lz11::packed_name(name));
+                && blz::footer(m.tail, m.len).is_some_and(|f| {
+                    holder.is_some() || f.prefix < TELLS || lz11::packed_name(name)
+                });
             // plain bytes that start as a packed stream where the short head cannot show it (CX
             // LH's trees past the head): the whole member may unpack to a kind
-            let lh_short = m.probes && wrap::head(m.head, m.len as usize, 16).is_none();
+            let lh_short = m.probes && wrap::head(m.head, m.len as usize, TELLS).is_none();
             // what a head and tail cannot settle: an archive's images, a packed image unpacked,
             // zeros that may follow a CLIM, a BLZ stream
             let unsure = match holder {
@@ -1323,8 +1459,13 @@ impl TextureProject {
         };
         // through the walk cache, a DARC read whole for its images too: its packed members are
         // then unpacked once, not on every scan
-        let walked = members::walk(&self.root, path, &mut visit);
-        if walked.is_err() {
+        let hooks = &mut members::Hooks {
+            admit: &mut |_, _| !cancel.is_cancelled(),
+            listed: &mut |_, _, _, _| {},
+            whole: false,
+        };
+        let walked = members::walk_admitted(&self.root, path, true, hooks, &mut visit);
+        if walked.is_err() || cancel.is_cancelled() {
             return;
         }
         found.retain(|(_, h, direct)| {
@@ -1333,7 +1474,7 @@ impl TextureProject {
         if found.is_empty() {
             return;
         }
-        let changed = members::changed_addresses_until(&self.root, path, &|| false)
+        let changed = members::changed_addresses_until(&self.root, path, &|| cancel.is_cancelled())
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -1386,6 +1527,14 @@ impl TextureProject {
         let full = self.checked_path(path)?;
         self.holder_of(path, &full)
             .ok_or_else(|| TextureError::NotTexture(path.to_string()))
+    }
+
+    /// Refuses a file whose textures are only read.
+    pub fn writable(&self, path: &str) -> Result<(), TextureError> {
+        match self.holder(path)? {
+            h if h.is_archive_font() => Err(read_only_font(path)),
+            _ => Ok(()),
+        }
     }
 
     /// The file at `path`, if the path is one of the RomFS and stays in the project.
@@ -1453,7 +1602,7 @@ impl TextureProject {
     }
 
     /// Checks the top file of the member at `path` and where its original is kept as plain paths.
-    fn garc_paths(&self, path: &str) -> Result<(), TextureError> {
+    pub(crate) fn garc_paths(&self, path: &str) -> Result<(), TextureError> {
         let file = path.split_once("::").map_or(path, |(f, _)| f);
         self.checked_path(file)?;
         self.inside(&self.root.join(members::ORIGINALS).join(file), path)?;
@@ -1477,8 +1626,11 @@ impl TextureProject {
             | Holder::PackedCgfx
             | Holder::PackedIcon
             | Holder::PackedFont
+            | Holder::PackedArchiveFont
             | Holder::PackedRawImage
-            | Holder::PackedBch => {
+            | Holder::PackedBch
+            | Holder::PackedCtpk
+            | Holder::PackedGfTexture => {
                 let mut out = lz11::decompress(&bytes)?;
                 if holder == Holder::PackedBch {
                     bch::trim(&mut out);
@@ -1494,6 +1646,8 @@ impl TextureProject {
         Ok(match holder {
             Holder::PackedIcon => (Holder::Icon, lz11::decompress(&bytes)?),
             Holder::PackedFont => (Holder::Font, lz11::decompress(&bytes)?),
+            Holder::ArchiveFont => (Holder::Font, bcfnt::plain(&bytes)?),
+            Holder::PackedArchiveFont => (Holder::Font, bcfnt::plain(&lz11::decompress(&bytes)?)?),
             Holder::PackedRawImage => (Holder::RawImage, lz11::decompress(&bytes)?),
             _ => (holder, bytes),
         })
@@ -1606,10 +1760,10 @@ impl TextureProject {
                 let mut out = Vec::new();
                 for part in cbmd::read(&bytes)?.parts {
                     let unpacked = lz11::decompress(&part.bytes)?;
-                    for t in cgfx::textures(&unpacked)? {
+                    for (index, t) in cgfx::textures(&unpacked)?.into_iter().enumerate() {
                         let name = format!("{}/{}", part.label(), t.name);
                         out.push(TextureEntry {
-                            index: 0,
+                            index,
                             file: path.to_string(),
                             inner: Some(name.clone()),
                             name,
@@ -1756,8 +1910,12 @@ impl TextureProject {
                 | Holder::PackedCgfx
                 | Holder::PackedIcon
                 | Holder::PackedFont
+                | Holder::ArchiveFont
+                | Holder::PackedArchiveFont
                 | Holder::PackedRawImage
                 | Holder::PackedBch
+                | Holder::PackedCtpk
+                | Holder::PackedGfTexture
         );
         let (holder, bytes) = Self::unpacked(holder, bytes)?;
         let bytes = Self::archive(holder, bytes)?;
@@ -1781,19 +1939,17 @@ impl TextureProject {
                     swizzle: flim::Swizzle::None,
                 })]
             }
-            Holder::Cgfx | Holder::PackedCgfx | Holder::Bch | Holder::PackedBch => {
-                named(holder, &bytes)?
-                    .into_iter()
-                    .map(|t| {
-                        Some(StoredImage {
-                            offset: t.offset,
-                            width: t.width,
-                            height: t.height,
-                            swizzle: flim::Swizzle::None,
-                        })
+            _ if holder.by_name() => named(holder, &bytes)?
+                .into_iter()
+                .map(|t| {
+                    Some(StoredImage {
+                        offset: t.offset,
+                        width: t.width,
+                        height: t.height,
+                        swizzle: flim::Swizzle::None,
                     })
-                    .collect()
-            }
+                })
+                .collect(),
             Holder::Darc | Holder::PackedDarc => darc_images(&bytes)?
                 .into_iter()
                 .map(|f| {
@@ -1861,16 +2017,64 @@ impl TextureProject {
 
     /// [`TextureProject::replace`] for faces of cube textures too: a face (0–5, register order
     /// +X … −Z, [`bch::FACES`]) or None for a whole texture. Faces are a BCH's alone.
-    pub fn replace_faces(
-        &self,
-        path: &str,
-        changes: &[(TextureEntry, Option<usize>, Rgba)],
-    ) -> Result<(), TextureError> {
+    pub fn replace_faces(&self, path: &str, changes: &[FaceChange]) -> Result<(), TextureError> {
         let (plain, faces): (Vec<_>, Vec<_>) = changes
             .iter()
             .map(|(e, f, i)| ((e.clone(), i.clone()), *f))
             .unzip();
         self.replace_with(path, &plain, &faces)
+    }
+
+    /// [`TextureProject::replace_faces`] for the first of `files`, several inside one top file,
+    /// which is written once: as many as are held in memory at a time. Says how many those are;
+    /// `cancel` stops it before anything is written.
+    pub(crate) fn replace_in(
+        &self,
+        files: &[(String, Vec<FaceChange>)],
+        cancel: &Cancel,
+    ) -> Result<usize, TextureError> {
+        let mut writes = BTreeMap::new();
+        let (mut done, mut held) = (0, 0);
+        for (path, changes) in files {
+            if cancel.is_cancelled() {
+                return Err(TextureError::Cancelled);
+            }
+            if held >= MAX_FILE {
+                break;
+            }
+            done += 1;
+            let (plain, faces): (Vec<_>, Vec<_>) = changes
+                .iter()
+                .map(|(e, f, i)| ((e.clone(), i.clone()), *f))
+                .unzip();
+            let (bytes, out) = self.replaced(path, &plain, &faces)?;
+            if out != bytes {
+                let new = self.member_bytes(path, &bytes, &out)?;
+                held += new.len() as u64;
+                writes.insert(path.clone(), new);
+            }
+        }
+        let on = |_, _| !cancel.is_cancelled();
+        match members::write_all(&self.root, &writes, members::Keep::Original, &on) {
+            Err(citrustool_archive::ArchiveError::Cancelled) => Err(TextureError::Cancelled),
+            // refused together (a big container inside another holds them all at once), before
+            // anything was written: each alone
+            Err(_) if done > 1 => {
+                for (k, (path, changes)) in files[..done].iter().enumerate() {
+                    if cancel.is_cancelled() && k > 0 {
+                        return Ok(k);
+                    }
+                    match self.replace_faces(path, changes) {
+                        Err(e) if k == 0 => return Err(e),
+                        // the next call begins with it, and says why
+                        Err(_) => return Ok(k),
+                        Ok(()) => {}
+                    }
+                }
+                Ok(done)
+            }
+            other => Ok(other.map(|_| done)?),
+        }
     }
 
     /// The level 0 of each face of the cube texture `index` of the BCH at `path`, in register
@@ -1921,7 +2125,21 @@ impl TextureProject {
         changes: &[(TextureEntry, Rgba)],
         faces: &[Option<usize>],
     ) -> Result<(), TextureError> {
+        let (bytes, out) = self.replaced(path, changes, faces)?;
+        self.store(path, &bytes, &out).map(|_| ())
+    }
+
+    /// The file at `path` as it was read, and with `changes` in it.
+    fn replaced(
+        &self,
+        path: &str,
+        changes: &[(TextureEntry, Rgba)],
+        faces: &[Option<usize>],
+    ) -> Result<(Vec<u8>, Vec<u8>), TextureError> {
         let (holder, bytes) = self.read(path)?;
+        if holder.is_archive_font() {
+            return Err(read_only_font(path));
+        }
         if !holder.is_bch() && faces.iter().any(Option::is_some) {
             return Err(TextureError::NotTexture(format!(
                 "{path}: faces are a BCH cube texture's"
@@ -1945,7 +2163,11 @@ impl TextureProject {
         let (holder, plain) = Self::unpacked(holder, bytes.clone())?;
         let out = match holder {
             // unpacked above
-            Holder::PackedIcon | Holder::PackedFont | Holder::PackedRawImage => {
+            Holder::PackedIcon
+            | Holder::PackedFont
+            | Holder::ArchiveFont
+            | Holder::PackedArchiveFont
+            | Holder::PackedRawImage => {
                 return Err(TextureError::NotTexture(path.to_string()));
             }
             Holder::Bch | Holder::PackedBch => {
@@ -2029,7 +2251,7 @@ impl TextureProject {
                         .iter()
                         .filter_map(|(e, image)| {
                             let (from, name) = e.name.split_once('/')?;
-                            (from == label).then_some((name, image))
+                            (from == label).then_some((e.index, name, image))
                         })
                         .collect();
                     if mine.is_empty() {
@@ -2037,8 +2259,9 @@ impl TextureProject {
                     }
                     let mut unpacked = lz11::decompress(&part.bytes)?;
                     let textures = cgfx::textures(&unpacked)?;
-                    for (name, image) in mine {
-                        let t = textures.iter().find(|t| t.name == name).ok_or_else(|| {
+                    for (index, name, image) in mine {
+                        let t = textures.get(index).filter(|t| t.name == name);
+                        let t = t.ok_or_else(|| {
                             TextureError::NotTexture(format!("{path}: {label}/{name}"))
                         })?;
                         let data = pica::encode_levels(t.format, image, t.levels)?;
@@ -2048,14 +2271,36 @@ impl TextureProject {
                 }
                 banner.write()?
             }
+            Holder::Ctpk | Holder::PackedCtpk | Holder::GfTexture | Holder::PackedGfTexture => {
+                let mut out = Self::archive(holder, bytes.clone())?;
+                let textures = named(holder, &out)?;
+                for (entry, image) in changes {
+                    let t = textures
+                        .get(entry.index)
+                        .filter(|t| t.name == entry.name)
+                        .ok_or_else(|| {
+                            TextureError::NotTexture(format!("{path}: {}", entry.name))
+                        })?;
+                    out = if holder.is_gf() {
+                        gftex::replace(&out, t, image)?
+                    } else {
+                        ctpk::replace(&out, t, image)?
+                    };
+                }
+                if holder.is_packed() {
+                    lz11::repack(&bytes, out)?
+                } else {
+                    out
+                }
+            }
             Holder::Cgfx | Holder::PackedCgfx => {
                 let unpacked = Self::archive(holder, bytes.clone())?;
                 let textures = cgfx::textures(&unpacked)?;
                 let mut out = unpacked;
                 for (entry, image) in changes {
                     let t = textures
-                        .iter()
-                        .find(|t| t.name == entry.name)
+                        .get(entry.index)
+                        .filter(|t| t.name == entry.name)
                         .ok_or_else(|| {
                             TextureError::NotTexture(format!("{path}: {}", entry.name))
                         })?;
@@ -2100,7 +2345,24 @@ impl TextureProject {
                 format!("{path} would be larger than 64 MiB"),
             ));
         }
-        self.store(path, &bytes, &out).map(|_| ())
+        Ok((bytes, out))
+    }
+
+    /// The bytes that go into the member `path` for `out`, which was `bytes` when it was read:
+    /// with what the member holds behind them.
+    fn member_bytes(&self, path: &str, bytes: &[u8], out: &[u8]) -> Result<Vec<u8>, TextureError> {
+        self.garc_paths(path)?;
+        // a CLIM or FLIM was read without the zeros after it: they go back with it
+        let raw = members::read(&self.root, path)?;
+        let mut out = out.to_vec();
+        if let Some(end) = clim_end(&raw).filter(|_| layout_image(&out).is_ok()) {
+            out.extend(&raw[end..]);
+        }
+        // a BCH was read without what follows its extent: it goes back after it
+        if let Some(tail) = bch_tail(&raw, bytes, &out) {
+            out.extend(tail);
+        }
+        Ok(out)
     }
 
     /// The colour table of the content that holds the pattern at `path`.
@@ -2130,11 +2392,44 @@ impl TextureProject {
         smdh::titles(&bytes)
     }
 
+    /// The settings in the icon file at `path`.
+    pub fn icon_settings(&self, path: &str) -> Result<smdh::Settings, TextureError> {
+        let (holder, bytes) = self.read(path)?;
+        let (holder, bytes) = Self::unpacked(holder, bytes)?;
+        if holder != Holder::Icon {
+            return Err(TextureError::NotTexture(path.to_string()));
+        }
+        smdh::settings(&bytes)
+    }
+
+    /// Writes settings to the icon file at `path`, keeping its original. False when nothing
+    /// changes.
+    pub fn save_icon_settings(
+        &self,
+        path: &str,
+        settings: &smdh::Settings,
+    ) -> Result<bool, TextureError> {
+        self.save_icon(path, |out| smdh::set_settings(out, settings))
+    }
+
     /// Writes names to the icon file at `path`, keeping its original. False when nothing changes.
     pub fn save_titles(
         &self,
         path: &str,
         changes: &[(usize, smdh::Title)],
+    ) -> Result<bool, TextureError> {
+        self.save_icon(path, |out| {
+            changes
+                .iter()
+                .try_for_each(|(language, title)| smdh::set_title(out, *language, title))
+        })
+    }
+
+    /// Changes the icon file at `path`, keeping its original. False when nothing changes.
+    fn save_icon(
+        &self,
+        path: &str,
+        change: impl FnOnce(&mut [u8]) -> Result<(), TextureError>,
     ) -> Result<bool, TextureError> {
         let (packed, bytes) = self.read(path)?;
         let (holder, plain) = Self::unpacked(packed, bytes.clone())?;
@@ -2143,9 +2438,7 @@ impl TextureProject {
         }
         let plain_before = plain.clone();
         let mut out = plain;
-        for (language, title) in changes {
-            smdh::set_title(&mut out, *language, title)?;
-        }
+        change(&mut out)?;
         // packing again may give other bytes for the same names
         if out == plain_before {
             return Ok(false);
@@ -2166,17 +2459,7 @@ impl TextureProject {
             ));
         }
         if members::is_member(&self.root, path) {
-            self.garc_paths(path)?;
-            // a CLIM or FLIM was read without the zeros after it: they go back with it
-            let raw = members::read(&self.root, path)?;
-            let mut out = out.to_vec();
-            if let Some(end) = clim_end(&raw).filter(|_| layout_image(&out).is_ok()) {
-                out.extend(&raw[end..]);
-            }
-            // a BCH was read without what follows its extent: it goes back after it
-            if let Some(tail) = bch_tail(&raw, bytes, &out) {
-                out.extend(tail);
-            }
+            let out = self.member_bytes(path, bytes, out)?;
             return Ok(members::write(&self.root, path, &out)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
@@ -2235,6 +2518,8 @@ impl TextureProject {
         match self.read(path)? {
             (Holder::Font, bytes) => Ok(bytes),
             (Holder::PackedFont, bytes) => lz11::decompress(&bytes),
+            (Holder::ArchiveFont, bytes) => bcfnt::plain(&bytes),
+            (Holder::PackedArchiveFont, bytes) => bcfnt::plain(&lz11::decompress(&bytes)?),
             _ => Err(TextureError::NotTexture(path.to_string())),
         }
     }
@@ -2276,6 +2561,7 @@ impl TextureProject {
     /// Writes what `font_with_widths` or `font_with_character` made.
     pub fn save_font(&self, path: &str, old: &[u8], new: &[u8]) -> Result<bool, TextureError> {
         match self.read(path)? {
+            (h, _) if h.is_archive_font() => Err(read_only_font(path)),
             (Holder::PackedFont, stored) => {
                 if lz11::decompress(&stored)? != old {
                     return Err(TextureError::format(
@@ -2327,11 +2613,17 @@ impl TextureProject {
 
     /// Puts the file at `path` back as unpacked; false when it was not changed.
     pub fn restore(&self, path: &str) -> Result<bool, TextureError> {
+        self.restore_with(path, &[])
+    }
+
+    /// [`Self::restore`], and with a member those at `beside`, in the same step
+    /// ([`members::restore_with`]).
+    pub fn restore_with(&self, path: &str, beside: &[String]) -> Result<bool, TextureError> {
         // whatever has become of the file: only the way there counts
         self.checked_path(path)?;
         if members::is_member(&self.root, path) {
             self.garc_paths(path)?;
-            return Ok(members::restore(&self.root, path)?);
+            return Ok(members::restore_with(&self.root, path, beside)?);
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
         self.inside(&self.root.join(members::ORIGINALS).join(path), path)?;
@@ -2397,7 +2689,7 @@ pub(crate) mod tests {
         assert_eq!(
             (VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                3,
+                7,
                 "04:read/0x38 07:read/0x38 08:read/0x3c 20:read/0x3c 21:read/0x44 22:read/0x44"
             ),
             "the texture gate changed: bump VERDICT_JUDGE with it"
@@ -2839,6 +3131,34 @@ pub(crate) mod tests {
         assert_eq!(p.font_characters(path).unwrap().len(), 5);
         assert_eq!(p.images(path).unwrap().len(), 2);
         assert!(p.restore(path).unwrap());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
+    }
+
+    #[test]
+    fn an_archive_font_is_read_and_never_written() {
+        let path = "0000/romfs/font/f.bcfna";
+        let font = crate::testing::font_bytes(0x41);
+        let before = crate::testing::archive_font_bytes(&font);
+        let dir = project_with(&[(path, before.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::ArchiveFont);
+        let (entry, image) = p.images(path).unwrap().remove(0);
+        assert_eq!((entry.name.as_str(), entry.width), ("sheet_000", 16));
+        assert_eq!(image, bcfnt::sheet_image(&font, 0).unwrap());
+        assert_eq!(p.font_characters(path).unwrap().len(), 4);
+        assert!(p.stored(path).unwrap().packed);
+        let mut new = image.clone();
+        new.pixels[0] = [255, 255, 255, 0];
+        let why = p.replace(path, &[(entry, new)]).unwrap_err().to_string();
+        assert!(why.contains("writing the archive font"), "{why}");
+        assert!(p.writable(path).is_err());
+        let w = bcfnt::Widths {
+            left: 0,
+            glyph: 3,
+            advance: 4,
+        };
+        let (old, new) = p.font_with_widths(path, 1, w).unwrap();
+        assert!(p.save_font(path, &old, &new).is_err());
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), before);
     }
 
@@ -3467,7 +3787,7 @@ pub(crate) mod tests {
             .map(|f| format!("{} {:?} {}", f.path, f.holder, f.changed))
             .collect();
         out.extend(
-            p.layout_files()
+            p.loose_layout_files()
                 .into_iter()
                 .map(|f| format!("{} {:?} {:?}", f.path, f.holder, f.layouts)),
         );
@@ -3491,7 +3811,7 @@ pub(crate) mod tests {
         let before = wrap::decoded_so_far().0;
         assert_eq!(p.loose_files().len(), 1);
         let textures = wrap::decoded_so_far().0 - before;
-        assert_eq!(p.layout_files().len(), 1);
+        assert_eq!(p.loose_layout_files().len(), 1);
         let layouts = wrap::decoded_so_far().0 - before - textures;
         // the layout list judges the whole file once more, as an open does, but does not
         // unpack it again
@@ -3649,7 +3969,25 @@ pub(crate) mod tests {
             assert_eq!(p.holder(path).unwrap(), Holder::PackedFont);
             assert_eq!(p.images(path).unwrap()[0].1, image);
         }
-        assert_eq!(opens("0000/romfs/font/a.dat", font).0, Holder::Font);
+        assert_eq!(opens("0000/romfs/font/a.dat", font.clone()).0, Holder::Font);
+        // a packed archive font opens too, and stays as it is
+        let path = "0000/romfs/font/b_LZ.bin";
+        let packed = lz11::compress(&crate::testing::archive_font_bytes(&font));
+        let dir = project_with(&[(path, packed.clone())]);
+        let p = TextureProject::open(dir.path()).unwrap();
+        assert_eq!(p.files()[0].holder, Holder::PackedArchiveFont);
+        let (entry, mut image) = p.images(path).unwrap().remove(0);
+        assert_eq!(image, bcfnt::sheet_image(&font, 0).unwrap());
+        assert!(p.stored(path).unwrap().bytes.starts_with(b"CFNT"));
+        assert_eq!(
+            p.font_characters(path).unwrap(),
+            bcfnt::characters(&font).unwrap()
+        );
+        image.pixels[0] = [255, 255, 255, 0];
+        assert!(p.writable(path).is_err());
+        assert!(p.replace(path, &[(entry, image)]).is_err());
+        assert!(p.save_font(path, &font, &font).is_err());
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), packed);
     }
 
     #[test]

@@ -470,3 +470,31 @@ fn bflim_lists_exports_imports_and_restores() {
         .stdout(contains("restored"));
     assert_eq!(std::fs::read(p.path().join(lone)).unwrap(), before);
 }
+
+#[test]
+fn an_archive_font_is_refused_before_anything_is_promised() {
+    let p = project();
+    let font = "0000/romfs/font/f.bcfna";
+    let file = p.path().join(font);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let plain = citrustool_texture::testing::font_bytes(0x41);
+    let archive = citrustool_texture::testing::archive_font_bytes(&plain);
+    std::fs::write(&file, archive).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let png = out.path().join("c.png");
+    write_png(&png, &citrustool_texture::pica::Rgba::new(7, 7)).unwrap();
+    let png = png.to_str().unwrap();
+    for args in [
+        vec!["width", "--char", "A", "--advance", "3"],
+        vec!["add", "--char", "B", "--png", png, "--advance", "9"],
+    ] {
+        citrustool()
+            .args(["texture", "font", args[0]])
+            .arg(p.path())
+            .arg(font)
+            .args(&args[1..])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("writing the archive font"));
+    }
+}

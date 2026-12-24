@@ -13,7 +13,9 @@ use crate::TextError;
 use crate::bcfnt::FontWidths;
 use crate::gftext;
 use crate::lms::TextFile;
+use crate::plain::Encoding;
 use crate::profile::{FileClass, Profile};
+use crate::table;
 
 /// The extensions of the files the text view lists.
 pub const EXTENSIONS: [&str; 7] = ["msbt", "umsbt", "msbf", "msbp", "mstl", "bcfnt", "rst"];
@@ -201,6 +203,11 @@ struct LastArchive {
     size: u64,
     modified: Option<std::time::SystemTime>,
     bytes: Arc<Vec<u8>>,
+}
+
+/// [`Encoding::of_data`] of a whole file.
+fn data_of(b: &[u8]) -> Option<Encoding> {
+    Encoding::of_data(b, b.len() as u64)
 }
 
 impl TextProject {
@@ -495,8 +502,8 @@ impl TextProject {
         members::tool_original(&self.root, path).ok().flatten()
     }
 
-    /// The RomFS-relative part of a project-relative `path` of an editable text file.
-    fn romfs_of<'a>(&self, path: &'a str) -> Result<&'a str, TextError> {
+    /// The RomFS-relative part of a project-relative `path`, whatever the file is.
+    fn in_romfs<'a>(&self, path: &'a str) -> Result<&'a str, TextError> {
         let refuse = || TextError::NotText(path.to_string());
         if path.contains('\\')
             || path.starts_with('/')
@@ -506,11 +513,16 @@ impl TextProject {
         {
             return Err(refuse());
         }
-        let rel = self
-            .folders
+        self.folders
             .iter()
             .find_map(|folder| path.strip_prefix(folder.as_str())?.strip_prefix("/romfs/"))
-            .ok_or_else(refuse)?;
+            .ok_or_else(refuse)
+    }
+
+    /// The RomFS-relative part of a project-relative `path` of an editable text file.
+    fn romfs_of<'a>(&self, path: &'a str) -> Result<&'a str, TextError> {
+        let refuse = || TextError::NotText(path.to_string());
+        let rel = self.in_romfs(path)?;
         // a numbered member has no name: its content says what it is (see `read`)
         if self.by_content(path) {
             return Ok(rel);
@@ -522,6 +534,7 @@ impl TextProject {
         if !flow
             && (!self.profile.class_of(named).is_some_and(|c| c.editable)
                 || umsbt_or_msbt(named).is_none())
+            && !self.is_data(path)
         {
             return Err(refuse());
         }
@@ -531,11 +544,12 @@ impl TextProject {
     fn read(&self, path: &str) -> Result<Vec<u8>, TextError> {
         self.romfs_of(path)?;
         let bytes = self.bytes_at(&self.root, path)?;
-        // a numbered member is messages or a flow only by its content
+        // a numbered member is messages, a flow or parameters only by its content
         if self.by_content(path)
             && !(bytes.starts_with(b"MsgStdBn")
                 || bytes.starts_with(b"MsgFlwBn")
-                || gftext::is_gf_text(&bytes))
+                || gftext::is_gf_text(&bytes)
+                || data_of(&bytes).is_some())
         {
             return Err(TextError::NotText(path.to_string()));
         }
@@ -644,7 +658,28 @@ impl TextProject {
     }
 
     fn original_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
-        self.romfs_of(path)?;
+        self.restorable(path)?;
+        self.kept_bytes(path)
+    }
+
+    /// Whether `path` was a text file, a parameter table or tree when this tool changed it, whatever it
+    /// has become since.
+    pub fn was_text(&self, path: &str) -> bool {
+        let own = || self.inside(&self.root.join(ORIGINALS).join(path), path);
+        self.in_romfs(path).is_ok()
+            && (own().is_ok_and(|b| b.is_file())
+                || matches!(self.kept_bytes(path), Ok(Some(b)) if data_of(&b).is_some()))
+    }
+
+    /// Refuses what is no text file and was none.
+    fn restorable(&self, path: &str) -> Result<(), TextError> {
+        match self.romfs_of(path) {
+            Err(_) if self.was_text(path) => Ok(()),
+            known => known.map(drop),
+        }
+    }
+
+    fn kept_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, TextError> {
         let (container, member) = split_member(path);
         // a member's is its archive's one original, wherever a tool kept it
         let backup = match member {
@@ -875,7 +910,60 @@ impl TextProject {
         Ok(Some(backup))
     }
 
-    /// The plain text files: loose `.txt`, and packed XML. This looks into each packed file's head.
+    /// Whether the file or member at `path` is a table, a parameter tree or a course layout, by its
+    /// content.
+    fn is_data(&self, path: &str) -> bool {
+        if members::is_member(&self.root, path) {
+            return self
+                .bytes_at(&self.root, path)
+                .is_ok_and(|b| data_of(&b).is_some());
+        }
+        std::fs::File::open(self.root.join(path)).is_ok_and(|mut f| {
+            use std::io::Read;
+            let mut head = Vec::new();
+            let len = f.metadata().map_or(0, |m| m.len());
+            if (&mut f).take(0x40).read_to_end(&mut head).is_err() {
+                return false;
+            }
+            // at most 64 KiB then
+            if table::needs_all(&head, len) && f.take(len).read_to_end(&mut head).is_err() {
+                return false;
+            }
+            Encoding::of_data(&head, len).is_some()
+        })
+    }
+
+    /// The tables, parameter trees and course layouts inside the archives of the project. GARCs are left out: no title is known
+    /// to keep one there, and walking them takes a minute (the file tree tells one all the same).
+    fn tables_inside(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for folder in &self.folders {
+            let romfs = format!("{folder}/romfs");
+            let mut paths = Vec::new();
+            walk_all(&self.root.join(&romfs), &romfs, &mut paths);
+            for path in paths {
+                let full = self.root.join(&path);
+                if !is_garc(&full) && members::may_walk(&full) {
+                    // a table of 0x40 bytes shows its kind, its size and its first name
+                    let _ = members::walk(&self.root, &path, &mut |m| {
+                        if Encoding::of_data(m.head, m.len).is_some() {
+                            out.push(m.address.to_string());
+                            return members::Step::Skip;
+                        }
+                        if table::needs_all(m.head, m.len) {
+                            return members::Step::Whole;
+                        }
+                        members::Step::Enter
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The plain text files: loose `.txt`, packed XML, tables, parameter trees and course
+    /// layouts. This looks into the head of each file. Tables inside archives only when [`Self::leave_nested_to_tree`] was not
+    /// asked for: the file tree tells them then.
     pub fn plain_files(&self) -> Vec<String> {
         let mut out = Vec::new();
         for folder in &self.folders {
@@ -887,7 +975,9 @@ impl TextProject {
             );
             for path in paths {
                 let lower = path.to_ascii_lowercase();
-                if lower.ends_with(".txt") || (lower.ends_with("_lz.bin") && self.packed_xml(&path))
+                if lower.ends_with(".txt")
+                    || (lower.ends_with("_lz.bin") && self.packed_xml(&path))
+                    || self.is_data(&path)
                 {
                     out.push(path);
                 }
@@ -900,8 +990,27 @@ impl TextProject {
                 .map(|e| e.path)
                 .filter(|p| p.contains(IN_ARCHIVE) && p.to_ascii_lowercase().ends_with(".rst")),
         );
+        if self.all_containers {
+            out.extend(self.tables_inside());
+        }
         out.sort();
         out
+    }
+
+    /// Whether [`Self::plain_files`] lists `path`, without a look at any other file.
+    pub fn is_plain(&self, path: &str) -> bool {
+        if self.romfs_of(path).is_err() {
+            return false;
+        }
+        let lower = path.to_ascii_lowercase();
+        if path.contains(IN_ARCHIVE) {
+            return (lower.ends_with(".rst") && self.bytes_at(&self.root, path).is_ok())
+                || self.is_data(path);
+        }
+        self.root.join(path).is_file()
+            && (lower.ends_with(".txt")
+                || (lower.ends_with("_lz.bin") && self.packed_xml(path))
+                || self.is_data(path))
     }
 
     fn packed_xml(&self, path: &str) -> bool {
@@ -923,18 +1032,44 @@ impl TextProject {
     }
 
     /// The text of a plain file, its encoding, and whether it is packed.
-    pub fn plain(&self, path: &str) -> Result<(String, crate::plain::Encoding, bool), TextError> {
+    pub fn plain(&self, path: &str) -> Result<(String, Encoding, bool), TextError> {
         let (text, encoding, packed, _) = self.plain_raw(path)?;
         Ok((text, encoding, packed))
     }
 
-    /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst` or a packed file of XML is plain text.
-    fn plain_raw(
+    /// The course layout (KMP) at `path`, to change entry by entry.
+    pub fn course(&self, path: &str) -> Result<crate::course::edit::Edit, TextError> {
+        let (_, encoding, _, bytes) = self.plain_raw(path)?;
+        if encoding != Encoding::Course {
+            return Err(TextError::format("course layout", "this file is none"));
+        }
+        crate::course::edit::Edit::read(&bytes)
+    }
+
+    /// The course layout at `path` with the tables of `text` ([`crate::course::from_text`]).
+    pub fn course_with(
         &self,
         path: &str,
-    ) -> Result<(String, crate::plain::Encoding, bool, Vec<u8>), TextError> {
+        text: &str,
+    ) -> Result<crate::course::edit::Edit, TextError> {
+        let (_, _, _, bytes) = self.plain_raw(path)?;
+        crate::course::edit::Edit::read(&crate::course::from_text(&bytes, text)?)
+    }
+
+    /// `plain` and the unpacked bytes. Only a `.txt`, a `.rst`, a packed file of XML, a table or a
+    /// tree of parameters is plain text.
+    fn plain_raw(&self, path: &str) -> Result<(String, Encoding, bool, Vec<u8>), TextError> {
         let lower = path.to_ascii_lowercase();
-        if !(lower.ends_with(".txt") || lower.ends_with(".rst") || self.packed_xml(path)) {
+        let named = lower.ends_with(".txt") || lower.ends_with(".rst") || self.packed_xml(path);
+        if !named {
+            let bytes = Some(path)
+                .filter(|p| self.is_data(p))
+                .and_then(|p| self.read(p).ok());
+            if let Some((bytes, kind)) = bytes.and_then(|b| data_of(&b).map(|kind| (b, kind))) {
+                if let Some(text) = kind.text_of(&bytes) {
+                    return Ok((text?, kind, false, bytes));
+                }
+            }
             return Err(TextError::NotText(path.to_string()));
         }
         let raw = self.read(path)?;
@@ -951,7 +1086,7 @@ impl TextProject {
         let (text, mut encoding) = crate::plain::decode(&bytes)?;
         // ASCII reads as UTF-8 whatever it was meant as: the folder's other text files say
         if bytes.is_ascii() && lower.ends_with(".txt") && self.folder_is_shift_jis(path) {
-            encoding = crate::plain::Encoding::ShiftJis;
+            encoding = Encoding::ShiftJis;
         }
         Ok((text, encoding, packed, bytes))
     }
@@ -969,13 +1104,36 @@ impl TextProject {
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .ends_with(".txt")
-                && std::fs::read(e.path()).is_ok_and(|b| {
-                    matches!(
-                        crate::plain::decode(&b),
-                        Ok((_, crate::plain::Encoding::ShiftJis))
-                    )
-                })
+                && std::fs::read(e.path())
+                    .is_ok_and(|b| matches!(crate::plain::decode(&b), Ok((_, Encoding::ShiftJis))))
         })
+    }
+
+    /// Whether a plain file can hold `text`: an error when not, false when it already does.
+    pub fn check_plain(&self, path: &str, text: &str) -> Result<bool, TextError> {
+        let (now, encoding, _, old) = self.plain_raw(path)?;
+        Ok(now != text && crate::plain::encode_keeping(text, encoding, &now, &old)? != old)
+    }
+
+    /// What to know about writing `text`, which the file can hold: numbers that were whole and
+    /// become decimals.
+    pub fn plain_note(&self, path: &str, text: &str) -> Result<Option<String>, TextError> {
+        let (_, encoding, _, old) = self.plain_raw(path)?;
+        if encoding != Encoding::Tree {
+            return Ok(None);
+        }
+        let names: Vec<String> = (crate::byml::turned_decimal(&old, text)?.into_iter())
+            .map(|n| match n.is_empty() {
+                true => "the outermost list".to_string(),
+                false => n,
+            })
+            .collect();
+        Ok((!names.is_empty()).then(|| {
+            format!(
+                "Decimals now, where the file had whole numbers: {}",
+                names.join(", ")
+            )
+        }))
     }
 
     /// Writes a plain file's text, in its encoding, packed again if it was. False when nothing changes.
@@ -985,6 +1143,10 @@ impl TextProject {
             return Ok(false);
         }
         let bytes = crate::plain::encode_keeping(text, encoding, &now, &old)?;
+        // CSV with other separators may say the same
+        if bytes == old {
+            return Ok(false);
+        }
         let bytes = if packed {
             citrustool_texture::lz11::repack(&self.read(path)?, bytes)?
         } else {
@@ -1034,7 +1196,7 @@ impl TextProject {
         }
         let (container, member) = split_member(path);
         if member.is_some() {
-            self.romfs_of(path)?;
+            self.restorable(path)?;
             self.inside(&self.root.join(container), path)?;
             self.inside(&self.root.join(members::ORIGINALS).join(container), path)?;
             if members::is_member(&self.root, path) {
@@ -1050,7 +1212,7 @@ impl TextProject {
         }
         let backup = self.inside(&self.root.join(ORIGINALS).join(container), path)?;
         if !backup.is_file() {
-            self.romfs_of(path)?;
+            self.restorable(path)?;
             self.inside(&self.root.join(container), path)?;
             // the original another tool kept is the file's one original: it goes back whole
             let Some(other) = members::tool_original(&self.root, container)? else {
@@ -1059,15 +1221,10 @@ impl TextProject {
             members::put_back(&self.root, container, &other)?;
             return Ok(true);
         }
-        let Some(original) = self.original_bytes(path)? else {
-            return Ok(false);
-        };
-        let target = self.inside(&self.root.join(container), path)?;
-        write(&target, &original, true)?;
-        std::fs::remove_file(&backup).map_err(|source| TextError::Io {
-            path: backup,
-            source,
-        })?;
+        self.restorable(path)?;
+        self.inside(&self.root.join(container), path)?;
+        // as it was kept: a packed file goes back packed
+        members::put_back(&self.root, container, &backup)?;
         Ok(true)
     }
 

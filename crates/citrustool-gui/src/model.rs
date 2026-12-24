@@ -19,7 +19,8 @@ use citrustool_model::light;
 use citrustool_model::patch::{self, Edits};
 use citrustool_model::pose;
 use citrustool_model::project::{
-    AnimationIndex, AnimationInfo, FileCamera, LightSet, ModelProject, SceneKind, TextureIndex,
+    AnimationIndex, AnimationInfo, FileCamera, FileFog, LightSet, ModelProject, SceneKind,
+    TextureIndex,
 };
 use citrustool_model::render::{
     Background, Camera, Channel, Focus, Image, Projection, Settings, Shading, Textures, render,
@@ -161,9 +162,6 @@ impl Painter {
 /// Why nothing changes while an import waits.
 pub const PENDING: &str = "Save or let go of the mesh import first.";
 
-/// Why a BCH's texture transforms cannot be changed.
-pub const NO_MAPS: &str = "texture transforms: not read yet";
-
 /// Why a BCH other than 0x22 takes no visibility change: what its bits mean is proven for 0x22
 /// alone.
 pub const NO_VISIBILITY: &str = "visibility: not read yet";
@@ -290,14 +288,17 @@ pub struct Loaded {
     pub animations: Vec<Vec<AnimationInfo>>,
     pub light_sets: Vec<LightSet>,
     pub cameras: Vec<FileCamera>,
+    pub fogs: Vec<FileFog>,
     /// Textures found nowhere, each with the name most like it and a file holding that.
     pub similar: Vec<(String, String, String)>,
     /// How many shader programs the file holds.
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
-    /// ([`NO_MAPS`]) do not.
+    /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
-    /// A BCH whose material edits are not written (0x04): nothing changes ([`NO_MATERIALS`]).
+    /// Why nothing of a file of this kind changes ([`SceneKind::only_read`]).
+    pub only_read: Option<&'static str>,
+    /// No material changes ([`OpenModel::fixed`]): a BCH whose material edits are not written
+    /// (0x04), or a file that is only read.
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -526,6 +527,8 @@ pub struct OpenModel {
     pub cameras: Vec<FileCamera>,
     /// The file's camera in use, by its place in the list.
     pub file_camera: Option<usize>,
+    /// The fogs to choose from; the one in use is the settings'.
+    pub fogs: Vec<FileFog>,
     pub similar: Vec<(String, String, String)>,
     /// What the last picture was asked with, the chosen animation and its frame among it.
     pub asked: Option<PictureKey>,
@@ -549,10 +552,12 @@ pub struct OpenModel {
     /// textures and light tables read before is stale once it grows.
     pub reads: u64,
     pub shaders: usize,
-    /// A BCH: colours, visibility and meshes (0x22 grows) change, texture transforms
-    /// ([`NO_MAPS`]) do not.
+    /// A BCH: colours, texture transforms, visibility and meshes (0x22 grows) change.
     pub bch: bool,
-    /// A BCH whose material edits are not written (0x04): nothing changes ([`NO_MATERIALS`]).
+    /// Why nothing of a file of this kind changes ([`SceneKind::only_read`]).
+    pub only_read: Option<&'static str>,
+    /// No material changes ([`OpenModel::fixed`]): a BCH whose material edits are not written
+    /// (0x04), or a file that is only read.
     pub materials_unread: bool,
     /// A BCH whose visibility bits are not read: no mesh is shown or hidden
     /// ([`NO_VISIBILITY`]).
@@ -586,6 +591,18 @@ pub struct OpenModel {
 }
 
 impl OpenModel {
+    /// The fogs to choose from; one that is no longer among them clears.
+    fn take_fogs(&mut self, fogs: Vec<FileFog>) {
+        let in_use = self.settings.fog;
+        self.settings.fog = in_use.filter(|now| fogs.iter().any(|f| f.fog == *now));
+        self.fogs = fogs;
+    }
+
+    /// Why no material changes, where [`Self::materials_unread`] says so.
+    pub fn fixed(&self) -> &'static str {
+        self.only_read.unwrap_or(NO_MATERIALS)
+    }
+
     /// Chooses a part for the inspector and points the view at it: a bone (with the skeleton
     /// shown, where its mark is drawn) or a material; a mesh or nothing points at nothing.
     pub fn choose_part(&mut self, part: Option<Part>) {
@@ -837,7 +854,7 @@ fn load(
 ) -> Result<Loaded, ModelError> {
     // read once: the models, the sections and the bytes shown all come from the same bytes
     let bytes = models.read(path)?;
-    let list = citrustool_model::project::models_of(&bytes)?;
+    let list = models.models_in(path, &bytes)?;
     // the index outlives one file: the first model of a project pays for it
     let found = index.lock().ok().and_then(|i| i.clone());
     let found = found.unwrap_or_else(|| {
@@ -872,14 +889,20 @@ fn load(
     if list.len() > 1 {
         list.push(Model::joined(ALL_MODELS, &list));
     }
-    let animations: Vec<Vec<AnimationInfo>> =
-        list.iter().map(|m| known.for_model(m, path)).collect();
+    let near = models.animations_near(path);
+    if let Some(note) = near.note() {
+        list.iter_mut().for_each(|m| m.notes.push(note.clone()));
+    }
+    let animations: Vec<Vec<AnimationInfo>> = list
+        .iter()
+        .map(|m| known.for_model(m, path, &near))
+        .collect();
     let texture_files = list
         .iter()
         .map(|m| {
             let mut files: Vec<String> = Vec::new();
             for name in m.texture_names() {
-                for file in found.files(&name) {
+                for file in found.files(&name).iter().chain(near.texture_files(&name)) {
                     if file != path && !files.contains(file) {
                         files.push(file.clone());
                     }
@@ -892,19 +915,22 @@ fn load(
     let animation_files = animations_files(&animations, path);
     // a CGFX file: its shaders count in these bytes, as `shader_bytes` would give them; a BCH's
     // are not read yet
-    let bch = SceneKind::of(&bytes) == Some(SceneKind::Bch);
-    let materials_unread = bch
-        && (bytes.get(4) == Some(&0x04)
-            || list
-                .iter()
-                .any(|m| m.notes.iter().any(|n| n == "materials: not read yet")));
+    let kind = SceneKind::of(&bytes);
+    let bch = kind == Some(SceneKind::Bch);
+    let only_read = kind.and_then(SceneKind::only_read);
+    let materials_unread = only_read.is_some()
+        || bch
+            && (bytes.get(4) == Some(&0x04)
+                || list
+                    .iter()
+                    .any(|m| m.notes.iter().any(|n| n == "materials: not read yet")));
     let visibility_unread = bch && bytes.get(4) != Some(&0x22);
     let without_bit = if bch {
         citrustool_model::bch::meshes_without_bit(&bytes).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let shaders = if bch {
+    let shaders = if bch || only_read.is_some() {
         0
     } else {
         citrustool_model::shader::programs(&bytes).len()
@@ -916,11 +942,13 @@ fn load(
         models: list.into_iter().map(Arc::new).collect(),
         textures: Arc::new(textures),
         animations,
-        light_sets: known.light_sets(path),
-        cameras: known.cameras(path),
+        light_sets: known.light_sets(path, &near),
+        cameras: known.cameras(path, &near),
+        fogs: known.fogs(path, &near),
         similar,
         shaders,
         bch,
+        only_read,
         materials_unread,
         visibility_unread,
         without_bit,
@@ -963,6 +991,8 @@ fn holds(sections: &[citrustool_model::inspect::Section], head: &[u8]) -> Vec<St
                 DICTIONARIES.len()
             ),
             ("IMAG", _) => "texture data".into(),
+            // a list of another kind of file: its name says it
+            _ if sections.len() > 1 => String::new(),
             _ => "not a CGFX file this reads".into(),
         })
         .collect()
@@ -1116,9 +1146,11 @@ impl ModelPane {
             open.animations = loaded.animations;
             open.light_sets = loaded.light_sets;
             open.cameras = loaded.cameras;
+            open.take_fogs(loaded.fogs);
             open.similar = loaded.similar;
             open.shaders = loaded.shaders;
             open.bch = loaded.bch;
+            open.only_read = loaded.only_read;
             open.materials_unread = loaded.materials_unread;
             open.visibility_unread = loaded.visibility_unread;
             open.without_bit = loaded.without_bit;
@@ -1147,6 +1179,7 @@ impl ModelPane {
             } else {
                 self.choose_camera(None);
             }
+            self.leave_lights_not_there();
             self.choose_animation(again);
             if let Some(open) = self.open.as_mut()
                 && open.player.chosen.is_some()
@@ -1253,6 +1286,7 @@ impl ModelPane {
             file_light,
             cameras: loaded.cameras,
             file_camera: None,
+            fogs: Vec::new(),
             similar: loaded.similar,
             asked: None,
             picture: None,
@@ -1266,6 +1300,7 @@ impl ModelPane {
             reads: 0,
             shaders: loaded.shaders,
             bch: loaded.bch,
+            only_read: loaded.only_read,
             materials_unread: loaded.materials_unread,
             visibility_unread: loaded.visibility_unread,
             without_bit: loaded.without_bit,
@@ -1281,6 +1316,22 @@ impl ModelPane {
             skeleton_by_focus: false,
             shaded: Shading::Material,
         });
+        if let Some(open) = self.open.as_mut() {
+            open.take_fogs(loaded.fogs);
+        }
+        self.leave_lights_not_there();
+    }
+
+    /// Goes back to the viewer's own light when the file whose lights are on is not among those
+    /// to choose from: the list is that of the project and the model's own archive.
+    fn leave_lights_not_there(&mut self) {
+        let gone = self.open.as_ref().is_some_and(|open| {
+            (open.file_light.as_ref())
+                .is_some_and(|(file, _)| open.light_sets.iter().all(|s| s.file != *file))
+        });
+        if gone {
+            self.choose_lights(None);
+        }
     }
 
     /// Chooses another model of the file.
@@ -1383,6 +1434,10 @@ impl ModelPane {
             ));
             return;
         }
+        if let Some(why) = open.only_read {
+            open.status = Some(Status::Error(why.to_string()));
+            return;
+        }
         let options = open.import_options;
         let bch = open.bch;
         let result = gltf_in::read_file(file).and_then(|read| {
@@ -1447,7 +1502,11 @@ impl ModelPane {
         }
         let saved = self.models.save(&open.path, &pending.bytes);
         open.status = Some(match &saved {
-            Ok(()) => Status::Info(format!("Saved to {}", open.path)),
+            Ok(None) => Status::Info(format!("Saved to {}", open.path)),
+            Ok(Some(div)) => {
+                let note = citrustool_model::div::followed(div);
+                Status::Info(format!("Saved to {}. {note}", open.path))
+            }
             Err(e) => Status::Error(format!("Cannot save: {e}")),
         });
         if saved.is_ok() {
@@ -1474,7 +1533,7 @@ impl ModelPane {
             return;
         };
         if open.materials_unread {
-            open.status = Some(Status::Error(NO_MATERIALS.to_string()));
+            open.status = Some(Status::Error(open.fixed().to_string()));
             return;
         }
         if open.visibility_unread && !open.edits.shown.is_empty() {
@@ -2148,6 +2207,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_collision_file_is_viewed_and_not_changed() {
+        use citrustool_model::testing::{kcl_bytes, project};
+        let path = "0000/romfs/Boo.kcl";
+        let ground = kcl_bytes(true);
+        let dir = project(&std::collections::BTreeMap::from([(path, ground.clone())]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.models[0].meshes.len(), 3);
+        assert!(!open.bch && open.materials_unread && open.shaders == 0);
+        assert_eq!(open.sections[3].name, "Triangles");
+        assert_eq!(open.section_holds[3], "4");
+        let why = |pane: &ModelPane| match &pane.open.as_ref().unwrap().status {
+            Some(Status::Error(why)) => why.clone(),
+            _ => String::new(),
+        };
+        pane.save_edits(false);
+        assert_eq!(why(&pane), citrustool_model::kcl::ONLY_READ);
+        pane.open.as_mut().unwrap().status = None;
+        pane.start_import(&dir.path().join("any.glb"));
+        assert_eq!(why(&pane), citrustool_model::kcl::ONLY_READ);
+        assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), ground);
+    }
+
+    #[test]
+    fn a_model_of_the_later_pokemon_games_is_viewed_and_not_changed() {
+        use citrustool_model::testing::{gf_model, project};
+        let path = "0000/romfs/a.bin";
+        let dir = project(&std::collections::BTreeMap::from([(
+            path,
+            gf_model("Fs", "skin"),
+        )]));
+        let mut pane = ModelPane::open(dir.path()).unwrap();
+        pane.choose(path, false);
+        let open = pane.open.as_ref().unwrap();
+        assert_eq!(open.models[0].meshes.len(), 1);
+        assert!(!open.bch && open.materials_unread && open.shaders == 0);
+        let names: Vec<&str> = open.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["gfmodel", "material Skin", "mesh Body"]);
+        assert!(open.section_holds.iter().all(String::is_empty));
+        pane.save_edits(false);
+        let status = &pane.open.as_ref().unwrap().status;
+        let only = citrustool_model::gfmodel::ONLY_READ;
+        assert!(matches!(status, Some(Status::Error(why)) if why == only));
+    }
+
+    #[test]
     fn a_bch_takes_edits_and_an_import() {
         use citrustool_model::export::{Format, Options, files};
         use citrustool_model::testing::project;
@@ -2328,7 +2434,7 @@ pub(crate) mod tests {
         });
         let open = pane.open.as_ref().unwrap();
         assert!(
-            matches!(&open.status, Some(Status::Error(e)) if e.contains("texture transforms: not read yet")),
+            matches!(&open.status, Some(Status::Error(e)) if e.contains("its coordinate is not used")),
             "{:?}",
             open.status
         );

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 pub const CACHE: &str = ".citrus/farc-names.bin";
 /// The cache's magic and format version.
 const MAGIC: &[u8; 4] = b"CTFN";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The most names a set holds.
 pub const MAX_NAMES: usize = 1 << 20;
 /// The most bytes (UTF-8) a name in the set has.
@@ -93,9 +93,9 @@ impl FarcNames {
 /// some FUSE mounts) such a rewrite may go unseen until another change; the set then shows names
 /// of before. That only shows names: no address, change mark or write depends on them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Listed {
-    path: PathBuf,
-    len: u64,
+pub(super) struct Listed {
+    pub(super) path: PathBuf,
+    pub(super) len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
     inode: u64,
@@ -133,7 +133,7 @@ impl Listed {
 }
 
 /// The files under `root`, sorted, without `.citrus` folders and links.
-fn file_list(root: &Path) -> Vec<Listed> {
+pub(super) fn file_list(root: &Path) -> Vec<Listed> {
     LISTED.with(|c| c.set(c.get() + 1));
     let mut out = Vec::new();
     let mut todo = vec![root.to_path_buf()];
@@ -161,7 +161,7 @@ fn file_list(root: &Path) -> Vec<Listed> {
 }
 
 /// The key of a file list.
-fn key_of(files: &[Listed]) -> [u8; 32] {
+pub(super) fn key_of(files: &[Listed]) -> [u8; 32] {
     let mut h = Sha256::new();
     for f in files {
         let p = f.path.to_string_lossy();
@@ -191,7 +191,7 @@ fn with_base(name: &str, out: &mut Vec<String>) {
 }
 
 /// The names the file `path` (`len` bytes) holds as a named container: a FARC's (read whole as
-/// its table), or the members of a SARC, DARC, NARC, BG4 or RZPK told by its magic. Only tables
+/// its table), or the members of a SARC, DARC, NARC, BG4, RZPK or LCPK told by its magic. Only tables
 /// are read.
 fn container_names(path: &Path, len: u64, out: &mut Vec<String>) {
     let Ok(mut f) = File::open(path) else { return };
@@ -215,6 +215,7 @@ fn container_names(path: &Path, len: u64, out: &mut Vec<String>) {
         b"NARC" => Kind::Narc,
         b"BG4\0" => Kind::Bg4,
         b"RZPK" => Kind::Rzpk,
+        b"LCPK" => Kind::Lcpk,
         _ => return,
     };
     if let Ok(members) = container::list(kind, &mut f, len) {
@@ -271,11 +272,21 @@ pub fn collect(root: &Path) -> FarcNames {
 
 /// The cache bytes of `names` for `key`.
 fn encode(key: &[u8; 32], names: &FarcNames) -> Vec<u8> {
-    let mut b = MAGIC.to_vec();
-    b.extend(VERSION.to_le_bytes());
+    encode_list(MAGIC, VERSION, key, &names.names)
+}
+
+/// The bytes of a cache of names: its magic and version, the key it was made for, the names.
+pub(super) fn encode_list(
+    magic: &[u8; 4],
+    version: u32,
+    key: &[u8; 32],
+    names: &[String],
+) -> Vec<u8> {
+    let mut b = magic.to_vec();
+    b.extend(version.to_le_bytes());
     b.extend(key);
-    b.extend((names.names.len() as u32).to_le_bytes());
-    for n in &names.names {
+    b.extend((names.len() as u32).to_le_bytes());
+    for n in names {
         b.extend((n.len() as u16).to_le_bytes());
         b.extend(n.as_bytes());
     }
@@ -285,13 +296,23 @@ fn encode(key: &[u8; 32], names: &FarcNames) -> Vec<u8> {
 /// The names a cache `b` holds when it was made for `key` and reads in full: none for anything
 /// else.
 fn decode(b: &[u8], key: &[u8; 32]) -> Option<FarcNames> {
+    decode_list(MAGIC, VERSION, b, key).map(FarcNames::from_names)
+}
+
+/// The names in the bytes [`encode_list`] gave for the same magic, version and key.
+pub(super) fn decode_list(
+    magic: &[u8; 4],
+    version: u32,
+    b: &[u8],
+    key: &[u8; 32],
+) -> Option<Vec<String>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Option<&[u8]> {
         let s = b.get(at..at.checked_add(n)?)?;
         at += n;
         Some(s)
     };
-    if take(4)? != MAGIC || take(4)? != VERSION.to_le_bytes() || take(32)? != key {
+    if take(4)? != magic || take(4)? != version.to_le_bytes() || take(32)? != key {
         return None;
     }
     let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
@@ -307,12 +328,17 @@ fn decode(b: &[u8], key: &[u8; 32]) -> Option<FarcNames> {
         }
         names.push(std::str::from_utf8(take(n)?).ok()?.to_string());
     }
-    (take(1).is_none()).then(|| FarcNames::from_names(names))
+    (take(1).is_none()).then_some(names)
 }
 
 /// The cache of `root` read, when it is no larger than [`MAX_CACHE`] and no link.
 fn read_cache(root: &Path) -> Option<Vec<u8>> {
-    let path = root.join(CACHE);
+    read_cache_at(root, CACHE)
+}
+
+/// The name cache at `rel` in `root`, under the same bounds.
+pub(super) fn read_cache_at(root: &Path, rel: &str) -> Option<Vec<u8>> {
+    let path = root.join(rel);
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_CACHE {
         return None;

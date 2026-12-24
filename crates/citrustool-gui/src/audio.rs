@@ -13,6 +13,7 @@ use citrustool_audio::edit::{self, Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter, ImportReport};
 use citrustool_audio::inspect::{Levels, Section, StreamFacts};
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
+use citrustool_audio::score::Listing;
 use citrustool_audio::spectrum::Spectrogram;
 use citrustool_audio::wav::Audio;
 
@@ -168,6 +169,12 @@ pub struct OpenAudio {
     pub facts: Option<StreamFacts>,
     /// A stream's or a wave's sections, regions and first bytes (read with `facts`).
     pub file: Option<FileFacts>,
+    /// A video's pictures, one line for each of its streams.
+    pub pictures: Vec<String>,
+    /// A video's pictures as shown.
+    pub screening: Option<crate::video::Screening>,
+    /// Why a video's pictures cannot be shown.
+    pub no_pictures: Option<String>,
     /// The expert's "Snap to block": a loop start moved by hand lands on a block.
     pub snap: bool,
     /// The spectrogram of the selected item, running or done.
@@ -246,7 +253,25 @@ pub struct AudioPane {
     stream_users: Option<Arc<Mutex<Option<StreamUsers>>>>,
     /// How an item is decoded ([`AudioProject::pcm`]; tests put in their own).
     pub decoder: Decoder,
+    /// The sequence or bank last listed: its path, when it was changed, the listing.
+    score: Option<Score>,
+    /// A running [`AudioPane::export_midi`].
+    midi: Option<MidiRun>,
+    /// The sequence asked for last.
+    pub(crate) song: Option<crate::song::Song>,
+    /// Sequences left while they were worked out to be saved.
+    pub(crate) song_saves: Vec<crate::song::Song>,
+    /// What became of those: archive, sequence, what it said.
+    pub(crate) songs_left: Vec<(String, String, Status)>,
+    /// A running [`AudioPane::save_film`].
+    pub(crate) saving: Option<crate::video::SaveRun>,
 }
+
+type Score = (
+    String,
+    Option<std::time::SystemTime>,
+    Result<Listing, String>,
+);
 
 /// Decodes an item's samples as the file holds them now.
 pub type Decoder = fn(&AudioProject, &AudioItem) -> Result<Vec<Vec<i16>>, String>;
@@ -271,6 +296,12 @@ impl AudioPane {
             log_scale: true,
             stream_users: None,
             decoder: decode,
+            score: None,
+            midi: None,
+            song: None,
+            song_saves: Vec::new(),
+            songs_left: Vec::new(),
+            saving: None,
         })
     }
 
@@ -280,6 +311,24 @@ impl AudioPane {
         std::fs::metadata(self.project.join(file))
             .and_then(|m| m.modified())
             .ok()
+    }
+
+    /// The listing of the BCSEQ or BCBNK at `path`, read again when it changed on disk.
+    pub fn score(&mut self, path: &str) -> &Result<Listing, String> {
+        let stamp = self.stamp(path);
+        let kept = self
+            .score
+            .take()
+            .filter(|(p, s, _)| p == path && *s == stamp);
+        let score = kept.unwrap_or_else(|| {
+            let listing = self
+                .audio
+                .bytes(path)
+                .and_then(|b| citrustool_audio::score::of_file(&b))
+                .map_err(|e| e.to_string());
+            (path.to_string(), stamp, listing)
+        });
+        &self.score.insert(score).2
     }
 
     /// Shows the file at `path`, read again when it changed on disk.
@@ -293,6 +342,8 @@ impl AudioPane {
         {
             return;
         }
+        self.put_song_away();
+        self.song = None;
         let kept = self.open.take().filter(|o| o.path == path);
         // the file is read once for its items, facts, sections and tree
         match self.audio.read_items(path) {
@@ -306,6 +357,17 @@ impl AudioPane {
                     .as_deref()
                     .and_then(citrustool_audio::inspect::stream_facts);
                 let file = bytes.as_deref().map(FileFacts::of);
+                let pictures = (bytes.as_deref())
+                    .filter(|_| holder == Holder::Video)
+                    .and_then(|b| citrustool_audio::moflex::read(b).ok())
+                    .map_or_else(Vec::new, |m| m.pictures());
+                let film = (bytes.filter(|_| holder == Holder::Video))
+                    .map(citrustool_video::film::Film::read);
+                let (screening, no_pictures) = match film {
+                    Some(Ok(film)) => (Some(crate::video::Screening::new(film)), None),
+                    Some(Err(e)) => (None, Some(e.to_string())),
+                    None => (None, None),
+                };
                 let mut open = OpenAudio {
                     path: path.to_string(),
                     holder,
@@ -331,6 +393,9 @@ impl AudioPane {
                     source_wave: None,
                     facts,
                     file,
+                    pictures,
+                    screening,
+                    no_pictures,
                     snap: false,
                     spectrum: None,
                     played: None,
@@ -385,13 +450,13 @@ impl AudioPane {
         }
     }
 
-    /// Samples per block of the open stream, as its header says (`None` for anything else).
-    pub fn block_samples(&self) -> Option<u32> {
+    /// Samples between the places the open stream's loop may start at (`None` for anything else).
+    pub fn loop_step(&self) -> Option<u32> {
         self.open
             .as_ref()?
             .facts
             .as_ref()
-            .and_then(citrustool::front::audio::block_samples)
+            .and_then(citrustool::front::audio::loop_step)
     }
 
     /// Whether track `t` of the selected item is listened to.
@@ -427,7 +492,27 @@ impl AudioPane {
         } else {
             &[]
         };
-        citrustool_audio::edit::mix(pcm, tracks, &item.track_volumes, &chosen)
+        let mut mixed = citrustool_audio::edit::mix(pcm, tracks, &item.track_volumes, &chosen);
+        // the pictures of a video go on after its sound
+        let sound = mixed.first().map_or(0, Vec::len);
+        let long = self.with_pictures(sound, item.rate);
+        mixed.iter_mut().for_each(|c| c.resize(long, 0));
+        mixed
+    }
+
+    /// How many samples at `rate` the open file plays whose sound has `sound`: as many as the
+    /// pictures last, if it is a video.
+    pub fn with_pictures(&self, sound: usize, rate: u32) -> usize {
+        let screening = self.open.as_ref().and_then(|o| o.screening.as_ref());
+        let pictures = screening.map_or(0.0, |s| s.film.length() * f64::from(rate));
+        // a sound that is over ten minutes early is no mistake of seconds
+        let most = sound.saturating_add(600 * rate as usize);
+        sound.max((pictures.ceil() as usize).min(most))
+    }
+
+    /// Whether the selected item's samples cannot be decoded.
+    pub fn undecoded(&self) -> bool {
+        (self.open.as_ref()).is_some_and(|o| o.pcm_failed == Some(o.selected))
     }
 
     /// The selected item's samples now (decoded once).
@@ -748,6 +833,148 @@ impl AudioPane {
             Ok(()) => Status::Info(format!("Saved {} as {file}", item.name)),
             Err(err) => Status::Error(format!("Not saved: {err}")),
         });
+    }
+
+    /// Writes the sequence or bank `name` of the sound archive at `path`, or the sequence that is
+    /// the file at `path`, for other programs: a sequence as MIDI at `out`, and the SoundFont it
+    /// plays with beside it under the same name (one that is there already stays).
+    pub fn save_midi(&mut self, path: &str, name: Option<&str>, out: &std::path::Path) {
+        let shown = |p: &std::path::Path| {
+            p.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        };
+        let write = || -> Result<Vec<String>, String> {
+            let bytes = self.audio.bytes(path).map_err(|e| e.to_string())?;
+            let files = citrustool::front::audio::midi_files(&bytes, path, name, &[])
+                .map_err(|e| e.to_string())?;
+            let mut said = Vec::new();
+            for (n, f) in files.iter().enumerate() {
+                let to = match n {
+                    0 => out.to_path_buf(),
+                    _ => out.with_extension("sf2"),
+                };
+                let there = n > 0 && to.exists();
+                if there && std::fs::read(&to).ok().as_ref() != Some(&f.bytes) {
+                    said.push(format!("{} was there already and stays", shown(&to)));
+                    continue;
+                }
+                std::fs::write(&to, &f.bytes).map_err(|e| format!("{}: {e}", shown(&to)))?;
+                said.push(format!("Saved {}", shown(&to)));
+                said.extend(f.notes.iter().cloned());
+            }
+            Ok(said)
+        };
+        self.status = Some(match write() {
+            Ok(said) => Status::Info(said.join("; ")),
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+    }
+
+    /// Where [`AudioPane::export_midi`] writes.
+    pub fn midi_folder(&self) -> Option<PathBuf> {
+        let folder = self.file_folder()?;
+        let name = folder.file_name()?.to_string_lossy().into_owned();
+        Some(folder.with_file_name(format!("{name} MIDI")))
+    }
+
+    /// Writes all sequences of the open sound archive as MIDI, with their SoundFonts, to
+    /// [`AudioPane::midi_folder`]; a folder that is not empty is left alone. With `threads`, off
+    /// the UI thread; [`AudioPane::midi_runs`] says when it is done.
+    pub fn export_midi(&mut self, threads: bool) {
+        if self.midi.is_some() {
+            return;
+        }
+        let (Some(open), Some(out)) = (self.open.as_ref(), self.midi_folder()) else {
+            return;
+        };
+        if out.exists() && std::fs::read_dir(&out).is_ok_and(|mut d| d.next().is_some()) {
+            self.status = Some(Status::Error(format!(
+                "{} is not empty: move or delete it first",
+                out.display()
+            )));
+            return;
+        }
+        let run = MidiRun::default();
+        let (cancel, slot) = (run.cancel.clone(), run.slot.clone());
+        self.midi = Some(run);
+        self.status = None;
+        let (audio, path) = (self.audio.clone(), open.path.clone());
+        let work = move || {
+            let write = || {
+                let bytes = audio.bytes(&path)?;
+                citrustool::front::audio::midi_folder(&bytes, &out, &[], &cancel)
+            };
+            // a panic ends the run with an error rather than the view waiting
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+            let said = match done {
+                Ok(Ok(lines)) => {
+                    let mut text = lines[0].replacen("wrote", "Wrote", 1);
+                    if lines.len() > 1 {
+                        text.push_str(&format!(
+                            "; {} more, the first {}",
+                            lines.len() - 1,
+                            lines[1]
+                        ));
+                    }
+                    Status::Info(text)
+                }
+                Ok(Err(citrustool_audio::AudioError::Cancelled)) => {
+                    Status::Info("Stopped: no MIDI files were written".into())
+                }
+                Ok(Err(err)) => Status::Error(format!("Not exported: {err}")),
+                Err(_) => Status::Error("Not exported: the sequences could not be read".into()),
+            };
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(said);
+            }
+        };
+        if threads {
+            std::thread::spawn(work);
+        } else {
+            work();
+            self.midi_runs();
+        }
+    }
+
+    /// Whether an [`AudioPane::export_midi`] runs; one that is done leaves what it says in
+    /// [`AudioPane::status`].
+    pub fn midi_runs(&mut self) -> bool {
+        let Some(run) = &self.midi else {
+            return false;
+        };
+        let said = match run.slot.lock() {
+            Ok(mut s) => s.take(),
+            Err(_) => Some(Status::Error("Not exported".into())),
+        };
+        if said.is_none() {
+            return true;
+        }
+        self.status = said;
+        self.midi = None;
+        false
+    }
+
+    /// Whether an [`AudioPane::export_midi`] was running when last asked.
+    pub(crate) fn writes_midi(&self) -> bool {
+        self.midi.is_some()
+    }
+
+    /// An export that runs until its slot is filled.
+    #[cfg(test)]
+    pub(crate) fn midi_waiting(
+        &mut self,
+    ) -> (citrus_core::output::Cancel, Arc<Mutex<Option<Status>>>) {
+        let run = MidiRun::default();
+        let parts = (run.cancel.clone(), run.slot.clone());
+        self.midi = Some(run);
+        parts
+    }
+
+    /// Stops a running [`AudioPane::export_midi`] after the song it writes.
+    pub fn stop_midi(&mut self) {
+        if let Some(run) = &self.midi {
+            run.cancel.cancel();
+        }
     }
 
     /// Starts the spectrogram of the selected item, as the file holds it now, unless one ran or
@@ -1191,6 +1418,21 @@ pub type Samples = Arc<Vec<Vec<i16>>>;
 /// A spectrogram run's result: one spectrogram per channel, or why there is none.
 pub type Spectra = Result<Arc<Vec<Spectrogram>>, String>;
 
+/// An export of a sound archive's sequences; dropping it (the project closed) stops it between
+/// two songs.
+#[derive(Default)]
+struct MidiRun {
+    cancel: citrus_core::output::Cancel,
+    /// What it did, once it is done.
+    slot: Arc<Mutex<Option<Status>>>,
+}
+
+impl Drop for MidiRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// A spectrogram run on one item; dropping it (another item, another file, a write) cancels it
 /// between two frames.
 pub struct SpectrumRun {
@@ -1392,8 +1634,11 @@ impl GuiState {
         let project = self.text_project()?;
         if !self.audio_panes.iter().any(|t| t.project == project) {
             let pane = AudioPane::open(&project).ok()?;
-            while self.audio_panes.len() >= PANES {
-                self.audio_panes.remove(0);
+            // one that still saves something stays
+            while self.audio_panes.len() >= PANES
+                && let Some(i) = self.audio_panes.iter().position(|t| !t.saves())
+            {
+                self.audio_panes.remove(i);
             }
             self.audio_panes.push(pane);
         }

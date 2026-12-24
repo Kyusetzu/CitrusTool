@@ -31,6 +31,12 @@ pub fn bytes_needed(samples: usize) -> usize {
     samples / FRAME_SAMPLES * FRAME_BYTES + if rest > 0 { 1 + rest.div_ceil(2) } else { 0 }
 }
 
+/// The samples `bytes` bytes hold, the last frame cut or not.
+pub fn samples_in(bytes: usize) -> usize {
+    let rest = bytes % FRAME_BYTES;
+    bytes / FRAME_BYTES * FRAME_SAMPLES + rest.saturating_sub(1) * 2
+}
+
 /// `samples` samples from `frames`, starting with history `hist1`, `hist2`; missing frames
 /// decode as silence.
 pub fn decode(frames: &[u8], coefs: &Coefs, samples: usize, hist1: i16, hist2: i16) -> Vec<i16> {

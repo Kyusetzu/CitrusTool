@@ -92,7 +92,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// A path part safe on every system: letters, digits, `.`, `-` and `_`; the rest becomes `_`.
-fn safe(part: &str) -> String {
+pub(crate) fn safe(part: &str) -> String {
     let out: String = part
         .chars()
         .map(|c| {
@@ -196,7 +196,7 @@ pub fn export(
             return Err(AudioError::Cancelled);
         }
         let kind_wanted = match file.holder {
-            Holder::Stream | Holder::CriBank => filter.streams,
+            Holder::Stream | Holder::CriBank | Holder::Video => filter.streams,
             Holder::Archive
             | Holder::Banner
             | Holder::Wave
@@ -332,7 +332,9 @@ pub fn import(
     let mut report = ImportReport::default();
     type Change = (usize, AudioItem, crate::wav::Audio, String, Placement);
     let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
-    let mut items: BTreeMap<String, Result<Vec<AudioItem>, String>> = BTreeMap::new();
+    // each file's items, and why no new stream like it can be written, if it is one
+    type Read = (Vec<AudioItem>, Option<String>);
+    let mut items: BTreeMap<String, Result<Read, String>> = BTreeMap::new();
     for (k, record) in manifest.items.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(AudioError::Cancelled);
@@ -369,11 +371,18 @@ pub fn import(
             report.unchanged += 1;
             continue;
         }
-        let list = items
-            .entry(record.file.clone())
-            .or_insert_with(|| project.items(&record.file).map_err(|e| e.to_string()));
+        let list = items.entry(record.file.clone()).or_insert_with(|| {
+            let (holder, bytes, list) = project
+                .read_items(&record.file)
+                .map_err(|e| e.to_string())?;
+            Ok((list, holder.read_only(&bytes)))
+        });
         let item = match list {
-            Ok(list) => list
+            Ok((_, Some(why))) => {
+                report.refused.push((shown, why.clone()));
+                continue;
+            }
+            Ok((list, None)) => list
                 .iter()
                 .find(|i| match &record.wave {
                     Some(name) => i.wave.is_some() && &i.name == name,
@@ -624,6 +633,30 @@ mod tests {
         );
     }
 
+    /// A stream that is only read is refused by name, in the dry run too, and the rest goes in.
+    #[test]
+    fn a_stream_that_is_only_read_does_not_stop_an_import() {
+        let (dir, out, project) = exported();
+        let file = dir.path().join(STREAM);
+        let mut b = std::fs::read(&file).unwrap();
+        // it marks regions
+        b[0x10] = 4;
+        b[0x38..0x3A].copy_from_slice(&0x4003u16.to_le_bytes());
+        std::fs::write(&file, &b).unwrap();
+        let c = tone(4410, 44_100, 880.0, 8000.0);
+        for wav in ["stream/town.wav", "game/SE_WAVE/000.wav"] {
+            let to = out.path().join("0000/romfs/Sound").join(wav);
+            std::fs::write(&to, wav::write(44_100, std::slice::from_ref(&c), None)).unwrap();
+        }
+        for apply in [false, true] {
+            let r = import(&project, out.path(), apply, None, &Cancel::default()).unwrap();
+            assert_eq!((r.changes.len(), r.refused.len()), (1, 1), "{r:?}");
+            assert!(r.refused[0].0.ends_with("town.wav") && r.refused[0].1.contains("regions"));
+        }
+        assert!(project.changed(ARCHIVE));
+        assert_eq!(std::fs::read(&file).unwrap(), b);
+    }
+
     #[test]
     fn an_older_flac_beside_an_unchanged_wav_is_taken() {
         let (_dir, out, project) = exported();
@@ -718,5 +751,31 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(project.pcm(&item).unwrap()[2].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn a_wave_of_an_archive_with_loose_groups_is_refused_and_the_rest_written() {
+        let dir = sample();
+        let at = dir.path().join(ARCHIVE);
+        let mut b = std::fs::read(&at).unwrap();
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        std::fs::write(&at, &b).unwrap();
+        let project = AudioProject::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let none = &Cancel::default();
+        export(&project, &Filter::default(), out.path(), none).unwrap();
+        let new = |rel: &str, channels: usize| {
+            let t = vec![tone(4000, 32_728, 880.0, 8000.0); channels];
+            std::fs::write(out.path().join(rel), wav::write(32_728, &t, None)).unwrap();
+        };
+        new("0000/romfs/Sound/game/SE_WAVE/000.wav", 1);
+        new("0000/romfs/Sound/stream/town.wav", 2);
+        let dry = import(&project, out.path(), false, None, none).unwrap();
+        assert_eq!((dry.changes.len(), dry.refused.len()), (1, 1));
+        assert!(format!("{:?}", dry.refused).contains("loose group files"));
+        let done = import(&project, out.path(), true, None, none).unwrap();
+        assert_eq!(done.written, [STREAM]);
+        assert_eq!(std::fs::read(&at).unwrap(), b);
     }
 }

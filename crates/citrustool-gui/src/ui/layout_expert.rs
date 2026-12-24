@@ -239,7 +239,8 @@ fn picture(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout, max: egui::Vec2, s
     let Some(texture) = open.texture(ui.ctx()) else {
         return;
     };
-    let [w, h] = texture.size().map(|v| v as f32);
+    // the picture's own size: the texture may be thinned out
+    let [w, h] = open.picture_size().map(|v| v.max(1) as f32);
     let fit = (max.x / w).min(max.y / h).min(scale).max(0.01);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(w * fit, h * fit), egui::Sense::click());
@@ -1282,7 +1283,7 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane, height: f32) {
                     heading(ui, "Where used");
                     if file.uses.is_empty() {
                         ui.label(
-                            RichText::new("This archive holds no images.")
+                            RichText::new("No image of this archive is known.")
                                 .color(roles.on_surface_variant),
                         );
                     }
@@ -1444,8 +1445,12 @@ fn layout_facts(ui: &mut Ui, roles: &Roles, open: &mut OpenLayout) -> (bool, boo
                 });
             ui.label(format!("{name}, {facts}"));
             if ui
-                .small_button("Show")
+                .add_enabled(
+                    open.entry_of(&name).is_some(),
+                    egui::Button::new("Show").small(),
+                )
                 .on_hover_text("Show this image in the simple view's All images")
+                .on_disabled_hover_text(open.why_not_listed(&name))
                 .clicked()
             {
                 open.show_images = true;

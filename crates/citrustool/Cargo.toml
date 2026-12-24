@@ -18,6 +18,7 @@ citrustool-archive.workspace = true
 citrustool-text.workspace = true
 citrustool-texture.workspace = true
 citrustool-audio.workspace = true
+citrustool-video.workspace = true
 citrustool-model.workspace = true
 citrustool-h3d.workspace = true
 clap.workspace = true
@@ -37,6 +38,7 @@ citrustool-archive = { workspace = true, features = ["test-support"] }
 citrustool-text = { workspace = true, features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
 citrustool-audio = { workspace = true, features = ["test-support"] }
+citrustool-video = { workspace = true, features = ["test-support"] }
 citrustool-model = { workspace = true, features = ["test-support"] }
 citrustool-h3d = { workspace = true, features = ["test-support"] }
 # the stand-in 3DS (deliver::testing) for the CLI tests

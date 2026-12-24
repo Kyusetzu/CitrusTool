@@ -1,10 +1,13 @@
 //! Read-only views of a model file for the viewer's expert panes: the blocks and dictionaries of
 //! a CGFX file, which vertices a bone moves, and an animation's curves one channel at a time.
 
+use std::sync::Arc;
+
 use crate::anim::{Animation, Curve, Flags, Kind, Value};
 use crate::bin::Reader;
 use crate::cgfx::data_block;
 use crate::scene::Model;
+use crate::{gfmodel, kcl};
 
 /// A stretch of a file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +56,18 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     };
     let r = Reader::new(bytes);
     let Ok(data) = data_block(&r) else {
-        return whole();
+        if let Some(p) = kcl::places(bytes) {
+            return collision(p, bytes.len());
+        }
+        let gf = |(name, offset, size)| Section {
+            name,
+            offset,
+            size: Some(size),
+            count: None,
+            kinds: Vec::new(),
+        };
+        return gfmodel::places(bytes)
+            .map_or_else(whole, |list| list.into_iter().map(gf).collect());
     };
     // a size the file states, if it stays inside the file
     let within = |offset: usize, size: Option<u32>| {
@@ -107,6 +121,24 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         });
     }
     out
+}
+
+/// The lists of a collision file.
+fn collision(p: kcl::Places, len: usize) -> Vec<Section> {
+    let list = |name: &str, from: usize, to: usize, row: usize| Section {
+        name: name.into(),
+        offset: from,
+        size: Some(to.saturating_sub(from)),
+        count: (row > 0).then(|| to.saturating_sub(from) / row),
+        kinds: Vec::new(),
+    };
+    vec![
+        list("KCL header", 0, p.vertices, 0),
+        list("Vertices", p.vertices, p.normals, 12),
+        list("Normals", p.normals, p.prisms, 12),
+        list("Triangles", p.prisms, p.octree, 16),
+        list("Octree", p.octree, len, 0),
+    ]
 }
 
 /// The most kinds a dictionary's entries are named with: a file whose entries are all different
@@ -197,7 +229,7 @@ pub enum TrackCurve {
     /// One value per frame.
     Baked(Vec<f32>),
     /// The index into the names.
-    Texture(Curve, Vec<String>),
+    Texture(Curve, Arc<[String]>),
 }
 
 const XYZW: [&str; 4] = ["X", "Y", "Z", "W"];
@@ -290,9 +322,10 @@ pub fn tracks(animation: &Animation) -> Vec<Track> {
                 }
             }
             Value::Transform(t) => {
+                let turn = if t.half_axis { "half turn" } else { "rotate" };
                 for (word, axes) in [
                     ("scale", &t.scale),
-                    ("rotate", &t.rotation),
+                    (turn, &t.rotation),
                     ("translate", &t.translation),
                 ] {
                     for (axis, curve) in XYZW.iter().zip(axes) {
@@ -635,7 +668,7 @@ mod tests {
             .into_iter()
             .find(|t| t.channel == "map 1 texture")
             .unwrap();
-        assert!(matches!(held.curve, TrackCurve::Texture(_, names) if names == ["held"]));
+        assert!(matches!(held.curve, TrackCurve::Texture(_, names) if names[..] == ["held"]));
 
         let blink = tracks(find("blink"));
         let got: Vec<_> = blink

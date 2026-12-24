@@ -242,22 +242,146 @@ pub(super) fn big_texture(ui: &Ui, pane: &mut TexturePane) -> Option<egui::Textu
     open.big.as_ref().map(|(_, t)| t.clone())
 }
 
-/// The icon file in the Files view: its pictures, or its names on the HOME Menu.
+/// The icon file in the Files view: its pictures, its names on the HOME Menu, or its settings.
 pub(super) fn icon_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
-    let tabs = [(false, "Icon"), (true, "Names")];
+    use crate::texture::IconTab;
+    let tabs = [
+        (IconTab::Pictures, "Icon"),
+        (IconTab::Names, "Names"),
+        (IconTab::Settings, "Details"),
+    ];
     let t = crate::look::of(ui);
-    widgets::segmented(ui, &t, &tabs, &mut state.icon_names);
+    let before = state.icon_tab;
+    widgets::segmented(ui, &t, &tabs, &mut state.icon_tab);
     ui.add_space(4.0);
-    if !state.icon_names {
+    let tab = state.icon_tab;
+    if tab == IconTab::Pictures {
         return self::pane(ui, roles, state, path);
     }
     let Some(pane) = state.texture_pane() else {
         return false;
     };
-    super::at_least(ui, "icon-names", egui::vec2(260.0, 400.0), |ui| {
-        names_fields(ui, roles, pane, path);
-    });
+    // the last line belongs to the tab it was written on
+    if let Some(names) = pane.names.as_mut().filter(|_| tab != before) {
+        names.status = None;
+    }
+    if tab == IconTab::Names {
+        super::at_least(ui, "icon-names", egui::vec2(260.0, 400.0), |ui| {
+            names_fields(ui, roles, pane, path);
+        });
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("icon-settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| settings_fields(ui, roles, pane, path));
+    }
     true
+}
+
+/// The icon file's regions, age ratings and switches, and Save settings.
+fn settings_fields(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str) {
+    use citrustool_texture::smdh::{BOARDS, EVERY_REGION, FLAGS_KNOWN, REGIONS};
+    let t = crate::look::of(ui);
+    let Some(names) = pane.names(path) else {
+        ui.label(RichText::new("These details cannot be read.").color(roles.warning));
+        return;
+    };
+    let s = &mut names.settings;
+    super::texture_expert::heading(ui, "Starts in");
+    let mut every = s.regions == EVERY_REGION;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(widgets::filter_chip(&t, "Everywhere", every))
+            .clicked()
+        {
+            every = !every;
+            // taking "everywhere" back leaves every region marked, to take some away
+            let all = REGIONS.iter().fold(0, |bits, r| bits | r.0);
+            s.regions = if every { EVERY_REGION } else { all };
+        }
+        for (bit, name) in REGIONS {
+            let on = !every && s.regions & bit != 0;
+            if ui.add(widgets::filter_chip(&t, name, on)).clicked() {
+                s.regions = if every { bit } else { s.regions ^ bit };
+                every = false;
+            }
+        }
+    });
+    if s.regions == 0 {
+        ui.label(RichText::new("No region: the title starts on no console.").color(roles.warning));
+    }
+    ui.add_space(8.0);
+    super::texture_expert::heading(ui, "Switches");
+    for f in FLAGS_KNOWN {
+        let mut on = s.flags & f.bit != 0;
+        if widgets::switch(ui, &t, &mut on, f.label).changed() {
+            s.flags ^= f.bit;
+        }
+    }
+    let rest = FLAGS_KNOWN.iter().fold(s.flags, |bits, f| bits & !f.bit);
+    if rest != 0 {
+        let line = format!("Also set, not named: {rest:#x}. It stays as it is.");
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
+    }
+    ui.add_space(8.0);
+    super::texture_expert::heading(ui, "Age ratings");
+    for (at, board, place) in BOARDS {
+        super::editor::field_row(ui, |ui| {
+            let id = format!("icon-rating-{board}");
+            let now = rating_words(s.ratings[at]);
+            let field = widgets::select(ui, &t, &id, &now, 140.0, |ui| {
+                let ages = [3, 4, 6, 7, 10, 12, 13, 15, 16, 17, 18].map(|a| 0x80 | a);
+                for v in [0, 0x80, 0xC0].into_iter().chain(ages) {
+                    ui.selectable_value(&mut s.ratings[at], v, rating_words(v));
+                }
+            });
+            let label = ui.label(format!("{board} ({place})"));
+            field.labelled_by(label.id);
+        });
+    }
+    ui.add_space(8.0);
+    let (major, minor) = s.eula;
+    let mut facts = format!("User agreement version {major}.{minor}");
+    if s.streetpass != 0 {
+        facts.push_str(&format!(", StreetPass ID {:#x}", s.streetpass));
+    }
+    ui.label(RichText::new(facts).color(roles.on_surface_variant));
+    let unsaved = names.settings != names.settings_saved;
+    let save = ui
+        .add_enabled(
+            unsaved,
+            widgets::filled(&t, "Save details").icon(Icon::Save),
+        )
+        .on_hover_text("Write them into the icon file; its original is kept")
+        .clicked();
+    if save {
+        pane.save_icon_settings();
+    }
+    names_status(ui, roles, pane);
+}
+
+/// A rating in words, for its field.
+fn rating_words(v: u8) -> String {
+    match v {
+        0 => "Not rated".into(),
+        0x80 => "All ages".into(),
+        0xC0 => "Pending".into(),
+        0x81..=0x9F => format!("From {}", v & 0x1F),
+        other => format!("{other:#04x}"),
+    }
+}
+
+/// What the last save of the icon file said.
+fn names_status(ui: &mut Ui, roles: &Roles, pane: &TexturePane) {
+    match pane.names.as_ref().and_then(|n| n.status.as_ref()) {
+        Some(Status::Info(line)) => {
+            ui.label(RichText::new(line).color(roles.on_surface_variant));
+        }
+        Some(Status::Error(line)) => {
+            ui.label(RichText::new(line).color(roles.warning));
+        }
+        None => {}
+    }
 }
 
 /// The icon's names in one language, and Save names.
@@ -294,7 +418,6 @@ fn names_fields(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str) 
         .labelled_by(name.id);
     }
     let unsaved = names.titles != names.saved;
-    let status = names.status.clone();
     let mut save = false;
     ui.horizontal(|ui| {
         if ui
@@ -308,15 +431,7 @@ fn names_fields(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str) 
     if save {
         pane.save_names();
     }
-    match pane.names.as_ref().and(status.as_ref()) {
-        Some(Status::Info(line)) => {
-            ui.label(RichText::new(line).color(roles.on_surface_variant));
-        }
-        Some(Status::Error(line)) => {
-            ui.label(RichText::new(line).color(roles.warning));
-        }
-        None => {}
-    }
+    names_status(ui, roles, pane);
 }
 
 /// The texture file's basic view in the Files view's right column. Returns false when the pane
@@ -379,9 +494,9 @@ fn pane_body(
     t: &crate::look::Tokens,
 ) {
     // above the sheets, of which a font may have a hundred
-    if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
+    if let Some(font) = holder.filter(|h| h.is_font()) {
         super::section_card(ui, t.roles.surface_container, |ui| {
-            font_section(ui, roles, pane, path);
+            font_section(ui, roles, pane, path, !font.is_archive_font());
         });
         ui.add_space(6.0);
     }
@@ -493,7 +608,7 @@ fn pane_body(
         }
         if let Some((_, texture)) = open.pane_big.clone() {
             // a font's characters follow, and have to stay on screen
-            let height = if matches!(holder, Some(Holder::Font | Holder::PackedFont)) {
+            let height = if holder.is_some_and(Holder::is_font) {
                 128.0
             } else {
                 320.0
@@ -545,6 +660,8 @@ pub(super) fn image_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path:
         Some(
             Holder::Font
                 | Holder::PackedFont
+                | Holder::ArchiveFont
+                | Holder::PackedArchiveFont
                 | Holder::Icon
                 | Holder::PackedIcon
                 | Holder::Ptcl
@@ -1059,9 +1176,14 @@ fn width_field<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut N)
 }
 
 /// A font's characters: finding one, its widths, adding one.
-fn font_section(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str) {
+/// `writable` is false for an archive font, which is only shown.
+fn font_section(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str, writable: bool) {
     let t = crate::look::of(ui);
     ui.label(RichText::new("Characters").family(FontFamily::Name(MEDIUM.into())));
+    if !writable {
+        let line = "An archive font (BCFNA): it can be looked at and exported, not changed.";
+        ui.label(RichText::new(line).color(roles.on_surface_variant));
+    }
     super::editor::field_row(ui, |ui| {
         let name = ui.label("Character");
         let typed = ui
@@ -1079,17 +1201,22 @@ fn font_section(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, path: &str) 
     if let Some((glyph, widths)) = pane.font_widths.as_mut() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Glyph {glyph}")).color(roles.on_surface_variant));
-            width_field(ui, "Left", &mut widths.left);
-            width_field(ui, "Width", &mut widths.glyph);
-            width_field(ui, "Advance", &mut widths.advance);
+            ui.add_enabled_ui(writable, |ui| {
+                width_field(ui, "Left", &mut widths.left);
+                width_field(ui, "Width", &mut widths.glyph);
+                width_field(ui, "Advance", &mut widths.advance);
+            });
         });
-        if ui
-            .add(widgets::tonal(&t, "Save widths").icon(Icon::Save))
-            .on_hover_text("Write them into the font; its original is kept")
-            .clicked()
+        if writable
+            && ui
+                .add(widgets::tonal(&t, "Save widths").icon(Icon::Save))
+                .on_hover_text("Write them into the font; its original is kept")
+                .clicked()
         {
             save = true;
         }
+    } else if !writable && !pane.font_char.is_empty() {
+        ui.label(RichText::new("This font lacks the character.").color(roles.on_surface_variant));
     } else if !pane.font_char.is_empty()
         && ui
             .add(widgets::tonal(&t, "Add from PNG…").icon(Icon::Add))
@@ -1135,6 +1262,8 @@ pub(super) fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
         .is_some_and(|(checked, _)| Some(checked) == path.as_ref());
     let mut job = None;
     let t = crate::look::of(ui);
+    let holder = pane.open.as_ref().and_then(|o| o.holder);
+    let writable = !holder.is_some_and(Holder::is_archive_font);
     ui.horizontal_wrapped(|ui| {
         if ui
             .add(widgets::tonal(&t, "Export"))
@@ -1146,12 +1275,13 @@ pub(super) fn transfer(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
         {
             job = Some(0);
         }
-        if ui
-            .add(widgets::tonal(&t, "Import"))
-            .on_hover_text(format!(
-                "Check which edited PNGs in {folder} replace a texture; Apply writes them"
-            ))
-            .clicked()
+        if writable
+            && ui
+                .add(widgets::tonal(&t, "Import"))
+                .on_hover_text(format!(
+                    "Check which edited PNGs in {folder} replace a texture; Apply writes them"
+                ))
+                .clicked()
         {
             job = Some(1);
         }
@@ -1823,8 +1953,10 @@ pub(super) mod tests {
             };
             h.state_mut().open_files(Some(ICON.into()));
             save(&mut h, "icon");
-            h.state_mut().icon_names = true;
+            h.state_mut().icon_tab = crate::texture::IconTab::Names;
             save(&mut h, "icon-names");
+            h.state_mut().icon_tab = crate::texture::IconTab::Settings;
+            save(&mut h, "icon-settings");
             h.state_mut().open_files(Some(FONT.into()));
             h.run_steps(8);
             let pane = h.state_mut().texture_pane().unwrap();
@@ -2045,6 +2177,50 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_icon_files_settings_change_and_are_saved() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let icon = project.join("0000/exefs/icon.bin");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        let mut bytes = citrustool_texture::testing::smdh_bytes();
+        bytes[0x2018] = 1;
+        bytes[0x2029] = 2;
+        std::fs::write(&icon, &bytes).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("icon.bin").click();
+        h.run();
+        h.get_by_label("Details").click();
+        h.run();
+        h.get_by_label("Also set, not named: 0x200. It stays as it is.");
+        h.get_by_label("Europe").click();
+        h.run();
+        h.get_by_label("Shown on the HOME Menu").click();
+        h.run();
+        assert!(h.state().unsaved_names().is_some());
+        assert_eq!(std::fs::read(&icon).unwrap(), bytes, "not before saving");
+        h.state_mut().texture_panes[0].save_icon_settings();
+        h.run();
+        let now = citrustool_texture::smdh::settings(&std::fs::read(&icon).unwrap()).unwrap();
+        assert_eq!((now.regions, now.flags), (5, 0x201));
+        assert!(h.state().unsaved_names().is_none());
+        h.get_by_label("Everywhere").click();
+        h.run();
+        let settings = |h: &egui_kittest::Harness<'static, crate::state::GuiState>| {
+            h.state().texture_panes[0].names.as_ref().unwrap().settings
+        };
+        let every = citrustool_texture::smdh::EVERY_REGION;
+        assert_eq!(settings(&h).regions, every);
+        h.get_by_label("Korea").click();
+        h.run();
+        assert_eq!(settings(&h).regions, 0x20);
+        h.get_by_label("Korea").click();
+        h.run();
+        h.get_by_label("No region: the title starts on no console.");
+    }
+
+    #[test]
     fn picking_another_thumbnail_clears_the_last_line() {
         let f = fixture();
         let project = f.dir.path().join("project");
@@ -2141,5 +2317,97 @@ pub(super) mod tests {
             pane.font_status,
             Some(crate::state::Status::Info(_))
         ));
+    }
+
+    const ICON: &str = "0000/exefs/icon.bin";
+
+    /// The Details tab of an icon file for Japan alone.
+    fn icon_details() -> (
+        Fixture,
+        std::path::PathBuf,
+        Vec<u8>,
+        egui_kittest::Harness<'static, crate::state::GuiState>,
+    ) {
+        let f = fixture();
+        let icon = f.dir.path().join("project").join(ICON);
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        let mut bytes = citrustool_texture::testing::smdh_bytes();
+        bytes[0x2018] = 1;
+        std::fs::write(&icon, &bytes).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        for label in ["Files (F)", "icon.bin", "Details"] {
+            h.get_by_label(label).click();
+            h.run();
+        }
+        (f, icon, bytes, h)
+    }
+
+    #[test]
+    fn an_undone_icon_setting_stays_undone() {
+        let (f, icon, bytes, mut h) = icon_details();
+        h.get_by_label("Europe").click();
+        h.run();
+        let project = f.dir.path().join("project");
+        assert_eq!(h.state().unsaved_in_archive(&project, ICON), [ICON]);
+        h.state_mut().texture_panes[0].save_icon_settings();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert_eq!(std::fs::read(&icon).unwrap()[0x2018], 5);
+        h.state_mut().ask_undo(ICON);
+        h.state_mut().confirm_undo();
+        h.run();
+        h.state_mut().tick();
+        h.run();
+        assert_eq!(std::fs::read(&icon).unwrap(), bytes, "undone");
+        h.get_by_label("Shown on the HOME Menu").click();
+        h.run();
+        h.state_mut().texture_panes[0].save_icon_settings();
+        let now = std::fs::read(&icon).unwrap();
+        assert_eq!((now[0x2018], now[0x2028]), (1, 1), "regions, switches");
+    }
+
+    #[test]
+    fn an_icon_setting_from_outside_is_kept() {
+        let (f, icon, _, mut h) = icon_details();
+        // the command line changes a rating while the window is open
+        let project = f.dir.path().join("project");
+        let p = citrustool_texture::project::TextureProject::open(&project).unwrap();
+        let mut s = p.icon_settings(ICON).unwrap();
+        s.ratings[1] = 0x8A;
+        p.save_icon_settings(ICON, &s).unwrap();
+        h.run();
+        h.get_by_label("Shown on the HOME Menu").click();
+        h.run();
+        h.state_mut().texture_panes[0].save_icon_settings();
+        let now = std::fs::read(&icon).unwrap();
+        assert_eq!((now[0x2009], now[0x2028]), (0x8A, 1), "ESRB, switches");
+        let shown = h.state().texture_panes[0].names.as_ref().unwrap();
+        assert_eq!(shown.settings.ratings[1], 0x8A);
+        assert!(!shown.unsaved());
+    }
+
+    #[test]
+    fn an_archive_font_offers_no_writing() {
+        let f = fixture();
+        let font = f.dir.path().join("project/0000/romfs/font/f.bcfna");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        let plain = citrustool_texture::testing::font_bytes(0x41);
+        let archive = citrustool_texture::testing::archive_font_bytes(&plain);
+        std::fs::write(&font, archive).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("f.bcfna").click();
+        h.run();
+        h.get_by_label_contains("An archive font (BCFNA)");
+        assert_eq!(h.query_all_by_label("Import").count(), 0);
+        open_expert(&mut h);
+        h.get_by_label("Format and sizes").click();
+        h.run();
+        assert_eq!(h.query_all_by_label("Replace with a PNG").count(), 0);
+        h.state_mut().texture_panes[0].tab = crate::texture::ImageTab::File;
+        h.run();
+        h.get_by_label_contains("the bytes of the BCFNT it unpacks to");
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod audio;
+pub mod course;
 pub mod icon;
 pub mod icons;
 pub mod layout;
@@ -10,12 +11,14 @@ pub mod look;
 pub mod model;
 pub mod player;
 pub mod scheme;
+pub mod song;
 pub mod sound_tree;
 pub mod state;
 pub mod text;
 pub mod texture;
 pub mod theme;
 pub mod ui;
+pub mod video;
 pub mod widgets;
 
 /// The eframe application: the state, advanced in `logic` (which eframe also runs while the

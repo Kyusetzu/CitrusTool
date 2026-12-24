@@ -79,16 +79,17 @@ command line previews what it would do until you add `--apply`.
 | Tool | Reads and changes | On the command line |
 |---|---|---|
 | CitrusTool-Text | MSBT and UMSBT, Game Freak text (Pokémon, Gen 6/7), also inside archives: messages, tags, search, length limits, CSV out and in | `citrustool text` |
-| CitrusTool-Texture | CGFX, BCH, BCLIM/BFLIM and archive images, packed or not: PNG out and in, every mip level and cube face. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
-| CitrusTool-Audio | BCSTM, BCSAR, and CRI audio (HCA, ADX, AWB, ACB): listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop | `citrustool audio` |
-| CitrusTool-Model | CGFX and BCH models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours, meshes and animation keys back in | `citrustool model` |
-| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK and more, nested and packed (LZ10/LZ11, Yaz0, BLZ, CRILAYLA, …): browse, read and write entries in place | `citrustool archive` |
+| CitrusTool-Texture | CGFX, BCH, BCLIM/BFLIM, CTPK, Pokémon and archive images, packed or not: PNG out and in, every mip level and cube face. Layouts: the game's menu screens drawn and played, panes and colours changed in place | `citrustool texture`, `citrustool texture layout` |
+| CitrusTool-Audio | BCSTM, BCSAR, and CRI audio (HCA, ADX, AWB, ACB): listen, WAV out, WAV, FLAC, OGG or MP3 in, trim, loop. Sequences: play them with their instruments, out as WAV, MIDI and SoundFont | `citrustool audio` |
+| CitrusTool-Video | MOFLEX videos, in 3D and for two screens too: watch, out as AVI, PNG pictures and WAV sound | `citrustool video` |
+| CitrusTool-Model | CGFX and BCH models with skeleton, materials and animations: a 3D view, exports for 15 editors, colours, meshes and animation keys back in. The models of Pokémon Sun to Ultra Moon and the collision (KCL) of Mario Kart 7 and Super Mario 3D Land: view and export | `citrustool model` |
+| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK and more, nested and packed (LZ10/LZ11, Yaz0, BLZ, CRILAYLA, …): browse, read and write entries in place | `citrustool archive` |
 
 The title's icon, names and banner go through these tools too: names in Text, images in Texture, the
 banner's model in Model and its sound in Audio. So do conversation flows (Text), fonts and particle images
 (Texture), shaders and emitters (Model); code modules (CRO) go to Ghidra as ELF. Plain text files, packed XML and
-speech rule sets open in Text (Shift_JIS kept), Animal Crossing's patterns in Texture with the game's own colours.
-Everything else, such as the games' parameter files, opens in the hex editor (`citrustool hex`), with the same
+speech rule sets open in Text (Shift_JIS kept), Mario Kart 7's parameter tables, object list and course layouts (KMP) too, as tables (a course layout also as a map with points to drag), and the parameters (BYML) of Super Mario 3D Land and Super Mario Maker, as YAML; Animal Crossing's patterns in Texture with the game's own colours.
+Everything else, such as other games' parameter files, opens in the hex editor (`citrustool hex`), with the same
 original and restore.
 
 ## Supported files
@@ -99,11 +100,12 @@ puts back, is in **[docs/formats.md](docs/formats.md)**.
 | Area | Formats |
 |---|---|
 | Titles | CIA, CCI (`.3ds`), NCCH (`.cxi`, `.cfa`), ExeFS, RomFS, FIRM, CRR; unpack and build back |
-| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK; LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
-| Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text; CSV out and in |
-| Textures | CGFX, BCH, BCLIM, BFLIM, BCFNT, layouts (BCLYT, BCLAN); PNG out and in |
-| Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in |
-| Models | CGFX and BCH models and animations; glTF, FBX, COLLADA, OBJ and more out, glTF in |
+| Archives | GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, GF model packs, 2D bundles (Super Mario Maker); LZ10/LZ11, Yaz0, BLZ, CX LH, CRILAYLA |
+| Text | MSBT, UMSBT, Game Freak text (Pokémon Gen 6/7), plain text, Mario Kart 7 tables and courses (KMP), BYML parameters; CSV and YAML out and in |
+| Textures | CGFX, BCH, BCLIM, BFLIM, CTPK, GF textures (Pokémon Gen 7), BCFNT, BCFNA (read only), layouts (BCLYT, BCLAN); PNG out and in |
+| Audio | BCSTM, BCWAV, BCWAR, BCSAR, CRI HCA/ADX/AWB/ACB; WAV out, WAV/FLAC/OGG/MP3 in; BCSEQ and BCBNK: played inside a BCSAR, out as WAV, MIDI and SoundFont (SF2) |
+| Video | MOFLEX: played with its sound; AVI, PNG and WAV out |
+| Models | CGFX and BCH models and animations, the models of Pokémon Sun to Ultra Moon (view and export), the motions of Pokémon X to Ultra Moon; glTF, FBX, COLLADA, OBJ and more out, glTF in; KCL collision (view and export) |
 | Code | Game code and CRO modules as ARM ELF for Ghidra; homebrew ELF to CIA |
 
 Anything else opens in the hex editor. Missing a file type? Ask for it with the

@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::edit::{self, Edit, Layout, Prepared};
+use crate::loose::{self, Loose};
 use crate::wav::{self, Audio};
-use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav};
+use crate::{AudioError, acb, awb, cri, csar, cstm, cwar, cwav, golf, moflex};
 use citrustool_archive::members;
 use citrustool_texture::cbmd;
 
@@ -39,6 +40,8 @@ pub enum Holder {
     CriBank,
     /// A CRI cue sheet (ACB) in a container that keeps waves of its own.
     CriCue,
+    /// A video (MOFLEX): its sound, which is only read.
+    Video,
 }
 
 impl Holder {
@@ -51,10 +54,32 @@ impl Holder {
             b"CWAR" => Some(Holder::WaveArchive),
             b"CSTM" => Some(Holder::Stream),
             b"CSAR" => Some(Holder::Archive),
+            _ if golf::is(head) => Some(Holder::Stream),
+            _ if moflex::is(head) => Some(Holder::Video),
+            _ => None,
+        }
+    }
+
+    /// Why the file `bytes` can only be played and saved, not changed; None when it can.
+    pub fn read_only(self, bytes: &[u8]) -> Option<String> {
+        match self {
+            Holder::Stream => cstm::writable(bytes).err().map(|e| e.to_string()),
+            Holder::Video => Some(VIDEO_ONLY_READ.into()),
+            Holder::Archive => csar::read(bytes)
+                .ok()
+                .filter(csar::Archive::cut)
+                .map(|_| LOOSE_ONLY_READ.into()),
             _ => None,
         }
     }
 }
+
+/// Said where a wave of an archive whose loose groups are not there would be replaced.
+pub const LOOSE_ONLY_READ: &str =
+    "a sound archive without the loose group files it goes on in is only read, not changed";
+
+/// Said where a video's sound would be replaced.
+pub const VIDEO_ONLY_READ: &str = "the sound of a video cannot be replaced yet";
 
 /// What an import replaces in a stream with several tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,6 +238,12 @@ impl AudioItem {
         parts
     }
 
+    /// Whether its samples can be decoded: not a video's sound in a codec no game seen has.
+    pub fn plays(&self) -> bool {
+        self.codec
+            .is_none_or(|c| c != moflex::Codec::Other(0).name())
+    }
+
     /// The channel layout an import is converted to.
     pub fn layout(&self) -> Layout {
         Layout {
@@ -336,7 +367,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
 
 fn head(path: &Path) -> Vec<u8> {
     use std::io::Read;
-    let mut buf = [0u8; 4];
+    let mut buf = [0u8; 16];
     std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut buf))
         .map_or_else(|_| Vec::new(), |n| buf[..n].to_vec())
@@ -358,6 +389,7 @@ fn member_holder(bytes: &[u8]) -> Option<Holder> {
         Some(b"CWAR") => "member.bcwar",
         Some(b"CSTM") => "member.bcstm",
         Some(b"CSAR") => "member.bcsar",
+        _ if golf::is(bytes) || moflex::is(bytes) => "member",
         _ => "",
     };
     Holder::of(name, bytes)
@@ -464,8 +496,187 @@ impl AudioProject {
         }));
     }
 
-    /// Whether the file at `path` was changed since unpacking (its original is kept).
+    /// The bytes of the RomFS file `path` in the project or, with `original`, as unpacked.
+    fn state(&self, path: &str, original: bool) -> Result<Vec<u8>, AudioError> {
+        let kept = if original { self.kept(path)? } else { None };
+        let full = match &kept {
+            Some(backup) => self.inside(backup, path)?,
+            None => self.checked_path(path)?,
+        };
+        read_bounded(&full)
+    }
+
+    /// Where the original of the file `path` is kept: this tool's own, else the one another tool
+    /// keeps.
+    fn kept(&self, path: &str) -> Result<Option<PathBuf>, AudioError> {
+        let own = self.root.join(ORIGINALS).join(path);
+        if own.is_file() {
+            return Ok(Some(own));
+        }
+        Ok(members::tool_original(&self.root, path)?)
+    }
+
+    /// The loose groups of the cut archive `bytes` at `path`, each with its file: the one named for
+    /// the group in the archive's folder or in a folder right below it.
+    fn loose_groups(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<Vec<(Loose, Option<String>)>, AudioError> {
+        let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
+        let mut files: HashMap<String, String> = HashMap::new();
+        let mut look = |folder: &str, below: &mut Vec<String>| {
+            let Ok(entries) = std::fs::read_dir(self.root.join(folder)) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let at = format!("{folder}/{name}");
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => below.push(at),
+                    Ok(t) if t.is_file() => {
+                        if let Some(group) = name.strip_suffix(&format!(".{}", loose::EXTENSION)) {
+                            files.entry(group.to_string()).or_insert(at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let mut below = Vec::new();
+        look(folder, &mut below);
+        below.sort();
+        for folder in below {
+            look(&folder, &mut Vec::new());
+        }
+        let groups = loose::groups(&csar::read(bytes)?);
+        Ok(groups
+            .into_iter()
+            .map(|g| {
+                let file = files.get(&g.name).cloned();
+                (g, file)
+            })
+            .collect())
+    }
+
+    /// `bytes` of the file at `path`; a cut sound archive joined with those of its loose groups
+    /// that are there, as they are now or, with `original`, as unpacked.
+    fn joined(&self, path: &str, bytes: Vec<u8>, original: bool) -> Result<Vec<u8>, AudioError> {
+        if !loose::is_cut(&bytes, bytes.len() as u64) {
+            return Ok(bytes);
+        }
+        let groups = self.loose_groups(path, &bytes)?;
+        let mut found = Vec::new();
+        for (group, file) in &groups {
+            let Some(file) = file else {
+                continue;
+            };
+            let part = self.state(file, original)?;
+            // one of another size is not the group this archive knows
+            if part.len() == group.size {
+                found.push((group.file, part));
+            }
+        }
+        if found.is_empty() {
+            return Ok(bytes);
+        }
+        let groups: Vec<Loose> = groups.into_iter().map(|g| g.0).collect();
+        loose::join(&bytes, &groups, &found)
+    }
+
+    /// What writing the joined archive `new` to `path` changes: its loose groups and the short
+    /// file, each with its bytes now and then. The short file always comes along, so whoever
+    /// shows it sees that something changed.
+    fn pieces(&self, path: &str, new: &[u8]) -> Result<Vec<Piece>, AudioError> {
+        let short = self.state(path, false)?;
+        let groups = self.loose_groups(path, &short)?;
+        let ids: Vec<u32> = groups.iter().map(|g| g.0.file).collect();
+        let (archive, parts) = loose::split(new, &csar::read(new)?, &ids)?;
+        let mut out = Vec::new();
+        for ((group, file), part) in groups.into_iter().zip(parts) {
+            let Some(file) = file else {
+                continue;
+            };
+            let old = self.state(&file, false)?;
+            if old.len() != group.size {
+                return Err(AudioError::Audio(format!(
+                    "{file} is not the group {path} knows: it has {} bytes, not {}",
+                    old.len(),
+                    group.size
+                )));
+            }
+            out.push((file, old, part));
+        }
+        out.retain(|(_, old, new)| old != new);
+        out.push((path.to_string(), short, archive));
+        Ok(out)
+    }
+
+    /// The sound archive a loose group file belongs to: the cut one in its folder or in the one
+    /// above that names the group.
+    fn archive_of_group(&self, path: &str) -> Option<String> {
+        path.strip_suffix(&format!(".{}", loose::EXTENSION))?;
+        let folder = path.rsplit_once('/')?.0;
+        let above = folder.rsplit_once('/').map(|(f, _)| f);
+        for folder in [Some(folder), above].into_iter().flatten() {
+            let mut names: Vec<String> = std::fs::read_dir(self.root.join(folder))
+                .ok()?
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| format!("{folder}/{}", e.file_name().to_string_lossy()))
+                .collect();
+            names.sort();
+            for name in names {
+                if self.parts_of(&name).iter().any(|p| p == path) {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// The files of the loose groups of the archive at `path` (none for any other file).
+    fn parts_of(&self, path: &str) -> Vec<String> {
+        let cut = |full: &Path| {
+            let len = std::fs::metadata(full).map_or(0, |m| m.len());
+            loose::is_cut(&head(full), len)
+        };
+        // its original tells them too when the file itself is broken
+        let bytes = if cut(&self.root.join(path)) {
+            self.state(path, false)
+        } else if cut(&self.root.join(ORIGINALS).join(path)) {
+            self.state(path, true)
+        } else {
+            return Vec::new();
+        };
+        bytes
+            .and_then(|b| self.loose_groups(path, &b))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|g| g.1)
+            .collect()
+    }
+
+    /// The other files that go back with the one at `path`: for a cut sound archive its changed
+    /// loose groups, for one of these the archive and the others.
+    pub fn goes_with(&self, path: &str) -> Vec<String> {
+        if members::is_member(&self.root, path) {
+            return Vec::new();
+        }
+        let archive = self.archive_of_group(path);
+        let mut all = self.parts_of(archive.as_deref().unwrap_or(path));
+        all.extend(archive);
+        all.retain(|f| f != path && matches!(self.kept(f), Ok(Some(_))));
+        all
+    }
+
+    /// Whether the file at `path` was changed since unpacking (its original is kept); a sound
+    /// archive also when only a loose group of it was.
     pub fn changed(&self, path: &str) -> bool {
+        self.file_changed(path) || self.parts_of(path).iter().any(|p| self.file_changed(p))
+    }
+
+    fn file_changed(&self, path: &str) -> bool {
         if members::is_member(&self.root, path) {
             return self.garc_paths(path).is_ok()
                 && members::changed(&self.root, path).unwrap_or(false);
@@ -552,7 +763,7 @@ impl AudioProject {
         }
         let holder = self.holder(path)?;
         let bytes = read_bounded(&self.inside(&self.root.join(path), path)?)?;
-        Ok((holder, bytes))
+        Ok((holder, self.joined(path, bytes, false)?))
     }
 
     /// The bytes of the file at `path` as unpacked (the kept original, else the file).
@@ -567,17 +778,20 @@ impl AudioProject {
             }
             return Ok(self.read(path)?.1);
         }
-        let own = self.root.join(ORIGINALS).join(path);
-        // the own backup, else the one original another tool kept
-        let backup = if own.is_file() {
-            Some(own)
-        } else {
-            members::tool_original(&self.root, path)?
-        };
-        match backup {
-            Some(backup) => read_bounded(&self.inside(&backup, path)?),
-            None => Ok(self.read(path)?.1),
+        self.joined(path, self.state(path, true)?, true)
+    }
+
+    /// The bytes of any file of the RomFS, or of a member of a container: what a listing
+    /// ([`crate::score`]) is read from.
+    pub fn bytes(&self, path: &str) -> Result<Vec<u8>, AudioError> {
+        if members::is_member(&self.root, path) {
+            self.garc_paths(path)?;
+            return Ok(members::read(&self.root, path)?);
         }
+        let bytes = read_bounded(&self.checked_path(path)?)?;
+        // a loose file behind a codec, as a member comes unpacked
+        let plain = citrustool_archive::wrap::unwrap(&bytes).map_or(bytes, |(_, plain)| plain);
+        self.joined(path, plain, false)
     }
 
     /// The items of the file at `path`.
@@ -980,6 +1194,7 @@ impl AudioProject {
                     }
                     csar::replace(&bytes, &archive, &changes)?
                 }
+                Holder::Video => return Err(AudioError::Audio(VIDEO_ONLY_READ.into())),
                 Holder::CriBank | Holder::CriCue => {
                     let memory = match holder {
                         Holder::CriCue => cue_memory(&bytes)?,
@@ -1035,11 +1250,36 @@ impl AudioProject {
                 members::write(&self.root, path, &out)?;
                 continue;
             }
+            let full = self.root.join(path);
+            let len = std::fs::metadata(&full).map_err(io(&full))?.len();
+            let pieces = if holder == Holder::Archive && loose::is_cut(&head(&full), len) {
+                self.pieces(path, &out)?
+            } else {
+                vec![(path.to_string(), bytes, out)]
+            };
+            self.write_pieces(&pieces)?;
+        }
+        Ok(())
+    }
+
+    /// Writes files that belong together, keeping each one's original first; if one cannot be
+    /// written, those before it go back to what they were.
+    fn write_pieces(&self, pieces: &[Piece]) -> Result<(), AudioError> {
+        for (path, old, _) in pieces {
             let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
             if members::first_original(&self.root, path)?.is_none() {
-                write(&backup, &bytes, false)?;
+                write(&backup, old, false)?;
             }
-            write(&self.inside(&self.root.join(path), path)?, &out, true)?;
+        }
+        let mut before = Vec::new();
+        for (path, old, new) in pieces {
+            let target = self.inside(&self.root.join(path), path)?;
+            before.push((target.clone(), Some(old.clone())));
+            if let Err(err) = write(&target, new, true) {
+                before.pop();
+                undo(&before);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1059,8 +1299,19 @@ impl AudioProject {
     }
 
     /// Puts the file at `path` back as unpacked and forgets its items' imported audio; false
-    /// when it was not changed.
+    /// when it was not changed. A cut sound archive and its loose groups go back together,
+    /// whichever of them is asked for ([`Self::goes_with`]).
     pub fn restore(&self, path: &str) -> Result<bool, AudioError> {
+        self.checked_path(path)?;
+        let with = self.goes_with(path);
+        let mut restored = self.restore_file(path)?;
+        for file in with {
+            restored |= self.restore_file(&file)?;
+        }
+        Ok(restored)
+    }
+
+    fn restore_file(&self, path: &str) -> Result<bool, AudioError> {
         // whatever has become of the file: only the way there counts
         self.checked_path(path)?;
         let backup = self.inside(&self.root.join(ORIGINALS).join(path), path)?;
@@ -1127,6 +1378,9 @@ impl AudioProject {
 /// An item's prepared audio for writing, and the channels to keep as the file encodes them.
 type Write = (AudioItem, Prepared, Vec<bool>);
 
+/// A file to write: its path, its bytes now and then.
+type Piece = (String, Vec<u8>, Vec<u8>);
+
 /// Puts source files back as they were before a failed replace.
 fn undo(before: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, bytes) in before {
@@ -1173,6 +1427,39 @@ fn items_of(path: &str, holder: Holder, bytes: &[u8]) -> Result<Vec<AudioItem>, 
             Ok(vec![wave_item(path, "banner_sound".into(), None, &w)])
         }
         Holder::Wave => Ok(vec![wave_item(path, stem(), None, &cwav::read(bytes)?)]),
+        Holder::Video => {
+            let movie = moflex::read(bytes)?;
+            let several = movie.sounds().count() > 1;
+            let mut out = Vec::new();
+            for (i, sound) in movie.sounds().enumerate() {
+                let moflex::Kind::Sound {
+                    codec,
+                    rate,
+                    channels,
+                } = sound.kind
+                else {
+                    continue;
+                };
+                out.push(AudioItem {
+                    file: path.to_string(),
+                    wave: several.then_some((0, i)),
+                    name: if several {
+                        format!("{}/{i}", stem())
+                    } else {
+                        stem()
+                    },
+                    rate,
+                    channels,
+                    samples: u32::try_from(sound.samples()).unwrap_or(u32::MAX),
+                    looping: None,
+                    tracks: Vec::new(),
+                    track_volumes: Vec::new(),
+                    used_by: Vec::new(),
+                    codec: Some(codec.name()),
+                });
+            }
+            Ok(out)
+        }
         Holder::WaveArchive => cwar::waves(bytes)?
             .iter()
             .enumerate()
@@ -1276,6 +1563,14 @@ fn pcm_of(item: &AudioItem, holder: Holder, bytes: &[u8]) -> Result<Vec<Vec<i16>
             Ok(cwav::decode(&warc[at..at + size])?.1)
         }
         (Holder::CriBank, Some((_, i))) => cri::decode(&cri::wave_at(bytes, i)?),
+        (Holder::Video, wave) => {
+            let movie = moflex::read(bytes)?;
+            let sound = movie
+                .sounds()
+                .nth(wave.map_or(0, |(_, i)| i))
+                .ok_or_else(|| AudioError::NotAudio(item.key()))?;
+            movie.decode(bytes, sound)
+        }
         (Holder::CriCue, Some((_, i))) => cri::decode(&cri::wave_at(cue_memory(bytes)?, i)?),
         _ => Err(AudioError::NotAudio(item.key())),
     }
@@ -1404,6 +1699,78 @@ pub(crate) mod tests {
             assert_eq!(p.holder(rel).unwrap(), holder);
             assert!(!p.items(rel).unwrap().is_empty(), "{rel}");
         }
+    }
+
+    #[test]
+    fn a_video_gives_its_sound_and_is_not_written() {
+        use crate::folder;
+        use crate::testing::{SILENT_VIDEO, VIDEO, add_videos, moflex_with};
+        let dir = sample();
+        add_videos(dir.path());
+        let p = AudioProject::open(dir.path()).unwrap();
+        let holders: Vec<_> = p.files().into_iter().map(|f| (f.path, f.holder)).collect();
+        for path in [VIDEO, SILENT_VIDEO] {
+            assert!(holders.contains(&(path.to_string(), Holder::Video)));
+        }
+        assert_eq!(p.items(SILENT_VIDEO).unwrap(), []);
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert_eq!(item.facts_list(), "IMA-ADPCM, 2 channels, 32728 Hz, 0.3 s");
+        assert!(item.plays());
+        let pcm = p.pcm(&item).unwrap();
+        assert_eq!((pcm.len(), pcm[0].len()), (2, 10_240));
+        // it goes out with the music, and a changed WAV of it is refused with the reason
+        let music = folder::Filter {
+            prefix: Some("0000/romfs/Movie".into()),
+            streams: true,
+            ..folder::Filter::default()
+        };
+        let none = &citrus_core::output::Cancel::default();
+        let project_out = tempfile::tempdir().unwrap();
+        let out = project_out.path().join("wavs");
+        let report = folder::export(&p, &music, &out, none).unwrap();
+        assert_eq!((report.files, report.items), (2, 1), "{:?}", report.skipped);
+        let wav = walkdir(&out)
+            .into_iter()
+            .find(|f| f.extension().is_some_and(|e| e == "wav"));
+        std::fs::write(wav.unwrap(), wav::write(32_728, &pcm[..1], None)).unwrap();
+        let back = folder::import(&p, &out, true, None, none).unwrap();
+        assert_eq!(back.changes.len(), 0);
+        assert!(
+            back.refused[0].1.contains("cannot be replaced"),
+            "{:?}",
+            back.refused
+        );
+        let audio = to_audio(32_728, &pcm, None);
+        let before = std::fs::read(dir.path().join(VIDEO)).unwrap();
+        let err = p.replace(&item, &audio, &Edit::default()).unwrap_err();
+        assert_eq!(err.to_string(), VIDEO_ONLY_READ);
+        assert_eq!(std::fs::read(dir.path().join(VIDEO)).unwrap(), before);
+        assert!(p.source(&item).is_none(), "nothing is kept of it");
+        // the other codec, and one that no game has
+        std::fs::write(dir.path().join(VIDEO), moflex_with(Some(0))).unwrap();
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert_eq!(item.facts_list(), "FastAudio, 2 channels, 32728 Hz, 0.3 s");
+        assert!(item.plays());
+        let pcm = p.pcm(&item).unwrap();
+        assert_eq!((pcm.len(), pcm[0].len()), (2, 10_240));
+        assert_eq!(pcm[0], pcm[1]);
+        assert!(pcm[0][5000..].iter().any(|s| s.abs() > 40));
+        std::fs::write(dir.path().join(VIDEO), moflex_with(Some(7))).unwrap();
+        let item = p.items(VIDEO).unwrap().remove(0);
+        assert!(!item.plays());
+        let err = p.pcm(&item).unwrap_err().to_string();
+        assert!(err.contains("an unknown codec is not supported"), "{err}");
+    }
+
+    fn walkdir(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            match e.path().is_dir() {
+                true => out.extend(walkdir(&e.path())),
+                false => out.push(e.path()),
+            }
+        }
+        out
     }
 
     #[test]
@@ -2239,5 +2606,138 @@ mod track_tests {
         assert_ne!(std::fs::read(dir.path().join(CPK)).unwrap(), before);
         assert!(p.restore(CPK).unwrap());
         assert_eq!(std::fs::read(dir.path().join(CPK)).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use super::*;
+    use crate::testing::{LOOSE_ARCHIVE, loose_project, tone};
+
+    const GROUP_A: &str = "0000/romfs/Sound/extData/GROUP_A.bcgrp";
+    const GROUP_B: &str = "0000/romfs/Sound/extData/GROUP_B.bcgrp";
+
+    /// Every file of the project outside `.citrus`, by path.
+    fn all(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut paths = Vec::new();
+        walk(&root.join("0000"), "0000", &mut paths);
+        paths
+            .into_iter()
+            .map(|p| (p.clone(), std::fs::read(root.join(p)).unwrap()))
+            .collect()
+    }
+
+    fn sound(len: usize) -> Audio {
+        to_audio(16_000, &[tone(len, 16_000, 500.0, 9000.0)], None)
+    }
+
+    #[test]
+    fn a_cut_archive_plays_and_changes_with_its_loose_groups() {
+        let dir = loose_project();
+        let root = dir.path();
+        let before = all(root);
+        let project = AudioProject::open(root).unwrap();
+        let (holder, bytes, items) = project.read_items(LOOSE_ARCHIVE).unwrap();
+        assert_eq!(holder.read_only(&bytes), None);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        // the first two archives lie in the loose group
+        assert_eq!(
+            names,
+            [
+                "BANK_A/000",
+                "BANK_A/001",
+                "SE_WAVE/000",
+                "SE_WAVE/001",
+                "WARC_2/000",
+                "WARC_2/001"
+            ]
+        );
+        assert!(!project.changed(LOOSE_ARCHIVE));
+        assert!(project.goes_with(LOOSE_ARCHIVE).is_empty());
+
+        // a longer wave in the group, and one of the same length
+        for (item, len) in [(2, 5000), (0, items[0].samples as usize)] {
+            project
+                .replace(&items[item], &sound(len), &Edit::default())
+                .unwrap();
+            let now = project.items(LOOSE_ARCHIVE).unwrap();
+            assert_eq!(now[item].samples as usize, len);
+            assert_eq!(now.len(), 6);
+            let changed = all(root);
+            assert_ne!(changed[GROUP_A], before[GROUP_A]);
+            assert_eq!(changed[GROUP_B], before[GROUP_B]);
+            assert!(project.changed(LOOSE_ARCHIVE));
+            assert_eq!(
+                project.original_pcm(&items[item]).unwrap()[0].len(),
+                items[item].samples as usize
+            );
+            // either of the two takes the other back with it
+            let ask = if item == 2 { GROUP_A } else { LOOSE_ARCHIVE };
+            assert_eq!(project.goes_with(ask).len(), 1);
+            assert!(project.restore(ask).unwrap());
+            assert_eq!(all(root), before);
+            assert!(!project.changed(LOOSE_ARCHIVE));
+            assert!(!project.restore(ask).unwrap());
+        }
+
+        // a wave of the archive's own moves the groups in its table, not in their files
+        project
+            .replace(&items[4], &sound(7000), &Edit::default())
+            .unwrap();
+        let changed = all(root);
+        assert_eq!(changed[GROUP_A], before[GROUP_A]);
+        assert!(changed[LOOSE_ARCHIVE].len() > before[LOOSE_ARCHIVE].len());
+        assert_eq!(project.items(LOOSE_ARCHIVE).unwrap()[4].samples, 7000);
+        assert!(project.restore(LOOSE_ARCHIVE).unwrap());
+        assert_eq!(all(root), before);
+    }
+
+    #[test]
+    fn a_group_that_is_missing_or_of_another_size_is_told() {
+        let dir = loose_project();
+        let root = dir.path();
+        let project = AudioProject::open(root).unwrap();
+        std::fs::remove_file(root.join(GROUP_A)).unwrap();
+        let (holder, bytes, items) = project.read_items(LOOSE_ARCHIVE).unwrap();
+        // what the project has can change
+        assert_eq!(holder.read_only(&bytes), None);
+        let own = items.iter().find(|i| i.name == "WARC_2/000").unwrap();
+        project.replace(own, &sound(900), &Edit::default()).unwrap();
+        assert!(!root.join(GROUP_A).exists());
+        assert!(project.restore(LOOSE_ARCHIVE).unwrap());
+        // a group another tool left at another size may hold the wave too
+        std::fs::write(root.join(GROUP_A), b"CGRP of another size").unwrap();
+        let why = project.replace(own, &sound(900), &Edit::default());
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("GROUP_A.bcgrp is not the group"), "{why}");
+        assert!(!project.changed(LOOSE_ARCHIVE));
+        // without any group the archive is only read
+        std::fs::remove_dir_all(root.join("0000/romfs/Sound/extData")).unwrap();
+        let (holder, bytes, _) = project.read_items(LOOSE_ARCHIVE).unwrap();
+        assert_eq!(holder.read_only(&bytes).as_deref(), Some(LOOSE_ONLY_READ));
+        assert!(project.replace(own, &sound(900), &Edit::default()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_that_cannot_be_written_leaves_all_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = loose_project();
+        let root = dir.path();
+        let before = all(root);
+        let project = AudioProject::open(root).unwrap();
+        let item = project.items(LOOSE_ARCHIVE).unwrap().remove(2);
+        let folder = root.join("0000/romfs/Sound");
+        let mode = |v| std::fs::Permissions::from_mode(v);
+        // the group can be written, the archive after it cannot
+        std::fs::set_permissions(&folder, mode(0o555)).unwrap();
+        let blocked = std::fs::write(folder.join("probe"), b"x").is_err();
+        let done = project.replace(&item, &sound(5000), &Edit::default());
+        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+        if blocked {
+            assert!(done.is_err());
+            assert_eq!(all(root), before);
+            assert!(!project.changed(LOOSE_ARCHIVE));
+        }
     }
 }

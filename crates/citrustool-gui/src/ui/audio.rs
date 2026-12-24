@@ -12,10 +12,13 @@ use crate::scheme::Roles;
 use crate::state::{GuiState, Status};
 use crate::theme::MEDIUM;
 use crate::widgets;
-use citrustool::front::audio::{holder_word, kind_word, length, replace_line, time};
+use citrustool::front::audio::{
+    holder_word, kind_word, length, read_only_line, replace_line, time,
+};
 use citrustool::front::text::count;
-use citrustool_audio::project::{AudioItem, Holder};
+use citrustool_audio::project::{AudioItem, Holder, VIDEO_ONLY_READ};
 use citrustool_audio::project::{Others, Placement, Target};
+use citrustool_audio::score::Listing;
 
 /// The Audio card.
 pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
@@ -632,10 +635,240 @@ pub(super) fn status_line(ui: &mut Ui, roles: &Roles, status: &Option<Status>) {
     }
 }
 
+/// What an archive with files in loose groups that are not there can do; `cut`: none of the
+/// groups is there.
+pub(super) fn outside_note(files: usize, cut: bool) -> String {
+    let lie = if files == 1 {
+        "1 file of this archive lies"
+    } else {
+        &format!("{files} files of this archive lie")
+    };
+    let can = if cut {
+        "The waves here can be played and exported, not replaced."
+    } else {
+        "All that is here plays and can be replaced."
+    };
+    format!("{lie} in loose group files that are not in this project. {can}")
+}
+
+/// What a sequence plays or a bank's instruments, line by line, in a list `height` high.
+pub(super) fn listing(
+    ui: &mut Ui,
+    roles: &Roles,
+    id: &str,
+    listing: &Result<Listing, String>,
+    height: f32,
+) {
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(why) => {
+            ui.label(RichText::new(format!("It cannot be read: {why}")).color(roles.warning));
+            return;
+        }
+    };
+    ui.label(RichText::new(&listing.facts).color(roles.on_surface_variant));
+    ui.add_space(4.0);
+    let row = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::both()
+        .id_salt(id)
+        .max_height(height)
+        // as high as said also where the pane around it scrolls and has little room left
+        .min_scrolled_height(height)
+        .auto_shrink([false, true])
+        // the last row is empty: the bar for long lines lies there
+        .show_rows(ui, row, listing.lines.len() + 1, |ui, rows| {
+            for i in rows {
+                let line = listing.lines.get(i).map_or("", String::as_str);
+                ui.add(egui::Label::new(RichText::new(line).monospace()).extend());
+            }
+        });
+}
+
+/// A sequence or a bank in a file of its own.
+pub(super) fn score_pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
+    let Some(pane) = state.audio_pane() else {
+        return false;
+    };
+    let score = pane.score(path).clone();
+    let height = ui.available_height() - 110.0;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ui.label(RichText::new(name).family(FontFamily::Name(MEDIUM.into())));
+    listing(ui, roles, "audio-score", &score, height.max(120.0));
+    // a bank of its own does not hold its waves
+    if matches!(score, Ok(l) if !l.bank) {
+        save_midi(ui, pane, path, None, false);
+        status_line(ui, roles, &pane.status);
+    }
+    true
+}
+
+/// Save as MIDI for a sequence (with the SoundFont it plays with, where its banks are known),
+/// Save as SoundFont for a bank; [`AudioPane::save_midi`] takes `path` and `name`.
+pub(super) fn save_midi(
+    ui: &mut Ui,
+    pane: &mut AudioPane,
+    path: &str,
+    name: Option<&str>,
+    bank: bool,
+) {
+    let t = crate::look::of(ui);
+    let (label, hint, end) = match (bank, name) {
+        (true, _) => (
+            "Save as SoundFont",
+            "Write its instruments and their waves as an SF2 file, for any sampler or MIDI player",
+            "sf2",
+        ),
+        (false, Some(_)) => (
+            "Save as MIDI",
+            "Write its notes as a MIDI file, and the instruments it plays with as a SoundFont (SF2) beside it",
+            "mid",
+        ),
+        (false, None) => (
+            "Save as MIDI",
+            "Write its notes as a MIDI file; which instruments it plays with is not in this file",
+            "mid",
+        ),
+    };
+    ui.add_space(6.0);
+    let button = widgets::tonal(&t, label).icon(Icon::Download);
+    if !ui.add(button).on_hover_text(hint).clicked() {
+        return;
+    }
+    let shown = name.unwrap_or(path);
+    let file = shown.rsplit(['/', ':']).next().unwrap_or(shown);
+    let stem = match name {
+        Some(_) => file,
+        None => file.rsplit_once('.').map_or(file, |(stem, _)| stem),
+    };
+    if let Some(out) = rfd::FileDialog::new()
+        .add_filter(end.to_uppercase(), &[end])
+        .set_file_name(format!("{stem}.{end}"))
+        .save_file()
+    {
+        pane.save_midi(path, name, &out);
+    }
+}
+
+/// The height of a sequence's waveform.
+const SONG: f32 = 72.0;
+
+/// Play and Save as WAV for the sequence `name` of the open archive, and once it is worked out
+/// its waveform and where it is.
+pub(super) fn song(
+    ui: &mut Ui,
+    roles: &Roles,
+    pane: &mut AudioPane,
+    player: &mut Player,
+    name: &str,
+    threads: bool,
+) {
+    let t = crate::look::of(ui);
+    pane.show_song(name);
+    let runs = pane.step_song(player) && pane.song(name).is_some();
+    let quiet = |text: String| RichText::new(text).small().color(roles.on_surface_variant);
+    let song = pane.song(name);
+    let at = song.and_then(|s| {
+        player.playing().filter(|(key, _)| *key == s.key())?;
+        player.place()
+    });
+    let playing = at.is_some();
+    let mut seek = None;
+    if let Some((song, Ok(sung))) = song.and_then(|s| Some((s, s.done()?))) {
+        let now = at.or(song.cursor);
+        let marks = Marks {
+            looping: sung.looped,
+            playhead: now,
+            played: true,
+            ..Marks::default()
+        };
+        let label = "Waveform of the sequence";
+        (_, seek) = waveform(
+            ui,
+            roles,
+            &sung.peaks,
+            sung.len(),
+            None,
+            SONG,
+            marks,
+            None,
+            label,
+        );
+        ui.add_space(4.0);
+        let rate = citrustool_audio::synth::RATE;
+        let mut text = format!(
+            "{} of {}",
+            time(now.unwrap_or(0), rate),
+            time(sung.len(), rate)
+        );
+        if sung.looped.is_some() {
+            text.push_str("; it goes round: played twice, then the second round again");
+        }
+        ui.add(egui::Label::new(quiet(text)).wrap());
+        for note in &sung.notes {
+            ui.add(egui::Label::new(quiet(note.clone())).wrap());
+        }
+        ui.add_space(6.0);
+    }
+    if let Some(Err(why)) = song.and_then(|s| s.done()) {
+        ui.label(RichText::new(format!("Cannot play: {why}")).color(roles.warning));
+        return;
+    }
+    let (mut play, mut save, mut cancel) = (false, false, false);
+    ui.horizontal_wrapped(|ui| {
+        if runs {
+            ui.label(RichText::new("Working out how it sounds…").color(roles.on_surface_variant));
+            cancel = ui.add(widgets::text(&t, "Cancel")).clicked();
+            return;
+        }
+        play = ui
+            .add(if playing {
+                widgets::tonal(&t, "Pause").icon(Icon::Pause)
+            } else {
+                widgets::tonal(&t, "Play").icon(Icon::PlayArrow)
+            })
+            .on_hover_text(
+                "Hear it with its instruments, close to how the console plays it; the echo a game adds is not there",
+            )
+            .clicked();
+        save = ui
+            .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
+            .on_hover_text("Write it as it sounds as a WAV file of your choice")
+            .clicked();
+    });
+    if let Some(at) = seek {
+        pane.seek_song(at, player);
+    }
+    if play {
+        pane.toggle_song(name, player, threads);
+    }
+    if cancel {
+        pane.cancel_song();
+    }
+    if save {
+        let stem = name.rsplit(['/', ':']).next().unwrap_or(name);
+        if let Some(out) = rfd::FileDialog::new()
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{stem}.wav"))
+            .save_file()
+        {
+            pane.save_song(name, &out, player, threads);
+        }
+    }
+    if let Some(err) = &player.error {
+        ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
+    }
+    status_line(ui, roles, &pane.song_status(name).cloned());
+    if runs || playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+    }
+}
+
 /// The simple view of an audio file in the Files view: for a file of several items their list
 /// on the left; the chosen item with a large play button, its waveform and time, Replace with
 /// my sound, Save as WAV and Restore original. False when it shows nothing.
 pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str) -> bool {
+    let threads = state.model_threads;
     let Some(pane) = state.audio_pane() else {
         return false;
     };
@@ -648,6 +881,8 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     // the simple view shows no spectrum: one still running is dropped
     pane.cancel_spectrum();
     let player = &mut state.player;
+    // nor sequences
+    pane.leave_song(player);
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     if let Some((_, why)) = pane.load_error.clone().filter(|(f, _)| f == path) {
         ui.label(RichText::new(&name).family(FontFamily::Name(MEDIUM.into())));
@@ -657,9 +892,46 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
     let Some((holder, total)) = pane.open.as_ref().map(|o| (o.holder, o.items.len())) else {
         return true;
     };
-    if total == 0 {
-        ui.label(RichText::new("This file has no audio.").color(roles.on_surface_variant));
+    if holder == Holder::Video {
+        let room = ui.available_height() - 2.0 * super::TOOL_CARD_MARGIN;
+        let r = crate::look::of(ui).roles;
+        item_area(ui, |ui| {
+            super::section_card(ui, r.surface_container_lowest, |ui| {
+                super::video::simple(ui, roles, pane, player, room, threads);
+            });
+        });
         return true;
+    }
+    let sequences = pane
+        .open
+        .as_ref()
+        .and_then(|o| o.tree.as_ref())
+        .map_or(0, |t| t.sequences());
+    // a line that says where they are
+    let sequences = (sequences > 0).then(|| {
+        let what = count(sequences, "sequence plays", "sequences play");
+        format!("Its {what} under Expert, Sounds.")
+    });
+    if total == 0 {
+        let text = sequences.as_deref().unwrap_or("This file has no audio.");
+        ui.label(RichText::new(text).color(roles.on_surface_variant));
+        return true;
+    }
+    let (outside, cut) = pane
+        .open
+        .as_ref()
+        .and_then(|o| o.tree.as_ref())
+        .map_or((0, false), |t| (t.outside(), t.cut()));
+    if outside > 0 {
+        let t = crate::look::of(ui);
+        widgets::info_card(ui, &t, &outside_note(outside, cut));
+        ui.add_space(4.0);
+    }
+    // one wave has no list to say it above
+    if let Some(text) = sequences.as_ref().filter(|_| total == 1) {
+        let text = RichText::new(text).small().color(roles.on_surface_variant);
+        ui.add(egui::Label::new(text).wrap());
+        ui.add_space(4.0);
     }
     let r = crate::look::of(ui).roles;
     let list = |ui: &mut Ui, pane: &mut AudioPane, player: &mut Player, rows: f32| {
@@ -671,6 +943,10 @@ pub(super) fn pane(ui: &mut Ui, roles: &Roles, state: &mut GuiState, path: &str)
             ))
             .color(roles.on_surface_variant),
         );
+        if let Some(text) = &sequences {
+            let text = RichText::new(text).small().color(roles.on_surface_variant);
+            ui.add(egui::Label::new(text).wrap());
+        }
         // the click shows its item in this very frame
         if let Some(i) = item_list(ui, pane, rows) {
             choose_item(pane, player, i);
@@ -809,16 +1085,12 @@ fn simple(ui: &mut Ui, roles: &Roles, pane: &mut AudioPane, player: &mut Player,
     let height = (room - WAVE_REST).clamp(*WAVE.start(), *WAVE.end());
     transport(ui, roles, pane, player, &item, height);
     ui.add_space(12.0);
-    actions(ui, pane, player, &item, changed);
+    let read_only = only_read(pane);
+    actions(ui, pane, player, &item, changed, read_only.as_deref());
     others_question(ui, roles, pane, player, &item);
     ui.add_space(8.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(replace_line(&item, stream, pane.block_samples()))
-                .color(roles.on_surface_variant),
-        )
-        .wrap(),
-    );
+    let fits = read_only.unwrap_or_else(|| replace_line(&item, stream, pane.loop_step()));
+    ui.add(egui::Label::new(RichText::new(fits).color(roles.on_surface_variant)).wrap());
     if let Some(err) = &player.error {
         ui.label(RichText::new(format!("Cannot play: {err}")).color(roles.warning));
     }
@@ -905,22 +1177,42 @@ fn transport(
     }
 }
 
-/// Replace with my sound, Save as WAV and Restore original.
+/// Why the open file can only be played and saved, not changed; None when it can.
+pub(super) fn only_read(pane: &AudioPane) -> Option<String> {
+    let open = pane.open.as_ref()?;
+    if open.holder == Holder::Video {
+        return Some(format!(
+            "It plays and goes out for other programs; {VIDEO_ONLY_READ}."
+        ));
+    }
+    if let Some(tree) = open.tree.as_ref().filter(|t| t.cut()) {
+        return Some(outside_note(tree.outside(), true));
+    }
+    open.facts.as_ref().and_then(read_only_line)
+}
+
+/// Replace with my sound (off for a file that is only read: `read_only` says why), Save as WAV
+/// and Restore original.
 fn actions(
     ui: &mut Ui,
     pane: &mut AudioPane,
     player: &mut Player,
     item: &AudioItem,
     changed: bool,
+    read_only: Option<&str>,
 ) {
     let t = crate::look::of(ui);
     let (mut replace, mut save, mut restore) = (false, false, false);
     ui.horizontal_wrapped(|ui| {
         replace = ui
-            .add(widgets::filled(&t, "Replace with my sound").icon(Icon::Upload))
+            .add_enabled(
+                read_only.is_none(),
+                widgets::filled(&t, "Replace with my sound").icon(Icon::Upload),
+            )
             .on_hover_text(
                 "Choose a WAV, FLAC, OGG or MP3 to put in its place; the original is kept",
             )
+            .on_disabled_hover_text(read_only.unwrap_or_default())
             .clicked();
         save = ui
             .add(widgets::tonal(&t, "Save as WAV").icon(Icon::Download))
@@ -1088,6 +1380,84 @@ pub(super) mod tests {
         harness.get_by_label("Files (F)").click();
         harness.run();
         harness
+    }
+
+    /// Mario Kart 7's archive: it goes on in loose files beside it, so nothing offers to change it.
+    #[test]
+    fn an_archive_with_loose_groups_offers_no_replacing() {
+        let f = fixture();
+        with_audio(&f);
+        let at = f.dir.path().join("project").join(ARCHIVE);
+        let mut b = std::fs::read(&at).unwrap();
+        let cut = b.windows(4).rposition(|w| w == b"CSEQ").unwrap();
+        b.truncate(cut);
+        std::fs::write(&at, &b).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.set_size(eframe::egui::vec2(1100.0, 1600.0));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.state_mut().open_files(Some(ARCHIVE.into()));
+        h.run_steps(4);
+        let off = |h: &egui_kittest::Harness<crate::state::GuiState>, label: &str| {
+            assert!(
+                h.get_by_label(label).accesskit_node().is_disabled(),
+                "{label}"
+            );
+        };
+        off(&h, "Replace with my sound");
+        assert!(h.query_by_label_contains("Any WAV, FLAC, OGG").is_none());
+        h.get_by_label("Expert").click();
+        h.run_steps(4);
+        h.get_by_label("SE_WAVE").click();
+        h.run_steps(4);
+        off(&h, "Replace the wave");
+        h.get_by_label("Edit the wave").click();
+        h.run_steps(8);
+        off(&h, "Apply edits");
+        off(&h, "Import file…");
+    }
+
+    #[test]
+    fn a_sequence_of_its_own_shows_its_listing_and_its_bytes() {
+        let f = fixture();
+        let own = "0000/romfs/Sound/own.bcseq";
+        with_audio(&f);
+        let at = f.dir.path().join("project").join(own);
+        std::fs::write(&at, citrustool_audio::testing::sample_sequence()).unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("own.bcseq").click();
+        h.run();
+        h.get_by_label("1 track, 120 BPM, 8 commands, 2 notes");
+        h.get_by_label("SE_OTHER:");
+        h.get_by_label("Save as MIDI");
+        // it has no expert view
+        assert_eq!(
+            super::super::single::mode_at(h.state(), &f.dir.path().join("project"), own),
+            (citrustool::front::path::View::Score, None)
+        );
+        h.get_by_label("Bytes").click();
+        h.run();
+        assert!(h.query_by_label("SE_OTHER:").is_none());
+        h.get_by_label("Listing").click();
+        h.run();
+        // a packed one shows as well
+        let sequence = citrustool_audio::testing::sample_sequence();
+        let packed = citrustool_archive::lz11::compress(&sequence);
+        std::fs::write(&at, packed).unwrap();
+        let project = citrustool_audio::project::AudioProject::open(&f.dir.path().join("project"));
+        assert_eq!(project.unwrap().bytes(own).unwrap(), sequence);
+        // a damaged one says so
+        std::fs::write(&at, b"CSEQ broken").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&at)
+            .and_then(|f| f.set_modified(later))
+            .unwrap();
+        h.run();
+        h.get_by_label_contains("It cannot be read:");
     }
 
     #[test]
@@ -1963,11 +2333,13 @@ pub(super) mod tests {
         let f = fixture();
         with_audio(&f);
         with_wave(&f);
+        citrustool_audio::testing::add_videos(&f.dir.path().join("project"));
         for (look, theme, seed, size) in super::super::tests::looks() {
             for (file, png) in [
                 (STREAM, "stream"),
                 (WAVE, "loose-wave"),
                 (ARCHIVE, "archive"),
+                (citrustool_audio::testing::VIDEO, "video"),
             ] {
                 let mut h = gpu_file(&f, file, (theme, seed, size));
                 h.state_mut().audio_panes[0].open.as_mut().unwrap().cursor = Some(5_000);

@@ -96,6 +96,116 @@ pub fn cgfx_bytes(textures: &[(&str, usize, usize, Format, u32)], refs: &[&str])
     b
 }
 
+/// A GF texture `name` whose pixels count up.
+pub fn gftex_bytes(
+    name: &str,
+    width: usize,
+    height: usize,
+    format: Format,
+    levels: u32,
+) -> Vec<u8> {
+    const CODES: [(u16, Format); 14] = [
+        (0x02, Format::Rgb565),
+        (0x03, Format::Rgb8),
+        (0x04, Format::Rgba8),
+        (0x16, Format::Rgba4),
+        (0x17, Format::Rgba5551),
+        (0x23, Format::La8),
+        (0x24, Format::Hilo8),
+        (0x25, Format::L8),
+        (0x26, Format::A8),
+        (0x27, Format::La4),
+        (0x28, Format::L4),
+        (0x29, Format::A4),
+        (0x2A, Format::Etc1),
+        (0x2B, Format::Etc1A4),
+    ];
+    let code = CODES.iter().find(|c| c.1 == format).unwrap().0;
+    let size = crate::pica::data_size(format, width, height, levels);
+    let mut b = Vec::new();
+    for v in [0x1504_1213, 1] {
+        b.extend(u32::to_le_bytes(v));
+    }
+    b.extend(b"texture\0");
+    for v in [size as u32 + 0x68, u32::MAX, size as u32, 0, 0, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(name.as_bytes());
+    b.resize(0x68, 0);
+    for v in [width as u16, height as u16, code, levels as u16] {
+        b.extend(v.to_le_bytes());
+    }
+    b.resize(0x80, 0xFF);
+    b.extend((0..size).map(|k| k as u8));
+    b
+}
+
+/// A CTPK of textures (source path, width, height, format, levels) whose pixels count up, laid out
+/// by the packing tool's rules.
+pub fn ctpk_bytes(textures: &[(&str, usize, usize, Format, u32)]) -> Vec<u8> {
+    let crc = |name: &str| {
+        !name.bytes().fold(!0u32, |c, b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())
+            })
+        })
+    };
+    let n = textures.len();
+    let levels: usize = textures.iter().map(|t| t.4 as usize).sum();
+    let names_at = 0x20 * (n + 1) + 4 * levels;
+    let mut names = Vec::new();
+    let mut hashes = Vec::new();
+    let (mut entries, mut sizes, mut options, mut data) = (vec![], vec![], vec![], vec![]);
+    for (i, (name, width, height, format, count)) in textures.iter().enumerate() {
+        while data.len() % 0x80 != 0 {
+            data.push(0);
+        }
+        let size = crate::pica::data_size(*format, *width, *height, *count);
+        let code = (0..14)
+            .find(|&c| Format::from_pica(c) == Some(*format))
+            .unwrap();
+        for v in [names_at + names.len(), size, data.len(), code as usize] {
+            entries.extend((v as u32).to_le_bytes());
+        }
+        entries.extend((*width as u16).to_le_bytes());
+        entries.extend((*height as u16).to_le_bytes());
+        entries.extend([*count as u8, 2, 0, 0]);
+        let at = (0x20 * (n + 1) + sizes.len()) / 4;
+        entries.extend((at as u32).to_le_bytes());
+        entries.extend(0u32.to_le_bytes());
+        for level in 0..*count {
+            let (w, h) = crate::pica::level_size(*width, *height, level);
+            sizes.extend(((w * h * format.bits() / 8) as u32).to_le_bytes());
+        }
+        names.extend(name.bytes().chain([0]));
+        hashes.push((crc(name), i as u32));
+        options.extend([code as u8, *count as u8, 1, 8]);
+        data.extend((0..size).map(|k| k as u8));
+    }
+    while names.len() % 4 != 0 {
+        names.push(0);
+    }
+    hashes.sort_unstable();
+    let hash_at = names_at + names.len();
+    let start = (hash_at + 12 * n).next_multiple_of(0x80);
+    let mut b = b"CTPK\x01\x00".to_vec();
+    b.extend((n as u16).to_le_bytes());
+    for v in [start, data.len(), hash_at, hash_at + 8 * n, 0, 0] {
+        b.extend((v as u32).to_le_bytes());
+    }
+    b.extend(entries);
+    b.extend(sizes);
+    b.extend(names);
+    for (crc, i) in hashes {
+        b.extend(crc.to_le_bytes());
+        b.extend(i.to_le_bytes());
+    }
+    b.extend(options);
+    b.resize(start, 0);
+    b.extend(data);
+    b
+}
+
 /// A BCLIM of `width`×`height` (stored padded to powers of two) whose pixels count up.
 pub fn clim_bytes(width: u16, height: u16, format: Format) -> Vec<u8> {
     let pad = |v: u16| (v.max(8) as usize).next_power_of_two();
@@ -627,6 +737,84 @@ pub fn font_bytes_of(first: u16, count: u16) -> Vec<u8> {
     let n = b.len() as u32;
     b[12..16].copy_from_slice(&n.to_le_bytes());
     b
+}
+
+/// `font` (of [`font_bytes`]) as a BCFNA: its sheets packed one by one, behind a block of parts.
+pub fn archive_font_bytes(font: &[u8]) -> Vec<u8> {
+    let word = |at: usize| u32::from_le_bytes(font[at..at + 4].try_into().unwrap()) as usize;
+    let (size, count) = (word(0x40), usize::from(font[0x44]));
+    let (sheets, rest) = (word(0x50), word(0x50) + size * count);
+    const GLGR: usize = 0x18;
+    let mut b = b"CFNA".to_vec();
+    b.extend_from_slice(&font[4..0x10]);
+    b.extend((word(0x10) as u32 + 1).to_le_bytes());
+    b.extend(b"GLGR");
+    b.extend((GLGR as u32).to_le_bytes());
+    b.resize(0x14 + GLGR, 0);
+    b.extend_from_slice(&font[0x14..0x54]);
+    for sheet in font[sheets..rest].chunks_exact(size) {
+        let packed = huffman_bytes(sheet);
+        b.extend((packed.len() as u32).to_le_bytes());
+        b.extend(packed);
+    }
+    let end = b.len();
+    b.extend_from_slice(&font[rest..]);
+    let mut put = |at: usize, v: usize| b[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    let (finf, tglp) = (0x14 + GLGR, 0x34 + GLGR);
+    put(finf + 0x10, tglp + 8);
+    for (mut from, mut to, next_at) in [(0x28, finf + 0x14, 4), (0x2C, finf + 0x18, 8)] {
+        while word(from) != 0 {
+            let (block, new) = (word(from), word(from) - rest + end);
+            put(to, new);
+            (from, to) = (block + next_at, new + next_at);
+        }
+    }
+    put(tglp + 4, end - tglp);
+    put(tglp + 0x1C, tglp + 0x20);
+    b[tglp + 0x13] |= 0x80;
+    let n = b.len() as u32;
+    b[12..16].copy_from_slice(&n.to_le_bytes());
+    b
+}
+
+/// `data` in the Huffman form of a BCFNA's sheets, with a tree that has a leaf at each step.
+pub fn huffman_bytes(data: &[u8]) -> Vec<u8> {
+    let mut symbols: Vec<u8> = data.to_vec();
+    symbols.sort_unstable();
+    symbols.dedup();
+    while symbols.len() < 2 {
+        symbols.push(symbols.first().map_or(0, |s| !s));
+    }
+    let last = symbols.len() - 1;
+    let mut out = (0x28 | (data.len() as u32) << 8).to_le_bytes().to_vec();
+    let mut tree = vec![0, if last == 1 { 0xC0 } else { 0x80 }];
+    for (i, s) in symbols[..last].iter().enumerate() {
+        let next = match i + 1 {
+            i if i == last => symbols[last],
+            i if i + 1 == last => 0xC0,
+            _ => 0x80,
+        };
+        tree.extend([*s, next]);
+    }
+    tree.resize(tree.len().next_multiple_of(4), 0);
+    tree[0] = (tree.len() / 2 - 1) as u8;
+    out.extend(tree);
+    let mut bits = Vec::new();
+    for b in data {
+        let i = symbols.iter().position(|s| s == b).unwrap_or(last);
+        bits.extend(std::iter::repeat_n(true, i));
+        if i < last {
+            bits.push(false);
+        }
+    }
+    for chunk in bits.chunks(32) {
+        let word = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |w, (i, b)| w | u32::from(*b) << (31 - i));
+        out.extend(word.to_le_bytes());
+    }
+    out
 }
 
 /// An SMDH with empty names and black icons.

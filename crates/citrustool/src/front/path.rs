@@ -307,19 +307,26 @@ pub enum View {
     /// Archives with layouts.
     Layout,
     Audio,
+    /// A sequence or a bank: what it holds, line by line.
+    Score,
+    /// A video: its pictures and its sound.
+    Video,
     /// Models, shaders, emitters, banner.
     Model,
     /// Plain text.
     Plain,
+    /// A course layout: its map, or its tables.
+    Course,
     /// The hex editor: no tool reads this file.
     Bytes,
     /// ExeFS code and CRO: the Ghidra exports.
     Code,
 }
 
-/// Whether the view has an expert view; Plain, Bytes and Code have only one view.
+/// Whether the view has an expert view; Score, Video, Plain, Bytes and Code have only one view.
 pub fn has_expert(view: View) -> bool {
-    !matches!(view, View::Plain | View::Bytes | View::Code)
+    use View::*;
+    !matches!(view, Score | Video | Plain | Bytes | Code)
 }
 
 /// What the "?" of a file view says, simple or expert. Views without an expert view answer the
@@ -359,6 +366,14 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
             "Audio, expert",
             "The expert view plays one sound and lets you set trim, loop markers and gain, then Apply edits writes them into the file. Import file replaces the sound with a WAV, FLAC, OGG or MP3, converted to its rate and channels. Reset edits forgets what you set.",
         ),
+        (View::Score, _) => (
+            "Sequence or bank",
+            "Listing shows what a sequence plays, or the instruments of a bank, line by line; it is only read. Bytes shows the file itself, which can be changed byte by byte.",
+        ),
+        (View::Video, _) => (
+            "Video",
+            "This view plays the video with its sound: Space plays and pauses, Left and Right go a picture back or on. For a video in 3D choose the eye, for one on two screens the screen. Save as video writes an AVI file for other programs, Save this picture a PNG. A video is only read: its pictures and its sound cannot be replaced yet.",
+        ),
         (View::Model, false) => (
             "Models",
             "The simple view lists the animations that fit the model, from this file and from other files, and plays the one you choose: Space plays and pauses, Left and Right step a frame, Loop and Slow change how it runs. Save as video writes it as an animated PNG, and Save for Blender writes the model with that animation as glTF. Restore original appears once the file has changed. Shading, export targets, cameras, pictures and edits are in the expert view.",
@@ -370,6 +385,14 @@ pub fn explain_view(view: View, expert: bool) -> Explanation {
         (View::Plain, _) => (
             "Plain text",
             "This view shows the file as text that you can edit. Save to project writes the text into the project, and Restore original brings the first version back. Nothing changes in the game until you build.",
+        ),
+        (View::Course, false) => (
+            "Course map",
+            "This view shows the course from above, with its routes, checkpoints, objects and cameras. Click a point to choose it and drag it to move it. Its values stand beside the map, where points are added and deleted too; what refers to a point by its number follows. Save to project writes the layout, and Restore original brings the first version back. Whether the game takes a layout with more points only the emulator shows.",
+        ),
+        (View::Course, true) => (
+            "Course map, expert",
+            "The expert view shows the same layout as tables, one for each kind of entry. Rows can be changed, added and removed; the [sections] and the column names stay. The map follows once the tables are right.",
         ),
         (View::Bytes, _) => (
             "Bytes",
@@ -713,7 +736,9 @@ mod tests {
     #[test]
     fn every_view_has_both_explanations() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Video, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let e = explain_view(v, expert);
                 assert!(!e.title.is_empty());
@@ -727,7 +752,7 @@ mod tests {
     #[test]
     fn plain_bytes_and_code_have_no_expert_view() {
         use View::*;
-        for v in [Plain, Bytes, Code] {
+        for v in [Score, Video, Plain, Bytes, Code] {
             assert!(!has_expert(v));
             assert_eq!(explain_view(v, true), explain_view(v, false));
         }
@@ -740,7 +765,9 @@ mod tests {
     #[test]
     fn view_texts_name_the_switch_spell_colour_and_place_the_hex_editor() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Video, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let body = explain_view(v, expert).body;
                 assert!(!body.contains("color"), "{body}");
@@ -754,7 +781,9 @@ mod tests {
     #[test]
     fn view_texts_name_no_window_or_files_view() {
         use View::*;
-        for v in [Text, Texture, Layout, Audio, Model, Plain, Bytes, Code] {
+        for v in [
+            Text, Texture, Layout, Audio, Score, Video, Model, Plain, Bytes, Code,
+        ] {
             for expert in [false, true] {
                 let e = explain_view(v, expert);
                 for t in [e.title, e.body] {

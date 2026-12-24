@@ -26,6 +26,7 @@ pub mod signals;
 pub mod text_cmd;
 pub mod texture_cmd;
 pub mod verify_cmd;
+pub mod video_cmd;
 
 /// Standard output closed early (EPIPE, as `citrustool files | head` does): the command stops
 /// there and the CLI exits quietly with status 0.
@@ -60,6 +61,19 @@ impl std::io::Write for Stdout {
     }
 }
 
+/// The message of `err` and of what caused it, where the message does not say that already (the
+/// errors of the crates below include their causes).
+pub fn with_causes(err: &anyhow::Error) -> String {
+    let mut out = err.to_string();
+    for cause in err.chain().skip(1) {
+        let cause = cause.to_string();
+        if !out.contains(&cause) {
+            out = format!("{out}: {cause}");
+        }
+    }
+    out
+}
+
 /// Whether `err` is [`StdoutClosed`], on its own or inside an I/O error.
 pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -80,6 +94,17 @@ pub fn is_cancelled(err: &anyhow::Error) -> bool {
     }
     if let Some(err) = err.downcast_ref::<citrustool_archive::ArchiveError>() {
         return matches!(err, citrustool_archive::ArchiveError::Cancelled);
+    }
+    use citrustool_audio::AudioError;
+    use citrustool_video::VideoError;
+    if let Some(err) = err.downcast_ref::<AudioError>() {
+        return matches!(err, AudioError::Cancelled);
+    }
+    if let Some(err) = err.downcast_ref::<VideoError>() {
+        return matches!(
+            err,
+            VideoError::Cancelled | VideoError::Sound(AudioError::Cancelled)
+        );
     }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,

@@ -336,6 +336,7 @@ fn list_inner(target: &Target) -> Result<String> {
     // a project's name set only: a loose file's folder is the user's, nothing is collected there
     if target.loose.is_none() {
         crate::front::farc_names::show_in(&target.root, &mut nodes);
+        crate::front::sarc_names::show_in(&target.root, &mut nodes, &Cancel::default());
     }
     // the plain-or-packed mark of a top GARC's sub-files whose kind is not known
     let garc = read.garc.as_ref().filter(|_| target.segments.is_empty());
@@ -448,8 +449,15 @@ fn bg4_note(target: &Target, at: &str) -> String {
 
 /// What a member line says of `node` (whose segment is `segment`) beyond its segment: its name
 /// where the segment is its number, its hash where a hashed table keys it ("  (x.bcres, hash
-/// 1a2b3c4d)"); nothing for any other member.
-fn shown_as(node: &FileNode, segment: &str) -> String {
+/// 1a2b3c4d)"), the name found for a nameless SARC member, whose segment is its hash; nothing for
+/// any other member.
+pub(crate) fn shown_as(node: &FileNode, segment: &str) -> String {
+    if segment.starts_with('#')
+        && let Some(name) = node.name.strip_suffix(segment)
+        && let Some(name) = name.strip_suffix(' ')
+    {
+        return format!("  ({name})");
+    }
     let hash = node.hash.map(|h| format!("{h:08x}"));
     let name = node
         .name
@@ -796,20 +804,43 @@ mod tests {
 
     #[test]
     fn archive_cli_takes_new_kinds() {
-        use citrustool_archive::testing::{cpk_bytes, crilayla_literals, farc_bytes, rzpk_bytes};
+        use citrustool_archive::testing::{
+            bundle2d_bytes, cpk_bytes, crilayla_literals, farc_bytes, gf_model_bytes, lcpk_bytes,
+            rzpk_bytes,
+        };
         use citrustool_archive::{lz11, members};
-        let text = b"MsgStdBn and some text, some more text, the end".repeat(8);
+        let mut text = b"MsgStdBn and some text, some more text, the end".repeat(8);
+        // a GF model pack puts zeros up to a multiple of 0x80 after a member
+        text.resize(0x180, b'.');
         let mut chain = lz11::compress(&text);
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         chain.extend(lz11::compress(b"a second stream, a second stream"));
         chain.resize(chain.len().div_ceil(4) * 4, 0);
         let cri = crilayla_literals(&text);
-        let cases: [(&str, Vec<u8>, &str, &str); 4] = [
+        let cases: [(&str, Vec<u8>, &str, &str); 7] = [
             (
                 "a.rzpk",
                 rzpk_bytes(false, (7, 9), &[("t.msbt", &text), ("u.bin", b"blob")]),
                 "RZPK",
                 "t.msbt",
+            ),
+            (
+                "a_US_English.lcdt",
+                lcpk_bytes(&[("t.msbt", &text), ("u.bin", b"blob")]),
+                "LCPK",
+                "t.msbt",
+            ),
+            (
+                "gf.bin",
+                gf_model_bytes([&[("t", &text)], &[("u", b"blob")], &[], &[], &[]]),
+                "GF model pack",
+                "models/t",
+            ),
+            (
+                "actors.bin",
+                bundle2d_bytes(&[("t", &text, b"blob")]),
+                "2D bundle",
+                "t.anim",
             ),
             (
                 "b.farc",

@@ -1,11 +1,16 @@
 //! What every front end of CitrusTool-Audio shows the same way: the words for audio files, times
 //! as typed, and the texts of an export or import.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
+use citrus_core::output::Cancel;
 use citrustool_audio::folder::{ExportReport, ImportReport};
 use citrustool_audio::inspect::StreamFacts;
 use citrustool_audio::project::{AudioItem, AudioProject, Holder, Others};
+use citrustool_audio::score::{self, Written};
+use citrustool_audio::synth::{self, Heard};
+use citrustool_audio::{AudioError, wav};
 
 use crate::front::text::count;
 
@@ -24,6 +29,7 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::WaveArchive => "Wave archive",
         Holder::CriBank => "Wave bank",
         Holder::CriCue => "Cue sheet",
+        Holder::Video => "Video",
     }
 }
 
@@ -43,10 +49,20 @@ pub fn block_samples(facts: &StreamFacts) -> Option<u32> {
     let samples = match facts.codec.as_str() {
         "PCM8" => bytes,
         "PCM16" => bytes / 2,
+        "IMA-ADPCM" => bytes * 2,
         // DSP-ADPCM: 14 samples in a frame of 8 bytes
         _ => bytes / 8 * 14,
     };
     (samples > 0).then_some(samples)
+}
+
+/// Samples between the places a stream's loop may start at: its blocks, in IMA-ADPCM the turns
+/// its channels take.
+pub fn loop_step(facts: &StreamFacts) -> Option<u32> {
+    match facts.codec.as_str() {
+        "IMA-ADPCM" => Some(citrustool_audio::ima::TURN_SAMPLES as u32),
+        _ => block_samples(facts),
+    }
 }
 
 /// "14,336".
@@ -79,6 +95,46 @@ pub fn loop_block_note(block: Option<u32>) -> String {
     )
 }
 
+/// Why a stream cannot be replaced: it is only read.
+pub fn read_only_line(facts: &StreamFacts) -> Option<String> {
+    facts.read_only.as_ref().map(|why| {
+        format!(
+            "This stream {why}: it plays and goes out as a WAV, but a new one cannot be written \
+             yet."
+        )
+    })
+}
+
+/// What writing back keeps of a stream or, without `stream`, of a wave.
+pub fn writing_back(stream: Option<&StreamFacts>) -> String {
+    let Some(facts) = stream else {
+        return "Writing back keeps the rate and the channels; each channel's ADPCM state is \
+                worked out anew."
+            .into();
+    };
+    if let Some(line) = read_only_line(facts) {
+        return line;
+    }
+    let keeps = "Writing back keeps the codec, the rate, the channels, the tracks and the block \
+                 size.";
+    if facts.codec == "IMA-ADPCM" {
+        let step = loop_step(facts).map_or_else(|| "whole".into(), grouped);
+        return format!(
+            "{keeps} A loop start moves to the next step of {step} samples, and each channel's \
+             ADPCM state there is worked out anew."
+        );
+    }
+    let seek = if facts.seek_entries > 0 {
+        "the seek table and "
+    } else {
+        ""
+    };
+    format!(
+        "{keeps} A loop start between blocks moves to the next block start, and {seek}each \
+         channel's ADPCM state are worked out anew."
+    )
+}
+
 /// How a replacement for `item` (of a stream when `stream`, with `block` samples per block) is
 /// made to fit: its rate, channels and tracks, and what becomes of the loop.
 pub fn replace_line(item: &AudioItem, stream: bool, block: Option<u32>) -> String {
@@ -95,9 +151,15 @@ pub fn replace_line(item: &AudioItem, stream: bool, block: Option<u32>) -> Strin
              start moved onto {}.",
             a_block(block)
         ),
-        (true, false) => {
+        // CRI waves loop from any sample
+        (true, false) if item.codec.is_some_and(|c| c != "CWAV") => {
             "It loops like the original, over your file's own loop or else all of it.".to_string()
         }
+        (true, false) => format!(
+            "It loops like the original, over your file's own loop or else all of it, the loop \
+             start moved onto a step of {} samples.",
+            grouped(citrustool_audio::cwav::LOOP_ALIGN as u32)
+        ),
         (false, _) => "It plays once, like the original, unless your file has a loop.".to_string(),
     };
     format!(
@@ -173,6 +235,220 @@ pub fn time(samples: usize, rate: u32) -> String {
     format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
+/// The files of the sequence or bank `name` of the sound archive `b`: a sequence as MIDI and, where
+/// its banks read, the SoundFont it plays with; a bank as a SoundFont. Without `name`, `b` is a
+/// sequence in a file of its own, called `file`. `set`: the variables the game sets before.
+pub fn midi_files(
+    b: &[u8],
+    file: &str,
+    name: Option<&str>,
+    set: &[(u8, i16)],
+) -> Result<Vec<Written>, AudioError> {
+    let Some(name) = name else {
+        let name = file.rsplit(['/', ':']).next().unwrap_or(file);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        return Ok(vec![score::file_as_midi(b, stem, set)?]);
+    };
+    let mut w = score::Writer::new(b)?;
+    if let Some(bank) = w.bank(name) {
+        return Ok(vec![w.font(&[bank])?]);
+    }
+    let mut song = w.midi(name, set)?;
+    let banks = w.banks_of(name);
+    Ok(match w.font(&banks) {
+        Ok(font) => vec![song, font],
+        Err(why) => {
+            song.notes.push(format!("no SoundFont: {why}"));
+            vec![song]
+        }
+    })
+}
+
+/// The sequence `name` of the sound archive `b` as the console plays it; `set`: the variables
+/// the game sets before.
+pub fn heard(
+    b: &[u8],
+    name: &str,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+) -> Result<Heard, AudioError> {
+    if !b.starts_with(b"CSAR") {
+        return Err(AudioError::Audio(
+            "only a sound archive says which instruments a sequence plays with".into(),
+        ));
+    }
+    score::Writer::new(b)?.heard(name, set, &|| cancel.is_cancelled())
+}
+
+/// The samples of a [`heard`] song as a WAV file, its loop marked.
+pub fn song_wav(channels: &[Vec<i16>], looped: Option<(usize, usize)>) -> Vec<u8> {
+    wav::write(synth::RATE, channels, looped)
+}
+
+/// "2:03.500, goes round from 0:06.100 on".
+pub fn song_facts(song: &Heard) -> String {
+    let len = song.channels.first().map_or(0, Vec::len);
+    match song.looped {
+        // the first round ends where the second starts
+        Some((from, to)) => format!(
+            "{}, goes round from {} on",
+            time(from, synth::RATE),
+            time((2 * from).saturating_sub(to), synth::RATE)
+        ),
+        None => time(len, synth::RATE),
+    }
+}
+
+/// "0=1" as a variable's number and its value; the numbers are those a listing shows, up to 31.
+pub fn parse_variable(text: &str) -> Option<(u8, i16)> {
+    let (n, v) = text.split_once('=')?;
+    let n = n.trim().parse().ok().filter(|n| *n < 32)?;
+    Some((n, v.trim().parse().ok()?))
+}
+
+/// The list [`midi_folder`] writes beside the songs.
+const SONGS: &str = "songs.txt";
+
+/// The most bytes [`midi_folder`] writes: many sets of banks may share the same waves, and each
+/// SoundFont holds its own copy of them.
+const MAX_MIDI_FOLDER: u64 = 8 << 30;
+
+/// Writes every sequence of the sound archive `b` as MIDI into the folder `out`, each set of
+/// banks they play with as a SoundFont, and a list that says which goes with which; returns what
+/// it wrote in a line, and a line for each one it could not. An export that fails or is stopped
+/// takes the files it wrote away again.
+pub fn midi_folder(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+) -> Result<Vec<String>, AudioError> {
+    midi_folder_within(b, out, set, cancel, MAX_MIDI_FOLDER)
+}
+
+fn midi_folder_within(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+    most: u64,
+) -> Result<Vec<String>, AudioError> {
+    let new = !out.exists();
+    let mut written = Vec::new();
+    let done = write_songs(b, out, set, cancel, most, &mut written);
+    if done.is_err() {
+        for path in &written {
+            // what cannot be removed stays; the error says why the export ended
+            let _ = std::fs::remove_file(path);
+        }
+        if new {
+            let _ = std::fs::remove_dir(out);
+        }
+    }
+    done
+}
+
+/// [`midi_folder_within`], noting in `written` the files it made.
+fn write_songs(
+    b: &[u8],
+    out: &Path,
+    set: &[(u8, i16)],
+    cancel: &Cancel,
+    most: u64,
+    written: &mut Vec<PathBuf>,
+) -> Result<Vec<String>, AudioError> {
+    let mut w = score::Writer::new(b)?;
+    let names = w.names().0;
+    if names.is_empty() {
+        return Err(AudioError::Audio("the archive has no sequences".into()));
+    }
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| AudioError::Io { path, source }
+    };
+    std::fs::create_dir_all(out).map_err(io(out))?;
+    // one that was there before is not this export's to remove
+    let mut write = |path: PathBuf, bytes: &[u8]| {
+        let there = path.exists();
+        let done = std::fs::write(&path, bytes).map_err(io(&path));
+        if !there {
+            written.push(path);
+        }
+        done
+    };
+    let mut taken = HashSet::new();
+    let mut left = most;
+    let mut put = |w: &Written| -> Result<String, AudioError> {
+        left = left.checked_sub(w.bytes.len() as u64).ok_or_else(|| {
+            AudioError::Audio(format!(
+                "the sequences and their SoundFonts take more than {} MB; export single ones",
+                most / 1_000_000
+            ))
+        })?;
+        // names that differ only in what a file name cannot hold
+        let (stem, end) = w.file.rsplit_once('.').unwrap_or((&w.file, ""));
+        let mut file = w.file.clone();
+        let mut n = 2;
+        while !taken.insert(file.to_lowercase()) {
+            file = format!("{stem}_{n}.{end}");
+            n += 1;
+        }
+        write(out.join(&file), &w.bytes)?;
+        Ok(file)
+    };
+    let mut fonts: HashMap<Vec<usize>, Option<String>> = HashMap::new();
+    let mut failed = Vec::new();
+    let mut list = String::new();
+    let mut songs = 0;
+    for name in names {
+        if cancel.is_cancelled() {
+            return Err(AudioError::Cancelled);
+        }
+        let song = match w.midi(&name, set) {
+            Ok(song) => song,
+            Err(why) => {
+                failed.push(format!("not written: {name}: {why}"));
+                continue;
+            }
+        };
+        let banks = w.banks_of(&name);
+        if !fonts.contains_key(&banks) {
+            let font = match w.font(&banks) {
+                Ok(font) => {
+                    let file = put(&font)?;
+                    for note in &font.notes {
+                        list.push_str(&format!("{file}: {note}\n"));
+                    }
+                    Some(file)
+                }
+                Err(why) => {
+                    failed.push(format!("no SoundFont for {name}: {why}"));
+                    None
+                }
+            };
+            fonts.insert(banks.clone(), font);
+        }
+        let file = put(&song)?;
+        songs += 1;
+        match &fonts[&banks] {
+            Some(font) => list.push_str(&format!("{file} plays with {font}\n")),
+            None => list.push_str(&format!("{file} has no SoundFont\n")),
+        }
+        for note in &song.notes {
+            list.push_str(&format!("    {note}\n"));
+        }
+    }
+    write(out.join(SONGS), list.as_bytes())?;
+    let mut lines = vec![format!(
+        "wrote {} and {} to {}; {SONGS} says which go together",
+        count(songs, "sequence", "sequences"),
+        count(fonts.values().flatten().count(), "SoundFont", "SoundFonts"),
+        out.display()
+    )];
+    lines.extend(failed);
+    Ok(lines)
+}
+
 /// "exported 412 items of 2 files to out/", then the files that could not be read.
 pub fn export_summary(report: &ExportReport, out: &Path) -> String {
     let mut text = format!(
@@ -241,6 +517,41 @@ mod tests {
     }
 
     #[test]
+    fn a_midi_folder_that_grows_too_large_or_is_stopped_leaves_nothing() {
+        use citrustool_audio::testing::{ARCHIVE, sample_project};
+        let b = std::fs::read(sample_project().path().join(ARCHIVE)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("songs");
+        let go = Cancel::default();
+        let err = midi_folder_within(&b, &out, &[], &go, 100).unwrap_err();
+        assert!(err.to_string().contains("export single ones"), "{err}");
+        assert!(!out.exists());
+        // files of others stay
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("mine.txt"), "mine").unwrap();
+        let stop = Cancel::default();
+        stop.cancel();
+        assert!(matches!(
+            midi_folder(&b, &out, &[], &stop),
+            Err(AudioError::Cancelled)
+        ));
+        assert!(midi_folder_within(&b, &out, &[], &go, 100).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        assert!(midi_folder(&b, &out, &[], &go).is_ok());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4);
+        // written over in part: what an earlier export left stays, the SoundFont first
+        let mut font = 0;
+        for e in std::fs::read_dir(&out).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|e| e == "sf2") {
+                font = std::fs::metadata(&path).unwrap().len();
+            }
+        }
+        assert!(font > 0 && midi_folder_within(&b, &out, &[], &go, font).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4);
+    }
+
+    #[test]
     fn others_and_tracks() {
         assert_eq!(parse_others(" Mute"), Some(Others::Mute));
         assert_eq!(parse_others("x"), None);
@@ -271,6 +582,7 @@ mod tests {
 
     #[test]
     fn kinds_and_the_replace_line() {
+        use citrustool_audio::testing::{cstm_bytes, cstm_ima_bytes};
         assert_eq!(kind_word(true, true), "Music, loops");
         assert_eq!(kind_word(true, false), "Music");
         assert_eq!(kind_word(false, true), "Sound, loops");
@@ -296,6 +608,32 @@ mod tests {
             "Any WAV, FLAC, OGG or MP3 works. It is made to fit the game: 32728 Hz, 4 channels, \
              2 tracks. It plays once, like the original, unless your file has a loop."
         );
-        assert!(replace_line(&item(1, 0, true), false, None).contains("1 channel. It loops"));
+        let song = cstm_ima_bytes(&[vec![0; 2000], vec![0; 2000]], 22_050, None);
+        let facts = citrustool_audio::inspect::stream_facts(&song).unwrap();
+        assert_eq!(read_only_line(&facts), None);
+        assert_eq!(block_samples(&facts), Some(16_384));
+        assert_eq!(loop_step(&facts), Some(1024));
+        let pcm16 = StreamFacts {
+            codec: "PCM16".into(),
+            read_only: Some("is stored in PCM16".into()),
+            ..facts.clone()
+        };
+        assert!(read_only_line(&pcm16).unwrap().contains("in PCM16:"));
+        assert_eq!(writing_back(Some(&pcm16)), read_only_line(&pcm16).unwrap());
+        assert!(writing_back(Some(&facts)).contains("the next step of 1,024 samples"));
+        assert!(writing_back(None).contains("the rate and the channels;"));
+        let usual = cstm_bytes(&[vec![0; 2000]], 22_050, None, None);
+        let facts = citrustool_audio::inspect::stream_facts(&usual).unwrap();
+        assert_eq!(read_only_line(&facts), None);
+        assert_eq!(loop_step(&facts), Some(14_336));
+        assert!(writing_back(Some(&facts)).contains("block start, and the seek table and each"));
+        let wave = replace_line(&item(1, 0, true), false, None);
+        assert!(wave.contains("1 channel. It loops"));
+        assert!(wave.ends_with("the loop start moved onto a step of 896 samples."));
+        let hca = AudioItem {
+            codec: Some("HCA"),
+            ..item(1, 0, true)
+        };
+        assert!(replace_line(&hca, false, None).ends_with("or else all of it."));
     }
 }

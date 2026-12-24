@@ -232,7 +232,7 @@ fn tree(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model, act: &m
         let waiting = open.pending.is_some();
         let editable = !joined && !waiting && !open.materials_unread && !open.visibility_unread;
         let why = if open.materials_unread {
-            crate::model::NO_MATERIALS
+            open.fixed()
         } else if open.visibility_unread {
             crate::model::NO_VISIBILITY
         } else if joined {
@@ -1112,7 +1112,7 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     }
     let editable = !joined && !waiting && !open.materials_unread;
     if open.materials_unread {
-        ui.label(RichText::new(crate::model::NO_MATERIALS).color(roles.on_surface_variant));
+        ui.label(RichText::new(open.fixed()).color(roles.on_surface_variant));
     }
     group(ui, &format!("Texture combiner, {}", m.name));
     let cache = material_cache(open, model, i);
@@ -1121,13 +1121,14 @@ fn material_middle(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Mod
     let bch = open.bch;
     ui.add_enabled_ui(editable, |ui| colours(ui, i, m, bch, &mut out));
     group(ui, "Texture maps");
-    if open.bch && !open.materials_unread && model.materials[i].maps.iter().any(Option::is_some) {
-        ui.label(RichText::new(crate::model::NO_MAPS).color(roles.on_surface_variant));
-    }
-    let maps_editable = editable && !open.bch;
-    texture_maps(ui, roles, open, model, i, maps_editable, &mut out);
+    texture_maps(ui, roles, open, model, i, editable, &mut out);
     group(ui, "Fragment lighting");
-    lighting(ui, roles, open, m, &cache.plots);
+    if open.bch {
+        // its tables are read, how a material uses them is not
+        ui.label(RichText::new("Not read yet").color(roles.on_surface_variant));
+    } else {
+        lighting(ui, roles, open, m, &cache.plots);
+    }
     group(ui, "Drawing");
     let blend = if m.blend.enabled {
         format!("{:?} + {:?}", m.blend.src, m.blend.dst)
@@ -1587,6 +1588,12 @@ fn lighting(
         2 => "additive",
         _ => "subtractive",
     };
+    let geometric = match m.tables.geometric {
+        [false, false] => "off",
+        [true, false] => "first highlight",
+        [false, true] => "second highlight",
+        [true, true] => "both highlights",
+    };
     let fresnel = match (m.tables.fresnel.is_some(), m.tables.fresnel_selector) {
         (false, _) | (_, 0) => "off",
         (_, 1) => "primary alpha",
@@ -1609,6 +1616,7 @@ fn lighting(
             ),
             ("Layer", format!("{}, {layer}", m.layer)),
             ("Fresnel", fresnel.to_string()),
+            ("Geometric factor", geometric.to_string()),
         ],
     );
     for ((name, table), (_, line)) in tables.into_iter().zip(plots) {
@@ -1623,11 +1631,7 @@ fn lighting(
                         "{}, by {}{}",
                         count(lut.values.len(), "entry", "entries"),
                         input_word(table.input),
-                        if lut.absolute {
-                            ", without its sign"
-                        } else {
-                            ""
-                        }
+                        if lut.absolute { ", from 0 to 1" } else { "" }
                     ))
                     .small()
                     .color(roles.on_surface_variant),
@@ -2993,6 +2997,10 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
         ui.label("All models is only a view: choose one model to change it.");
         return out;
     }
+    if open.materials_unread && !open.bch {
+        ui.label(RichText::new(open.fixed()).color(roles.on_surface_variant));
+        return out;
+    }
     if let Some(pending) = open.pending.as_mut() {
         ui.add(egui::Label::new(RichText::new(&pending.summary).small()).wrap());
         if !pending.report.refused.is_empty() {
@@ -3355,9 +3363,41 @@ fn lights_box(ui: &mut Ui, open: &OpenModel) -> Option<Option<usize>> {
     choice
 }
 
+/// The list of the project's fogs; the settings hold the one in use.
+fn fog_box(ui: &mut Ui, open: &mut OpenModel) {
+    let t = crate::look::of(ui);
+    if open.fogs.is_empty() {
+        return;
+    }
+    let current = (open.fogs.iter()).position(|f| Some(f.fog) == open.settings.fog);
+    let shown = current
+        .map_or("None", |c| open.fogs[c].name.as_str())
+        .to_string();
+    super::editor::field_row(ui, |ui| {
+        let label = ui.label("Fog").on_hover_text(
+            "Colours what lies far from the camera, as the game does. The distances are the \
+             game's, so look through a camera of the game's to see it at its strength.",
+        );
+        widgets::select(ui, &t, "model-fog", &shown, 200.0, |ui| {
+            if ui.selectable_label(current.is_none(), "None").clicked() {
+                open.settings.fog = None;
+            }
+            for (i, f) in open.fogs.iter().enumerate().take(LISTED) {
+                let file = f.file.rsplit('/').next().unwrap_or(&f.file);
+                let text = format!("{}, {file}", f.name);
+                if ui.selectable_label(current == Some(i), text).clicked() {
+                    open.settings.fog = Some(f.fog);
+                }
+            }
+        })
+        .labelled_by(label.id);
+    });
+}
+
 fn light_tab(ui: &mut Ui, roles: &Roles, open: &mut OpenModel) -> Option<Option<usize>> {
     group(ui, "From a file");
     let chosen = lights_box(ui, open);
+    fog_box(ui, open);
     let s = &mut open.settings;
     group(ui, "Light");
     ui.checkbox(&mut s.game_lighting, "Game lighting")
@@ -3975,6 +4015,39 @@ mod tests {
         assert!(o.edits.is_empty());
         assert!(!o.models[0].meshes[0].visible, "read back from the file");
         assert_ne!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_fog_of_the_project_is_chosen_and_goes_with_its_file() {
+        use egui::accesskit::Role;
+        let f = fixture();
+        super::super::model::tests::with_lights(&f);
+        let mut h = scene(&f);
+        h.get_by_label("View settings").click();
+        h.run();
+        h.get_by_role_and_label(Role::ComboBox, "Fog")
+            .scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(Role::ComboBox, "Fog").click();
+        h.run();
+        h.get_by_label("haze, lit.bcres").click();
+        h.run();
+        let fog = open(&h).settings.fog;
+        assert_eq!(fog, Some(open(&h).fogs[0].fog));
+        // read again without that file, it is gone from the view too
+        let project = f.dir.path().join("project");
+        let mut pane = crate::model::ModelPane::open(&project).unwrap();
+        pane.choose(FILE, false);
+        pane.open.as_mut().unwrap().settings.fog = fog;
+        pane.again(false);
+        assert_eq!(pane.open.as_ref().unwrap().settings.fog, fog);
+        std::fs::remove_file(project.join("0000/romfs/Scene/lit.bcres")).unwrap();
+        let mut late = crate::model::ModelPane::open(&project).unwrap();
+        late.choose(FILE, false);
+        late.open.as_mut().unwrap().settings.fog = fog;
+        late.again(false);
+        let left = late.open.as_ref().unwrap();
+        assert!(left.fogs.is_empty() && left.settings.fog.is_none());
     }
 
     #[test]
@@ -4655,12 +4728,8 @@ mod tests {
             // writes: the colour field takes edits and the file's actions are on offer
             let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
             assert!(!node.accesskit_node().is_disabled(), "{theme:?}");
-            // what stays unwritten keeps its own reason
-            assert!(
-                h.query_by_label_contains("texture transforms: not read yet")
-                    .is_some(),
-                "{theme:?}"
-            );
+            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Move U");
+            assert!(!field.accesskit_node().is_disabled(), "{theme:?}");
             h.get_by_label("File").click();
             h.run();
             assert!(
@@ -4682,6 +4751,39 @@ mod tests {
     }
 
     #[test]
+    fn bch_edit_tab_moves_a_texture() {
+        use citrustool_h3d::testing::{placed_scene, scene};
+        use citrustool_model::patch::{Edits, MapEdit};
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let before = scene(0x22, 15, &[("tex", 8, 8, 0, 1)], &placed_scene());
+            let (_f, path, mut h) = bch_material(theme, &before);
+            h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Move U")
+                .set_value_accesskit(0.25);
+            h.run();
+            let expect = Edits {
+                maps: vec![MapEdit {
+                    material: "skin".into(),
+                    unit: 0,
+                    scale: [1.0, 1.0],
+                    rotation: 0.0,
+                    translation: [0.25, 0.0],
+                }],
+                ..Edits::default()
+            };
+            assert_eq!(open(&h).edits, expect, "{theme:?}");
+            let map = open(&h).models[0].materials[0].maps[0].clone().unwrap();
+            assert_eq!(map.matrix, map.computed_matrix(), "the view moves with it");
+            h.get_by_label("Save to project").click_accesskit();
+            h.run();
+            assert!(open(&h).edits.is_empty(), "{:?}", open(&h).status);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                citrustool_model::bch_write::edit(&before, "thing", &expect).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn bch_edit_tab_changes_a_colour() {
         use citrustool_model::patch::{ColorEdit, ColorSlot, Edits};
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -4689,11 +4791,6 @@ mod tests {
             let (_f, path, mut h) = bch_material(theme, &before);
             assert_eq!(open(&h).chosen, Some(Part::Material(0)));
             assert_eq!(h.ctx.theme(), theme);
-            // texture transforms are not read yet: their fields stay closed
-            assert!(
-                h.query_by_label_contains("texture transforms: not read yet")
-                    .is_some()
-            );
             let node = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Diffuse, hex");
             // the word 0xFF804020, R in the low byte
             assert_eq!(node.value().as_deref(), Some("#204080"));
@@ -4756,7 +4853,7 @@ mod tests {
             h.query_by_role_and_label(egui::accesskit::Role::Image, name)
                 .is_some()
         );
-        for line in ["D0", "256 entries, by N·V, without its sign", "yes"] {
+        for line in ["D0", "256 entries, by N·V, from 0 to 1", "yes"] {
             assert!(
                 h.query_all_by_label_contains(line).next().is_some(),
                 "{line}"
@@ -5515,7 +5612,7 @@ mod tests {
                         }],
                         ..Curve::default()
                     },
-                    vec![long.into()],
+                    [String::from(long)].into(),
                 ),
             };
             c.tracks = std::sync::Arc::new(tracks);

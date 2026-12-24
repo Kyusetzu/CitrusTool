@@ -1,5 +1,6 @@
 //! BCFNT: glyph sheets, widths and the character map. `FontWidths` reads only the last two, for
-//! measuring text; `Font` adds the sheets, for drawing.
+//! measuring text; `Font` adds the sheets, for drawing. A BCFNA is the same font packed sheet by
+//! sheet, so that a game can load a part of it: [`plain`] makes a BCFNT of it, for reading.
 
 use crate::TextureError;
 use crate::layout::{u8_at, u16_at, u32_at};
@@ -7,7 +8,9 @@ use crate::pica::{self, Format, Rgba};
 use std::collections::{HashMap, HashSet};
 
 const WHAT: &str = "BCFNT";
-const MAX_MAP_BLOCKS: usize = 256;
+/// How many characters the blocks of a map may ask for in all, those asked twice counted twice: far
+/// above any font's, with thousands of new characters in blocks of their own.
+const MAX_MAPPED: usize = 0x40_0000;
 
 fn bad(why: &str) -> TextureError {
     TextureError::format(WHAT, why)
@@ -19,6 +22,159 @@ pub struct Widths {
     pub left: i8,
     pub glyph: u8,
     pub advance: u8,
+}
+
+/// The largest BCFNA as a BCFNT.
+const MAX_PLAIN: usize = 64 * 1024 * 1024;
+/// The bit of a sheet format that says the sheets are packed.
+const PACKED: u16 = 0x8000;
+/// Where a BCFNT's sheets start.
+const SHEET_ALIGN: usize = 128;
+
+/// Whether `b` is a BCFNA, by its magic.
+pub fn is_archive(b: &[u8]) -> bool {
+    b.starts_with(b"CFNA")
+}
+
+/// The BCFNA `b` as a BCFNT with the same sheets, widths and characters. What the archive says of
+/// its parts (which sheets and blocks each named set of characters needs) is left out.
+pub fn plain(b: &[u8]) -> Result<Vec<u8>, TextureError> {
+    let bad = |why: &str| TextureError::format("BCFNA", why);
+    if !is_archive(b) || b.get(4..6) != Some([0xFF, 0xFE].as_slice()) {
+        return Err(bad("no CFNA header"));
+    }
+    let b = b
+        .get(..u32_at(b, 12)? as usize)
+        .ok_or_else(|| bad("it is cut off"))?;
+    let magic = |at: usize, name: &[u8]| b.get(at..at.saturating_add(4)) == Some(name);
+    let glgr = usize::from(u16_at(b, 6)?);
+    if !magic(glgr, b"GLGR") {
+        return Err(bad("no GLGR block"));
+    }
+    let finf = glgr.saturating_add(u32_at(b, glgr + 4)? as usize);
+    let tglp = finf.saturating_add(0x20);
+    if !magic(finf, b"FINF")
+        || !magic(tglp, b"TGLP")
+        || u32_at(b, finf + 0x10)? as usize != tglp + 8
+    {
+        return Err(bad("no FINF and TGLP blocks behind GLGR"));
+    }
+    // the sheets, and what follows their block
+    let rest = tglp.saturating_add(u32_at(b, tglp + 4)? as usize);
+    let tail = b
+        .get(rest..)
+        .ok_or_else(|| bad("TGLP is longer than the file"))?;
+    let size = u32_at(b, tglp + 0xC)? as usize;
+    let count = usize::from(u16_at(b, tglp + 0x10)?);
+    let format = u16_at(b, tglp + 0x12)?;
+    if format & PACKED == 0 {
+        return Err(bad("its sheets are not packed"));
+    }
+    const HEAD: usize = 0x14;
+    let sheets = (HEAD + 0x40).next_multiple_of(SHEET_ALIGN);
+    let end = size
+        .checked_mul(count)
+        .and_then(|n| n.checked_add(sheets))
+        .filter(|n| n.saturating_add(tail.len()) <= MAX_PLAIN)
+        .ok_or_else(|| bad("its sheets take more than 64 MiB"))?;
+    let mut out = b"CFNT\xff\xfe".to_vec();
+    out.extend((HEAD as u16).to_le_bytes());
+    out.extend_from_slice(&b[8..12]);
+    out.extend(0u32.to_le_bytes());
+    // GLGR goes
+    out.extend(u32_at(b, 0x10)?.saturating_sub(1).to_le_bytes());
+    let head = b
+        .get(finf..finf.saturating_add(0x40))
+        .ok_or_else(|| bad("it ends in its TGLP block"))?;
+    out.extend_from_slice(head);
+    out.resize(sheets, 0);
+    let mut at = u32_at(b, tglp + 0x1C)? as usize;
+    for _ in 0..count {
+        let len = u32_at(b, at)? as usize;
+        let packed = at.saturating_add(4)..at.saturating_add(4).saturating_add(len);
+        at = packed.end;
+        let packed = b
+            .get(packed)
+            .filter(|_| at <= rest)
+            .ok_or_else(|| bad("a sheet is outside its block"))?;
+        out.extend(huffman(packed, size)?);
+    }
+    debug_assert_eq!(out.len(), end);
+    out.extend_from_slice(tail);
+    // where the blocks lie now
+    let moved = |link: usize| -> Result<usize, TextureError> {
+        match link {
+            0 => Ok(0),
+            l if l >= rest + 8 => Ok(l - rest + end),
+            _ => Err(bad("a block link points into its sheets")),
+        }
+    };
+    let (new_finf, new_tglp) = (HEAD, HEAD + 0x20);
+    put_u32(&mut out, 12, end + tail.len())?;
+    put_u32(&mut out, new_finf + 0x10, new_tglp + 8)?;
+    put_u32(&mut out, new_tglp + 4, end - new_tglp)?;
+    out[new_tglp + 0x12..new_tglp + 0x14].copy_from_slice(&(format & !PACKED).to_le_bytes());
+    put_u32(&mut out, new_tglp + 0x1C, sheets)?;
+    for (head, next_at) in [(finf + 0x14, 4), (finf + 0x18, 8)] {
+        let (mut from, mut to) = (head, head - finf + new_finf);
+        let mut seen = HashSet::new();
+        loop {
+            let block = u32_at(b, from)? as usize;
+            let new = moved(block)?;
+            put_u32(&mut out, to, new)?;
+            if block == 0 || !seen.insert(block) {
+                break;
+            }
+            (from, to) = (block + next_at, new + next_at);
+        }
+    }
+    Ok(out)
+}
+
+/// The `len` bytes in the Huffman stream `b` of 8-bit symbols: a word with 0x28 and the length,
+/// the tree with its size in front, then the codes in words, the highest bit first.
+fn huffman(b: &[u8], len: usize) -> Result<Vec<u8>, TextureError> {
+    let bad = |why: &str| TextureError::format("BCFNA", why);
+    let head = u32_at(b, 0)?;
+    if head & 0xFF != 0x28 || head as usize >> 8 != len {
+        return Err(bad("a sheet's packed data does not give a sheet"));
+    }
+    let tree_len = (usize::from(u8_at(b, 4)?) + 1) * 2;
+    let tree = b
+        .get(4..4 + tree_len)
+        .ok_or_else(|| bad("a sheet's tree is cut off"))?;
+    let mut words = b[4 + tree_len..].chunks_exact(4);
+    // a symbol takes a bit or more
+    if len > words.len() * 32 {
+        return Err(bad("a sheet's packed data is cut off"));
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut node = 1;
+    'words: while out.len() < len {
+        let word = words
+            .next()
+            .ok_or_else(|| bad("a sheet's packed data is cut off"))?;
+        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for bit in (0..32).rev() {
+            let right = usize::from(word >> bit & 1 == 1);
+            let v = tree[node];
+            // always further on in the tree, so this ends
+            let next = (node & !1) + (usize::from(v & 0x3F) + 1) * 2 + right;
+            let byte = *tree
+                .get(next)
+                .ok_or_else(|| bad("a sheet's tree points outside itself"))?;
+            if v & (0x80 >> right) == 0 {
+                node = next;
+                continue;
+            }
+            out.push(byte);
+            node = 1;
+            if out.len() == len {
+                break 'words;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// How wide each character of a font is drawn.
@@ -64,37 +220,49 @@ impl FontWidths {
             cwdh = u32_at(b, cwdh + 4)? as usize;
         }
         let mut map = HashMap::new();
-        // far above any font's chains; each block can ask for a whole range
-        let mut blocks = 0;
-        while cmap != 0 && seen.insert(cmap) && blocks < MAX_MAP_BLOCKS {
-            blocks += 1;
+        // the game takes the first block whose range covers a character and asks no other, so
+        // what a later block says of it does not count
+        let mut covered = vec![false; 0x1_0000];
+        // each block can ask for a whole range
+        let mut mapped = 0;
+        while cmap != 0 && seen.insert(cmap) && mapped < MAX_MAPPED {
             let (start, end) = (u16_at(b, cmap)?, u16_at(b, cmap + 2)?);
             let body = cmap + 0xC;
+            let mut add = |c: u16, g: u16| {
+                if (start..=end).contains(&c) && !covered[usize::from(c)] {
+                    map.insert(c, g);
+                }
+            };
             match u16_at(b, cmap + 4)? {
                 0 => {
                     let first = u16_at(b, body)?;
                     for c in start..=end {
-                        map.insert(c, first.wrapping_add(c - start));
+                        add(c, first.wrapping_add(c - start));
                     }
                 }
                 1 => {
                     for c in start..=end {
                         let g = u16_at(b, body + 2 * usize::from(c - start))?;
                         if g != 0xFFFF {
-                            map.insert(c, g);
+                            add(c, g);
                         }
                     }
                 }
                 2 => {
                     let n = usize::from(u16_at(b, body)?);
+                    mapped += n;
                     for i in 0..n {
                         let p = body + 2 + 4 * i;
-                        map.insert(u16_at(b, p)?, u16_at(b, p + 2)?);
+                        add(u16_at(b, p)?, u16_at(b, p + 2)?);
                     }
                 }
                 other => {
                     return Err(TextureError::format(WHAT, format!("CMAP method {other}")));
                 }
+            }
+            if start <= end {
+                covered[usize::from(start)..=usize::from(end)].fill(true);
+                mapped += usize::from(end - start) + 1;
             }
             cmap = u32_at(b, cmap + 8)? as usize;
         }
@@ -400,7 +568,9 @@ fn add_sheet(b: &[u8], s: &Sheets) -> Result<Vec<u8>, TextureError> {
 }
 
 /// The font with a new character: its picture (a cell's size) in the next free cell, on a new sheet
-/// when there is none, and a block each for its widths and its code at the end of the file.
+/// when there is none, and a block each for its widths and its code at the end of the file. The code's
+/// block is linked before the others: fonts end their chain with a block that covers every code, and
+/// the game asks none behind it.
 pub fn add_character(
     b: &[u8],
     code: u16,
@@ -462,16 +632,16 @@ pub fn add_character(
     out.extend_from_slice(&glyph.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&[widths.left as u8, widths.glyph, widths.advance, 0]);
-    // the code
-    let link = last_link(&out, finf + 0x18, 8)?;
+    // the code, before the blocks there are
+    let first = u32_at(&out, finf + 0x18)?;
     let block = out.len();
-    put_u32(&mut out, link, block + 8)?;
+    put_u32(&mut out, finf + 0x18, block + 8)?;
     out.extend_from_slice(b"CMAP");
     out.extend_from_slice(&24u32.to_le_bytes());
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&first.to_le_bytes());
     out.extend_from_slice(&glyph.to_le_bytes());
     out.extend_from_slice(&[0, 0]);
     let total = out.len();
@@ -484,7 +654,7 @@ pub fn add_character(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{font_bytes, font_bytes_of};
+    use crate::testing::{archive_font_bytes, font_bytes, font_bytes_of, huffman_bytes};
 
     #[test]
     fn a_font_reads_with_its_glyphs() {
@@ -605,6 +775,79 @@ mod tests {
         assert_eq!(u32_at(&out, 0x10).unwrap(), 6);
     }
 
+    /// `b` with one more map block behind the others, as retail fonts have it: a sorted list of
+    /// (code, glyph) that covers every code.
+    fn with_list(b: &[u8], pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut out = b.to_vec();
+        out.resize(out.len().next_multiple_of(4), 0);
+        let finf = usize::from(u16_at(&out, 6).unwrap());
+        let mut link = finf + 0x18;
+        while u32_at(&out, link).unwrap() != 0 {
+            link = u32_at(&out, link).unwrap() as usize + 8;
+        }
+        let block = out.len();
+        put_u32(&mut out, link, block + 8).unwrap();
+        out.extend(b"CMAP");
+        out.extend(((0x16 + 4 * pairs.len()) as u32).to_le_bytes());
+        for v in [0, 0xFFFF, 2, 0, 0, 0, pairs.len() as u16] {
+            out.extend(v.to_le_bytes());
+        }
+        for (code, glyph) in pairs {
+            out.extend(code.to_le_bytes());
+            out.extend(glyph.to_le_bytes());
+        }
+        let total = out.len();
+        put_u32(&mut out, 0xC, total).unwrap();
+        out
+    }
+
+    /// The game asks the first block that covers a character and no other.
+    #[test]
+    fn a_character_is_looked_up_in_the_first_block_that_covers_it() {
+        let b = with_list(&font_bytes_of(0x41, 3), &[(0x42, 0), (0x50, 2)]);
+        let f = read(&b).unwrap();
+        assert_eq!(f.glyph(0x50), 2);
+        assert_eq!(f.glyph(0x42), 1, "the first block has it");
+        // a block behind the list is never asked
+        let dead = with_list(&b, &[(0x60, 1)]);
+        assert!(!read(&dead).unwrap().metrics.has('`'));
+    }
+
+    #[test]
+    fn a_new_character_comes_before_a_block_that_covers_every_code() {
+        let b = with_list(&font_bytes_of(0x41, 3), &[(0x50, 2)]);
+        let out = add_character(&b, 0x3042, &cell(), NEW).unwrap();
+        let f = read(&out).unwrap();
+        assert_eq!(f.glyph(0x3042), 3);
+        assert_eq!((f.glyph(0x41), f.glyph(0x50)), (0, 2), "the others stay");
+        let more = add_character(&out, 0x3044, &cell(), NEW).unwrap();
+        let f = read(&more).unwrap();
+        assert_eq!((f.glyph(0x3042), f.glyph(0x3044), f.glyph(0x50)), (3, 4, 2));
+    }
+
+    /// Hundreds of new characters, each with a block of its own before the font's: the font's stay.
+    #[test]
+    fn many_new_characters_leave_the_fonts_own_readable() {
+        let mut b = font_bytes(0x41);
+        let own = FontWidths::parse(&b).unwrap().map;
+        let finf = usize::from(u16_at(&b, 6).unwrap());
+        for code in 0x3000..0x3000 + 600u16 {
+            let first = u32_at(&b, finf + 0x18).unwrap();
+            let block = b.len();
+            put_u32(&mut b, finf + 0x18, block + 8).unwrap();
+            b.extend_from_slice(b"CMAP");
+            b.extend_from_slice(&24u32.to_le_bytes());
+            for v in [code, code, 0, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&first.to_le_bytes());
+            b.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        let map = FontWidths::parse(&b).unwrap().map;
+        assert_eq!(map.len(), own.len() + 600);
+        assert!(own.iter().all(|(c, g)| map.get(c) == Some(g)));
+    }
+
     #[test]
     fn a_full_font_gets_a_new_sheet_and_keeps_its_links() {
         let b = font_bytes(0x41);
@@ -668,5 +911,72 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(add_character(&b, 0x3042, &cell(), NEW).is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A font of two sheets with different pixels and a second block of widths and characters.
+    fn two_sheets() -> Vec<u8> {
+        let mut b = add_character(&font_bytes(0x41), 0x3042, &cell(), NEW).unwrap();
+        let s = sheets(&b).unwrap();
+        assert_eq!(s.count, 2);
+        for (i, v) in b[s.offset..s.offset + 2 * s.size].iter_mut().enumerate() {
+            *v = (i * i) as u8;
+        }
+        b
+    }
+
+    #[test]
+    fn an_archive_font_reads_as_the_font_it_packs() {
+        let font = two_sheets();
+        let archive = archive_font_bytes(&font);
+        assert!(is_archive(&archive) && !is_archive(&font));
+        assert!(FontWidths::parse(&archive).is_err() && read(&archive).is_err());
+        let plain = plain(&archive).unwrap();
+        assert_eq!(read(&plain).unwrap(), read(&font).unwrap());
+        assert_eq!(characters(&plain).unwrap(), characters(&font).unwrap());
+        let s = sheets(&plain).unwrap();
+        assert_eq!((s.offset % SHEET_ALIGN, s.count), (0, 2));
+        assert_eq!(u32_at(&plain, 12).unwrap() as usize, plain.len());
+        assert_eq!(u32_at(&plain, 0x10).unwrap(), u32_at(&font, 0x10).unwrap());
+        // it is a font like any other: a character goes in
+        assert!(add_character(&plain, 0x3044, &cell(), NEW).is_ok());
+    }
+
+    #[test]
+    fn huffman_data_unpacks_and_damage_is_refused() {
+        for data in [vec![7u8; 5], (0..=255).cycle().take(1000).collect()] {
+            let b = huffman_bytes(&data);
+            assert_eq!(huffman(&b, data.len()).unwrap(), data);
+            assert!(huffman(&b, data.len() + 1).is_err());
+            assert!(huffman(&b[..b.len() - 4], data.len()).is_err());
+            // the head and the tree, then some of the codes
+            for i in (0..b.len().min(520)).chain((520..b.len()).step_by(997)) {
+                let mut d = b.clone();
+                d[i] ^= 0x55;
+                let _ = huffman(&d, data.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_archive_font_is_an_error_not_a_panic() {
+        let archive = archive_font_bytes(&two_sheets());
+        for n in 0..archive.len() {
+            assert!(plain(&archive[..n]).is_err(), "{n}");
+        }
+        for i in 0..archive.len() {
+            for v in [0, 0xFF, archive[i] ^ 0x55] {
+                let mut d = archive.clone();
+                d[i] = v;
+                let _ = plain(&d);
+            }
+        }
+        // sheets of 4 GiB, and more of them than fit
+        let tglp = 0x34 + 0x18;
+        for (at, bytes) in [(tglp + 0xC, [0xFF; 4]), (tglp + 0xC, [0, 0, 1, 0])] {
+            let mut d = archive.clone();
+            d[at..at + 4].copy_from_slice(&bytes);
+            d[tglp + 0x10..tglp + 0x12].copy_from_slice(&[0xFF, 0xFF]);
+            assert!(plain(&d).is_err());
+        }
     }
 }

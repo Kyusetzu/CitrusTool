@@ -888,7 +888,18 @@ pub fn cgfx_curve(format: u32, linear: bool, repeat: u8, keys: &[TestKey]) -> Ve
     f.b
 }
 
-/// A file with lights of each kind (one switched off) and two cameras (one by rotation).
+/// Sets the flag by which each material of a CGFX file asks for the scene's fog.
+pub fn ask_for_fog(bytes: &mut [u8]) {
+    let ends: Vec<usize> = (4..bytes.len().saturating_sub(0x18))
+        .filter(|&at| &bytes[at..at + 4] == b"MTOB")
+        .collect();
+    for at in ends {
+        bytes[at + 0x14] |= 16;
+    }
+}
+
+/// A file with lights of each kind (one switched off), two cameras (one by rotation) and two fogs
+/// (one of a kind not known).
 pub fn cgfx_lit() -> Vec<u8> {
     let mut f = File::default();
     f.b.extend_from_slice(b"CGFX\xff\xfe\x14\x00");
@@ -937,6 +948,19 @@ pub fn cgfx_lit() -> Vec<u8> {
         0x14 + 8 + 5 * 8,
         &[("shot", shot), ("turned", turned), ("flat", flat)],
     );
+    let fog = |f: &mut File, kind: u32| {
+        let at = f.alloc(0xCC);
+        f.u32(at, 0x4000_0042);
+        f.floats(at + 0xB4, &[0.5, 0.75, 1.0, 0.0]);
+        let set = f.alloc(16);
+        f.u32(set, kind);
+        f.floats(set + 4, &[-10.0, 90.0, 2.0]);
+        f.link(at + 0xC8, set);
+        at
+    };
+    let haze = fog(&mut f, 2);
+    let gas = fog(&mut f, 9);
+    f.dict(0x14 + 8 + 7 * 8, &[("haze", haze), ("gas", gas)]);
     f.b
 }
 
@@ -1053,4 +1077,589 @@ pub fn cgfx_stage_on_constant(constant: u32) -> Vec<u8> {
     f.dict(model + 0xBC, &[("m", material)]);
     f.dict(0x14 + 8, &[("plain", model)]);
     f.b
+}
+
+/// A small collision file (KCL) of four triangles: ground, two walls, and one without an area.
+/// Mario Kart 7's header with `radius`, else Super Mario 3D Land's.
+pub fn kcl_bytes(radius: bool) -> Vec<u8> {
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let less = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let unit = |a: [f32; 3]| a.map(|v| v / dot(a, a).sqrt());
+    let shapes = [
+        (
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 40.0], [30.0, 0.0, 0.0]],
+            0x0100u16,
+        ),
+        (
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 40.0]],
+            0x0110,
+        ),
+        (
+            [[0.0, 0.0, 40.0], [0.0, 20.0, 0.0], [0.0, 20.0, 40.0]],
+            0x0110,
+        ),
+    ];
+    let (mut vertices, mut normals, mut prisms) = (Vec::new(), Vec::new(), Vec::new());
+    for ([v1, v2, v3], attribute) in shapes {
+        let n = unit(cross(less(v2, v1), less(v3, v1)));
+        let a = unit(cross(n, less(v3, v1)));
+        let b = unit(cross(less(v2, v1), n));
+        let c = unit(cross(less(v3, v2), n));
+        let first = (normals.len() / 12) as u16;
+        prisms.extend(dot(less(v2, v1), c).to_le_bytes());
+        prisms.extend(((vertices.len() / 12) as u16).to_le_bytes());
+        prisms.extend((first..first + 4).flat_map(u16::to_le_bytes));
+        prisms.extend(attribute.to_le_bytes());
+        vertices.extend(v1.into_iter().flat_map(f32::to_le_bytes));
+        normals.extend(
+            [n, a, b, c]
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    // both edges along one normal: its corners lie nowhere
+    prisms.extend(1.0f32.to_le_bytes());
+    prisms.extend(
+        [0u16, 0, 0, 0, 0, 0x0119]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    let head = if radius { 0x3C } else { 0x38 };
+    let normals_at = head + vertices.len();
+    let prisms_at = normals_at + normals.len();
+    let octree = prisms_at + prisms.len();
+    let mut out = Vec::new();
+    for v in [head, normals_at, prisms_at - 0x10, octree] {
+        out.extend((v as u32).to_le_bytes());
+    }
+    out.extend(
+        [30.0f32, -8.0, -8.0, -8.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    for v in [!63u32, !63, !127, 6, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    if radius {
+        out.extend(25.0f32.to_le_bytes());
+    }
+    out.extend([vertices, normals, prisms].concat());
+    // two cubes that share one list of all four
+    out.extend(
+        [0x8000_0006u32, 0x8000_0006]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    out.extend([1u16, 2, 3, 4, 0].into_iter().flat_map(u16::to_le_bytes));
+    out
+}
+
+/// The table beside Super Mario 3D Land's collision files (`.pa`), one packed word a row: sound in
+/// bits 0 to 6, floor in 7 to 12, floor 2 in 13 to 18, wall in 19 to 22, camera in 23.
+pub fn pa_bytes(rows: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in [rows.len() as u32, 5, 0x4C, 4] {
+        out.extend(v.to_le_bytes());
+    }
+    let fields = [
+        ("Sound_code", 0u32, 7u32),
+        ("Floor_code", 7, 6),
+        ("Floor2_code", 13, 6),
+        ("Wall_code", 19, 4),
+        ("Camera_through", 23, 1),
+    ];
+    for (name, shift, bits) in fields {
+        let hash = name
+            .bytes()
+            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
+        out.extend(hash.to_le_bytes());
+        out.extend((((1u32 << bits) - 1) << shift).to_le_bytes());
+        out.extend([0, 0, shift as u8, 0]);
+    }
+    out.extend(rows.iter().flat_map(|r| r.to_le_bytes()));
+    out.resize(out.len().next_multiple_of(32), 0x40);
+    out
+}
+
+/// A channel of a [`gf_motion`], by the code it is written with.
+#[derive(Debug, Clone)]
+pub enum GfChannel {
+    Zero,
+    /// The whole vector as the model has it: stands for three channels.
+    Rest,
+    /// A quarter, a half, three quarters of a turn (1 to 3).
+    Turn(u8),
+    Is(f32),
+    /// (frame, value) of every key; the first lies at frame 0 and the last at the end.
+    Keys(Vec<(u16, f32)>),
+    /// (frame, value, slope a second).
+    Slopes(Vec<(u16, f32, f32)>),
+}
+
+/// One motion of a Pokémon game of `frames` frames, its channels bone by bone.
+pub fn gf_motion(frames: u16, channels: &[GfChannel]) -> Vec<u8> {
+    let count = channels.len() + 2;
+    let mut out = Vec::new();
+    out.extend((count as u16).to_le_bytes());
+    out.extend(frames.to_le_bytes());
+    let code = |c: &GfChannel| match c {
+        GfChannel::Zero => 0,
+        GfChannel::Rest => 1,
+        GfChannel::Turn(n) => u32::from(*n) + 1,
+        GfChannel::Is(_) => 5,
+        GfChannel::Keys(_) => 6,
+        GfChannel::Slopes(_) => 7,
+    };
+    let codes: Vec<u32> = [0, 0]
+        .into_iter()
+        .chain(channels.iter().map(code))
+        .collect();
+    for eight in codes.chunks(8) {
+        let word = eight
+            .iter()
+            .enumerate()
+            .fold(0, |w, (i, c)| w | c << (3 * i));
+        out.extend(&word.to_le_bytes()[..3]);
+    }
+    let wide = frames > 255;
+    let mut values: Vec<f32> = Vec::new();
+    for c in channels {
+        let keys: Vec<u16> = match c {
+            GfChannel::Is(v) => {
+                values.push(*v);
+                continue;
+            }
+            GfChannel::Keys(k) => {
+                values.extend(k.iter().map(|k| k.1));
+                k.iter().map(|k| k.0).collect()
+            }
+            GfChannel::Slopes(k) => {
+                values.extend(k.iter().flat_map(|k| [k.1, k.2]));
+                k.iter().map(|k| k.0).collect()
+            }
+            _ => continue,
+        };
+        assert_eq!((keys[0], keys[keys.len() - 1]), (0, frames));
+        let inner = &keys[1..keys.len() - 1];
+        if wide && out.len() % 2 != 0 {
+            out.push(0);
+        }
+        for v in [inner.len() as u16].iter().chain(inner) {
+            let v = v.to_le_bytes();
+            out.extend(&v[..if wide { 2 } else { 1 }]);
+        }
+    }
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    out
+}
+
+/// A pack of motions as Pokémon X, Y, Omega Ruby and Alpha Sapphire have them: a skeleton of
+/// `bones` (parent, name; parent 0 is the nameless origin, 1 the first of these) and its motions,
+/// `None` for an empty slot.
+pub fn gf_motions(bones: &[(u8, &str)], motions: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut skeleton = vec![bones.len() as u8 + 1, 0];
+    for (i, (parent, _)) in bones.iter().enumerate() {
+        // whether a bone hangs on bone `i`, over any number of others
+        let on = |mut b: usize| {
+            while b > i {
+                b = match bones[b].0 {
+                    0 => return false,
+                    p => usize::from(p) - 1,
+                };
+            }
+            b == i
+        };
+        let with_it = (i..bones.len()).filter(|&b| on(b)).count();
+        skeleton.extend([*parent, 0, with_it as u8]);
+    }
+    for (_, name) in bones {
+        skeleton.extend(name.as_bytes());
+        skeleton.push(0);
+    }
+    while skeleton.len() % 4 != 0 {
+        skeleton.push(0);
+    }
+    skeleton.resize(skeleton.len() + 36 * (bones.len() + 1), 0);
+    let count = motions.len() + 1;
+    let mut out = (count as u32).to_le_bytes().to_vec();
+    out.resize(4 * (count + 2), 0);
+    let mut body: Vec<u8> = Vec::new();
+    let table = out.len();
+    let slots = std::iter::once(Some(&skeleton)).chain(motions.iter().map(Option::as_ref));
+    for (i, slot) in slots.enumerate() {
+        let Some(slot) = slot else { continue };
+        let at = (table + body.len()) as u32;
+        out[4 + 4 * i..8 + 4 * i].copy_from_slice(&at.to_le_bytes());
+        body.extend(slot);
+    }
+    let end = (table + body.len()) as u32;
+    out[4 + 4 * count..].copy_from_slice(&end.to_le_bytes());
+    out.extend(body);
+    out
+}
+
+/// The command list that sets these registers, one write each.
+fn gf_commands(writes: &[(u16, u32)]) -> Vec<u8> {
+    (writes.iter())
+        .flat_map(|&(register, value)| [value, 0xF_0000 | u32::from(register)])
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+/// A name after its hash and its length.
+fn gf_name(out: &mut Vec<u8>, name: &str) {
+    out.extend(crate::gfmodel::hash(name).to_le_bytes());
+    out.push(name.len() as u8);
+    out.extend(name.as_bytes());
+}
+
+/// A name after its hash, in 64 bytes.
+fn gf_field(out: &mut Vec<u8>, name: &str) {
+    out.extend(crate::gfmodel::hash(name).to_le_bytes());
+    let mut field = [0; 64];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend(field);
+}
+
+fn gf_words(out: &mut Vec<u8>, words: &[u32]) {
+    out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+}
+
+fn gf_floats(out: &mut Vec<u8>, values: &[f32]) {
+    out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+}
+
+fn gf_align(out: &mut Vec<u8>) {
+    out.resize(out.len().next_multiple_of(16), 0);
+}
+
+/// A small GF model: a triangle on two bones (`Root`, `Arm`), its material `Skin` with the
+/// fragment shader `shader`, the texture `texture`, a light table `Lit` and the constants
+/// 0x10, 0x20, … (their red).
+pub fn gf_model(shader: &str, texture: &str) -> Vec<u8> {
+    let picture = format!("{texture}.tga");
+    let mut head = Vec::new();
+    for names in [&[shader][..], &[&picture, "Lit.tga"], &["Skin"], &["Body"]] {
+        gf_words(&mut head, &[names.len() as u32]);
+        names.iter().for_each(|n| gf_field(&mut head, n));
+    }
+    gf_floats(&mut head, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0]);
+    gf_floats(&mut head, &[0.0; 16]);
+    gf_words(&mut head, &[0, 0, 0, 0]);
+    gf_words(&mut head, &[2, 0, 0, 0]);
+    for (name, parent, at) in [
+        ("Root", "", [0.0, 0.0, 0.0]),
+        ("Arm", "Root", [0.0, 1.0, 0.0]),
+    ] {
+        for n in [name, parent] {
+            head.push(n.len() as u8);
+            head.extend(n.as_bytes());
+        }
+        head.push(1);
+        gf_floats(&mut head, &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        gf_floats(&mut head, &at);
+    }
+    gf_align(&mut head);
+    let mut table = vec![(0x1C5, 0x600)];
+    table.extend((0..256).map(|i| (0x1C8 + i % 8, u32::from(i) * 16)));
+    let table = gf_commands(&table);
+    gf_words(&mut head, &[1, table.len() as u32, 0, 0]);
+    gf_words(&mut head, &[crate::gfmodel::hash("Lit.tga"), 0, 0, 0]);
+    head.extend(table);
+
+    let mut skin = Vec::new();
+    for name in ["Skin", shader, "Vertex", shader] {
+        gf_name(&mut skin, name);
+    }
+    gf_words(&mut skin, &[crate::gfmodel::hash("Lit.tga"), 0, 0, 0]);
+    skin.extend([255, 2, 1, 0, 0, 0, 0, 0]);
+    gf_words(
+        &mut skin,
+        &[0x10, 0x20, 0x30, 0x40, 0x50, 0x60].map(|c| 0xFF00_0000 | c),
+    );
+    gf_words(&mut skin, &[0, 0, 0, 0, 0x40_4040, 0x80_8080]);
+    gf_words(&mut skin, &[0; 24]);
+    gf_words(&mut skin, &[1]);
+    gf_name(&mut skin, &picture);
+    skin.extend([0, 0]);
+    gf_floats(&mut skin, &[1.0, 1.0, 0.0, 0.0, 0.0]);
+    gf_words(&mut skin, &[2, 1, 1, 5, 0]);
+    gf_align(&mut skin);
+    let float = f32::to_bits;
+    let list = gf_commands(&[
+        (0x040, 2),
+        (0x107, 0x1F41),
+        // c0: which coordinates each map takes; c1 and c2: how they are placed
+        (0x2C0, 0x8000_0000),
+        (0x2C1, 0),
+        (0x2C2, float(2.0)),
+        (0x2C3, float(1.0)),
+        (0x2C4, 0),
+        (0x2C5, float(0.25)),
+        (0x2C6, 0),
+        (0x2C7, 0),
+        (0x2C8, float(2.0)),
+        (0x2C1, 0),
+        (0x2C2, 0),
+        (0x2C3, float(1.0)),
+        (0x2C4, 0),
+        (0x1D1, 0x0200_0000),
+    ]);
+    gf_words(&mut skin, &[list.len() as u32, 3, 0, 1, 0, 0, 0, 0]);
+    skin.extend(list);
+
+    let mut body = Vec::new();
+    gf_field(&mut body, "Body");
+    gf_words(&mut body, &[0; 9]);
+    gf_words(&mut body, &[1, 2]);
+    body.extend([0xFF; 16]);
+    // position (3 floats), coordinates (2 floats), bones and weights (4 bytes each); white
+    let layout = gf_commands(&[
+        (0x201, 0xDD7B),
+        (0x202, 0x4010_0000),
+        (0x204, 0x3210),
+        (0x205, 0x401C_0000),
+        (0x2BB, 0x3_8740),
+        (0x2BC, 0),
+        // 255 four times, as 24-bit floats
+        (0x232, 4),
+        (0x233, 0x46FE_0046),
+        (0x234, 0xFE00_46FE),
+        (0x235, 0x0046_FE00),
+    ]);
+    for (i, list) in [
+        layout,
+        gf_commands(&[(0x201, 0)]),
+        gf_commands(&[(0x22F, 1)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gf_words(&mut body, &[list.len() as u32, i as u32, 3, 0]);
+        body.extend(list);
+    }
+    gf_words(&mut body, &[crate::gfmodel::hash("Skin"), 4]);
+    body.extend(b"Skin");
+    let mut slots = [255; 32];
+    slots[..3].copy_from_slice(&[2, 1, 0]);
+    body.extend(slots);
+    gf_words(&mut body, &[3, 3, 3 * 28 + 4, 16]);
+    for (p, uv, bones, weights) in [
+        ([0.0, 0.0, 0.0], [0.0, 0.0], [1, 0, 0, 0], [255, 0, 0, 0]),
+        ([1.0, 0.0, 0.0], [1.0, 0.0], [1, 0, 0, 0], [255, 0, 0, 0]),
+        ([0.0, 2.0, 0.0], [0.0, 1.0], [0, 1, 0, 0], [204, 51, 0, 0]),
+    ] {
+        gf_floats(&mut body, &p);
+        gf_floats(&mut body, &uv);
+        body.extend::<[u8; 4]>(bones);
+        body.extend::<[u8; 4]>(weights);
+    }
+    body.extend([0; 4]);
+    body.extend(
+        [0u16, 1, 2, 0, 0, 0, 0, 0]
+            .iter()
+            .flat_map(|i| i.to_le_bytes()),
+    );
+
+    let mut out = Vec::new();
+    gf_words(&mut out, &[0x1512_2117, 3, 0, 0]);
+    for (name, bytes) in [
+        (b"gfmodel\0", &head),
+        (b"material", &skin),
+        (b"mesh\0\0\0\0", &body),
+    ] {
+        out.extend(name);
+        gf_words(&mut out, &[bytes.len() as u32, u32::MAX]);
+        out.extend(bytes);
+    }
+    out
+}
+
+/// A GF fragment shader (`fragment`) or vertex shader of this name. The fragment shader's first
+/// stage takes texture 0 times the constant `factor` of the shader, the others pass on.
+pub fn gf_shader(name: &str, fragment: bool, factor: u32) -> Vec<u8> {
+    let mut stages = vec![(0xC0, 0x000E_03E3), (0xC2, 1), (0xC3, factor)];
+    for first in [0xC8u16, 0xD0, 0xD8, 0xF0, 0xF8] {
+        stages.push((first, 0x000F_000F));
+    }
+    let list = gf_commands(&stages);
+    let mut out = Vec::new();
+    gf_words(&mut out, &[0x1504_1213, 1, 0, 0]);
+    out.extend(b"shader\0\0");
+    gf_words(&mut out, &[(0xC0 - 0x20 + list.len()) as u32, u32::MAX]);
+    let mut field = [0; 64];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend(field);
+    out.resize(0x70, 0);
+    gf_words(&mut out, &[list.len() as u32, u32::from(fragment)]);
+    out.resize(0xC0, 0);
+    out.extend(list);
+    out
+}
+
+/// A channel of a [`gf_anim_bones`] or [`gf_anim_materials`], by the code it is written with.
+#[derive(Debug, Clone)]
+pub enum GfCurve {
+    Rest,
+    Zero,
+    One,
+    Is(f32),
+    /// (frame, value, slope a frame), written in 16 bits.
+    Keys(Vec<(u16, f32, f32)>),
+    /// The same in floats.
+    Floats(Vec<(u16, f32, f32)>),
+}
+
+/// The word that says how each channel is written, the length of the curves and the curves.
+fn gf_curves(frames: u32, flags: u32, channels: &[GfCurve]) -> Vec<u8> {
+    let mut word = flags;
+    let mut out = Vec::new();
+    for (i, c) in channels.iter().enumerate() {
+        let (code, keys) = match c {
+            GfCurve::Rest => (0, None),
+            GfCurve::Zero => (1, None),
+            GfCurve::One => (2, None),
+            GfCurve::Is(v) => {
+                gf_floats(&mut out, &[*v]);
+                (3, None)
+            }
+            GfCurve::Keys(k) => (4, Some(k)),
+            GfCurve::Floats(k) => (5, Some(k)),
+        };
+        word |= code << (3 * i);
+        let Some(keys) = keys else { continue };
+        gf_words(&mut out, &[keys.len() as u32]);
+        for k in keys {
+            out.extend(&k.0.to_le_bytes()[..if frames > 255 { 2 } else { 1 }]);
+        }
+        out.resize(out.len().next_multiple_of(4), 0xFF);
+        if code == 5 {
+            keys.iter().for_each(|k| gf_floats(&mut out, &[k.1, k.2]));
+            continue;
+        }
+        let range = |list: Vec<f32>| {
+            let low = list.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = list.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let raw = move |v: f32| match high > low {
+                true => ((v - low) / (high - low) * 65535.0).round() as u16,
+                false => 0,
+            };
+            (high - low, low, raw)
+        };
+        let (scale, offset, value) = range(keys.iter().map(|k| k.1).collect());
+        let (slope_scale, slope_offset, slope) = range(keys.iter().map(|k| k.2).collect());
+        gf_floats(&mut out, &[scale, offset, slope_scale, slope_offset]);
+        for k in keys {
+            out.extend(value(k.1).to_le_bytes());
+            out.extend(slope(k.2).to_le_bytes());
+        }
+    }
+    let mut all = Vec::new();
+    gf_words(&mut all, &[word, out.len() as u32]);
+    all.extend(out);
+    all
+}
+
+/// A table of names, filled to four bytes.
+fn gf_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in names {
+        out.push(n.len() as u8);
+        out.extend(n.as_bytes());
+    }
+    out.resize(out.len().next_multiple_of(4), 0xFF);
+    out
+}
+
+/// The section of a motion of `frames` frames that moves bones: each name, whether its rotation
+/// is Euler angles, and scale, rotation and translation, x, y and z.
+pub fn gf_anim_bones(frames: u32, bones: &[(&str, bool, [GfCurve; 9])]) -> (u32, Vec<u8>) {
+    let names = gf_names(bones.iter().map(|b| b.0));
+    let mut out = Vec::new();
+    gf_words(&mut out, &[bones.len() as u32, names.len() as u32]);
+    out.extend(names);
+    for (_, euler, channels) in bones {
+        out.extend(gf_curves(frames, u32::from(*euler) << 31, channels));
+    }
+    (1, out)
+}
+
+/// A material of a [`gf_anim_materials`]: its name, and channels by unit or number.
+pub type GfMaterial<'a> = (&'a str, Vec<(u32, Vec<GfCurve>)>);
+
+/// The section that moves texture coordinates (`kind` 3, five channels) or changes constant
+/// colours (5, four channels) of materials: each name with its unit or number.
+pub fn gf_anim_materials(frames: u32, kind: u32, materials: &[GfMaterial]) -> (u32, Vec<u8>) {
+    let names = gf_names(materials.iter().map(|m| m.0));
+    let mut out = Vec::new();
+    gf_words(&mut out, &[materials.len() as u32, names.len() as u32]);
+    let each = materials.iter().map(|m| m.1.len() as u32);
+    gf_words(&mut out, &each.collect::<Vec<_>>());
+    out.extend(names);
+    for (number, channels) in materials.iter().flat_map(|m| &m.1) {
+        gf_words(&mut out, &[*number]);
+        out.extend(gf_curves(frames, 0, channels));
+    }
+    (kind, out)
+}
+
+/// The section that shows and hides meshes: each name with a flag a frame, one more than there
+/// are frames.
+pub fn gf_anim_meshes(meshes: &[(&str, Vec<bool>)]) -> (u32, Vec<u8>) {
+    let names = gf_names(meshes.iter().map(|m| m.0));
+    let mut out = Vec::new();
+    gf_words(&mut out, &[meshes.len() as u32, names.len() as u32]);
+    out.extend(names);
+    // each mesh starts on a new byte
+    for eight in meshes.iter().flat_map(|m| m.1.chunks(8)) {
+        let byte = (eight.iter().enumerate()).fold(0, |b, (i, on)| b | u8::from(*on) << i);
+        out.push(byte);
+    }
+    out.resize(out.len().next_multiple_of(4), 0xFF);
+    (6, out)
+}
+
+/// One motion of Pokémon Sun to Ultra Moon with these sections, by rising kind.
+pub fn gf_anim(frames: u32, looping: bool, sections: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut first = Vec::new();
+    gf_words(&mut first, &[frames, u32::from(looping)]);
+    gf_floats(&mut first, &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]);
+    gf_words(&mut first, &[0x1234_5678]);
+    let sections: Vec<(u32, &[u8])> = std::iter::once((0, first.as_slice()))
+        .chain(sections.iter().map(|(k, b)| (*k, b.as_slice())))
+        .collect();
+    let mut out = Vec::new();
+    gf_words(&mut out, &[0x0006_0000, sections.len() as u32]);
+    let mut at = 8 + 12 * sections.len();
+    for (kind, b) in &sections {
+        gf_words(&mut out, &[*kind, b.len() as u32, at as u32]);
+        at += b.len();
+    }
+    sections.iter().for_each(|(_, b)| out.extend(*b));
+    out
+}
+
+/// A pack of [`gf_anim`]s, `None` for an empty slot.
+pub fn gf_anims(motions: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    gf_words(&mut out, &[motions.len() as u32]);
+    out.resize(4 + 4 * motions.len(), 0);
+    for (i, motion) in motions.iter().enumerate() {
+        let Some(motion) = motion else { continue };
+        let at = out.len() as u32 - 4;
+        out[4 + 4 * i..8 + 4 * i].copy_from_slice(&at.to_le_bytes());
+        out.extend(motion);
+    }
+    out
 }

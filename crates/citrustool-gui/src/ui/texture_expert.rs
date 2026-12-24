@@ -537,7 +537,7 @@ fn format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, threads: bool)
     let note = if image.is_none() {
         None
     } else if packed {
-        Some("Offsets are into the unpacked bytes of this LZ11-packed file.".to_string())
+        Some("Offsets are into the unpacked bytes of this packed file.".to_string())
     } else {
         entry
             .inner
@@ -656,6 +656,11 @@ fn format_tab(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, threads: bool)
     });
     if let Some(why) = failed {
         ui.label(RichText::new(format!("Compare encodings failed: {why}.")).color(roles.warning));
+    }
+    // an archive font is only read
+    let holder = pane.open.as_ref().and_then(|o| o.holder);
+    if holder.is_some_and(citrustool_texture::project::Holder::is_archive_font) {
+        return;
     }
     ui.add_space(10.0);
     heading(ui, "When replacing");
@@ -938,7 +943,7 @@ fn pinned_pixel(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane, x: usize, y:
         && source.is_some()
     {
         ui.label(
-            RichText::new("The file is LZ11-packed: offsets are into its unpacked bytes.")
+            RichText::new("The file is packed: offsets are into its unpacked bytes.")
                 .small()
                 .color(roles.on_surface_variant),
         );
@@ -1092,11 +1097,15 @@ fn file_tab(ui: &mut Ui, roles: &Roles, pane: &mut TexturePane) {
     let image = stored.images.get(selected).copied().flatten();
     heading(ui, "Sections");
     if stored.packed {
-        ui.label(
-            RichText::new("The file is LZ11-packed: these are its unpacked bytes.")
-                .small()
-                .color(roles.on_surface_variant),
-        );
+        let archive_font = open
+            .holder
+            .is_some_and(citrustool_texture::project::Holder::is_archive_font);
+        let line = if archive_font {
+            "An archive font: these are the bytes of the BCFNT it unpacks to."
+        } else {
+            "The file is packed: these are its unpacked bytes."
+        };
+        ui.label(RichText::new(line).small().color(roles.on_surface_variant));
     }
     // a narrow card scrolls the table sideways
     egui::ScrollArea::horizontal()

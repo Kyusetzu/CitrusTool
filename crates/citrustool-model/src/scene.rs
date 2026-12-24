@@ -179,11 +179,14 @@ pub struct TextureMap {
     pub mapping: Mapping,
     /// Which of the mesh's UV sets.
     pub uv_set: usize,
+    /// Which of the material's three texture coordinates the unit takes: the transform below is
+    /// that coordinate's, so two units may share one.
+    pub coordinate: usize,
     pub scale: [f32; 2],
     pub rotation: f32,
     pub translation: [f32; 2],
     /// The tool that made it, whose formula turns the three above into the matrix: 0 Maya,
-    /// 1 Softimage, 2 3ds Max.
+    /// 1 Softimage, 2 3ds Max, [`TextureMap::GAME_FREAK`] the GF models'.
     pub transform_style: u32,
     /// The transform above as the game's tool computed it: two rows of three (u, v, 1).
     pub matrix: [[f32; 3]; 2],
@@ -311,6 +314,8 @@ pub struct LightTables {
     pub fresnel_selector: u8,
     /// No highlight on faces turned away from the light.
     pub clamp_highlight: bool,
+    /// Whether each highlight is weakened by how light and viewer stand to the surface.
+    pub geometric: [bool; 2],
 }
 
 /// A material.
@@ -330,6 +335,8 @@ pub struct Material {
     pub fragment_lighting: bool,
     pub vertex_lighting: bool,
     pub hemisphere_lighting: bool,
+    /// Whether the scene's fog colours it.
+    pub fog: bool,
     pub tables: LightTables,
     pub alpha_test: AlphaTest,
     pub blend: Blend,
@@ -439,11 +446,22 @@ impl Model {
 }
 
 impl TextureMap {
+    /// The way the models of Pokemon Sun to Ultra Moon turn their textures: scaled and moved first,
+    /// then turned about (-0.5, -0.5). No file holds this number.
+    pub const GAME_FREAK: u32 = u32::MAX;
+
     /// The matrix for its scale, rotation and translation, by the formula of the tool it came from.
     pub fn computed_matrix(&self) -> [[f32; 3]; 2] {
         let [sx, sy] = self.scale;
         let [tx, ty] = self.translation;
         let (sa, ca) = self.rotation.sin_cos();
+        if self.transform_style == Self::GAME_FREAK {
+            let (x, y) = (0.5 - sx * tx, 0.5 - sy * ty);
+            return [
+                [sx * ca, -sy * sa, ca * x - sa * y - 0.5],
+                [sx * sa, sy * ca, sa * x + ca * y - 0.5],
+            ];
+        }
         let (x, y) = match self.transform_style {
             1 => (sx * (-ca * tx - sa * ty), sy * (sa * tx - ca * ty)),
             2 => (

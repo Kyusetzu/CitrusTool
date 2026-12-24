@@ -603,23 +603,35 @@ fn buffer_of(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<(Section, u32), H3
 
 /// The attributes, buffer and uniforms a vertex-setup list sets.
 fn layout(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<H3dVertexLayout, H3dError> {
+    let mut out = vertex_layout(list.iter().map(|w| (w.register, w.value)))?;
+    out.start = match buffer_of(ctx, compat, list) {
+        Ok((section, offset)) => Some(ctx.base(section).saturating_add(offset)),
+        Err(_) => None,
+    };
+    Ok(out)
+}
+
+/// The attributes and uniforms that these register writes, in their order, set; where the
+/// buffer starts is the caller's to say. Other formats of the same GPU share it.
+pub fn vertex_layout(
+    writes: impl IntoIterator<Item = (u16, u32)>,
+) -> Result<H3dVertexLayout, H3dError> {
     let mut regs = [0u32; 0x300];
     let mut fixed: [Option<[f32; 4]>; 12] = [None; 12];
     let mut uniforms = [f32::NAN; 12];
     let (mut fixed_at, mut fixed_words) = (0usize, Vec::new());
     let (mut uniform_at, mut uniform_f32, mut uniform_words) = (0u32, true, Vec::new());
-    for w in list {
-        let r = usize::from(w.register);
-        if let Some(slot) = regs.get_mut(r) {
-            *slot = w.value;
+    for (register, value) in writes {
+        if let Some(slot) = regs.get_mut(usize::from(register)) {
+            *slot = value;
         }
-        match w.register {
+        match register {
             0x232 => {
-                fixed_at = (w.value & 0xF) as usize;
+                fixed_at = (value & 0xF) as usize;
                 fixed_words.clear();
             }
             0x233..=0x235 => {
-                fixed_words.push(w.value);
+                fixed_words.push(value);
                 if fixed_words.len() == 3 {
                     if let Some(slot) = fixed.get_mut(fixed_at) {
                         *slot = Some(unpack24([fixed_words[0], fixed_words[1], fixed_words[2]]));
@@ -628,12 +640,12 @@ fn layout(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<H3dVertexLayout, H3dE
                 }
             }
             0x2C0 => {
-                uniform_at = w.value & 0xFF;
-                uniform_f32 = w.value >> 31 == 1;
+                uniform_at = value & 0xFF;
+                uniform_f32 = value >> 31 == 1;
                 uniform_words.clear();
             }
             0x2C1..=0x2C8 => {
-                uniform_words.push(w.value);
+                uniform_words.push(value);
                 let full = if uniform_f32 { 4 } else { 3 };
                 if uniform_words.len() == full {
                     // written w, z, y, x
@@ -700,14 +712,10 @@ fn layout(ctx: &Ctx, compat: u8, list: &[Write]) -> Result<H3dVertexLayout, H3dE
             source,
         });
     }
-    let start = match buffer_of(ctx, compat, list) {
-        Ok((section, offset)) => Some(ctx.base(section).saturating_add(offset)),
-        Err(_) => None,
-    };
     Ok(H3dVertexLayout {
         attributes,
         stride,
-        start,
+        start: None,
         uniforms,
     })
 }

@@ -3,6 +3,7 @@
 //! model is the business of [`crate::pose`].
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use crate::ModelError;
 use crate::bin::Reader;
@@ -150,7 +151,7 @@ fn wrap(frame: f32, start: f32, end: f32, before: Repeat, after: Repeat) -> (f32
 }
 
 impl Curve {
-    fn constant(value: f32) -> Curve {
+    pub(crate) fn constant(value: f32) -> Curve {
         Curve {
             segments: vec![Segment {
                 keys: vec![Key {
@@ -328,12 +329,30 @@ impl Baked {
     }
 }
 
-/// A bone's curves: its scale, its Euler rotation and its translation.
+/// A bone's curves: its scale, its rotation and its translation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Transform {
     pub scale: Axes,
     pub rotation: Axes,
     pub translation: Axes,
+    /// The rotation is an axis as long as half the angle, not Euler angles. An axis without a
+    /// curve is 0 then.
+    pub half_axis: bool,
+}
+
+impl Transform {
+    /// The rotation at `frame` as X, Y, Z, W, where it is an axis ([`Self::half_axis`]) and turns.
+    pub fn axis_at(&self, frame: f32) -> Option<[f32; 4]> {
+        if !self.half_axis || self.rotation.iter().all(Option::is_none) {
+            return None;
+        }
+        let v = (self.rotation.each_ref()).map(|c| c.as_ref().map_or(0.0, |c| c.at(frame)));
+        let half = v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let (sin, cos) = half.sin_cos();
+        // sin(x) / x is 1 at 0
+        let part = if half > 1e-6 { sin / half } else { 1.0 };
+        Some([v[0] * part, v[1] * part, v[2] * part, cos])
+    }
 }
 
 /// What an element holds.
@@ -347,7 +366,8 @@ pub enum Value {
     /// A curve picking from a list of textures.
     Texture {
         index: Curve,
-        names: Vec<String>,
+        /// One list for all that pick from it.
+        names: Arc<[String]>,
     },
 }
 
@@ -365,6 +385,25 @@ pub struct Animation {
     pub frames: f32,
     pub looping: bool,
     pub elements: Vec<Element>,
+}
+
+impl Animation {
+    /// Forgets where its curves lie in the file, so that none of them is changed there.
+    pub(crate) fn detach(&mut self) {
+        for e in &mut self.elements {
+            let curves: Vec<&mut Curve> = match &mut e.value {
+                Value::Numbers(v) => v.iter_mut().flatten().collect(),
+                Value::Transform(t) => [&mut t.scale, &mut t.rotation, &mut t.translation]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect(),
+                Value::Texture { index, .. } => vec![index],
+                Value::Flags(_) | Value::Baked(_) => Vec::new(),
+            };
+            curves.into_iter().for_each(|c| c.origin = None);
+        }
+    }
 }
 
 /// What is left of [`MAX_UNPACKED`] while a file is read.
@@ -501,6 +540,7 @@ fn transform(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value
         scale: part(0)?,
         rotation: part(3)?,
         translation: part(7)?,
+        half_axis: false,
     })))
 }
 
@@ -683,11 +723,15 @@ fn boolean(r: &Reader, budget: &Budget, at: usize) -> Option<Flags> {
 fn texture(r: &Reader, budget: &Budget, at: usize, flags: u32) -> Option<Value> {
     let index = word(r, budget, at, flags & 1 != 0, flags & 2 != 0)?.unwrap_or_default();
     let links = r.pointers(at + 4)?;
-    budget.spend(links.len())?;
     let names = links
         .into_iter()
-        .map(|t| r.name(t + 0x18))
-        .collect::<Option<Vec<String>>>()?;
+        .map(|t| {
+            let name = r.name(t + 0x18)?;
+            // any number of links can name one long text
+            budget.spend(1 + name.len() / 16)?;
+            Some(name)
+        })
+        .collect::<Option<_>>()?;
     Some(Value::Texture { index, names })
 }
 
@@ -924,7 +968,9 @@ mod tests {
             scale,
             rotation,
             translation,
+            half_axis,
         } = &**t;
+        assert!(!half_axis);
         assert_eq!(scale[0].as_ref().unwrap().at(4.0), 3.0);
         assert!(scale[1].is_none() && scale[2].is_none());
         assert!(rotation[0].is_none() && rotation[1].is_none());
@@ -950,7 +996,7 @@ mod tests {
         let Value::Texture { index, names } = &swap.value else {
             panic!("a texture");
         };
-        assert_eq!(names, &["skin", "other"]);
+        assert_eq!(names[..], ["skin", "other"]);
         assert_eq!(index.at(1.0), 0.0);
         assert_eq!(index.at(2.0), 1.0);
         let fixed = shine
@@ -961,7 +1007,7 @@ mod tests {
         let Value::Texture { index, names } = &fixed.value else {
             panic!("a texture");
         };
-        assert_eq!(names, &["held"]);
+        assert_eq!(names[..], ["held"]);
         assert_eq!(index.at(5.0), 0.0);
         let colour = shine
             .elements

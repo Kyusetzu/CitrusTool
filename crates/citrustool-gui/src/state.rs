@@ -149,6 +149,20 @@ pub enum Status {
     Error(String),
 }
 
+impl Status {
+    /// What was said `first`, if anything, and then `other` in one line; an error comes before
+    /// what went well, since a long line is cut.
+    pub(crate) fn both(first: Option<Status>, other: Status) -> Status {
+        use Status::{Error, Info};
+        match (first, other) {
+            (None, other) => other,
+            (Some(Info(a)), Info(b)) => Info(format!("{a}. {b}")),
+            (Some(Info(a)), Error(b)) => Error(format!("{b}. {a}")),
+            (Some(Error(a)), Info(b) | Error(b)) => Error(format!("{a}. {b}")),
+        }
+    }
+}
+
 /// The workbench form of the selection: unpacking a title or building a project.
 #[derive(Debug, Clone)]
 pub enum Form {
@@ -516,6 +530,8 @@ pub struct GuiState {
     /// What the last Setup action did, for the setup sheet.
     pub setup_result: Option<Status>,
     pub status: Option<Status>,
+    /// What saves in the background have to say while an action runs: it comes after that.
+    said: Option<Status>,
     /// Run actions on the UI thread (tests and headless use).
     pub run_now: bool,
     /// Where the report view should jump on the next frame.
@@ -646,10 +662,12 @@ pub struct GuiState {
     pub emitters: Option<crate::model::OpenEmitters>,
     /// The Files view shows a particle file's emitters, not its images.
     pub emitter_tab: bool,
-    /// The Files view shows the icon file's names, not its pictures.
-    pub icon_names: bool,
+    /// What the Files view shows of the icon file.
+    pub icon_tab: crate::texture::IconTab,
     /// The Files view shows the banner's sound, not its model.
     pub banner_sound: bool,
+    /// A sequence's or a bank's view shows its bytes, not its listing.
+    pub score_bytes: bool,
     /// The file views that open in expert, for the session.
     pub expert_views: std::collections::BTreeSet<citrustool::front::path::View>,
     /// The Textures card's fields and results.
@@ -695,6 +713,9 @@ pub struct GuiState {
     /// A DARC's own image chosen in the explorer: the DARC's path and the image's path inside it,
     /// shown once the DARC's images are.
     pub(crate) go_to_image: Option<(String, String)>,
+    /// A layout chosen in the explorer: its archive's path and its own inside it, shown once the
+    /// archive's layouts are.
+    pub(crate) go_to_layout: Option<(String, String)>,
     /// The running action is the hex editor's save through a Yaz0 level.
     pub(crate) hex_job: bool,
     /// The project and member a running hex save writes (set when it starts) and whether it
@@ -753,6 +774,7 @@ impl GuiState {
             pane: Pane::Job,
             setup_result: None,
             status: None,
+            said: None,
             run_now: false,
             scroll_to: None,
             search: Search::default(),
@@ -818,8 +840,9 @@ impl GuiState {
             shader_counts: Default::default(),
             emitters: None,
             emitter_tab: false,
-            icon_names: false,
+            icon_tab: crate::texture::IconTab::default(),
             banner_sound: false,
+            score_bytes: false,
             expert_views: std::collections::BTreeSet::new(),
             texture_card: Default::default(),
             texture_job: false,
@@ -843,6 +866,7 @@ impl GuiState {
             archive_card: Default::default(),
             archive_job: false,
             go_to_image: None,
+            go_to_layout: None,
             hex_job: false,
             hex_slot: Default::default(),
             archive_slot: Default::default(),
@@ -1436,6 +1460,12 @@ impl GuiState {
             .map(|o| (o.project.clone(), o.path.clone(), shown));
         if now != self.heard_in {
             self.player.stop();
+            for pane in &mut self.audio_panes {
+                pane.put_song_away();
+                if let Some(s) = pane.open.as_mut().and_then(|o| o.screening.as_mut()) {
+                    s.pause();
+                }
+            }
             self.heard_in = now;
         }
     }
@@ -1588,7 +1618,7 @@ impl GuiState {
                     }
                     let layout_files = textures
                         .as_ref()
-                        .map(|t| t.layout_files().into_iter().map(|f| f.path).collect())
+                        .map(|t| t.loose_layout_files().into_iter().map(|f| f.path).collect())
                         .unwrap_or_default();
                     let audio_files = citrustool_audio::project::AudioProject::open(&project)
                         .map(|a| a.loose_files().into_iter().map(|f| f.path).collect())
@@ -1695,6 +1725,7 @@ impl GuiState {
         // text files that could not be read are tried again too
         for pane in &mut self.texts {
             pane.load_error = None;
+            pane.plain_error = None;
         }
         if let Some(files) = &mut self.files {
             files.stamp = None;
@@ -1734,9 +1765,27 @@ impl GuiState {
         let Some(Form::Build(request)) = &self.form else {
             return;
         };
+        let project = request.project.clone();
+        // what a pane holds of it and has not saved goes too ([`Self::confirm_undo`])
+        let with = citrustool::front::undo::goes_with(&project, file);
+        let mut others = self.unsaved_in_archive(&project, file);
+        for other in &with {
+            others.extend(self.unsaved_in_archive(&project, other));
+        }
+        others.retain(|p| p != file && !with.contains(p));
+        let mut text = format!("Undo the change to {file}? Your edit is lost.");
+        if !with.is_empty() {
+            text += &format!(
+                " A sound archive and its loose group files go back together, so these changes are lost too: {}.",
+                with.join(", ")
+            );
+        }
+        if !others.is_empty() {
+            text += &format!(" Edits not saved are lost too: {}.", others.join(", "));
+        }
         self.confirm = Some(Confirm {
-            text: format!("Undo the change to {file}? Your edit is lost."),
-            project: request.project.clone(),
+            text,
+            project,
             destination: None,
             output: file.to_string(),
         });
@@ -1762,8 +1811,16 @@ impl GuiState {
             return;
         }
         self.confirm = None;
+        // told by the originals, which the undo removes
+        let with = citrustool::front::undo::goes_with(&confirm.project, &confirm.output);
         let line = match citrustool::front::undo::undo_change(&confirm.project, &confirm.output) {
-            Ok(line) => Status::Info(line.trim().to_string()),
+            Ok(line) => {
+                // what a pane still shows of them is the undone state
+                for file in with.iter().chain([&confirm.output]) {
+                    self.forget_archive(&confirm.project, file);
+                }
+                Status::Info(line.trim().to_string())
+            }
             Err(err) => Status::Error(err),
         };
         self.status = Some(line.clone());
@@ -1813,9 +1870,11 @@ impl GuiState {
         self.job.as_ref().and_then(|(job, _)| job.share())
     }
 
-    /// Whether something still needs frames: a running action or files not yet detected.
+    /// Whether something still needs frames: a running action, files not yet detected or sound and
+    /// videos being saved.
     pub fn is_busy(&self) -> bool {
-        self.job.is_some() || self.listing.has_pending()
+        let saves = || self.audio_panes.iter().any(|p| p.saves());
+        self.job.is_some() || self.listing.has_pending() || saves()
     }
 
     /// The running action's title and how long it has run.
@@ -1834,6 +1893,28 @@ impl GuiState {
             self.settings
                 .remember_folder(&self.listing.dir, self.settings_file.as_deref());
         }
+        // also those whose view is not on the screen
+        for pane in &mut self.audio_panes {
+            let shown = self.open.as_ref().is_some_and(|o| {
+                let path = pane.open.as_ref().map(|a| &a.path);
+                o.project == pane.project && path.is_some() && o.path.as_ref() == path
+            });
+            if let Some(new) = pane.step_saves(shown) {
+                self.said = Some(Status::both(self.said.take(), new));
+            }
+        }
+        let ran = self.job.is_some();
+        self.step_job();
+        if self.job.is_none()
+            && let Some(said) = self.said.take()
+        {
+            let result = self.status.take().filter(|_| ran);
+            self.status = Some(Status::both(result, said));
+        }
+    }
+
+    /// Takes the result of a finished action.
+    fn step_job(&mut self) {
         let Some((job, _)) = &self.job else { return };
         let Some((result, notes)) = job.poll() else {
             return;
@@ -2093,6 +2174,7 @@ impl GuiState {
     /// The window was asked to close: cancel the running action and close once it has ended.
     pub fn request_close(&mut self) {
         self.cancel();
+        self.audio_panes.iter_mut().for_each(|p| p.stop_saves());
         self.closing.get_or_insert_with(Instant::now);
     }
 
@@ -2101,10 +2183,10 @@ impl GuiState {
         self.closing.is_some()
     }
 
-    /// Whether the window may close now: no action runs, or the cancelled one did not end in
-    /// [`CLOSE_WAIT`].
+    /// Whether the window may close now: no action runs and nothing is being written, or what was
+    /// cancelled did not end in [`CLOSE_WAIT`].
     pub fn can_close(&self) -> bool {
-        self.job.is_none()
+        self.job.is_none() && !self.audio_panes.iter().any(|p| p.writes())
             || self
                 .closing
                 .is_some_and(|since| since.elapsed() > CLOSE_WAIT)

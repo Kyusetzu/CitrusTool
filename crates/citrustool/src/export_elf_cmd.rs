@@ -58,6 +58,16 @@ pub(crate) fn export_elf_text(
         if bytes.len() > citrus_core::formats::blz::MAX_CODE {
             bail!("{} is larger than any module can be", input.display());
         }
+        if input
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("crs"))
+        {
+            bail!(
+                "{} holds names for the game's code and no code of its own: export the project, \
+                 its ELF carries these names",
+                input.display()
+            );
+        }
         let elf = citrus_core::formats::cro::elf_of(&bytes)?;
         citrus_core::output::write_file_atomic(
             output,
@@ -127,8 +137,13 @@ pub(crate) fn export_elf_text(
             )?
         }
     };
+    let names = match summary.names {
+        0 => String::new(),
+        1 => ", 1 name from static.crs".to_string(),
+        n => format!(", {n} names from static.crs"),
+    };
     Ok(format!(
-        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}\n",
+        "wrote {} ({} bytes): text {:#x}, rodata {:#x}, data {:#x}, entry {:#x}{names}\n",
         output.display(),
         summary.bytes,
         summary.text,

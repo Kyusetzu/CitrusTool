@@ -1,6 +1,6 @@
 //! Lighting lookup tables (slot 4, survey §7.2), compat 0x22, 0x21, 0x07, 0x08 and 0x04. An item is
 //! 12 bytes: the offset and count of its 16-byte samplers (+0, +4) and its name (+8). A sampler
-//! holds a `raw` word (+0), a command list (+4) that loads 256 data words into registers
+//! holds what range it covers (+0), a command list (+4) that loads 256 data words into registers
 //! 0x1C8–0x1CF, and its name (+12). Each data word holds a 12-bit value in bits 0–11 and a 12-bit
 //! difference above it.
 
@@ -11,8 +11,10 @@ use crate::{Bch, H3dError, Slot};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H3dLut {
     pub words: Vec<u32>,
-    /// Sampler +0 (0 or 1; its meaning is `raw`).
-    pub raw: u32,
+    /// Sampler +0: the table covers 0 to 1, else -1 to 1 with the negative half last. The steps
+    /// from entry to entry agree: they lead on past the middle in the first kind, and from the
+    /// last entry to the first in the second.
+    pub absolute: bool,
 }
 
 /// The tables of one lookup-table item, by "item/sampler".
@@ -70,7 +72,7 @@ fn lut(ctx: &mut Ctx, at: u32) -> Result<LutItem, H3dError> {
             format!("{item}/{name}"),
             H3dLut {
                 words,
-                raw: ctx.word(s)?,
+                absolute: ctx.word(s)? != 0,
             },
         ));
     }

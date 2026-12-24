@@ -1218,7 +1218,7 @@ fn anim_curves(bch: &h3d::Bch) -> Vec<(u8, usize, usize, usize, std::sync::Arc<h
                 let channels: Vec<&h3d::Channel> = match &el.value {
                     h3d::H3dValue::Transform(c) => c.iter().collect(),
                     h3d::H3dValue::Channels(c) => c.iter().collect(),
-                    h3d::H3dValue::Baked(_) => continue,
+                    h3d::H3dValue::Baked(_) | h3d::H3dValue::Shown(_) => continue,
                 };
                 for (ch, c) in channels.into_iter().enumerate() {
                     if let h3d::Channel::Curve(curve) = c
@@ -1489,7 +1489,7 @@ fn segment_of(
     let channel = match &anim.elements.get(e)?.value {
         h3d::H3dValue::Transform(c) => c.get(ch)?.clone(),
         h3d::H3dValue::Channels(c) => c.get(ch)?.clone(),
-        h3d::H3dValue::Baked(_) => return None,
+        h3d::H3dValue::Baked(_) | h3d::H3dValue::Shown(_) => return None,
     };
     match channel {
         h3d::Channel::Curve(c) => c.segments.get(si).cloned(),

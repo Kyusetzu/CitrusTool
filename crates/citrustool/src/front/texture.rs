@@ -13,6 +13,16 @@ pub fn open(dir: &Path) -> Result<TextureProject, citrustool_texture::TextureErr
     TextureProject::open(dir)
 }
 
+/// Puts the file at `path` back as unpacked, and with a course model of Mario Kart 7 its `.div`
+/// ([`citrustool_model::project::goes_back_with`]).
+pub fn restore(
+    project: &TextureProject,
+    path: &str,
+) -> Result<bool, citrustool_texture::TextureError> {
+    let beside = citrustool_model::project::goes_back_with(&project.root, path);
+    project.restore_with(path, &beside)
+}
+
 /// What a texture file is: "Model textures", "Layout images", "Packed images".
 pub fn holder_word(holder: Holder) -> &'static str {
     match holder {
@@ -20,11 +30,13 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::Icon => "Title icon",
         Holder::Banner => "Title banner",
         Holder::Font => "Font",
+        Holder::ArchiveFont => "Archive font",
         Holder::Ptcl => "Particle images",
         Holder::Clim | Holder::Flim => "Image",
         Holder::RawImage => "Raw image",
         Holder::PackedIcon => "Packed icon",
         Holder::PackedFont => "Packed font",
+        Holder::PackedArchiveFont => "Packed archive font",
         Holder::PackedRawImage => "Packed raw image",
         Holder::Pattern => "Pattern",
         Holder::Darc => "Layout images",
@@ -32,7 +44,19 @@ pub fn holder_word(holder: Holder) -> &'static str {
         Holder::PackedCgfx => "Packed model textures",
         Holder::Bch => "BCH",
         Holder::PackedBch => "Packed BCH",
+        Holder::Ctpk => "Texture package",
+        Holder::PackedCtpk => "Packed texture package",
+        Holder::GfTexture => "GF texture",
+        Holder::PackedGfTexture => "Packed GF texture",
     }
+}
+
+/// What an export says of the `n` GARCs it did not go into.
+pub fn garcs_left(n: usize) -> String {
+    format!(
+        "{} left out: choose an archive, or a folder with archives, to export its textures",
+        count(n, "GARC archive", "GARC archives")
+    )
 }
 
 /// "Exported 412 textures of 30 files to out/", then the files that could not be read.
@@ -45,6 +69,15 @@ pub fn export_summary(report: &ExportReport, out: &Path) -> String {
     );
     for (file, why) in &report.skipped {
         text.push_str(&format!("not exported: {file}: {why}\n"));
+    }
+    if report.garcs_left > 0 {
+        text.push_str(&format!("note: {}\n", garcs_left(report.garcs_left)));
+    }
+    if report.textures == 0 {
+        if report.files == 0 && report.skipped.is_empty() {
+            text.push_str("no texture file matches\n");
+        }
+        return text;
     }
     text.push_str(
         "note: only the full-size image is exported; on import the mipmaps are rebuilt from it\n",
@@ -87,7 +120,12 @@ mod tests {
 
     #[test]
     fn the_export_says_mipmaps_are_rebuilt() {
-        let text = export_summary(&ExportReport::default(), Path::new("out"));
+        let mut report = ExportReport::default();
+        let text = export_summary(&report, Path::new("out"));
+        assert!(text.ends_with("no texture file matches\n"), "{text}");
+        (report.files, report.textures) = (1, 2);
+        let text = export_summary(&report, Path::new("out"));
         assert!(text.contains("mipmaps"), "{text}");
+        assert!(!text.contains("matches"), "{text}");
     }
 }

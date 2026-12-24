@@ -315,13 +315,31 @@ pub struct TexturePane {
     pub font_status: Option<Status>,
 }
 
-/// The icon file's names being edited in the Files view.
+/// What the Files view shows of the icon file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IconTab {
+    #[default]
+    Pictures,
+    Names,
+    Settings,
+}
+
+/// The icon file's names and settings being edited in the Files view.
 pub struct IconNames {
     pub path: String,
     pub language: usize,
     pub titles: Vec<citrustool_texture::smdh::Title>,
     pub saved: Vec<citrustool_texture::smdh::Title>,
+    pub settings: citrustool_texture::smdh::Settings,
+    pub settings_saved: citrustool_texture::smdh::Settings,
     pub status: Option<Status>,
+}
+
+impl IconNames {
+    /// Whether something here is not in the file yet.
+    pub fn unsaved(&self) -> bool {
+        self.titles != self.saved || self.settings != self.settings_saved
+    }
 }
 
 impl TexturePane {
@@ -766,7 +784,7 @@ impl TexturePane {
         let textures = &self.textures;
         let said =
             citrustool::front::restore_said_by(&textures.root, &path, "CitrusTool-Texture", || {
-                textures.restore(&path)
+                citrustool::front::texture::restore(textures, &path)
             });
         self.exported = Some(match said {
             Ok(line) => Status::Info(line.trim().to_string()),
@@ -844,11 +862,14 @@ impl TexturePane {
     pub fn names(&mut self, path: &str) -> Option<&mut IconNames> {
         if self.names.as_ref().is_none_or(|n| n.path != path) {
             let titles = self.textures.titles(path).ok()?;
+            let settings = self.textures.icon_settings(path).ok()?;
             self.names = Some(IconNames {
                 path: path.to_string(),
                 language: 1,
                 saved: titles.clone(),
                 titles,
+                settings,
+                settings_saved: settings,
                 status: None,
             });
         }
@@ -871,6 +892,26 @@ impl TexturePane {
             Ok(_) => {
                 self.wrote = true;
                 names.saved = names.titles.clone();
+                Status::Info("Saved to the project; Restore original brings the file back".into())
+            }
+            Err(err) => Status::Error(format!("Not saved: {err}")),
+        });
+    }
+
+    /// Writes the icon file's settings that changed here.
+    pub fn save_icon_settings(&mut self) {
+        let Some(names) = self.names.as_mut() else {
+            return;
+        };
+        let (textures, path) = (&self.textures, names.path.as_str());
+        let saved = textures.icon_settings(path).and_then(|now| {
+            let new = now.with_change(&names.settings_saved, &names.settings);
+            textures.save_icon_settings(path, &new).map(|_| new)
+        });
+        names.status = Some(match saved {
+            Ok(new) => {
+                self.wrote = true;
+                (names.settings, names.settings_saved) = (new, new);
                 Status::Info("Saved to the project; Restore original brings the file back".into())
             }
             Err(err) => Status::Error(format!("Not saved: {err}")),
@@ -1015,12 +1056,12 @@ pub enum TextureDone {
 }
 
 impl GuiState {
-    /// An icon file with names not saved, if any.
+    /// An icon file with names or settings not saved, if any.
     pub fn unsaved_names(&self) -> Option<String> {
         self.texture_panes.iter().find_map(|t| {
             t.names
                 .as_ref()
-                .filter(|n| n.titles != n.saved)
+                .filter(|n| n.unsaved())
                 .map(|n| n.path.clone())
         })
     }
@@ -1030,12 +1071,12 @@ impl GuiState {
         let project = self.text_project()?;
         if !self.texture_panes.iter().any(|t| t.project == project) {
             let pane = TexturePane::open(&project).ok()?;
-            // names not saved are never dropped
+            // names and settings not saved are never dropped
             while self.texture_panes.len() >= PANES {
                 let Some(old) = self
                     .texture_panes
                     .iter()
-                    .position(|t| t.names.as_ref().is_none_or(|n| n.titles == n.saved))
+                    .position(|t| t.names.as_ref().is_none_or(|n| !n.unsaved()))
                 else {
                     break;
                 };
@@ -1112,6 +1153,10 @@ impl GuiState {
                     " ({} could not be read)",
                     count(report.skipped.len(), "file", "files")
                 ));
+            }
+            if report.garcs_left > 0 {
+                let left = citrustool::front::texture::garcs_left(report.garcs_left);
+                line.push_str(&format!("; {left}"));
             }
             Ok(TextureDone::Exported(project, line))
         });

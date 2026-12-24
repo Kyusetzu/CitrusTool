@@ -45,6 +45,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+F", "Find in the text (expert)"),
     ("Ctrl+H", "Replace in the text (expert)"),
     ("Space", "Play or pause"),
+    (
+        "Ctrl+Z",
+        "Take the last change of the course map back, with Shift make it again",
+    ),
+    ("Delete", "Take the chosen point of the course map away"),
     ("+/-", "Zoom the pixel grid (expert)"),
     ("S", "The CitrusTool menu"),
     ("K", "Key details"),

@@ -291,6 +291,8 @@ impl AnimPatch {
                             }
                             continue;
                         }
+                        // slot 10's: it has no curves, and is not written
+                        H3dValue::Shown(_) => continue,
                     };
                     let at = match table {
                         Some(t) => ctx.offset(t + 4 * e as u32)?,
@@ -777,7 +779,7 @@ impl AnimPatch {
                             .and_then(|el| match &el.value {
                                 H3dValue::Transform(c) => c.get(e.channel),
                                 H3dValue::Channels(c) => c.get(e.channel),
-                                H3dValue::Baked(_) => None,
+                                H3dValue::Baked(_) | H3dValue::Shown(_) => None,
                             });
                         let Some(Channel::Curve(c)) = channel else {
                             return None;

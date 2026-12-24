@@ -24,7 +24,7 @@ use crate::garc::{self, Garc};
 use crate::nested::{self, Bounds, Budget, Edit, Level, Written};
 use crate::pack::pack;
 use crate::wrap::{self, Wrap};
-use crate::{bg4, camelot, cpk, farc, lh, lz10, lz11, lzchain, obt, rzpk};
+use crate::{bg4, bundle2d, camelot, cpk, farc, gfmodel, lh, lz10, lz11, lzchain, obt};
 
 const WHAT: &str = "archive member";
 /// Where the first change of a GARC through its members keeps the archive, project-relative:
@@ -498,11 +498,8 @@ fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveErro
         .read_to_end(&mut head)?;
     // a CPK's header tells where its ITOC ends: two rounds at most
     for _ in 0..2 {
-        let more = farc::head_len(&head)
-            .or_else(|| cpk::head_len(&head))
-            .or_else(|| rzpk::head_len(&head))
-            .or_else(|| bg4::head_len(&head));
-        let Some(n) = more.filter(|&n| n > head.len() && n as u64 <= len) else {
+        let Some(n) = container::table_len(&head).filter(|&n| n > head.len() && n as u64 <= len)
+        else {
             break;
         };
         (&mut *f)
@@ -558,11 +555,7 @@ pub fn top_plain(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ArchiveError> {
     if bytes.len() as u64 > MAX_MEMBER {
         return Err(refuse(format!("{file} is larger than 64 MiB")));
     }
-    let need = farc::head_len(&bytes)
-        .or_else(|| cpk::head_len(&bytes))
-        .or_else(|| rzpk::head_len(&bytes))
-        .or_else(|| bg4::head_len(&bytes))
-        .map_or(0, |n| n.min(bytes.len()));
+    let need = container::table_len(&bytes).map_or(0, |n| n.min(bytes.len()));
     let head = &bytes[..bytes.len().min(container::HEAD.max(need))];
     let tail = &bytes[bytes.len().saturating_sub(crate::blz::TAIL)..];
     if container::detect_file(head, bytes.len() as u64, Some(file), None, tail).is_some() {
@@ -594,7 +587,7 @@ pub fn read_in(address: &str, top: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 }
 
 /// Whether the file at `path` may be a container whose members the tools list (a DARC, SARC,
-/// NARC, BG4, RZPK, FARC or CPK; a GARC's come from the file tree), plain or packed: a look at
+/// NARC, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC or CPK; a GARC's come from the file tree), plain or packed: a look at
 /// its magic in its first bytes only, cheap enough for every file of a project; an OBT, which has
 /// no magic, by its table (at most [`obt::MAX_MEMBERS`] entries of 12 bytes, read only when its
 /// first bytes say how long it is); an LZ chain by the head probe a listing uses
@@ -610,6 +603,7 @@ pub fn may_walk(path: &Path) -> bool {
             b"NARC",
             bg4::MAGIC,
             b"RZPK",
+            b"LCPK",
             farc::MAGIC,
             cpk::MAGIC,
         ]
@@ -624,9 +618,9 @@ pub fn may_walk(path: &Path) -> bool {
     let Ok(mut head) = wrap::read_head(&mut f, 0x40, size, path.to_str()) else {
         return false;
     };
-    if magic(&head)
-        || wrap::head(&head, usize::try_from(len).unwrap_or(usize::MAX), 4)
-            .is_some_and(|(_, b)| magic(&b))
+    let known =
+        |b: &[u8]| magic(b) || gfmodel::head_len(b).is_some() || bundle2d::head_len(b).is_some();
+    if known(&head) || wrap::head(&head, size, gfmodel::HEADER + 4).is_some_and(|(_, b)| known(&b))
     {
         return true;
     }
@@ -1042,26 +1036,21 @@ fn holds_container(src: &mut (impl Read + Seek), m: &Member, head: &[u8], kind: 
     if container::detect_at(head, m.len(), None, Some(kind)).is_some() {
         return true;
     }
-    let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
-    let Some(t) = (obt::head_len(head).filter(past))
-        .or_else(|| bg4::head_len(head).filter(past))
-        .or_else(|| rzpk::head_len(head).filter(past))
-        .or_else(|| farc::head_len(head).filter(past))
-        .or_else(|| cpk::head_len(head).filter(past))
-    else {
-        return false;
+    // some tables tell where the next one ends: a CPK's its ITOC, a GF model pack's its names
+    let past = |head: &[u8]| {
+        let past = |t: &usize| *t > head.len() && *t as u64 <= m.len();
+        (obt::head_len(head).filter(past)).or_else(|| container::table_len(head).filter(past))
     };
-    let Ok(mut table) = read_range(src, m.range.start..m.range.start + t as u64) else {
-        return false;
-    };
-    // a CPK's header table tells where its ITOC ends
-    if let Some(n) = cpk::head_len(&table).filter(|&n| n > table.len() && n as u64 <= m.len()) {
-        let Ok(more) = read_range(src, m.range.start..m.range.start + n as u64) else {
+    let mut table = Vec::new();
+    let mut want = past(head);
+    while let Some(t) = want {
+        let Ok(more) = read_range(src, m.range.start..m.range.start + t as u64) else {
             return false;
         };
         table = more;
+        want = past(&table);
     }
-    container::detect_at(&table, m.len(), None, Some(kind)).is_some()
+    !table.is_empty() && container::detect_at(&table, m.len(), None, Some(kind)).is_some()
 }
 
 /// The members of the container `kind` read from `src` (`len` bytes, at `at`), `depth` levels
@@ -1855,6 +1844,13 @@ fn write_edit(
 /// the kept one, the kept file itself goes back in place (byte for byte, padding included) and is
 /// no longer kept. False when nothing was kept or nothing changes.
 pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
+    restore_with(root, address, &[])
+}
+
+/// [`restore`] for the member at `address` and, in the same step, the members at `beside`: ones
+/// of the same container that changed along with it. One after another they could leave the
+/// container laid out anew; together they give the kept file back.
+pub fn restore_with(root: &Path, address: &str, beside: &[String]) -> Result<bool, ArchiveError> {
     let p = member_path(address)?;
     let full = checked(root, &p.file)?;
     drop_stale_kinds(root, &p.file);
@@ -1866,21 +1862,46 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     let (_, then) = open_levels(&backup, &p, &budget)?;
     let (top, now) = open_levels(&full, &p, &budget)?;
     let n = now.len();
-    // the member's new stored bytes and how they are stored (a BG4's bit 31), level by level
-    let one = |segment: &str, bytes: Vec<u8>, how: Stated| Written {
-        bytes: BTreeMap::from([(segment.to_string(), bytes)]),
-        stated: BTreeMap::from([(segment.to_string(), how)]),
-        raw: Default::default(),
+    // the members beside it, as kept and as they are
+    let (mut then_beside, mut now_beside) = (Vec::new(), Vec::new());
+    for other in beside {
+        let q = member_path(other)?;
+        let above = |p: &address::Path| p.segments[..p.segments.len() - 1].to_vec();
+        if q.file != p.file || above(&q) != above(&p) {
+            return Err(refuse(format!("{other} is not beside {address}")));
+        }
+        for (from, list) in [(&backup, &mut then_beside), (&full, &mut now_beside)] {
+            let (_, mut levels) = open_levels(from, &q, &budget)?;
+            let leaf = levels.pop().expect("a member has a level");
+            list.push((q.segments[n - 1].clone(), leaf.stored, leaf.member.stated));
+        }
+    }
+    // the member's new stored bytes and how they are stored (a BG4's bit 31), level by level;
+    // at its own level (`i`) those beside it too
+    let one = |i: usize, bytes: Vec<u8>, how: Stated, beside: &[(String, Vec<u8>, Stated)]| {
+        let segment = &p.segments[i];
+        let mut w = Written {
+            bytes: BTreeMap::from([(segment.clone(), bytes)]),
+            stated: BTreeMap::from([(segment.clone(), how)]),
+            raw: Default::default(),
+        };
+        for (segment, bytes, how) in beside.iter().filter(|_| i == n - 1) {
+            w.bytes.insert(segment.clone(), bytes.clone());
+            w.stated.insert(segment.clone(), *how);
+        }
+        w
     };
+    let beside_changed = then_beside != now_beside;
     let mut new = then[n - 1].stored.clone();
     let mut how = then[n - 1].member.stated;
     for i in (1..n).rev() {
         let (holder_now, holder_then) = (&now[i - 1], &then[i - 1]);
         let back = new == then[i].stored;
-        let plain = if new == now[i].stored && how == now[i].member.stated {
+        let same = !(i == n - 1 && beside_changed);
+        let plain = if same && new == now[i].stored && how == now[i].member.stated {
             holder_now.plain().to_vec()
         } else {
-            let replace = one(&p.segments[i], new, how);
+            let replace = one(i, new, how, &then_beside);
             let mut out = Vec::new();
             let inner = &mut Cursor::new(holder_now.plain());
             replace.rebuild(now[i].kind, inner, &mut out, MAX_MEMBER)?;
@@ -1890,7 +1911,8 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
         // member as written (a grown member lays the level out anew): the level goes back as
         // it was stored. Any other change of the level (its header, its padding) stays.
         let as_written = || {
-            let replace = one(&p.segments[i], now[i].stored.clone(), now[i].member.stated);
+            let (stored, stated) = (now[i].stored.clone(), now[i].member.stated);
+            let replace = one(i, stored, stated, &now_beside);
             let mut out = Vec::new();
             let then = &mut Cursor::new(holder_then.plain());
             replace
@@ -1919,11 +1941,12 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
     // the last change taken back: the kept file goes back as it is, no rewrite needed. Only when
     // the file differs from it in this member alone, as a member write makes it (a whole-file
     // edit elsewhere, in padding or the header, stays)
+    let same = !(n == 1 && beside_changed);
     if new == *then_stored && how == then[0].member.stated {
-        let only = if now_stored == then_stored && now[0].member.stated == how {
+        let only = if same && now_stored == then_stored && now[0].member.stated == how {
             Written::default()
         } else {
-            one(&p.segments[0], now_stored.clone(), now[0].member.stated)
+            one(0, now_stored.clone(), now[0].member.stated, &now_beside)
         };
         if only_these_differ(&full, open_top(&backup, &p.file)?, &only)? {
             drop(top);
@@ -1932,9 +1955,9 @@ pub fn restore(root: &Path, address: &str) -> Result<bool, ArchiveError> {
             return Ok(true);
         }
     }
-    let changed = new != *now_stored || how != now[0].member.stated;
+    let changed = !same || new != *now_stored || how != now[0].member.stated;
     if changed {
-        let replace = one(&p.segments[0], new, how);
+        let replace = one(0, new, how, &then_beside);
         replace_file(&full, |w| {
             write_top(top, &replace, w, &wrap::no_progress).map(drop)
         })?;
@@ -3721,6 +3744,52 @@ mod tests {
         );
     }
 
+    /// Two members of a SARC that grew in one write come back in one step, at the top and inside
+    /// another archive; one after another the SARC could stay laid out anew.
+    #[test]
+    fn members_that_changed_together_go_back_together() {
+        let sarc = crate::testing::sarc_bytes(
+            false,
+            0x100,
+            &[("a.bin", &[1; 40]), ("b.bin", &[2; 700]), ("c.bin", b"c")],
+        );
+        let nested = crate::testing::narc_bytes(
+            false,
+            true,
+            4,
+            &[("s.szs", &crate::yaz0::compress(&sarc)[..])],
+        );
+        for (file, bytes, below) in [
+            ("a.szs", crate::yaz0::compress(&sarc), ""),
+            ("n.narc", nested, "::s.szs"),
+        ] {
+            let (dir, file) = loose(file, &bytes);
+            let root = dir.path();
+            let up = format!("{file}{below}");
+            let at = |m: &str| format!("{up}::{m}");
+            let grown = BTreeMap::from([(at("a.bin"), vec![3; 900]), (at("b.bin"), vec![4; 701])]);
+            write_all(root, &grown, Keep::Original, &wrap::no_progress).unwrap();
+            assert!(restore_with(root, &at("a.bin"), &[at("b.bin")]).unwrap());
+            assert!(std::fs::read(root.join(&file)).unwrap() == bytes, "{up}");
+            assert!(first_original(root, &file).unwrap().is_none());
+            assert!(!restore_with(root, &at("a.bin"), &[at("b.bin")]).unwrap());
+            // a third change stays, with its original
+            write_all(root, &grown, Keep::Original, &wrap::no_progress).unwrap();
+            write(root, &at("c.bin"), b"other").unwrap();
+            assert!(restore_with(root, &at("a.bin"), &[at("b.bin")]).unwrap());
+            for (m, want) in [
+                ("a.bin", &[1; 40][..]),
+                ("b.bin", &[2; 700]),
+                ("c.bin", b"other"),
+            ] {
+                assert_eq!(read(root, &at(m)).unwrap(), want, "{up} {m}");
+            }
+            assert!(first_original(root, &file).unwrap().is_some());
+            // only members of one container
+            assert!(restore_with(root, &at("a.bin"), &["x.szs::b.bin".into()]).is_err());
+        }
+    }
+
     #[test]
     fn a_restore_keeps_a_header_edit_of_the_level_above() {
         use crate::testing::{narc_bytes, sarc_bytes};
@@ -4564,7 +4633,7 @@ mod tests {
         let err = list(root, "t.bin").unwrap_err().to_string();
         assert_eq!(
             err,
-            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC, LZ chain or CPK)"
+            "t.bin: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC, LZ chain or CPK)"
         );
     }
 
@@ -5322,13 +5391,13 @@ mod tests {
                 .collect();
             assert_eq!(walked(), (want.clone(), 1));
             assert_eq!(walked(), (want.clone(), 0), "from the cache");
-            // a v7 file (BCH heads kept short) is no cache: scanned again, written anew as v8
+            // a v9 file (2D bundles no containers) is no cache: scanned again, written anew as v10
             let mut b = std::fs::read(&cache).unwrap();
-            assert_eq!(&b[..8], b"CTWALK\x00\x08");
-            b[7] = 7;
+            assert_eq!(&b[..8], b"CTWALK\x00\x0A");
+            b[7] = 9;
             std::fs::write(&cache, &b).unwrap();
             assert_eq!(walked(), (want.clone(), 1));
-            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x08");
+            assert_eq!(&std::fs::read(&cache).unwrap()[..8], b"CTWALK\x00\x0A");
             // a record whose streams are sound but do not fit the file: the chain is checked in
             // full, its members as they are
             let key = file_key(&root.join(&file)).unwrap();
