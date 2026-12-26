@@ -329,6 +329,10 @@ pub struct OpenPlain {
 pub struct TextPane {
     /// The plain text file open in the Files view.
     pub plain: Option<OpenPlain>,
+    /// The map of the open file, where it is a course layout, and whether the expert view
+    /// shows its tables instead.
+    pub map: Option<crate::course::CourseMap>,
+    pub course_tables: bool,
     /// Plain texts not saved, by path: leaving keeps them.
     pub plain_drafts: std::collections::BTreeMap<String, String>,
     /// A plain file that could not be read, and why: read again only when another was chosen.
@@ -366,6 +370,9 @@ pub struct TextPane {
     pub pending_message: Option<(String, usize, usize)>,
     /// A file this pane just saved, for the Files tree to mark changed.
     pub saved: Option<String>,
+    /// A file this pane wrote in another way (a table, a plain text or a flow saved, a file
+    /// brought back): the files are read again.
+    pub wrote: Option<String>,
     /// The file view shows the open file in its expert view.
     pub expert: bool,
     /// The expert view's caches: the project's colours, the open part's tags, the size check.
@@ -785,6 +792,8 @@ impl TextPane {
             flow: None,
             flow_drafts: Default::default(),
             plain: None,
+            map: None,
+            course_tables: false,
             plain_drafts: Default::default(),
             plain_error: None,
             colors: None,
@@ -794,6 +803,7 @@ impl TextPane {
             moved: None,
             pending_message: None,
             saved: None,
+            wrote: None,
             fonts: BTreeMap::new(),
             index_shown: false,
             member: None,
@@ -921,9 +931,14 @@ impl TextPane {
             .or(self
                 .plain
                 .as_ref()
-                .filter(|p| p.text != p.saved)
+                .filter(|p| p.text != p.saved || self.types_on_the_map())
                 .map(|p| p.path.as_str()))
             .or(self.plain_drafts.keys().next().map(String::as_str))
+    }
+
+    /// Whether a value beside the map of a course is being typed.
+    fn types_on_the_map(&self) -> bool {
+        self.map.as_ref().is_some_and(|m| m.typed.is_some())
     }
 
     /// Opens the plain file at `path`, with what was not saved of it.
@@ -934,6 +949,7 @@ impl TextPane {
         if let Some((_, why)) = self.plain_error.as_ref().filter(|(p, _)| p == path) {
             return Err(why.clone());
         }
+        self.settle_course();
         if let Some(old) = self.plain.take().filter(|p| p.text != p.saved) {
             self.plain_drafts.insert(old.path, old.text);
         }
@@ -961,15 +977,29 @@ impl TextPane {
 
     /// Writes the open plain file.
     pub fn save_plain(&mut self) {
+        self.settle_course();
         let Some(open) = self.plain.as_mut() else {
             return;
         };
+        let map = self.map.as_mut().filter(|m| m.path == open.path);
+        let refused = map.and_then(|m| m.take_refused(&open.text));
+        // of the file before it is written; what is wrong with the text shows when saving
+        let note = (self.text.plain_note(&open.path, &open.text)).unwrap_or_default();
         open.status = Some(match self.text.save_plain(&open.path, &open.text) {
-            Ok(_) => {
+            Ok(written) => {
                 open.saved = open.text.clone();
-                crate::state::Status::Info(
-                    "Saved to the project; Restore original brings the file back".into(),
-                )
+                self.wrote = written.then(|| open.path.clone());
+                let mut said =
+                    "Saved to the project; Restore original brings the file back".to_string();
+                if let Some(note) = note {
+                    said = format!("{said}. {note}");
+                }
+                match refused {
+                    Some(why) => {
+                        crate::state::Status::Error(format!("{said}. Not taken over: {why}"))
+                    }
+                    None => crate::state::Status::Info(said),
+                }
             }
             Err(err) => crate::state::Status::Error(format!("Not saved: {err}")),
         });
@@ -981,6 +1011,12 @@ impl TextPane {
             return;
         };
         let result = self.text.restore_file(&path);
+        if matches!(result, Ok(true)) {
+            self.wrote = Some(path.clone());
+        }
+        if let Some(map) = self.map.as_mut().filter(|m| m.path == path) {
+            map.take_refused("");
+        }
         self.plain = None;
         self.plain_drafts.remove(&path);
         let _ = self.choose_plain(&path);
@@ -1022,7 +1058,8 @@ impl TextPane {
             return;
         };
         match self.text.save_flow(&open.path, &open.bytes) {
-            Ok(_) => {
+            Ok(written) => {
+                self.wrote = written.then(|| open.path.clone());
                 open.saved = open.bytes.clone();
                 open.status = Some(crate::state::Status::Info(
                     "Saved to the project; Restore original brings the file back".into(),
@@ -1040,6 +1077,9 @@ impl TextPane {
             return;
         };
         let result = self.text.restore_file(&path);
+        if matches!(result, Ok(true)) {
+            self.wrote = Some(path.clone());
+        }
         self.flow = None;
         self.flow_drafts.remove(&path);
         let _ = self.choose_flow(&path);
@@ -2212,6 +2252,7 @@ impl TextPane {
                 return;
             }
         };
+        self.wrote = restored.then(|| path.clone());
         self.load(&path);
         if let Some(open) = self.open.as_mut() {
             (open.part, open.index) = (part, index);
@@ -2258,6 +2299,7 @@ impl TextPane {
         };
         let (path, part, index) = (open.path.clone(), open.part, open.index);
         let result = self.text.restore_message(&path, part, index);
+        self.wrote = result.is_ok().then(|| path.clone());
         let (drafts, broken) = (open.drafts.clone(), open.broken.clone());
         self.load(&path);
         if let Some(open) = self.open.as_mut() {

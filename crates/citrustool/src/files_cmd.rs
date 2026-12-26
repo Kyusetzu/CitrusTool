@@ -26,6 +26,7 @@ pub fn list_files(
     let mut tree = file_tree(&project);
     let mut notes = Notes::default();
     open_archives(dir, &mut tree, archives, &mut notes);
+    crate::front::sarc_names::show_in_kept(dir, &mut tree, &Cancel::default());
     let classes = text_classes(dir, archives);
     let mut out = String::new();
     let (mut files, mut entries, mut empty) = (0, 0, 0);
@@ -45,9 +46,18 @@ pub fn list_files(
         let word = word(node, &classes).unwrap_or_else(|| "-".into());
         let mut facts: Vec<String> = node.kind.iter().map(|k| k.describe()).collect();
         facts.extend(node.state.word().map(str::to_string));
-        out.push_str(
-            &format!("{word:<12} {}  {}\n", node.path, facts.join(", ")).replace("  \n", "\n"),
-        );
+        // a member keyed by a hash alone: the name the project gives it
+        let shown = match node.path.rsplit_once(citrustool_archive::address::JOIN) {
+            Some((_, segment)) if segment.starts_with('#') => {
+                crate::archive_cmd::shown_as(node, segment)
+            }
+            _ => String::new(),
+        };
+        out.push_str(&format!("{word:<12} {}", node.path));
+        if !facts.is_empty() {
+            out.push_str(&format!("  {}", facts.join(", ")));
+        }
+        out.push_str(&format!("{shown}\n"));
     }
     out.push_str(&count(files, "file", "files"));
     if entries > 0 {
@@ -214,6 +224,24 @@ mod tests {
             );
         }
         assert!(all.contains(", 4 archive entries\n"), "{all}");
+    }
+
+    #[test]
+    fn a_nameless_sarcs_members_show_their_names() {
+        use citrustool_archive::{sarc, testing::sarc_bytes};
+        let f = crate::front::testing::fixture();
+        let project = f.dir.path().join("project");
+        let layout = b"CLYT\xFF\xFE\0\0cup.bin\0";
+        let sarc = sarc_bytes(false, 4, &[("#cup.bin", b"plain"), ("#x.y", layout)]);
+        std::fs::write(project.join("0000/romfs/s.sarc"), &sarc).unwrap();
+        let hash = |n: &str| sarc::hash_segment(sarc::hash(n.as_bytes(), sarc::MULTIPLIER));
+        let all = list_files(&project, None, false, true).unwrap();
+        let named = format!(" 0000/romfs/s.sarc::{}  (cup.bin)\n", hash("cup.bin"));
+        assert!(all.contains(&named), "{all}");
+        assert!(
+            all.contains(&format!("::{}  BCLYT\n", hash("x.y"))),
+            "{all}"
+        );
     }
 
     /// A project with an RZPK, a hashed FARC, a CPK, an LZ chain, a NARC with a Camelot member,

@@ -7,7 +7,7 @@ use citrustool::keys_cmd::ExportFormat;
 use citrustool::{
     audio_cmd, build_cmd, decompress_cmd, export_elf_cmd, extract_cmd, files_cmd, hex_cmd,
     info_cmd, is_cancelled, is_stdout_closed, keys_cmd, layeredfs_cmd, layout_cmd, model_cmd,
-    new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd,
+    new_cmd, send_cmd, signals, text_cmd, texture_cmd, verify_cmd, video_cmd,
 };
 
 #[derive(Parser)]
@@ -130,7 +130,7 @@ enum Command {
         /// The project folder
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// Only files of this kind (text, model, texture, animation, layout, archive, font, sound, shader, effect, code, system, compressed)
+        /// Only files of this kind (text, model, texture, animation, layout, archive, font, sound, video, shader, effect, code, system, compressed, empty)
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
         /// Only files changed since unpacking
@@ -231,6 +231,9 @@ enum Command {
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
     #[command(subcommand)]
     Audio(AudioCommand),
+    /// Videos (CitrusTool-Video): list, save as AVI, as pictures or as sound
+    #[command(subcommand)]
+    Video(VideoCommand),
     /// 3D models (CitrusTool-Model): list, look into, change, bring meshes back, draw, export for model editors
     #[command(subcommand)]
     Model(ModelCommand),
@@ -334,6 +337,23 @@ enum ArchiveCommand {
 
 #[derive(Subcommand)]
 enum TextureCommand {
+    /// The icon file's settings (regions, age ratings, switches): shows them, changes them with --apply
+    Icon {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// Where the title starts, instead of where it does now: names as listed, or all
+        #[arg(long, value_name = "REGION", value_delimiter = ',')]
+        region: Vec<String>,
+        /// An age rating: an age, all, pending or none (may be given more than once)
+        #[arg(long, value_name = "BOARD=AGE")]
+        rating: Vec<String>,
+        /// A switch, as listed (may be given more than once)
+        #[arg(long, value_name = "SWITCH=on|off")]
+        switch: Vec<String>,
+        /// Write the change
+        #[arg(long)]
+        apply: bool,
+    },
     /// List the project's texture files, or with FILE that file's textures
     List {
         #[arg(value_name = "PROJECT")]
@@ -349,7 +369,7 @@ enum TextureCommand {
         /// The folder to write (new or empty)
         #[arg(short, long, value_name = "FOLDER")]
         output: PathBuf,
-        /// Only files whose project-relative path starts with this
+        /// Only this file, folder or container (project-relative; GARC archives only when named here)
         #[arg(long, value_name = "PATH")]
         only: Option<String>,
         /// Only files changed since unpacking
@@ -440,11 +460,12 @@ enum FontCommand {
 
 #[derive(Subcommand)]
 enum LayoutCommand {
-    /// The archives with layouts, or with ARCHIVE the layouts in it
+    /// The archives with layouts (`citrustool files` tells what lies in a GARC), or with ARCHIVE the
+    /// layouts in it
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// An archive (project-relative path)
+        /// An archive (project-relative path), or one inside it: file::inner
         #[arg(value_name = "ARCHIVE")]
         archive: Option<String>,
     },
@@ -452,7 +473,7 @@ enum LayoutCommand {
     Panes {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
-        /// A layout: archive::path/in/it.bclyt
+        /// A layout: archive::path/in/it.bclyt, as `list` shows it
         #[arg(value_name = "LAYOUT")]
         layout: String,
     },
@@ -571,7 +592,8 @@ enum HexCommand {
 
 #[derive(Subcommand)]
 enum PlainCommand {
-    /// The plain text files
+    /// The plain text files, the tables (shown and set as CSV), the parameter trees (BYML, shown and
+    /// set as YAML) and the course layouts (KMP, shown and set as a table per section)
     List {
         #[arg(value_name = "PROJECT")]
         project: PathBuf,
@@ -595,6 +617,37 @@ enum PlainCommand {
         #[arg(long)]
         apply: bool,
     },
+    /// Draw a course layout (KMP) as a map from above, over the ground of its course, as a PNG
+    Map {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The PNG to write
+        #[arg(short, long, value_name = "PNG")]
+        output: PathBuf,
+        /// What to draw, with commas between: starts, drivers, items, gliders, checkpoints,
+        /// respawns, objects, routes, areas, cameras
+        #[arg(long, value_delimiter = ',', value_parser = parse_layer)]
+        layers: Vec<citrustool_text::course::edit::Layer>,
+        /// How many pixels wide and high
+        #[arg(long, default_value_t = 1600, value_parser = clap::value_parser!(u32).range(64..=4096))]
+        size: u32,
+        /// On light ground instead of dark
+        #[arg(long)]
+        light: bool,
+        /// Overwrite the PNG if it is there
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn parse_layer(text: &str) -> Result<citrustool_text::course::edit::Layer, String> {
+    use citrustool::front::course;
+    course::parse_layer(text).ok_or_else(|| {
+        let all = citrustool_text::course::edit::Layer::ALL.map(course::key);
+        format!("one of {}", all.join(", "))
+    })
 }
 
 #[derive(Subcommand)]
@@ -761,7 +814,8 @@ enum ModelCommand {
         #[arg(long)]
         all: bool,
         /// An animation to go with the skeleton (`model anims` shows the names), or `all` for all
-        /// that fit; can be given more than once. glTF, FBX, COLLADA and SMD hold them
+        /// that fit; can be given more than once, as NAME@FILE where several files have one of
+        /// that name. glTF, FBX, COLLADA and SMD hold them
         #[arg(long, conflicts_with = "all")]
         animation: Vec<String>,
         /// Hold the model still at this frame of the first --animation, for any format
@@ -844,7 +898,8 @@ enum ModelCommand {
         /// Pixels drawn per pixel shown, across: 1 to 4
         #[arg(long, default_value_t = 2)]
         antialias: usize,
-        /// An animation, by the name `model anims` shows
+        /// An animation, by the name `model anims` shows, as NAME@FILE where several files have
+        /// one of that name
         #[arg(long)]
         animation: Option<String>,
         /// The frame of the animation to draw
@@ -859,6 +914,9 @@ enum ModelCommand {
         /// Light it with the lights of this file (project-relative path)
         #[arg(long)]
         light_from: Option<String>,
+        /// Draw it in this fog of the project, by name
+        #[arg(long)]
+        fog: Option<String>,
         /// Look through this camera of the project, by name
         #[arg(long)]
         camera: Option<String>,
@@ -875,7 +933,7 @@ enum ModelCommand {
         /// specular1, constant0 to 5, or blend in a BCH); can be given more than once
         #[arg(long, value_parser = model_cmd::parse_color_edit)]
         color: Vec<citrustool_model::patch::ColorEdit>,
-        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY (not in a BCH yet); can be
+        /// A texture transform, as MATERIAL.UNIT=SX,SY,R,TX,TY (not in a BCH of version 0x04); can be
         /// given more than once
         #[arg(long, value_parser = model_cmd::parse_map_edit)]
         uv: Vec<citrustool_model::patch::MapEdit>,
@@ -987,6 +1045,66 @@ fn parse_anim_kind(s: &str) -> Result<citrustool_model::anim::Kind, String> {
     }
 }
 
+/// What to show of a video with several screens or in 3D.
+#[derive(clap::Args)]
+struct LookChoice {
+    /// One of its screens, counted from 1 (else all, one above the other)
+    #[arg(long, value_name = "N")]
+    screen: Option<usize>,
+    /// Which eye's pictures of a 3D video; both stand side by side
+    #[arg(long, value_name = "left|right|both", value_parser = parse_eye, default_value = "left")]
+    eye: citrustool_video::film::Eye,
+}
+
+#[derive(Subcommand)]
+enum VideoCommand {
+    /// List the project's videos, or with FILE its screens and its sound
+    List {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A video (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+    },
+    /// Save a video for other programs
+    Save {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A video (project-relative path)
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The file to write: .avi plays anywhere, .png is one picture, .wav its sound; without an
+        /// ending, a new folder with every picture and the sound
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+        #[command(flatten)]
+        choice: LookChoice,
+        /// The time of the one picture: seconds (12.5) or m:ss.mmm
+        #[arg(long, value_name = "TIME", value_parser = parse_seconds)]
+        at: Option<f64>,
+        /// Write over a file that is there; of the folders only an earlier save of pictures is
+        /// replaced
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save every video as an AVI file into a folder
+    Export {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// The folder to write
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// Only files whose project-relative path starts with this
+        #[arg(long, value_name = "PATH")]
+        only: Option<String>,
+        #[command(flatten)]
+        choice: LookChoice,
+        /// Write over files that are there
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum AudioCommand {
     /// List the project's music streams and sound archives, or with FILE its items
@@ -996,6 +1114,50 @@ enum AudioCommand {
         /// An audio file (project-relative path)
         #[arg(value_name = "FILE")]
         file: Option<String>,
+    },
+    /// Show what a sequence plays, or a bank's instruments; of a sound archive, list both
+    Show {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A BCSEQ or BCBNK file, a sound archive, or a sequence or bank in one as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+    },
+    /// Write a sequence as a MIDI file with the SoundFont (SF2) it plays with, a bank as a
+    /// SoundFont, or all of a sound archive
+    Midi {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A BCSEQ file, a sound archive, or a sequence or bank in one as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The folder to write (new or empty)
+        #[arg(short, long, value_name = "FOLDER")]
+        output: PathBuf,
+        /// A variable the game sets before it plays, as `audio show` lists them (can be repeated)
+        #[arg(long, value_name = "N=VALUE", value_parser = parse_variable)]
+        set: Vec<(u8, i16)>,
+        /// Write into a folder that is not empty
+        #[arg(long)]
+        force: bool,
+    },
+    /// Play a sequence with its instruments and write what sounds as a WAV file; a song that
+    /// goes round is there twice, with the second round marked as the loop
+    Render {
+        #[arg(value_name = "PROJECT")]
+        project: PathBuf,
+        /// A sequence in a sound archive as PATH#NAME
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The WAV file to write
+        #[arg(short, long, value_name = "WAV")]
+        output: PathBuf,
+        /// A variable the game sets before it plays, as `audio show` lists them (can be repeated)
+        #[arg(long, value_name = "N=VALUE", value_parser = parse_variable)]
+        set: Vec<(u8, i16)>,
+        /// Overwrite the WAV file if it exists
+        #[arg(long)]
+        force: bool,
     },
     /// Export music and effects as WAV files with an audio.toml for importing them back
     Export {
@@ -1010,7 +1172,7 @@ enum AudioCommand {
         /// Only files changed since unpacking
         #[arg(long)]
         changed: bool,
-        /// Only the music streams
+        /// Only the music streams and the sound of videos
         #[arg(long)]
         streams: bool,
         /// Only the sound effects (the sound archive's waves)
@@ -1080,7 +1242,8 @@ enum TextCommand {
     /// Conversation flows (MSBF): their nodes and where they go
     #[command(subcommand)]
     Flow(FlowCommand),
-    /// Plain text files: loose `.txt` and packed XML
+    /// Plain text files: loose `.txt`, packed XML, tables as CSV, parameters (BYML) as YAML, and
+    /// course layouts (KMP) as tables
     #[command(subcommand)]
     Plain(PlainCommand),
     /// The title's names on the HOME Menu: shows them, with --language changes them with --apply
@@ -1251,8 +1414,22 @@ enum BuildAs {
     Cci,
 }
 
+fn parse_eye(text: &str) -> Result<citrustool_video::film::Eye, String> {
+    citrustool::front::video::parse_eye(text).ok_or_else(|| "give left, right or both".into())
+}
+
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    citrustool::front::video::parse_seconds(text)
+        .ok_or_else(|| "give seconds (12.5) or m:ss.mmm (1:02.250)".into())
+}
+
 fn parse_others(text: &str) -> Result<citrustool_audio::project::Others, String> {
     citrustool::front::audio::parse_others(text).ok_or_else(|| "mute or keep".to_string())
+}
+
+fn parse_variable(text: &str) -> Result<(u8, i16), String> {
+    citrustool::front::audio::parse_variable(text)
+        .ok_or_else(|| "a variable (0 to 31) and its value, as 0=1".to_string())
 }
 
 fn parse_model_target(text: &str) -> Result<citrustool_model::export::Target, String> {
@@ -1499,6 +1676,7 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
             sequence,
             animated_png,
             light_from,
+            fog,
             camera,
         } => model_cmd::run_render(
             &project,
@@ -1519,15 +1697,63 @@ fn run_model(command: ModelCommand) -> anyhow::Result<()> {
                 sequence,
                 animated: animated_png,
                 light_from,
+                fog,
                 camera,
             },
         ),
     }
 }
 
+fn run_video(command: VideoCommand) -> anyhow::Result<()> {
+    let look = |choice: LookChoice| citrustool_video::film::Look {
+        screen: choice.screen,
+        eye: choice.eye,
+    };
+    match command {
+        VideoCommand::List { project, file } => video_cmd::run_list(&project, file.as_deref()),
+        VideoCommand::Save {
+            project,
+            file,
+            output,
+            choice,
+            at,
+            force,
+        } => video_cmd::run(|cancel| {
+            video_cmd::save_video(&project, &file, &output, look(choice), at, force, cancel)
+        }),
+        VideoCommand::Export {
+            project,
+            output,
+            only,
+            choice,
+            force,
+        } => video_cmd::run(|cancel| {
+            let only = only.as_deref();
+            video_cmd::export_videos(&project, &output, only, look(choice), force, cancel)
+        }),
+    }
+}
+
 fn run_audio(command: AudioCommand) -> anyhow::Result<()> {
     match command {
         AudioCommand::List { project, file } => audio_cmd::run_list(&project, file.as_deref()),
+        AudioCommand::Show { project, file } => audio_cmd::run_show(&project, &file),
+        AudioCommand::Midi {
+            project,
+            file,
+            output,
+            set,
+            force,
+        } => audio_cmd::run_midi(&project, &file, &output, &set, force),
+        AudioCommand::Render {
+            project,
+            file,
+            output,
+            set,
+            force,
+        } => video_cmd::run(|cancel| {
+            audio_cmd::render_audio(&project, &file, &output, &set, force, cancel)
+        }),
         AudioCommand::Export {
             project,
             output,
@@ -1627,6 +1853,20 @@ fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
 
 fn run_texture(command: TextureCommand) -> anyhow::Result<()> {
     match command {
+        TextureCommand::Icon {
+            project,
+            region,
+            rating,
+            switch,
+            apply,
+        } => {
+            let changes = texture_cmd::IconChanges {
+                regions: region,
+                ratings: rating,
+                switches: switch,
+            };
+            texture_cmd::run_icon(&project, &changes, apply)
+        }
         TextureCommand::List { project, file } => texture_cmd::run_list(&project, file.as_deref()),
         TextureCommand::Export {
             project,
@@ -1808,6 +2048,15 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
         TextCommand::Plain(command) => match command {
             PlainCommand::List { project } => text_cmd::run_plain_list(&project),
             PlainCommand::Show { project, file } => text_cmd::run_plain_show(&project, &file),
+            PlainCommand::Map {
+                project,
+                file,
+                output,
+                layers,
+                size,
+                light,
+                force,
+            } => text_cmd::run_plain_map(&project, &file, &output, &layers, size, light, force),
             PlainCommand::Set {
                 project,
                 file,
@@ -1975,6 +2224,7 @@ fn main() -> ExitCode {
         Command::Archive(command) => run_archive(command),
         Command::Texture(command) => run_texture(command),
         Command::Audio(command) => run_audio(command),
+        Command::Video(command) => run_video(command),
         Command::Model(command) => run_model(command),
         Command::Keys(KeysCommand::Status { keys }) => keys_cmd::run_status(keys.as_deref()),
         Command::Keys(KeysCommand::Import { file, force }) => keys_cmd::run_import(&file, force),
@@ -1991,8 +2241,7 @@ fn main() -> ExitCode {
         // the reader of the output has seen enough (`citrustool files | head`)
         Err(err) if is_stdout_closed(&err) => ExitCode::SUCCESS,
         Err(err) => {
-            // Top-level message only: core errors already include their cause.
-            eprintln!("error: {err}");
+            eprintln!("error: {}", citrustool::with_causes(&err));
             if is_cancelled(&err) {
                 // The shell convention: 128 + the signal number.
                 ExitCode::from(signals::exit_code())

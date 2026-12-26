@@ -672,6 +672,34 @@ pub fn encode_levels(format: Format, image: &Rgba, levels: u32) -> Result<Vec<u8
     Ok(out)
 }
 
+/// The file `b` (a `what`) with `image` in place of the texture `t` it holds, every level made
+/// again from it. The image has the texture's size; every other byte stays.
+pub(crate) fn replace_at(
+    what: &'static str,
+    b: &[u8],
+    t: &crate::cgfx::CgfxTexture,
+    image: &Rgba,
+) -> Result<Vec<u8>, TextureError> {
+    if (image.width, image.height) != (t.width, t.height) {
+        return Err(TextureError::format(
+            what,
+            format!(
+                "{} is {}×{}, the image {}×{}",
+                t.name, t.width, t.height, image.width, image.height
+            ),
+        ));
+    }
+    let data = encode_levels(t.format, image, t.levels)?;
+    let mut out = b.to_vec();
+    out.get_mut(t.offset..t.offset + t.size)
+        .filter(|place| place.len() == data.len())
+        .ok_or_else(|| {
+            TextureError::format(what, format!("{}: the new data has another size", t.name))
+        })?
+        .copy_from_slice(&data);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

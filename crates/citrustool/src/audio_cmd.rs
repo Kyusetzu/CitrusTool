@@ -5,14 +5,18 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use citrus_core::output::Cancel;
+use citrus_core::output::{Cancel, WriteOptions, lies_inside, write_file_atomic};
+use citrustool_audio::csar;
 use citrustool_audio::edit::{Edit, LoopChoice};
 use citrustool_audio::folder::{self, Filter};
 
-use citrustool_audio::project::{Others, Placement, Target};
+use citrustool_audio::moflex;
+use citrustool_audio::project::{Holder, Others, Placement, Target, VIDEO_ONLY_READ};
+use citrustool_audio::score;
 
 use crate::front::audio::{
-    export_summary, holder_word, import_summary, open, parse_range, tracks_line,
+    export_summary, heard, holder_word, import_summary, midi_files, midi_folder, open, parse_range,
+    song_facts, song_wav, tracks_line,
 };
 use crate::front::text::count;
 
@@ -27,7 +31,12 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
     let mut out = String::new();
     match file {
         Some(file) => {
-            let items = project.items(file)?;
+            let (holder, bytes, items) = project.read_items(file)?;
+            if holder == Holder::Video {
+                for line in moflex::read(&bytes)?.pictures() {
+                    out.push_str(&format!("{:<40} {line}\n", "pictures"));
+                }
+            }
             for i in &items {
                 out.push_str(&format!("{:<40} {}", i.name, i.facts()));
                 if let Some(line) = tracks_line(&i.tracks, &i.track_volumes) {
@@ -44,6 +53,14 @@ pub fn list_audio(dir: &Path, file: Option<&str>) -> Result<String> {
                 out.push('\n');
             }
             out.push_str(&format!("{}\n", count(items.len(), "item", "items")));
+            let (outside, cut) = csar::read(&bytes).map_or((0, false), |a| (a.outside(), a.cut()));
+            if outside > 0 {
+                let can = if cut { ": it can only be read" } else { "" };
+                out.push_str(&format!(
+                    "{} in loose group files that are not in this project{can}\n",
+                    count(outside, "file", "files")
+                ));
+            }
         }
         None => {
             let files = project.files();
@@ -68,6 +85,156 @@ pub fn run_list(dir: &Path, file: Option<&str>) -> Result<()> {
     print(list_audio(dir, file)?)
 }
 
+/// What the sequence `target` plays or the instruments of the bank `target`: a file of its own,
+/// or PATH#NAME in a sound archive. A sound archive alone lists its sequences and banks.
+pub fn show_audio(dir: &Path, target: &str) -> Result<String> {
+    let project = open(dir)?;
+    let (path, name) = match target.split_once('#') {
+        Some((path, name)) => (path, Some(name)),
+        None => (target, None),
+    };
+    let bytes = project.bytes(path)?;
+    let archive = bytes.starts_with(b"CSAR");
+    let listing = match name {
+        Some(name) if archive => score::find(&bytes, name)?,
+        Some(_) => bail!("{path} is not a sound archive, so it has no {target}"),
+        None if archive => {
+            let entries = score::entries(&bytes)?;
+            let mut out = String::new();
+            for e in &entries {
+                let kind = if e.bank { "Bank" } else { "Sequence" };
+                let facts = match &e.facts {
+                    Ok(facts) => facts.clone(),
+                    Err(why) => format!("not read: {why}"),
+                };
+                out.push_str(&format!("{kind:<9} {:<32} {facts}\n", e.name));
+            }
+            let banks = entries.iter().filter(|e| e.bank).count();
+            out.push_str(&format!(
+                "{}, {}\n",
+                count(entries.len() - banks, "sequence", "sequences"),
+                count(banks, "bank", "banks")
+            ));
+            return Ok(out);
+        }
+        None if score::is_score(&bytes) => score::of_file(&bytes)?,
+        None => bail!("{path} is neither a sequence, a bank nor a sound archive"),
+    };
+    let mut out = listing.lines.join("\n");
+    out.push_str(&format!("\n{}\n", listing.facts));
+    Ok(out)
+}
+
+pub fn run_show(dir: &Path, target: &str) -> Result<()> {
+    print(show_audio(dir, target)?)
+}
+
+/// Writes the sequence or bank `target` (as [`show_audio`] takes it) into the folder `out` for
+/// other programs, or every sequence of a sound archive with the banks they play with.
+/// `set`: the variables the game sets before.
+pub fn midi_audio(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+) -> Result<String> {
+    let project = open(dir)?;
+    let (path, name) = match target.split_once('#') {
+        Some((path, name)) => (path, Some(name)),
+        None => (target, None),
+    };
+    let bytes = project.bytes(path)?;
+    let archive = bytes.starts_with(b"CSAR");
+    if !archive && (name.is_some() || !score::is_score(&bytes)) {
+        bail!("{target} is neither a sequence, a bank nor a sound archive");
+    }
+    // a build would take the songs into the game
+    if lies_inside(dir, out)? {
+        bail!(
+            "{} lies inside the project: write it elsewhere",
+            out.display()
+        );
+    }
+    new_folder(out, force)?;
+    if archive && name.is_none() {
+        return Ok(midi_folder(&bytes, out, set, &Cancel::default())?.join("\n") + "\n");
+    }
+    let files = midi_files(&bytes, path, name, set)?;
+    std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
+    let mut text = String::new();
+    for f in &files {
+        let to = out.join(&f.file);
+        std::fs::write(&to, &f.bytes).with_context(|| to.display().to_string())?;
+        text.push_str(&format!("wrote {}\n", to.display()));
+        for note in &f.notes {
+            text.push_str(&format!("  {note}\n"));
+        }
+    }
+    Ok(text)
+}
+
+pub fn run_midi(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+) -> Result<()> {
+    print(midi_audio(dir, target, out, set, force)?)
+}
+
+/// Writes the sequence `target` (`PATH#NAME`) as it sounds to the WAV file `out`.
+pub fn render_audio(
+    dir: &Path,
+    target: &str,
+    out: &Path,
+    set: &[(u8, i16)],
+    force: bool,
+    cancel: &Cancel,
+) -> Result<String> {
+    let project = open(dir)?;
+    let Some((path, name)) = target.split_once('#') else {
+        bail!("{target} names no sequence: name one in a sound archive as PATH#NAME");
+    };
+    // a build would take it into the game
+    if lies_inside(dir, out)? {
+        bail!(
+            "{} lies inside the project: write it elsewhere",
+            out.display()
+        );
+    }
+    // told before the work, not after it
+    if out.exists() && !force {
+        let target = out.to_path_buf();
+        return Err(citrus_core::output::OutputError::Exists { target }.into());
+    }
+    let song = heard(&project.bytes(path)?, name, set, cancel)?;
+    let options = WriteOptions {
+        force,
+        ..WriteOptions::default()
+    };
+    write_file_atomic(out, &[], options, |f| {
+        f.write_all(&song_wav(&song.channels, song.looped))
+    })?;
+    let mut text = format!("{name}: {}\nwrote {}\n", song_facts(&song), out.display());
+    for note in &song.notes {
+        text.push_str(&format!("  {note}\n"));
+    }
+    Ok(text)
+}
+
+/// Whether an export may write into `out`: a new or an empty folder, any with `force`.
+fn new_folder(out: &Path, force: bool) -> Result<()> {
+    if out.exists() && std::fs::read_dir(out)?.next().is_some() && !force {
+        bail!(
+            "{} is not empty (--force exports into it anyway)",
+            out.display()
+        );
+    }
+    Ok(())
+}
+
 /// What an export takes.
 pub struct ExportChoice<'a> {
     pub prefix: Option<&'a str>,
@@ -80,12 +247,7 @@ pub struct ExportChoice<'a> {
 /// Exports to `out`, which must be new or empty unless `force`.
 pub fn export_audio(dir: &Path, out: &Path, choice: &ExportChoice) -> Result<String> {
     let project = open(dir)?;
-    if out.exists() && std::fs::read_dir(out)?.next().is_some() && !choice.force {
-        bail!(
-            "{} is not empty (--force exports into it anyway)",
-            out.display()
-        );
-    }
+    new_folder(out, choice.force)?;
     // neither flag means both
     let both = !choice.streams && !choice.effects;
     let filter = Filter {
@@ -174,6 +336,9 @@ pub fn replace_item(
         Some((f, n)) => (f, Some(n)),
         None => (item, None),
     };
+    if project.holder(file)? == Holder::Video {
+        bail!("{file}: {VIDEO_ONLY_READ}");
+    }
     let items = project.items(file)?;
     let target = items
         .iter()
@@ -244,12 +409,16 @@ pub fn run_replace(dir: &Path, item: &str, source: Option<&Path>, flags: &EditFl
 /// Puts a changed file back.
 pub fn restore_audio(dir: &Path, file: &str) -> Result<String> {
     let project = open(dir)?;
-    Ok(crate::front::restore_said_by(
-        dir,
-        file,
-        "CitrusTool-Audio",
-        || project.restore(file),
-    )?)
+    let with = project.goes_with(file);
+    let mut said =
+        crate::front::restore_said_by(dir, file, "CitrusTool-Audio", || project.restore(file))?;
+    if !with.is_empty() {
+        said.push_str(&format!(
+            "a sound archive and its loose group files belong together; back too: {}\n",
+            with.join(", ")
+        ));
+    }
+    Ok(said)
 }
 
 pub fn run_restore(dir: &Path, file: &str) -> Result<()> {
@@ -274,6 +443,154 @@ mod tests {
         let waves = list_audio(dir.path(), Some(ARCHIVE)).unwrap();
         assert!(waves.contains("BANK_A/000"), "{waves}");
         assert!(waves.contains("used by BANK_A, SE_SEQ"), "{waves}");
+    }
+
+    #[test]
+    fn a_video_lists_its_pictures_and_its_sound() {
+        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos};
+        let dir = sample_project();
+        add_videos(dir.path());
+        let files = list_audio(dir.path(), None).unwrap();
+        assert!(
+            files.contains("Video          0000/romfs/Movie/fs1.dat"),
+            "{files}"
+        );
+        let one = list_audio(dir.path(), Some(VIDEO)).unwrap();
+        let lines: Vec<String> = (one.lines())
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "pictures 400 x 240, 29.9 pictures a second, 0.3 s, 3D, left eye first",
+                "fs1 IMA-ADPCM · 2 channels · 32,728 Hz · 0.3 s",
+                "1 item"
+            ]
+        );
+        let silent = list_audio(dir.path(), Some(SILENT_VIDEO)).unwrap();
+        assert!(silent.ends_with("0 items\n"), "{silent}");
+    }
+
+    #[test]
+    fn show_lists_sequences_and_banks() {
+        let dir = sample_project();
+        let all = show_audio(dir.path(), ARCHIVE).unwrap();
+        assert!(
+            all.contains("Sequence  SE_SEQ") && all.contains("1 track, 120 BPM"),
+            "{all}"
+        );
+        assert!(all.ends_with("1 sequence, 1 bank\n"), "{all}");
+        let one = show_audio(dir.path(), &format!("{ARCHIVE}#SE_SEQ")).unwrap();
+        assert!(one.contains("  0003  tempo 120 BPM\n"), "{one}");
+        let bank = show_audio(dir.path(), &format!("{ARCHIVE}#BANK_A")).unwrap();
+        assert!(bank.contains("all keys: BANK_A/000"), "{bank}");
+        assert!(show_audio(dir.path(), &format!("{ARCHIVE}#NOTHING")).is_err());
+        assert!(show_audio(dir.path(), STREAM).is_err());
+        // a sequence in a file of its own
+        let own = "0000/romfs/Sound/own.bcseq";
+        std::fs::write(
+            dir.path().join(own),
+            citrustool_audio::testing::sample_sequence(),
+        )
+        .unwrap();
+        let own = show_audio(dir.path(), own).unwrap();
+        assert!(
+            own.starts_with("SE_OTHER:\n") && own.ends_with("8 commands, 2 notes\n"),
+            "{own}"
+        );
+        assert!(show_audio(dir.path(), "../citrus.toml").is_err());
+    }
+
+    #[test]
+    fn midi_writes_a_sequence_with_its_soundfont_and_a_whole_archive() {
+        let dir = sample_project();
+        let out = tempfile::tempdir().unwrap();
+        let to = |name: &str| out.path().join(name);
+        let one = midi_audio(
+            dir.path(),
+            &format!("{ARCHIVE}#SE_SEQ"),
+            &to("one"),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(one.lines().count(), 2, "{one}");
+        let b = std::fs::read(to("one/SE_SEQ.mid")).unwrap();
+        let (_, events) = citrustool_audio::testing::midi_events(&b);
+        assert_eq!(events.iter().filter(|e| e.2[0] == 0x90).count(), 2);
+        let font = std::fs::read(to("one/BANK_A.sf2")).unwrap();
+        assert_eq!(citrustool_audio::testing::sf2_zones(&font).len(), 1);
+        // a bank alone
+        midi_audio(
+            dir.path(),
+            &format!("{ARCHIVE}#BANK_A"),
+            &to("bank"),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(to("bank/BANK_A.sf2")).unwrap(), font);
+        // all of it, into a folder that is new or named with --force
+        let refused = midi_audio(dir.path(), ARCHIVE, &to("one"), &[], false).unwrap_err();
+        assert!(refused.to_string().contains("--force"), "{refused}");
+        // not into the project, where a build would take them into the game
+        let inside = dir.path().join("0000/romfs/songs");
+        for force in [false, true] {
+            let refused = midi_audio(dir.path(), ARCHIVE, &inside, &[], force).unwrap_err();
+            assert!(refused.to_string().contains("lies inside"), "{refused}");
+        }
+        assert!(!inside.exists());
+        let all = midi_audio(dir.path(), ARCHIVE, &to("all"), &[], false).unwrap();
+        assert!(
+            all.starts_with("wrote 1 sequence and 1 SoundFont to "),
+            "{all}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to("all/songs.txt")).unwrap(),
+            "SE_SEQ.mid plays with BANK_A.sf2\n"
+        );
+        for wrong in [STREAM.to_string(), format!("{ARCHIVE}#NOTHING")] {
+            assert!(midi_audio(dir.path(), &wrong, &to("no"), &[], false).is_err());
+        }
+    }
+
+    #[test]
+    fn render_writes_a_sequence_as_it_sounds() {
+        let dir = sample_project();
+        let out = tempfile::tempdir().unwrap();
+        let wav = out.path().join("song.wav");
+        let go = Cancel::default();
+        let render = |target: &str, to: &Path, force: bool| {
+            render_audio(dir.path(), target, to, &[], force, &go)
+        };
+        let song = format!("{ARCHIVE}#SE_SEQ");
+        let said = render(&song, &wav, false).unwrap();
+        assert!(said.starts_with("SE_SEQ: 0:0"), "{said}");
+        let samples = citrustool_audio::wav::read(&std::fs::read(&wav).unwrap()).unwrap();
+        assert_eq!(samples.rate, citrustool_audio::synth::RATE);
+        assert!(samples.channels[1].iter().any(|v| *v != 0.0));
+        // only over a file that is there where asked to
+        assert!(render(&song, &wav, false).is_err());
+        render(&song, &wav, true).unwrap();
+        // not into the project, and only sequences
+        let refused = render(&song, &dir.path().join("0000/romfs/song.wav"), false).unwrap_err();
+        assert!(refused.to_string().contains("lies inside"), "{refused}");
+        let no = out.path().join("no.wav");
+        for wrong in [
+            ARCHIVE.to_string(),
+            format!("{ARCHIVE}#BANK_A"),
+            format!("{STREAM}#SE_SEQ"),
+        ] {
+            assert!(render(&wrong, &no, false).is_err());
+        }
+        let stop = Cancel::default();
+        stop.cancel();
+        let render = |to: &Path| render_audio(dir.path(), &song, to, &[], false, &stop);
+        assert!(crate::is_cancelled(&render(&no).unwrap_err()));
+        assert!(!no.exists());
+        // a file that is there is told before the work, which would have been cancelled
+        let there = render(&wav).unwrap_err().to_string();
+        assert!(there.contains("already exists; use --force"), "{there}");
     }
 
     #[test]
@@ -450,5 +767,22 @@ mod tests {
             .is_ok()
         );
         std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
+    fn replacing_in_a_video_says_what_it_is() {
+        use citrustool_audio::testing::{SILENT_VIDEO, VIDEO, add_videos};
+        let dir = sample_project();
+        add_videos(dir.path());
+        let wav = dir.path().join("new.wav");
+        let sound = [tone(4000, 32_728, 440.0, 9000.0)];
+        std::fs::write(&wav, wav::write(32_728, &sound, None)).unwrap();
+        for video in [SILENT_VIDEO, VIDEO] {
+            for source in [Some(wav.as_path()), None] {
+                let err = replace_item(dir.path(), video, source, &EditFlags::default());
+                let err = format!("{:#}", err.unwrap_err());
+                assert!(err.contains("the sound of a video"), "{err}");
+            }
+        }
     }
 }

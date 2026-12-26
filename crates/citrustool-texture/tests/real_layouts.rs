@@ -155,3 +155,106 @@ fn damaged_layouts_and_animations_do_not_panic() {
         }
     }
 }
+
+/// Opt-in: the layouts of every project folder in `CITRUSTOOL_PROJECTS_DIR`, those in a NARC, a
+/// SARC or an archive inside an archive too. Each reads and draws; in one archive of each kind an
+/// edit is saved, read back and undone to the exact file. It writes to the projects, so it takes
+/// copies (or an overlay). Prints counts only.
+#[test]
+fn layouts_in_any_container_read_draw_and_save() {
+    let Some(dir) = std::env::var_os("CITRUSTOOL_PROJECTS_DIR") else {
+        eprintln!("no CITRUSTOOL_PROJECTS_DIR; skipped");
+        return;
+    };
+    let mut roots: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("citrus.toml").is_file())
+        .collect();
+    roots.sort();
+    let mut unread = Vec::new();
+    for root in roots {
+        let project = TextureProject::open(&root).unwrap();
+        let start = Instant::now();
+        let files = project.layout_files();
+        let listed = start.elapsed();
+        let (mut layouts, mut anims, mut saved) = (0, 0, 0);
+        // the images named and those not found, in the game's archives and in the e-manual
+        let mut images = [(0, 0); 2];
+        let mut tried = std::collections::BTreeSet::new();
+        for file in &files {
+            let assets = project.layout_assets(&file.path).unwrap();
+            assert_eq!(project.layouts(&file.path).unwrap(), file.layouts);
+            let mut seen = std::collections::BTreeSet::new();
+            for inner in &file.layouts {
+                let l = match project.layout(&file.path, inner) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        unread.push(format!("{}::{inner}: {e}", file.path));
+                        continue;
+                    }
+                };
+                layouts += 1;
+                let of = &mut images[usize::from(file.path.contains("Manual.bcma"))];
+                of.0 += l.images.len();
+                let gone = |i: &&String| !assets.images.contains_key(&i.to_ascii_lowercase());
+                of.1 += l.images.iter().filter(gone).count();
+                let _ = draw(&l, &assets);
+                for e in project.layout_anims(&file.path, inner).unwrap() {
+                    if seen.insert(e.member.clone()) {
+                        match project.layout_anim(&file.path, &e.member) {
+                            Ok(_) => anims += 1,
+                            Err(why) => {
+                                unread.push(format!("{}::{}: {why}", file.path, e.member));
+                            }
+                        }
+                    }
+                }
+            }
+            let kind = (
+                file.holder.is_some(),
+                file.path.matches("::").count(),
+                file.path.rsplit('.').next().map(str::to_string),
+            );
+            if tried.insert(kind) {
+                let inner = &file.layouts[0];
+                let Ok(l) = project.layout(&file.path, inner) else {
+                    continue;
+                };
+                let Some(p) = l
+                    .panes
+                    .iter()
+                    .find(|p| l.panes.iter().filter(|q| q.name == p.name).count() == 1)
+                else {
+                    continue;
+                };
+                let top = root.join(file.path.split("::").next().unwrap());
+                let before = std::fs::read(&top).unwrap();
+                let x = p.translate[0] + 7.0;
+                let edit = [LayoutEdit::Pane(PaneEdit {
+                    pane: p.name.clone(),
+                    x: Some(x),
+                    ..PaneEdit::default()
+                })];
+                assert!(project.save_layout(&file.path, inner, &edit).unwrap());
+                let now = project.layout(&file.path, inner).unwrap();
+                let pane = now.panes.iter().find(|q| q.name == p.name).unwrap();
+                assert_eq!(pane.translate[0], x, "{}", file.path);
+                assert!(project.changed(&file.path));
+                assert!(project.restore(&file.path).unwrap());
+                assert!(std::fs::read(&top).unwrap() == before, "{}", file.path);
+                saved += 1;
+            }
+        }
+        eprintln!(
+            "{}: {} archives listed in {listed:.1?}, {layouts} layouts, {anims} animations, \
+             images named and missing {:?}, in the e-manual {:?}, {saved} saved and undone",
+            root.file_name().unwrap().to_string_lossy(),
+            files.len(),
+            images[0],
+            images[1],
+        );
+    }
+    assert!(unread.is_empty(), "{}", unread.join("\n"));
+}

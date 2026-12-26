@@ -4,16 +4,35 @@
 //! one shorter and padded to 0x20). A new stream is written over the original's INFO, so its
 //! version, tracks and every field CitrusTool does not change stay as they were.
 
+use std::borrow::Cow;
+
 use crate::AudioError;
 use crate::bin::Reader;
 use crate::dsp::{self, Coefs};
+use crate::{golf, ima};
 
 const WHAT: &str = "BCSTM";
 const INFO: u16 = 0x4000;
 const SEEK: u16 = 0x4001;
 const DATA: u16 = 0x4002;
+/// The regions of a stream in parts (three retail streams have them).
+const REGN: u16 = 0x4003;
+/// A stream info that also keeps the loop as it was before it was moved onto the blocks is this
+/// long, from this version on.
+const ORIGINAL_LOOP: (usize, u32) = (0x4C, 0x0203_0000);
+/// How many samples past its blocks' count a stream without a loop may say it has: its last
+/// block then holds 128 more than it counts.
+const TAIL: usize = 127;
+/// The samples a stream with a loop stores past its end: the loop's first ones once more, as far
+/// as the last block has room (12,274 of 12,331 retail streams; the others' last block is full).
+const LOOP_TAIL: usize = 128;
+/// The bytes and samples of a DSP-ADPCM stream's block.
+const DSP_BLOCK: (usize, usize) = (0x2000, 14_336);
+/// The largest DSP-ADPCM block written: a loop starts on a block, so the sound plays on for up to
+/// one. The games' are of 0x2000 bytes.
+const MAX_BLOCK: usize = 0x10000;
 /// The DATA block's payload starts 0x20 bytes in (its reference says 0x18 after the size).
-const DATA_PAYLOAD: usize = 0x20;
+pub(crate) const DATA_PAYLOAD: usize = 0x20;
 
 /// A track: which channels play together, at what volume and pan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +46,7 @@ pub struct Track {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stream {
     pub version: u32,
-    /// 0 PCM8, 1 PCM16, 2 DSP-ADPCM.
+    /// 0 PCM8, 1 PCM16, 2 DSP-ADPCM, 3 IMA-ADPCM ([`crate::ima`]).
     pub codec: u8,
     pub rate: u32,
     pub looping: bool,
@@ -51,9 +70,25 @@ pub(crate) struct Layout {
     pub(crate) block_samples: usize,
     pub(crate) last_size: usize,
     pub(crate) last_padded: usize,
+    /// Where the stream info keeps the loop as it was before it was moved, if it does.
+    original_loop: Option<usize>,
+    /// The stream marks regions.
+    regions: bool,
 }
 
-pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
+/// What a stream's head points at.
+pub(crate) struct Head {
+    version: u32,
+    /// Where INFO, SEEK and DATA are said to lie, and how long they are.
+    pub(crate) info: (usize, usize),
+    pub(crate) seek: (usize, usize),
+    data: (usize, usize),
+    /// The stream info inside INFO, 0x38 bytes at least.
+    pub(crate) stream_info: usize,
+    regions: bool,
+}
+
+pub(crate) fn head(b: &[u8]) -> Result<Head, AudioError> {
     let r = Reader::new(WHAT, b);
     if r.get::<4>(0)? != *b"CSTM" || r.u16(4)? != 0xFEFF {
         return Err(r.bad("not a little-endian CSTM file"));
@@ -61,17 +96,19 @@ pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     let version = r.u32(8)?;
     let sections = usize::from(r.u16(0x10)?);
     let mut found = [None; 3];
+    let mut regions = false;
     for i in 0..sections.min(8) {
         let at = 0x14 + 12 * i;
         let kind = r.u16(at)?;
+        regions |= kind == REGN;
         if (INFO..=DATA).contains(&kind) {
             found[usize::from(kind - INFO)] = Some((r.usize(at + 4)?, r.usize(at + 8)?));
         }
     }
-    let [Some(info), Some(_), Some(data)] = found else {
+    let [Some(info), Some(seek), Some(data)] = found else {
         return Err(r.bad("missing its INFO, SEEK or DATA block"));
     };
-    if r.get::<4>(info.0)? != *b"INFO" || r.get::<4>(data.0)? != *b"DATA" {
+    if r.get::<4>(info.0)? != *b"INFO" {
         return Err(r.bad("a block without its magic"));
     }
     let base = info.0 + 8;
@@ -81,14 +118,41 @@ pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
         .checked_add(info.1)
         .filter(|&e| e <= b.len())
         .ok_or_else(|| r.bad("an INFO block past the end"))?;
-    let in_info =
-        |at: usize, len: usize| at >= base && at.checked_add(len).is_some_and(|e| e <= info_end);
     let (_, stream_info) = r
         .reference(base, base)?
         .ok_or_else(|| r.bad("no stream info"))?;
-    if !in_info(stream_info, 0x38) {
+    if stream_info < base
+        || stream_info
+            .checked_add(0x38)
+            .is_none_or(|end| end > info_end)
+    {
         return Err(r.bad("a stream info outside INFO"));
     }
+    Ok(Head {
+        version,
+        info,
+        seek,
+        data,
+        stream_info,
+        regions,
+    })
+}
+
+/// Where the parts of an ordinary stream lie ([`golf::plain`] makes one of any other).
+pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
+    let r = Reader::new(WHAT, b);
+    let Head {
+        version,
+        info,
+        data,
+        stream_info,
+        regions,
+        ..
+    } = head(b)?;
+    let base = info.0 + 8;
+    let info_end = info.0 + info.1;
+    let in_info =
+        |at: usize, len: usize| at >= base && at.checked_add(len).is_some_and(|e| e <= info_end);
     let si = stream_info;
     let (codec, looping, channels) = (r.u8(si)?, r.u8(si + 1)? != 0, usize::from(r.u8(si + 2)?));
     let f = |i: usize| r.usize(si + 4 + 4 * i);
@@ -101,21 +165,48 @@ pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
     if codec > 2 {
         return Err(AudioError::Unsupported(format!("codec {codec}")));
     }
+    // two games' songs still say DSP-ADPCM, but their blocks hold two samples a byte: IMA-ADPCM
+    // right behind INFO, with no DATA block
+    let ima = codec == 2 && block_size > 0 && block_size.checked_mul(2) == Some(block_samples);
+    let (codec, data) = if ima {
+        (3, info_end)
+    } else {
+        if r.get::<4>(data.0)? != *b"DATA" {
+            return Err(r.bad("a block without its magic"));
+        }
+        (codec, data.0 + DATA_PAYLOAD)
+    };
     // bytes a block of n samples needs in this codec
     let bytes = |n: usize| match codec {
         0 => Some(n),
         1 => n.checked_mul(2),
+        3 => Some(n.div_ceil(2)),
         _ => Some(dsp::bytes_needed(n)),
     };
     let need = (blocks - 1)
         .checked_mul(block_size)
         .and_then(|v| v.checked_add(last_padded))
         .and_then(|v| v.checked_mul(channels))
-        .and_then(|v| v.checked_add(data.0 + DATA_PAYLOAD));
-    let total = (blocks - 1)
-        .checked_mul(block_samples)
-        .and_then(|v| v.checked_add(last_samples));
-    if total != Some(samples as usize)
+        .and_then(|v| v.checked_add(data));
+    let before = (blocks - 1).checked_mul(block_samples);
+    let total = before.and_then(|v| v.checked_add(last_samples));
+    // the end a stream without a loop may name instead: it plays to there, or to the end of what
+    // the last block holds
+    let samples = match (before, total) {
+        (Some(before), Some(total)) if !looping && total + TAIL == samples as usize => {
+            let held = match codec {
+                0 => last_size,
+                1 => last_size / 2,
+                3 => last_size * 2,
+                _ => dsp::samples_in(last_size),
+            };
+            (samples as usize)
+                .min(before + held.clamp(last_samples, block_samples.max(last_samples)))
+        }
+        (_, Some(total)) if total == samples as usize => total,
+        _ => return Err(r.bad("block sizes that do not add up")),
+    };
+    if u32::try_from(samples).is_err()
         || last_samples > block_samples
         || last_padded < last_size
         || bytes(block_samples).is_none_or(|n| blocks > 1 && block_size < n)
@@ -168,6 +259,17 @@ pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
             }
         }
     }
+    // the tables follow the stream info, so the nearest one says how long it is
+    let (room, since) = ORIGINAL_LOOP;
+    let next = [base + 8, base + 16]
+        .iter()
+        .filter_map(|&at| r.reference(at, base).ok().flatten())
+        .map(|(_, at)| at)
+        .filter(|&at| at > si)
+        .min();
+    let original_loop =
+        (version >= since && in_info(si, room) && next.is_none_or(|n| n >= si + room))
+            .then_some(si + 0x44);
     Ok(Layout {
         stream: Stream {
             version,
@@ -175,25 +277,27 @@ pub(crate) fn layout(b: &[u8]) -> Result<Layout, AudioError> {
             rate,
             looping,
             loop_start,
-            samples,
+            samples: samples as u32,
             channels,
             tracks,
         },
         info,
         stream_info,
         dsp,
-        data: data.0 + DATA_PAYLOAD,
+        data,
         blocks,
         block_size,
         block_samples,
         last_size,
         last_padded,
+        original_loop,
+        regions,
     })
 }
 
 /// A stream's facts.
 pub fn read(b: &[u8]) -> Result<Stream, AudioError> {
-    Ok(layout(b)?.stream)
+    Ok(layout(&golf::plain(b)?)?.stream)
 }
 
 fn coefs_at(b: &[u8], at: usize) -> Coefs {
@@ -215,8 +319,13 @@ fn channel_bytes(b: &[u8], l: &Layout, c: usize) -> Vec<u8> {
 
 /// The stream's facts and every channel's samples.
 pub fn decode(b: &[u8]) -> Result<(Stream, Vec<Vec<i16>>), AudioError> {
+    let b: &[u8] = &golf::plain(b)?;
     let l = layout(b)?;
     let s = &l.stream;
+    if s.codec == 3 {
+        let pcm = ima::decode(&b[l.data..], s.channels, s.samples as usize);
+        return Ok((l.stream, pcm));
+    }
     let mut out = Vec::with_capacity(s.channels);
     for c in 0..s.channels {
         // the channel's bytes, block after block
@@ -293,13 +402,196 @@ pub fn write_keeping(
     loop_start: Option<u32>,
     keep: &[bool],
 ) -> Result<Vec<u8>, AudioError> {
-    let l = layout(original)?;
-    if l.stream.codec != 2 {
-        return Err(AudioError::Unsupported(format!(
-            "writing a stream in codec {}",
-            l.stream.codec
-        )));
+    let plain = golf::plain(original)?;
+    let short = matches!(plain, Cow::Owned(_));
+    let out = write_plain(&plain, channels, loop_start, keep, short)?;
+    match plain {
+        Cow::Borrowed(_) => Ok(out),
+        // the game's own form again
+        Cow::Owned(_) => golf::wrapped(&out),
     }
+}
+
+/// `pcm` with a loop from `start` moved onto the next multiple of `step`: the loop's first
+/// samples play once more at the end, so it sounds the same. The start it has then.
+fn move_loop(pcm: &mut [Vec<i16>], start: usize, step: usize) -> usize {
+    let len = pcm[0].len();
+    let aligned = start.div_ceil(step) * step;
+    for c in pcm.iter_mut().filter(|_| aligned > start) {
+        let looped: Vec<i16> = (0..aligned - start)
+            .map(|i| c[start + (i % (len - start))])
+            .collect();
+        c.extend(looped);
+    }
+    aligned
+}
+
+/// The original's INFO block with the numbers of a stream of `samples` samples: `last` holds the
+/// last block's bytes, samples and padded bytes. `asked` is the loop (its start and the end)
+/// before it was moved.
+fn info_for(
+    original: &[u8],
+    l: &Layout,
+    (samples, loop_start): (usize, Option<usize>),
+    (blocks, last): (usize, [usize; 3]),
+    asked: (Option<usize>, usize),
+) -> Vec<u8> {
+    let mut info = original[l.info.0..l.info.0 + l.info.1].to_vec();
+    let si = l.stream_info - l.info.0;
+    info[si + 1] = u8::from(loop_start.is_some());
+    let mut put = |i: usize, v: usize| {
+        info[si + 4 + 4 * i..si + 8 + 4 * i].copy_from_slice(&(v as u32).to_le_bytes())
+    };
+    put(1, loop_start.unwrap_or(0));
+    put(2, samples);
+    put(3, blocks);
+    put(6, last[0]);
+    put(7, last[1]);
+    put(8, last[2]);
+    if let Some(o) = l.original_loop {
+        let o = o - l.info.0;
+        let (asked, len) = asked;
+        // a loop left where the file has it keeps what it was before it was moved
+        let left = l.stream.looping
+            && asked == Some(l.stream.loop_start as usize)
+            && len == l.stream.samples as usize;
+        if !left {
+            let (from, to) = asked.map_or((0, samples), |s| (s, len));
+            info[o..o + 4].copy_from_slice(&(from as u32).to_le_bytes());
+            info[o + 4..o + 8].copy_from_slice(&(to as u32).to_le_bytes());
+        }
+    }
+    info
+}
+
+/// The original's head (its first 0x40 bytes) for blocks of these lengths, from INFO on.
+fn head_for(original: &[u8], info: usize, seek: usize, data: usize) -> Vec<u8> {
+    let mut out = original[..0x40.min(original.len())].to_vec();
+    out.resize(0x40, 0);
+    let info_at = 0x40;
+    let seek_at = info_at + info;
+    let data_at = seek_at + seek;
+    out[0xC..0x10].copy_from_slice(&((data_at + data) as u32).to_le_bytes());
+    let sections = usize::from(u16::from_le_bytes([out[0x10], out[0x11]]));
+    for i in 0..sections.min(4) {
+        let o = 0x14 + 12 * i;
+        let (at, size) = match u16::from_le_bytes([out[o], out[o + 1]]) {
+            INFO => (info_at, info),
+            SEEK => (seek_at, seek),
+            DATA => (data_at, data),
+            _ => continue,
+        };
+        out[o + 4..o + 8].copy_from_slice(&(at as u32).to_le_bytes());
+        out[o + 8..o + 12].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    out
+}
+
+/// The lengths of the SEEK and DATA blocks of a DSP-ADPCM stream of `channels` channels made
+/// from the same sound as a song of `samples` samples looping from `start`: its loop starts on a
+/// block, so it plays on for as long as that takes, and the loop's first samples follow its end.
+/// Every song of Mario Golf counts them in its head, and most of Mario Tennis Open; the others'
+/// were made from a sound at another rate.
+fn dsp_blocks(samples: usize, start: Option<usize>, channels: usize) -> (usize, usize) {
+    let padded = |n: usize| n.div_ceil(0x20) * 0x20;
+    let samples = start.map_or(samples, |s| {
+        samples + s.next_multiple_of(DSP_BLOCK.1) - s + LOOP_TAIL
+    });
+    let blocks = samples.div_ceil(DSP_BLOCK.1);
+    let last = dsp::bytes_needed(samples - (blocks - 1) * DSP_BLOCK.1);
+    (
+        padded(8 + 4 * channels * blocks),
+        DATA_PAYLOAD + channels * ((blocks - 1) * DSP_BLOCK.0 + padded(last)),
+    )
+}
+
+/// [`write_keeping`] for a stream in IMA-ADPCM: INFO, then the samples. Its head goes on naming
+/// the SEEK and DATA blocks a DSP-ADPCM stream of the same sound would have, as the games' do.
+fn write_song(
+    original: &[u8],
+    l: &Layout,
+    mut pcm: Vec<Vec<i16>>,
+    asked: Option<usize>,
+) -> Result<Vec<u8>, AudioError> {
+    let channels = pcm.len();
+    let len = pcm[0].len();
+    let start = asked.map(|s| move_loop(&mut pcm, s, ima::TURN_SAMPLES));
+    let samples = pcm[0].len();
+    let blocks = samples.div_ceil(l.block_samples);
+    let last = samples - (blocks - 1) * l.block_samples;
+    let last_size = last.div_ceil(2);
+    let mut info = info_for(
+        original,
+        l,
+        (samples, start),
+        (blocks, [last_size, last, last_size]),
+        (asked, len),
+    );
+    let data = ima::encode(&pcm);
+    // each channel's decoder state at the loop start, 0 without a loop
+    let states = ima::states(&data, channels, &[start.unwrap_or(0)]);
+    let at = l.stream_info - l.info.0 + 0x28;
+    for (c, s) in states[0].iter().enumerate() {
+        info[at + 4 * c..at + 4 * c + 4].copy_from_slice(&s.word().to_le_bytes());
+    }
+    let same = samples == l.stream.samples as usize
+        && start.map(|s| s as u32) == l.stream.looping.then_some(l.stream.loop_start);
+    let mut out = if same {
+        original[..0x40].to_vec()
+    } else {
+        let (seek, data) = dsp_blocks(samples, start, channels);
+        head_for(original, info.len(), seek, data)
+    };
+    out.extend(info);
+    out.extend(data);
+    Ok(out)
+}
+
+/// What about a stream keeps [`write`] from making another one like it, as in "a stream that …".
+pub(crate) fn read_only(l: &Layout) -> Option<String> {
+    let codec = crate::inspect::codec_name(l.stream.codec);
+    let channels = l.stream.channels;
+    if l.regions {
+        return Some("marks regions".into());
+    }
+    match l.stream.codec {
+        2 if l.block_samples % dsp::FRAME_SAMPLES != 0
+            || l.block_size != dsp::bytes_for(l.block_samples)
+            || l.block_size > MAX_BLOCK =>
+        {
+            Some(format!("has blocks of {} bytes", l.block_size))
+        }
+        // the stream info has room for the states of two
+        3 if channels > 2 => Some(format!("holds {channels} channels in {codec}")),
+        2 | 3 => None,
+        _ => Some(format!("is stored in {codec}")),
+    }
+}
+
+/// Whether [`write`] can make a stream like `original`, whatever the new audio is.
+pub fn writable(original: &[u8]) -> Result<(), AudioError> {
+    can_write(&layout(&golf::plain(original)?)?)
+}
+
+fn can_write(l: &Layout) -> Result<(), AudioError> {
+    read_only(l).map_or(Ok(()), |why| {
+        Err(AudioError::Unsupported(format!(
+            "writing a stream that {why}"
+        )))
+    })
+}
+
+/// [`write_keeping`] for an ordinary stream; `short` when it becomes one of Mario Golf's, which
+/// lacks its last bytes ([`golf::make_room`]).
+fn write_plain(
+    original: &[u8],
+    channels: &[Vec<i16>],
+    loop_start: Option<u32>,
+    keep: &[bool],
+    short: bool,
+) -> Result<Vec<u8>, AudioError> {
+    let l = layout(original)?;
+    can_write(&l)?;
     if channels.len() != l.stream.channels {
         return Err(AudioError::Audio(format!(
             "{} channels for a stream of {}",
@@ -311,31 +603,35 @@ pub fn write_keeping(
     if len == 0 || channels.iter().any(|c| c.len() != len) {
         return Err(AudioError::Audio("channels of no or unequal length".into()));
     }
-    let block_samples = l.block_samples;
-    if block_samples % dsp::FRAME_SAMPLES != 0 || l.block_size != dsp::bytes_for(block_samples) {
-        return Err(AudioError::Unsupported("this stream's block size".into()));
-    }
     let mut pcm: Vec<Vec<i16>> = channels.to_vec();
-    let loop_start = loop_start.map(|s| (s as usize).min(len - 1));
-    let loop_start = loop_start.map(|start| {
-        let aligned = start.div_ceil(block_samples) * block_samples;
-        let shift = aligned - start;
-        if shift > 0 {
-            for c in pcm.iter_mut() {
-                let looped: Vec<i16> = (0..shift).map(|i| c[start + (i % (len - start))]).collect();
-                c.extend(looped);
-            }
-        }
-        aligned
-    });
+    let asked = loop_start.map(|s| (s as usize).min(len - 1));
+    if l.stream.codec == 3 {
+        return write_song(original, &l, pcm, asked);
+    }
+    let block_samples = l.block_samples;
+    let loop_start = asked.map(|start| move_loop(&mut pcm, start, block_samples));
+    if short && !keep.contains(&true) {
+        golf::make_room(&mut pcm, loop_start, block_samples);
+    }
     let samples = pcm[0].len();
     let blocks = samples.div_ceil(block_samples);
     let last_samples = samples - (blocks - 1) * block_samples;
-    let last_size = dsp::bytes_for(last_samples);
+    // the last frame counts up to its last sample, as in every game's streams; its other bytes
+    // are padding
+    let tail = loop_start.map_or(0, |_| LOOP_TAIL.min(block_samples - last_samples));
+    let last_size = dsp::bytes_needed(last_samples + tail);
     let last_padded = last_size.div_ceil(0x20) * 0x20;
     // a kept channel takes the original's bytes, only while the blocks stay the same
     let same = samples == l.stream.samples as usize
         && loop_start.map(|s| s as u32) == l.stream.looping.then_some(l.stream.loop_start);
+    if let Some(start) = loop_start {
+        for c in &mut pcm {
+            let again: Vec<i16> = (0..tail)
+                .map(|i| c[start + i % (samples - start)])
+                .collect();
+            c.extend(again);
+        }
+    }
     let encoded: Vec<(Coefs, Vec<u8>, Vec<i16>)> = pcm
         .iter()
         .enumerate()
@@ -346,7 +642,7 @@ pub fn write_keeping(
                 // only the bytes the samples need: some streams claim spare bytes in their
                 // last block, which the new block layout has no room for
                 let mut bytes = channel_bytes(original, &l, c);
-                bytes.resize(dsp::bytes_for(samples), 0);
+                bytes.resize(dsp::bytes_for(samples + tail), 0);
                 let decoded = dsp::decode(&bytes, &coefs, samples, 0, 0);
                 return (coefs, bytes, decoded);
             }
@@ -358,19 +654,14 @@ pub fn write_keeping(
         .collect();
 
     // INFO: the original's, with the stream info and each channel's coefficients and contexts
-    let mut info = original[l.info.0..l.info.0 + l.info.1].to_vec();
+    let mut info = info_for(
+        original,
+        &l,
+        (samples, loop_start),
+        (blocks, [last_size, last_samples, last_padded]),
+        (asked, len),
+    );
     let at = |abs: usize| abs - l.info.0;
-    let si = at(l.stream_info);
-    info[si + 1] = u8::from(loop_start.is_some());
-    let put = |info: &mut Vec<u8>, i: usize, v: usize| {
-        info[si + 4 + 4 * i..si + 8 + 4 * i].copy_from_slice(&(v as u32).to_le_bytes())
-    };
-    put(&mut info, 1, loop_start.unwrap_or(0));
-    put(&mut info, 2, samples);
-    put(&mut info, 3, blocks);
-    put(&mut info, 6, last_size);
-    put(&mut info, 7, last_samples);
-    put(&mut info, 8, last_padded);
     for (c, (coefs, bytes, decoded)) in encoded.iter().enumerate() {
         let d = at(l.dsp[c].expect("checked in layout"));
         for (k, v) in coefs.iter().enumerate() {
@@ -415,25 +706,7 @@ pub fn write_keeping(
     }
     let data = block(b"DATA", DATA_PAYLOAD, &data);
 
-    let mut out = original[..0x40.min(original.len())].to_vec();
-    out.resize(0x40, 0);
-    let info_at = 0x40;
-    let seek_at = info_at + info.len();
-    let data_at = seek_at + seek.len();
-    let total = data_at + data.len();
-    out[0xC..0x10].copy_from_slice(&(total as u32).to_le_bytes());
-    let sections = usize::from(u16::from_le_bytes([out[0x10], out[0x11]]));
-    for i in 0..sections.min(4) {
-        let o = 0x14 + 12 * i;
-        let (at, size) = match u16::from_le_bytes([out[o], out[o + 1]]) {
-            INFO => (info_at, info.len()),
-            SEEK => (seek_at, seek.len()),
-            DATA => (data_at, data.len()),
-            _ => continue,
-        };
-        out[o + 4..o + 8].copy_from_slice(&(at as u32).to_le_bytes());
-        out[o + 8..o + 12].copy_from_slice(&(size as u32).to_le_bytes());
-    }
+    let mut out = head_for(original, info.len(), seek.len(), data.len());
     out.extend(info);
     out.extend(seek);
     out.extend(data);
@@ -497,8 +770,29 @@ mod tests {
         );
         assert_eq!(
             (l.stream.samples, l.last_size, l.last_padded),
-            (14_336 * 2 + 100, 64, 64)
+            (14_336 * 2 + 100, 58, 64)
         );
+    }
+
+    /// A loop goes on past the stream's end with its own first samples, for the player that reads
+    /// ahead; a last block without the room holds as many as fit.
+    #[test]
+    fn a_loop_is_stored_a_little_past_its_end() {
+        for (len, tail) in [(15_000, 128), (2 * 14_336 - 50, 50), (2 * 14_336, 0)] {
+            let ch = tone(len, 32_728, 300.0, 8_000.0);
+            let b = cstm_bytes(std::slice::from_ref(&ch), 32_728, None, Some(0));
+            let l = layout(&b).unwrap();
+            assert_eq!((l.stream.samples as usize, l.stream.loop_start), (len, 0));
+            assert_eq!(l.last_size, dsp::bytes_needed(len - 14_336 + tail));
+            let d = l.dsp[0].unwrap();
+            let bytes = channel_bytes(&b, &l, 0);
+            let all = dsp::decode(&bytes, &coefs_at(&b, d), len + tail, 0, 0);
+            assert!(tail == 0 || snr(&ch[..tail], &all[len..]) > 25.0, "{len}");
+            // without a loop there is nothing to go on with
+            let once = write(&b, &[ch], None).unwrap();
+            let l = layout(&once).unwrap();
+            assert_eq!(l.last_size, dsp::bytes_needed(len - 14_336));
+        }
     }
 
     #[test]
@@ -567,6 +861,188 @@ mod tests {
             }
         });
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Some games' streams without a loop say 127 samples more than their blocks count
+    /// (3,337 of 21,801 retail streams).
+    #[test]
+    fn a_stream_that_ends_127_samples_after_its_blocks_reads() {
+        let ch = tone(1000, 32_728, 300.0, 8_000.0);
+        let mut b = cstm_bytes(std::slice::from_ref(&ch), 32_728, None, None);
+        let si = 0x40 + 8 + 0x18;
+        let put = |b: &mut Vec<u8>, field: usize, v: u32| {
+            b[si + 4 + 4 * field..si + 8 + 4 * field].copy_from_slice(&v.to_le_bytes());
+        };
+        // the last block holds them, though it does not count them
+        put(&mut b, 7, 1000 - 127);
+        let (s, pcm) = decode(&b).unwrap();
+        assert_eq!((s.samples, pcm[0].len()), (1000, 1000));
+        assert!(snr(&ch, &pcm[0]) > 30.0);
+        // the last block does not hold them: what is stored plays, to the end of its last frame
+        put(&mut b, 6, 576);
+        put(&mut b, 7, 1000);
+        put(&mut b, 2, 1127);
+        let (s, pcm) = decode(&b).unwrap();
+        assert_eq!((s.samples, pcm[0].len()), (1008, 1008));
+        // written again, it counts what it holds
+        let again = write(&b, &pcm, None).unwrap();
+        assert_eq!(read(&again).unwrap().samples, 1008);
+        // a loop's end must be what is stored
+        b[si + 1] = 1;
+        assert!(read(&b).is_err());
+    }
+
+    /// The songs of Mario Tennis Open: IMA-ADPCM under the head of a DSP-ADPCM stream.
+    #[test]
+    fn a_stream_in_ima_adpcm_reads_and_writes() {
+        let l = tone(20_001, 22_050, 440.0, 9_000.0);
+        let r = tone(20_001, 22_050, 660.0, 7_000.0);
+        let b = crate::testing::cstm_ima_bytes(&[l.clone(), r.clone()], 22_050, Some(1024));
+        let (s, pcm) = decode(&b).unwrap();
+        assert_eq!(
+            (s.codec, s.channels, s.samples, s.looping, s.loop_start),
+            (3, 2, 20_001, true, 1024)
+        );
+        assert!(snr(&l, &pcm[0]) > 25.0 && snr(&r, &pcm[1]) > 25.0);
+        // its own audio gives its own bytes, the decoder's states at the loop start too
+        let same = write(&b, &pcm, Some(1024)).unwrap();
+        let info = |b: &[u8]| b[0x60..0x98].to_vec();
+        assert!(same[0x98..] == b[0x98..], "the samples");
+        assert_eq!(info(&same)[..0x28], info(&b)[..0x28]);
+        for (c, pcm) in pcm.iter().enumerate() {
+            let at = 0x60 + 0x28 + 4 * c;
+            assert_eq!(i16::from_le_bytes([same[at], same[at + 1]]), pcm[1023]);
+        }
+        // a loop start between the turns moves to the next one and plays the same
+        // (whole periods of 50 samples, so the loop itself does not jump)
+        let even = tone(20_000, 22_050, 441.0, 9_000.0);
+        let moved = write(&b, &[even.clone(), even.clone()], Some(1000)).unwrap();
+        let (t, out) = decode(&moved).unwrap();
+        assert_eq!((t.loop_start, t.samples), (1024, 20_024));
+        assert!(snr(&even[1000..1024], &out[0][20_000..]) > 20.0);
+        // no loop: no states, and a longer song has more blocks
+        let long = vec![tone(40_000, 22_050, 440.0, 9_000.0); 2];
+        let (t, out) = decode(&write(&b, &long, None).unwrap()).unwrap();
+        assert_eq!((t.samples, t.looping, t.loop_start), (40_000, false, 0));
+        assert!(snr(&long[1], &out[1]) > 25.0);
+        // samples cut off are an error, as in any other stream
+        assert!(decode(&b[..b.len() - 1]).is_err());
+        let facts = crate::inspect::stream_facts(&b).unwrap();
+        assert_eq!((facts.codec.as_str(), facts.blocks), ("IMA-ADPCM", 2));
+        assert_eq!((facts.seek_entries, facts.adpcm.len()), (0, 0));
+    }
+
+    /// `b`, a stream of [`cstm_bytes`], as a newer version has it: a longer stream info, which
+    /// keeps the loop as it was before it was moved.
+    fn newer(b: &[u8], from: u32, to: u32) -> Vec<u8> {
+        const MORE: u32 = 0x20;
+        let mut out = b.to_vec();
+        let mut more = vec![0; MORE as usize];
+        more[0x0C..0x10].copy_from_slice(&from.to_le_bytes());
+        more[0x10..0x14].copy_from_slice(&to.to_le_bytes());
+        let end = 0x40 + 8 + 0x18 + 0x38;
+        out.splice(end..end, more);
+        // the file's size, INFO's, the places of SEEK and DATA, INFO's own, its two tables
+        for at in [0x0C, 0x1C, 0x24, 0x30, 0x44, 0x48 + 12, 0x48 + 20] {
+            let v = i32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            // a stream without tracks has no table of them
+            if v >= 0 {
+                out[at..at + 4].copy_from_slice(&(v as u32 + MORE).to_le_bytes());
+            }
+        }
+        out[8..12].copy_from_slice(&0x0203_0000u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_newer_stream_keeps_the_loop_as_it_was_asked_for() {
+        let ch = tone(60_000, 32_728, 440.0, 10_000.0);
+        let old = cstm_bytes(std::slice::from_ref(&ch), 32_728, None, Some(20_000));
+        let b = newer(&old, 20_000, 60_000);
+        let (s, pcm) = decode(&b).unwrap();
+        assert_eq!((s.loop_start, s.samples), (28_672, 68_672));
+        let was = |b: &[u8]| {
+            let at = layout(b).unwrap().original_loop.unwrap();
+            [at, at + 4].map(|at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()))
+        };
+        assert_eq!(was(&b), [20_000, 60_000]);
+        // the loop where the file has it: as it was
+        let again = write(&b, &pcm, Some(28_672)).unwrap();
+        assert_eq!(was(&again), [20_000, 60_000]);
+        // the first 1,000 samples cut: the same loop start and count, another loop before
+        let cut = write(&b, &[ch[1000..].to_vec()], Some(19_000)).unwrap();
+        let t = read(&cut).unwrap();
+        assert_eq!((t.loop_start, t.samples), (28_672, 68_672));
+        assert_eq!(was(&cut), [19_000, 59_000]);
+        assert_eq!(was(&write(&b, &pcm, None).unwrap()), [0, 68_672]);
+        // the older version has no such fields, though the room is there
+        let mut older = b.clone();
+        older[8..12].copy_from_slice(&0x0202_0000u32.to_le_bytes());
+        assert!(layout(&older).unwrap().original_loop.is_none());
+        assert!(layout(&old).unwrap().original_loop.is_none());
+    }
+
+    /// Three streams of Happy Home Designer mark regions in a block of their own; it is not
+    /// written, so such a stream is only read.
+    #[test]
+    fn a_stream_with_regions_reads_and_is_not_written() {
+        let ch = tone(1000, 32_728, 300.0, 8_000.0);
+        let mut b = cstm_bytes(std::slice::from_ref(&ch), 32_728, None, None);
+        b[0x10] = 4;
+        b[0x38..0x3A].copy_from_slice(&0x4003u16.to_le_bytes());
+        assert_eq!(read(&b).unwrap().samples, 1000);
+        let why = write(&b, &[ch], None).unwrap_err().to_string();
+        assert!(why.contains("regions"), "{why}");
+    }
+
+    /// The head of a song counts the blocks of the DSP-ADPCM stream made from the same sound:
+    /// as `song_BirdieTry` of Mario Golf has it, and one whose loop samples need a block more.
+    #[test]
+    fn the_blocks_a_song_names_are_those_of_its_other_form() {
+        assert_eq!(dsp_blocks(250_864, Some(10_240), 2), (160, 291_616));
+        assert_eq!(dsp_blocks(2_931_628, Some(21_504), 2), (1_664, 3_358_816));
+        assert_eq!(
+            dsp_blocks(14_336, None, 1),
+            (0x20, DATA_PAYLOAD + DSP_BLOCK.0)
+        );
+    }
+
+    /// A song whose loop alone changes gets the head of its new loop, and its own back with the
+    /// loop it had.
+    #[test]
+    fn a_songs_head_follows_its_loop() {
+        let head = |b: &[u8]| {
+            [0xC, 0x28, 0x34].map(|i| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()))
+        };
+        let pcm = vec![tone(100_352, 22_050, 500.0, 8_000.0); 2];
+        let short = vec![tone(3_333, 22_050, 500.0, 8_000.0); 2];
+        let short = crate::testing::cstm_ima_bytes(&short, 22_050, None);
+        let song = write(&short, &pcm, Some(10_240)).unwrap();
+        for start in [None, Some(1024), Some(14_336)] {
+            let changed = write(&song, &pcm, start).unwrap();
+            assert_eq!(head(&changed), head(&write(&short, &pcm, start).unwrap()));
+            assert_ne!(head(&changed), head(&song), "{start:?}");
+        }
+        assert_eq!(write(&song, &pcm, Some(10_240)).unwrap(), song);
+    }
+
+    /// A block may be as long as the file says: only up to a limit is one written.
+    #[test]
+    fn a_stream_of_huge_blocks_is_not_written() {
+        let ch = tone(1000, 32_728, 300.0, 8_000.0);
+        let mut b = cstm_bytes(std::slice::from_ref(&ch), 32_728, None, None);
+        assert!(writable(&b).is_ok());
+        let si = layout(&b).unwrap().stream_info;
+        let n: u32 = 1 << 20;
+        b[si + 0x14..si + 0x18].copy_from_slice(&(8 * n).to_le_bytes());
+        b[si + 0x18..si + 0x1C].copy_from_slice(&(14 * n).to_le_bytes());
+        assert_eq!(layout(&b).unwrap().block_size, 8 << 20);
+        for why in [
+            writable(&b).unwrap_err(),
+            write(&b, &[ch], Some(1)).unwrap_err(),
+        ] {
+            assert!(why.to_string().contains("blocks of 8388608 bytes"), "{why}");
+        }
     }
 
     #[test]

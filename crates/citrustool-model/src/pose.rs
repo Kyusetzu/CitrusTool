@@ -106,12 +106,19 @@ fn move_bones(bones: &mut [Bone], animations: &[&Animation], frame: f32) -> bool
                 let bone = &mut bones[i];
                 match &element.value {
                     Value::Transform(t) => {
+                        if let Some(q) = t.axis_at(frame) {
+                            bone.rotation = euler(&quaternion_matrix(q));
+                            moved = true;
+                        }
                         let parts = [
                             (&t.scale, &mut bone.scale),
                             (&t.rotation, &mut bone.rotation),
                             (&t.translation, &mut bone.translation),
                         ];
                         for (axes, target) in parts {
+                            if t.half_axis && std::ptr::eq(axes, &t.rotation) {
+                                continue;
+                            }
                             for (curve, slot) in axes.iter().zip(target.iter_mut()) {
                                 if let Some(curve) = curve {
                                     *slot = curve.at(frame);
@@ -238,6 +245,12 @@ pub(crate) fn material_path(path: &str) -> Option<(&str, &str)> {
     Some((name, rest.strip_prefix('.')?))
 }
 
+/// The name in `MeshNodeVisibilities["name"].rest`.
+pub(crate) fn mesh_node(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("MeshNodeVisibilities[\"")?;
+    rest.split_once("\"]").map(|(name, _)| name)
+}
+
 /// `Prefix[i].rest` into its parts.
 fn indexed<'a>(path: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
     let rest = path.strip_prefix(prefix)?.strip_prefix('[')?;
@@ -295,25 +308,25 @@ fn animate_materials(out: &mut Model, animation: &Animation, frame: f32) {
         for material in out.materials.iter_mut().filter(|m| m.name == name) {
             if let Some(colour) = rest.strip_prefix("MaterialColor.") {
                 animate_colour(material, colour, &element.value, frame);
-            } else if let Some((unit, what)) = indexed(rest, "TextureCoordinators") {
-                let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut) else {
-                    continue;
-                };
+            } else if let Some((coordinate, what)) = indexed(rest, "TextureCoordinators") {
                 let Value::Numbers(curves) = &element.value else {
                     continue;
                 };
-                let target: &mut [f32] = match what {
-                    "Scale" => &mut map.scale,
-                    "Translate" => &mut map.translation,
-                    "Rotate" => std::slice::from_mut(&mut map.rotation),
-                    _ => continue,
-                };
-                for (curve, slot) in curves.iter().zip(target.iter_mut()) {
-                    if let Some(curve) = curve {
-                        *slot = curve.at(frame);
+                let maps = material.maps.iter_mut().flatten();
+                for map in maps.filter(|m| m.coordinate == coordinate) {
+                    let target: &mut [f32] = match what {
+                        "Scale" => &mut map.scale,
+                        "Translate" => &mut map.translation,
+                        "Rotate" => std::slice::from_mut(&mut map.rotation),
+                        _ => continue,
+                    };
+                    for (curve, slot) in curves.iter().zip(target.iter_mut()) {
+                        if let Some(curve) = curve {
+                            *slot = curve.at(frame);
+                        }
                     }
+                    map.matrix = map.computed_matrix();
                 }
-                map.matrix = map.computed_matrix();
             } else if let Some((unit, "Texture")) = indexed(rest, "TextureMappers")
                 && let Value::Texture { index, names } = &element.value
                 && let Some(map) = material.maps.get_mut(unit).and_then(Option::as_mut)
@@ -340,11 +353,7 @@ fn animate_visibility(out: &mut Model, animation: &Animation, frame: f32) {
                     mesh.visible = visible;
                 }
             }
-        } else if let Some(node) = name
-            .strip_prefix("MeshNodeVisibilities[\"")
-            .and_then(|r| r.split_once("\"]"))
-            .map(|(n, _)| n)
-        {
+        } else if let Some(node) = mesh_node(name) {
             for mesh in out.meshes.iter_mut().filter(|m| m.name == node) {
                 mesh.visible = visible;
             }
@@ -358,7 +367,7 @@ pub fn texture_names(animations: &[&Animation]) -> Vec<String> {
     for animation in animations {
         for element in &animation.elements {
             if let Value::Texture { names, .. } = &element.value {
-                for name in names {
+                for name in names.iter() {
                     if !out.contains(name) {
                         out.push(name.clone());
                     }
@@ -386,10 +395,7 @@ pub fn fit(model: &Model, animation: &Animation) -> f32 {
                 if let Some((i, _)) = indexed(&e.name, "Meshes") {
                     i < model.meshes.len()
                 } else {
-                    e.name
-                        .strip_prefix("MeshNodeVisibilities[\"")
-                        .and_then(|r| r.split_once("\"]"))
-                        .is_some_and(|(n, _)| model.meshes.iter().any(|m| m.name == n))
+                    mesh_node(&e.name).is_some_and(|n| model.meshes.iter().any(|m| m.name == n))
                 }
             }
             Kind::Camera | Kind::Light => false,
@@ -457,7 +463,7 @@ mod tests {
                 value: Value::Transform(Box::new(Transform {
                     scale,
                     rotation: turn,
-                    translation: Default::default(),
+                    ..Transform::default()
                 })),
             }],
         }
@@ -719,6 +725,15 @@ mod tests {
         assert_eq!(map.computed_matrix(), [[2.0, 0.0, -0.5], [0.0, 1.0, -0.5]]);
         map.transform_style = 2;
         assert_eq!(map.computed_matrix(), [[2.0, 0.0, -1.0], [0.0, 1.0, 0.5]]);
+        map.transform_style = crate::scene::TextureMap::GAME_FREAK;
+        assert_eq!(map.computed_matrix(), [[2.0, 0.0, -0.5], [0.0, 1.0, -0.5]]);
+        // a quarter turn, as the games' files hold it
+        map.rotation = std::f32::consts::FRAC_PI_2;
+        map.translation = [0.0, 0.25];
+        let want = [[0.0, -1.0, -0.75], [2.0, 0.0, 0.0]];
+        for (row, want) in map.computed_matrix().iter().zip(want) {
+            assert!(near(*row, want), "{row:?}");
+        }
     }
 
     #[test]

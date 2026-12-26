@@ -6,7 +6,7 @@
 //! only once it is complete and flushed to disk.
 
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +113,11 @@ pub fn resolve_target(target: &Path) -> io::Result<PathBuf> {
     Ok(resolved.join(name))
 }
 
+/// What [`write_file_atomic_seek`] writes to: a file whose start can be filled in at the end.
+pub trait WriteSeek: Write + Seek {}
+
+impl<W: Write + Seek + ?Sized> WriteSeek for W {}
+
 /// Writes `target` atomically with the content produced by `write`.
 ///
 /// `inputs` are the files the operation reads. If `target` is any of them (also
@@ -131,6 +136,19 @@ pub fn write_file_atomic<F>(
 ) -> Result<(), OutputError>
 where
     F: FnOnce(&mut dyn Write) -> io::Result<()>,
+{
+    write_file_atomic_seek(target, inputs, options, |mut out| write(&mut out))
+}
+
+/// [`write_file_atomic`] for formats that say at their start what comes later.
+pub fn write_file_atomic_seek<F>(
+    target: &Path,
+    inputs: &[&Path],
+    options: WriteOptions,
+    write: F,
+) -> Result<(), OutputError>
+where
+    F: FnOnce(&mut dyn WriteSeek) -> io::Result<()>,
 {
     let io_error = |source: io::Error| OutputError::Io {
         target: target.to_path_buf(),

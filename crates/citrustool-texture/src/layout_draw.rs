@@ -16,6 +16,9 @@ use crate::pica::Rgba;
 #[derive(Debug, Clone, Default)]
 pub struct Assets {
     pub images: HashMap<String, Rgba>,
+    /// The texture file each image lies in: the layouts' own archive, a member of it, or an
+    /// archive beside it.
+    pub places: HashMap<String, String>,
     pub fonts: HashMap<String, Font>,
 }
 

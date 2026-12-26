@@ -135,7 +135,7 @@ pub fn hash_segment(hash: u32) -> String {
 }
 
 /// The hash a `#` segment names, in any case.
-fn segment_hash(segment: &str) -> Option<u32> {
+pub fn segment_hash(segment: &str) -> Option<u32> {
     let hex = segment.strip_prefix('#')?;
     if hex.len() != 8 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -180,7 +180,8 @@ impl Sarc {
 }
 
 /// The places in `segments` that `segment` names: those spelled exactly so, else those whose
-/// `#` hash it gives in any case. Two nameless nodes with one hash (or a name that is not UTF-8
+/// `#` hash it gives in any case, else the nameless ones its own hash is the hash of (the game
+/// finds them by nothing else). Two nameless nodes with one hash (or a name that is not UTF-8
 /// and a nameless node with its hash) share a segment; neither is then guessed.
 pub fn named_by<S: AsRef<str>>(segments: &[S], segment: &str) -> Vec<usize> {
     let hits = |want: &str| -> Vec<usize> {
@@ -193,7 +194,8 @@ pub fn named_by<S: AsRef<str>>(segments: &[S], segment: &str) -> Vec<usize> {
     if !exact.is_empty() {
         return exact;
     }
-    segment_hash(segment).map_or_else(Vec::new, |h| hits(&hash_segment(h)))
+    let hash = segment_hash(segment).unwrap_or_else(|| hash(segment.as_bytes(), MULTIPLIER));
+    hits(&hash_segment(hash))
 }
 
 /// The error for a segment that names `n` members of a `what` container.

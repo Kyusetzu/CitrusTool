@@ -9,8 +9,11 @@ use crate::combine::{Combine, Operand};
 const WHAT: &str = "BCLYT";
 const VERSION: u32 = 0x0202_0000;
 const PANE_SIZE: usize = 0x4C;
-/// The GPU's largest texture is 1024 on a side, and the largest canvas seen 512; this leaves room.
-const MAX_CANVAS: f32 = 4096.0;
+/// The longest side of a canvas. A game's screens and parts stay below 512, but an e-manual's page
+/// is one long picture (320 × 7748 in the manuals seen); this leaves room.
+const MAX_SIDE: f32 = 16384.0;
+/// The most pixels of a canvas: drawing takes memory for each.
+const MAX_PIXELS: f32 = 4096.0 * 4096.0;
 pub(crate) const MATERIAL_HEAD: usize = 0x34;
 
 pub(crate) fn bad(why: impl Into<String>) -> TextureError {
@@ -571,9 +574,14 @@ pub fn read(b: &[u8]) -> Result<Layout, TextureError> {
     let mut parents: Vec<usize> = Vec::new();
     let mut seen_size = false;
     for _ in 0..count {
-        let magic = b
-            .get(at..at + 4)
-            .ok_or_else(|| bad("a section is missing"))?;
+        let Some(magic) = b.get(at..at + 4) else {
+            // a game's own file may count more sections than it has; its length in the header
+            // tells it from one cut short
+            if at == b.len() && u32_at(b, 0xC)? as usize == b.len() {
+                break;
+            }
+            return Err(bad("a section is missing"));
+        };
         let len = u32_at(b, at + 4)? as usize;
         if len < 8 || at.checked_add(len).is_none_or(|end| end > b.len()) {
             return Err(bad("a section runs past the end"));
@@ -646,8 +654,8 @@ pub fn read(b: &[u8]) -> Result<Layout, TextureError> {
     if !seen_size {
         return Err(bad("no lyt1 section"));
     }
-    let fits = |v: f32| v > 0.0 && v <= MAX_CANVAS;
-    if !fits(layout.width) || !fits(layout.height) {
+    let fits = |v: f32| v > 0.0 && v <= MAX_SIDE;
+    if !fits(layout.width) || !fits(layout.height) || layout.width * layout.height > MAX_PIXELS {
         return Err(bad("a canvas of no sensible size"));
     }
     Ok(layout)
@@ -809,6 +817,8 @@ mod tests {
         for size in [
             [1e30, 240.0],
             [70000.0, 70000.0],
+            [70000.0, 1.0],
+            [16384.0, 16384.0],
             [f32::NAN, 240.0],
             [320.0, f32::INFINITY],
             [-5.0, 240.0],
@@ -818,6 +828,34 @@ mod tests {
             let b = layout_bytes(size, &[], &[], &[], &root);
             assert!(read(&b).is_err(), "{size:?}");
         }
+    }
+
+    /// An e-manual's page is one long picture to scroll: 320 wide, up to 7748 tall in the manuals
+    /// seen.
+    #[test]
+    fn a_manuals_long_page_reads_and_draws() {
+        let mut root = TestPane::new("root", TestKind::Null, [320.0, 7748.0]);
+        root.children
+            .push(TestPane::picture("page", [320.0, 7748.0]));
+        let mat = [TestMaterial::plain("mat")];
+        let l = read(&layout_bytes([320.0, 7748.0], &[], &[], &mat, &root)).unwrap();
+        let drawing = crate::layout_draw::draw(&l, &Default::default());
+        assert_eq!((drawing.image.width, drawing.image.height), (320, 7748));
+        assert_eq!(drawing.image.get(5, 7740), [255; 4]);
+        assert!(!drawing.cut_short, "drawn whole");
+    }
+
+    /// A layout of Mario Golf: World Tour says it has one section more than there are.
+    #[test]
+    fn a_layout_that_counts_one_section_too_many_reads() {
+        let whole = sample();
+        let mut more = whole.clone();
+        let count = u32::from_le_bytes(whole[0x10..0x14].try_into().unwrap());
+        more[0x10..0x14].copy_from_slice(&(count + 1).to_le_bytes());
+        assert_eq!(read(&more).unwrap(), read(&whole).unwrap());
+        // cut short at a section's end is another thing: the header knows the length
+        let usd1 = whole.windows(4).rposition(|w| w == b"usd1").unwrap();
+        assert!(read(&whole[..usd1]).is_err());
     }
 
     #[test]

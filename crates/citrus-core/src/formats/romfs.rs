@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::{FormatError, header_bytes, read_u32_le, read_u64_le};
 
-const HEADER_LEN: usize = 0x28;
+/// The size of the header.
+pub const HEADER_LEN: usize = 0x28;
 const DIR_ENTRY_LEN: usize = 0x18;
 const FILE_ENTRY_LEN: usize = 0x20;
 /// Largest RomFS metadata (`[0, data_offset)` of level 3) read into memory.

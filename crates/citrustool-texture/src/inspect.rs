@@ -3,7 +3,7 @@
 //! the blocks of a texture file, and what other formats would cost and lose.
 
 use crate::pica::{self, Format, Rgba};
-use crate::{cgfx, clim, darc, etc1, flim};
+use crate::{cgfx, clim, ctpk, darc, etc1, flim, gftex};
 
 /// How many pixels have each value, per channel and for the luminance (Rec. 601).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +161,8 @@ fn section(name: impl Into<String>, offset: usize, size: usize) -> Section {
 }
 
 /// The parts of a texture file, by offset: a BCLIM's or BFLIM's pixels, header and `imag` block; a
-/// CGFX's header, blocks, texture dictionary, texture objects and each texture's pixels; a DARC's
+/// CGFX's header, blocks, texture dictionary, texture objects and each texture's pixels; a CTPK's
+/// header, entries, tables and each texture's pixels; a GF texture's header and pixels; a DARC's
 /// header, table, names and files; a BCLYT's or BCLAN's header and sections. Any other file is
 /// one section, `file`; an empty one has none. Sections stay inside the file; a CGFX's dictionary
 /// and textures lie inside its blocks.
@@ -170,6 +171,15 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
         darc_sections(bytes)
     } else if bytes.starts_with(b"CGFX") {
         cgfx_sections(bytes)
+    } else if bytes.starts_with(b"CTPK") {
+        ctpk_sections(bytes)
+    } else if let Ok(all) = gftex::textures(bytes) {
+        let mut parts = vec![section("header", 0, 0x80)];
+        parts.extend(
+            all.iter()
+                .map(|t| section(format!("texture {}", t.name), t.offset, t.size)),
+        );
+        parts
     } else if bytes.starts_with(b"CLYT") || bytes.starts_with(b"CLAN") {
         block_sections(bytes)
     } else if let (Ok(_), Some(footer)) = (clim::read(bytes), bytes.len().checked_sub(0x28)) {
@@ -216,6 +226,30 @@ fn block_sections(b: &[u8]) -> Vec<Section> {
         }
         out.push(section(String::from_utf8_lossy(magic), at, size));
         at += size;
+    }
+    out
+}
+
+fn ctpk_sections(b: &[u8]) -> Vec<Section> {
+    let mut out = vec![section("header", 0, 0x20)];
+    let (Ok(textures), Some(hashes)) = (ctpk::textures(b), u32_at(b, 0x10)) else {
+        return out;
+    };
+    let entries = 0x20 * textures.len();
+    out.push(section("entries", 0x20, entries));
+    // the levels' sizes, then the names, up to the hash table
+    let tables = 0x20 + entries;
+    let sizes = 4 * textures.iter().map(|t| t.levels as usize).sum::<usize>();
+    out.push(section("level sizes", tables, sizes));
+    if let Some(names) = hashes.checked_sub(tables + sizes) {
+        out.push(section("names", tables + sizes, names));
+    }
+    out.push(section("name hashes", hashes, 8 * textures.len()));
+    if let Some(options) = u32_at(b, 0x14) {
+        out.push(section("options", options, 4 * textures.len()));
+    }
+    for t in textures {
+        out.push(section(format!("texture {}", t.name), t.offset, t.size));
     }
     out
 }
@@ -397,6 +431,48 @@ mod tests {
             }
         }
         i
+    }
+
+    #[test]
+    fn a_gf_textures_parts_are_its_header_and_its_pixels() {
+        let mut b = crate::testing::gftex_bytes("a.tga", 8, 8, Format::Etc1, 1);
+        b.resize(b.len() + 0x60, 0);
+        let parts: Vec<_> = sections(&b)
+            .into_iter()
+            .map(|s| (s.name, s.offset, s.size))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("header".to_string(), 0, 0x80),
+                ("texture a".to_string(), 0x80, 32)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_ctpks_parts_cover_the_file_up_to_the_padding() {
+        let one = |n| (n, 8, 8, Format::Rgba8, 1);
+        let b = crate::testing::ctpk_bytes(&[one("a.tga"), one("bc.tga")]);
+        let all = sections(&b);
+        let names: Vec<_> = all.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "header",
+                "entries",
+                "level sizes",
+                "names",
+                "name hashes",
+                "options",
+                "texture a",
+                "texture bc"
+            ]
+        );
+        for pair in all[..6].windows(2) {
+            assert_eq!(pair[0].offset + pair[0].size, pair[1].offset);
+        }
+        assert_eq!(all[7].offset + all[7].size, b.len());
     }
 
     #[test]

@@ -15,6 +15,7 @@ citrustool-archive.workspace = true
 citrustool-text.workspace = true
 citrustool-texture.workspace = true
 citrustool-audio.workspace = true
+citrustool-video.workspace = true
 citrustool-model.workspace = true
 cpal = "0.15.3"
 clap.workspace = true
@@ -27,6 +28,7 @@ material-colors = "0.4.2"
 citrustool-text = { workspace = true, features = ["test-support"] }
 citrustool-texture = { workspace = true, features = ["test-support"] }
 citrustool-audio = { workspace = true, features = ["test-support"] }
+citrustool-video = { workspace = true, features = ["test-support"] }
 citrustool-model = { workspace = true, features = ["test-support"] }
 citrustool-h3d = { workspace = true, features = ["test-support"] }
 citrustool = { workspace = true, features = ["test-support"] }

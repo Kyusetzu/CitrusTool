@@ -1,5 +1,7 @@
 //! Synthetic audio files for tests: streams and tones built in code, never game audio.
 
+use std::collections::BTreeMap;
+
 use crate::cstm;
 
 /// `len` samples of a sine at `freq` Hz for `rate`, peak `amp`.
@@ -122,6 +124,36 @@ pub fn cstm_bytes(
     loop_start: Option<u32>,
 ) -> Vec<u8> {
     cstm::write(&shell(pcm.len(), rate, tracks), pcm, loop_start).expect("a valid synthetic stream")
+}
+
+/// A stream of `pcm` in IMA-ADPCM, as two games keep their songs: the head of a DSP-ADPCM stream
+/// whose SEEK and DATA entries point at nothing, INFO, then the samples.
+pub fn cstm_ima_bytes(pcm: &[Vec<i16>], rate: u32, loop_start: Option<u32>) -> Vec<u8> {
+    const BLOCK: usize = 0x2000;
+    let mut b = cstm_bytes(pcm, rate, None, None);
+    let info = 0x40 + u32::from_le_bytes(b[0x1C..0x20].try_into().expect("four bytes")) as usize;
+    b.truncate(info);
+    let samples = pcm[0].len();
+    let blocks = samples.div_ceil(2 * BLOCK);
+    let last = samples - (blocks - 1) * 2 * BLOCK;
+    let si = 0x40 + 8 + 0x18;
+    b[si + 1] = u8::from(loop_start.is_some());
+    for (i, v) in [
+        (1, loop_start.unwrap_or(0) as usize),
+        (2, samples),
+        (3, blocks),
+        (4, BLOCK),
+        (5, 2 * BLOCK),
+        (6, last.div_ceil(2)),
+        (7, last),
+        (8, last.div_ceil(2)),
+    ] {
+        b[si + 4 + 4 * i..si + 8 + 4 * i].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    b.extend(crate::ima::encode(pcm));
+    let len = b.len() as u32;
+    b[0x0C..0x10].copy_from_slice(&len.to_le_bytes());
+    b
 }
 
 /// A wave archive of `waves` (CWAV bytes), as [`crate::cwar::replace`] writes one.
@@ -326,26 +358,134 @@ pub fn cwsd_bytes(waves: &[(u32, u32)], sounds: &[&[u32]]) -> Vec<u8> {
     )
 }
 
-/// A CBNK whose wave table names `waves` (wave archive ID, index).
+/// A CBNK whose wave table names `waves` (wave archive ID, index), with one program that plays
+/// the first wave.
 pub fn cbnk_bytes(waves: &[(u32, u32)]) -> Vec<u8> {
-    wave_table_file(b"CBNK", 0x5800, waves)
+    let region = BankRegion {
+        upto: 127,
+        wave: 0,
+        volume: 127,
+        pitch: 1.0,
+        group: 0,
+    };
+    bank_bytes(waves, &[Some(vec![region])])
 }
 
-fn wave_table_file(magic: &[u8; 4], kind: u16, waves: &[(u32, u32)]) -> Vec<u8> {
+/// A region of a synthetic bank: the highest key it takes (the lowest is after the one before).
+#[derive(Debug, Clone, Copy)]
+pub struct BankRegion {
+    pub upto: u8,
+    pub wave: u32,
+    pub volume: u8,
+    pub pitch: f32,
+    pub group: u8,
+}
+
+/// A CBNK of `programs`; `None` is an empty one.
+pub fn bank_bytes(waves: &[(u32, u32)], programs: &[Option<Vec<BankRegion>>]) -> Vec<u8> {
+    let reference = |kind: u16, to: u32| {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend([0, 0]);
+        out.extend(to.to_le_bytes());
+        out
+    };
     let mut table = (waves.len() as u32).to_le_bytes().to_vec();
     for (w, i) in waves {
         table.extend_from_slice(&w.to_le_bytes());
         table.extend_from_slice(&i.to_le_bytes());
     }
-    let mut payload = vec![0u8; 0x10];
-    payload[..2].copy_from_slice(&0x0100u16.to_le_bytes());
-    put_u32(&mut payload, 4, 0x10);
+    let velocity_region = |r: &BankRegion| {
+        let mut v = r.wave.to_le_bytes().to_vec();
+        v.extend(0x21Fu32.to_le_bytes());
+        v.extend([60, 0, 0, 0, r.volume, 0, 0, 0, 64, 0, 0, 0]);
+        v.extend(r.pitch.to_le_bytes());
+        v.extend([0, r.group, 0, 0]);
+        // the envelope: a reference without a kind after these words, its values after that
+        v.extend(32u32.to_le_bytes());
+        v.extend(reference(0, 8));
+        v.extend([127, 126, 125, 0, 124, 0, 0, 0]);
+        v
+    };
+    let instruments: Vec<(u16, Vec<u8>)> = programs
+        .iter()
+        .map(|p| {
+            let Some(regions) = p else {
+                return (0x5903, Vec::new());
+            };
+            let keys: Vec<(u16, Vec<u8>)> = regions
+                .iter()
+                .map(|r| {
+                    // a table of one for every velocity
+                    let mut k = reference(0x6000, 8);
+                    k.extend(reference(0x5902, 8));
+                    k.extend(velocity_region(r));
+                    (0x5901, k)
+                })
+                .collect();
+            let mut out = reference(0x6001, 8);
+            out.extend((regions.len() as u32).to_le_bytes());
+            out.extend(regions.iter().map(|r| r.upto));
+            out.resize(out.len().div_ceil(4) * 4, 0);
+            // the references count from the table, which starts 8 bytes in
+            let bounds = out.len() - 8 - 4;
+            let refs = ref_table(&keys);
+            for (i, _) in keys.iter().enumerate() {
+                let to = u32::from_le_bytes(refs[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+                out.extend(reference(0x5901, to + bounds as u32));
+            }
+            out.extend_from_slice(&refs[4 + 8 * keys.len()..]);
+            (0x5900, out)
+        })
+        .collect();
+    let mut programs = ref_table(&instruments);
+    for (i, (kind, _)) in instruments.iter().enumerate() {
+        if *kind == 0x5903 {
+            put_u32(&mut programs, 8 + 8 * i, u32::MAX);
+        }
+    }
+    let mut payload = reference(0x0100, 0x10);
+    payload.extend(reference(0x0101, 0x10 + table.len() as u32));
     payload.extend(table);
+    payload.extend(programs);
     container(
-        magic,
+        b"CBNK",
         0x0100_0000,
-        &[(kind, named_block(b"INFO", 8, &payload))],
+        &[(0x5800, named_block(b"INFO", 8, &payload))],
     )
+}
+
+/// A CSEQ of the command stream `stream` with `labels` (name, place), in the order given by name.
+pub fn cseq_bytes(stream: &[u8], labels: &[(&str, u32)]) -> Vec<u8> {
+    let mut sorted = labels.to_vec();
+    sorted.sort();
+    let entries: Vec<(u16, Vec<u8>)> = sorted
+        .iter()
+        .map(|(name, at)| {
+            let mut e = 0x1F00u32.to_le_bytes().to_vec();
+            e.extend(at.to_le_bytes());
+            e.extend((name.len() as u32).to_le_bytes());
+            e.extend(name.as_bytes());
+            e.push(0);
+            (0x5100, e)
+        })
+        .collect();
+    container(
+        b"CSEQ",
+        0x0101_0000,
+        &[
+            (0x5000, named_block(b"DATA", 8, stream)),
+            (0x5001, named_block(b"LABL", 8, &ref_table(&entries))),
+        ],
+    )
+}
+
+/// The sequence of the synthetic archive: a tempo, a program, two notes, a jump back.
+pub fn sample_sequence() -> Vec<u8> {
+    let stream = [
+        0xC1, 100, 0xFF, // a sound of its own before the archive's
+        0xE1, 0, 120, 0x81, 0, 60, 100, 48, 64, 90, 48, 0x89, 0, 0, 8, 0xFF,
+    ];
+    cseq_bytes(&stream, &[("SE_OTHER", 0), ("SE_SEQ", 3)])
 }
 
 /// The parts of a synthetic sound archive.
@@ -357,13 +497,73 @@ pub struct ArchiveSpec {
     pub extra_sounds: usize,
 }
 
-/// A sound archive: a sequence "SE_SEQ" playing bank "BANK_A" (wave archive 0), a wave sound
+/// A sound archive of `sounds` sequence sounds over `files` files, which are all the same bytes:
+/// `file`, which it holds once. Sound n starts at byte n of its stream.
+pub fn crafted_archive(sounds: u32, files: u32, file: &[u8]) -> Vec<u8> {
+    let words = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // the sounds: a table, then an entry of 0x18 + 0x18 bytes each
+    let mut s = words(&[sounds]);
+    for i in 0..sounds {
+        s.extend(words(&[0x2200, 4 + 8 * sounds + 0x30 * i]));
+    }
+    for i in 0..sounds {
+        s.extend(words(&[i % files, u32::MAX, 0, 0x2203, 0x18, 0]));
+        s.extend(words(&[0, u32::MAX, 1, 3, i, 0]));
+    }
+    // the files: a table whose entries all lead to one record
+    let mut f = words(&[files]);
+    for _ in 0..files {
+        f.extend(words(&[0x220A, 4 + 8 * files]));
+    }
+    f.extend(words(&[0x220C, 8, 0x1F00, 0x18, file.len() as u32]));
+    let mut info = words(&[0x2100, 0x40, 0x2106, 0x40 + s.len() as u32]);
+    info.resize(0x40, 0);
+    info.extend(s);
+    info.extend(f);
+    let at = 0x48 + info.len() as u32;
+    let block = 0x20 + file.len() as u32;
+    let mut b = b"CSAR\xFF\xFE\x40\x00\x00\x02\x03\x02".to_vec();
+    b.extend(words(&[at + block, 2]));
+    b.extend(words(&[0x2001, 0x40, at - 0x40, 0x2002, at, block]));
+    b.resize(0x40, 0);
+    b.extend(b"INFO");
+    b.extend(words(&[at - 0x40]));
+    b.extend(info);
+    b.extend(b"FILE");
+    b.extend(words(&[block]));
+    b.resize(b.len() + 0x18, 0);
+    b.extend(file);
+    b
+}
+
+/// A sound archive: a sequence "SE_SEQ" ([`sample_sequence`]) playing bank "BANK_A" (wave archive 0), a wave sound
 /// "SE_WAVE" playing wave 0 of wave archive 1, a stream sound "STRM_X" naming `stream/x.bcstm`,
 /// wave sounds "SE_WAVE_LOUD" (wave 0 again) and "SE_WAVE_B" (waves 1 and 0) of the same CWSD,
 /// group "GROUP_A" embedding wave archives 0
 /// and 1, group "GROUP_B" linking wave archive 1 and the CWSD, and players "PLAYER_SE" (4 voices)
 /// and "PLAYER_BGM" (1 voice).
 pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
+    csar_ordered(spec, false).0
+}
+
+/// [`csar_bytes`] of three wave archives, cut on purpose before its two groups; and those as the
+/// loose files a game keeps beside it: name, bytes.
+pub fn loose_archive() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let spec = ArchiveSpec {
+        wave_archives: vec![sample_warc(300), sample_warc(400), sample_warc(500)],
+        extra_sounds: 0,
+    };
+    let (mut b, groups) = csar_ordered(&spec, true);
+    let parts = groups
+        .iter()
+        .map(|(name, at, size)| (format!("{name}.bcgrp"), b[*at..at + size].to_vec()))
+        .collect();
+    b.truncate(groups[0].1);
+    (b, parts)
+}
+
+/// The archive, and each group's name, place and size; with `groups_last` they lie behind all else.
+fn csar_ordered(spec: &ArchiveSpec, groups_last: bool) -> (Vec<u8>, Vec<(String, usize, usize)>) {
     let mut names: Vec<String> = [
         "SE_SEQ",
         "BANK_A",
@@ -398,7 +598,17 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         top.push(extra);
     }
     top.push(&group_b);
-    let (payload, at) = pack(&top);
+    let sequence = sample_sequence();
+    top.push(&sequence);
+    let mut order: Vec<usize> = (0..top.len()).collect();
+    if groups_last {
+        order.sort_by_key(|&i| i == 2 || i == top.len() - 2);
+    }
+    let (payload, placed) = pack(&order.iter().map(|&i| top[i]).collect::<Vec<_>>());
+    let mut at = placed.clone();
+    for (k, &i) in order.iter().enumerate() {
+        at[i] = placed[k];
+    }
     // where warc 0 lies inside the group, from FILE + 8
     let inner = crate::csar::test_group_offsets(&group);
     let file_entry = |data: Option<(usize, usize)>| -> (u16, Vec<u8>) {
@@ -429,7 +639,9 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         files.push(file_entry(Some((at[3 + i], extra.len()))));
     }
     let group_b_file = files.len() as u32;
-    files.push(file_entry(Some((at[top.len() - 1], group_b.len()))));
+    files.push(file_entry(Some((at[top.len() - 2], group_b.len()))));
+    let sequence_file = files.len() as u32;
+    files.push(file_entry(Some((at[top.len() - 1], sequence.len()))));
     // file, kind, name, player, volume, priority; flags: name, pan, priority and actor player
     let sound = |(file, kind, name, player, volume, priority): (u32, u16, u32, u32, u8, u8),
                  detail: Vec<u8>|
@@ -448,15 +660,20 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         (0x2200, e)
     };
     let seq_detail = {
-        let mut d = vec![0u8; 8];
+        // its banks' table, the tracks, the flags, where it starts, the priority
+        let mut d = vec![0u8; 24];
         d[..2].copy_from_slice(&0x0100u16.to_le_bytes());
-        put_u32(&mut d, 4, 8);
+        put_u32(&mut d, 4, 24);
+        put_u32(&mut d, 8, 1);
+        put_u32(&mut d, 12, 3);
+        put_u32(&mut d, 16, 3);
+        d[20] = 64;
         d.extend_from_slice(&1u32.to_le_bytes());
         d.extend_from_slice(&0x0300_0000u32.to_le_bytes());
         d
     };
     let mut sounds = vec![
-        sound((0x0400_0000, 0x2203, 0, 0, 100, 64), seq_detail),
+        sound((sequence_file, 0x2203, 0, 0, 100, 64), seq_detail),
         sound((2, 0x2202, 2, 0, 96, 64), wave_sound(0)),
         sound((5, 0x2201, 4, 1, 127, 32), vec![0u8; 8]),
         sound((2, 0x2202, 7, 0, 110, 70), wave_sound(2)),
@@ -543,7 +760,7 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
         p.extend(table);
         p
     };
-    container(
+    let whole = container(
         b"CSAR",
         0x0203_0000,
         &[
@@ -551,7 +768,16 @@ pub fn csar_bytes(spec: &ArchiveSpec) -> Vec<u8> {
             (0x2001, named_block(b"INFO", 8, &info)),
             (0x2002, named_block(b"FILE", 8, &payload[..])),
         ],
-    )
+    );
+    // the FILE block is the third in the header
+    let row = 0x14 + 2 * 12 + 4;
+    let base = 8 + u32::from_le_bytes(whole[row..row + 4].try_into().expect("4 bytes")) as usize;
+    let places = [
+        ("GROUP_A", at[2], group.len()),
+        ("GROUP_B", at[top.len() - 2], group_b.len()),
+    ]
+    .map(|(name, at, size)| (name.to_string(), base + at, size));
+    (whole, places.to_vec())
 }
 
 /// A stream in [`sample_project`]: two channels, one track, looping from 14,336.
@@ -593,6 +819,19 @@ pub fn sample_project() -> tempfile::TempDir {
     );
     write("0000/romfs/notes.txt", b"x");
     dir
+}
+
+/// Two videos of [`sample_project`]'s RomFS once [`add_videos`] put them there: one with sound,
+/// under a name that says nothing, and one without.
+pub const VIDEO: &str = "0000/romfs/Movie/fs1.dat";
+pub const SILENT_VIDEO: &str = "0000/romfs/Movie/intro.moflex";
+
+/// Puts [`VIDEO`] and [`SILENT_VIDEO`] into the project at `root`.
+pub fn add_videos(root: &std::path::Path) {
+    let movie = root.join(VIDEO);
+    std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+    std::fs::write(movie, moflex_bytes(true)).unwrap();
+    std::fs::write(root.join(SILENT_VIDEO), moflex_bytes(false)).unwrap();
 }
 
 /// Runs `f` on copies of `b` with every 4-byte field in `range` set to values that break sizes
@@ -1032,4 +1271,373 @@ pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
     std::fs::create_dir_all(full.parent().unwrap()).unwrap();
     std::fs::write(full, cpk).unwrap();
     dir
+}
+
+/// Bits, the highest of each byte first.
+#[derive(Default)]
+struct BitSink {
+    bytes: Vec<u8>,
+    left: u32,
+}
+
+impl BitSink {
+    fn put(&mut self, value: u64, bits: u32) {
+        for i in (0..bits).rev() {
+            if self.left == 0 {
+                self.bytes.push(0);
+                self.left = 8;
+            }
+            self.left -= 1;
+            *self.bytes.last_mut().unwrap() |= ((value >> i & 1) as u8) << self.left;
+        }
+    }
+    /// A small number behind as many zeros as its length says.
+    fn small(&mut self, value: u64) {
+        let n = if value < 2 { 0 } else { value.ilog2() };
+        self.put(1, n + 1);
+        self.put(value, n + 1);
+    }
+}
+
+/// A MOFLEX of 20 pictures of 400 x 240 for two eyes (`5000 + i` bytes `i` each, 33.4 ms a pair):
+/// with `sound` a tone and a silent channel of IMA-ADPCM in packets as long as they need, else
+/// without sound in packets of 4096 bytes.
+pub fn moflex_bytes(sound: bool) -> Vec<u8> {
+    moflex_with(sound.then_some(1))
+}
+
+/// [`moflex_bytes`] with sound in `codec` (0 has the same pulses again and again, any but it the
+/// bytes of IMA-ADPCM), or without.
+pub fn moflex_with(codec: Option<u8>) -> Vec<u8> {
+    let pictures: Vec<_> = (0..20u8).map(|i| vec![i; 5000 + usize::from(i)]).collect();
+    moflex_of((400, 240), true, &pictures, codec)
+}
+
+/// A MOFLEX of `pictures`, the first and all that start with a set bit key pictures, and sound as in
+/// [`moflex_with`]. With two `eyes` each pair of pictures has one time.
+pub fn moflex_of(
+    (width, height): (u16, u16),
+    eyes: bool,
+    pictures: &[Vec<u8>],
+    codec: Option<u8>,
+) -> Vec<u8> {
+    use crate::ima::State;
+    let sound = codec.is_some();
+    let ([w, x], [h, y]) = (width.to_be_bytes(), height.to_be_bytes());
+    let mut list = match eyes {
+        true => vec![3, 13, 0, 0, 0, 60, 0, 1, w, x, h, y, 1, 1, 0],
+        false => vec![1, 12, 0, 0, 0, 30, 0, 1, w, x, h, y, 1, 1],
+    };
+    if let Some(codec) = codec {
+        list.extend_from_slice(&[2, 6, 1, codec, 0, 0x7F, 0xD7, 1]);
+    }
+    list.extend_from_slice(&[0, 0]);
+    // the frames in the order of their times: stream, key frame, time, bytes
+    let mut frames: Vec<(u8, bool, i64, Vec<u8>)> = (pictures.iter().enumerate())
+        .map(|(i, bytes)| {
+            let pair = if eyes { i / 2 } else { i };
+            // words of 16 bits, read from the top
+            let key = i < 1 || bytes.get(1).is_some_and(|b| b & 0x80 != 0);
+            (0, key, 33_400 * pair as i64, bytes.clone())
+        })
+        .collect();
+    if codec == Some(0) {
+        // coefficients near none, loud pulses that go up and down
+        let words = [
+            32u32 << 26 | 32 << 20 | 20 << 15 | 11 << 10 | 8 << 6 | 3 << 3 | 2,
+            20 << 8 | 20 << 14 | 20 << 20 | 20 << 26,
+        ];
+        let mut block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        block.extend([0x1C, 0xC7, 0x71, 0x1C].repeat(8));
+        for f in 0..10 {
+            let time = f * 1024 * 1_000_000 / 32_728;
+            frames.push((1, true, time, block.repeat(8)));
+        }
+        frames.sort_by_key(|f| f.2);
+    } else if sound {
+        let channels = [tone(10_240, 32_728, 440.0, 9000.0), vec![0; 10_240]];
+        let mut states = [State::default(); 2];
+        for f in 0..10 {
+            let mut bytes: Vec<u8> = states
+                .iter()
+                .flat_map(|s| [s.step as u16, s.sample as i16 as u16])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            for block in 0..4 {
+                for (c, state) in states.iter_mut().enumerate() {
+                    let from = 1024 * f + 256 * block;
+                    let mut nibble = |want: i16| {
+                        let far = |n: u8| {
+                            let mut s = *state;
+                            i32::from(s.next_added(n)).abs_diff(want.into())
+                        };
+                        let best = (0..16).min_by_key(|&n| far(n)).unwrap();
+                        state.next_added(best);
+                        best
+                    };
+                    bytes.extend(
+                        channels[c][from..from + 256]
+                            .chunks_exact(2)
+                            .map(|p| nibble(p[0]) | nibble(p[1]) << 4),
+                    );
+                }
+            }
+            frames.push((1, true, f as i64 * 1024 * 1_000_000 / 32_728, bytes));
+        }
+        frames.sort_by_key(|f| f.2);
+    }
+    moflex_frames(&list, &frames, sound)
+}
+
+/// A MOFLEX of the streams in `list` (its header's records) with `frames` in the order of their
+/// times: the stream, whether it is a key frame, the time in microseconds, the bytes. The packets
+/// are as `long` as they need, or all of 4096 bytes.
+pub fn moflex_frames(list: &[u8], frames: &[(u8, bool, i64, Vec<u8>)], long: bool) -> Vec<u8> {
+    const PACKET: usize = 4096;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut time = 0;
+    let begin = |out: &mut Vec<u8>, at: Option<i64>| {
+        let start = out.len();
+        if let Some(at) = at {
+            let word = (at as u64).to_be_bytes();
+            let sum = word
+                .chunks_exact(2)
+                .fold(0xAAAA, |s, w| s ^ u16::from_be_bytes([w[0], w[1]]));
+            out.extend_from_slice(b"L2");
+            out.extend_from_slice(&sum.to_be_bytes());
+            out.extend_from_slice(&word);
+            out.extend_from_slice(&(PACKET as u16 - 1).to_be_bytes());
+            out.extend_from_slice(list);
+        }
+        out.push(8 | u8::from(long));
+        start
+    };
+    let end = |out: &mut Vec<u8>, start: usize| {
+        if out.len() < start + PACKET {
+            out.push(0);
+            if !long {
+                // what is left holds old bytes
+                out.resize(start + PACKET, 0x55);
+            }
+        }
+    };
+    for (i, (stream, key, at, bytes)) in frames.iter().enumerate() {
+        if i == 0 {
+            time = 1;
+            start = begin(&mut out, Some(time));
+        } else if i % 8 == 0 {
+            end(&mut out, start);
+            time = at + 40;
+            start = begin(&mut out, Some(time));
+        }
+        let mut left = &bytes[..];
+        while !left.is_empty() {
+            let room = (start + PACKET).saturating_sub(out.len() + 12);
+            if room < 16 {
+                end(&mut out, start);
+                start = begin(&mut out, None);
+                continue;
+            }
+            let (piece, rest) = left.split_at(left.len().min(room));
+            left = rest;
+            let mut head = BitSink::default();
+            head.small(u64::from(*stream));
+            head.put(u64::from(rest.is_empty()), 1);
+            if rest.is_empty() {
+                head.small(u64::from(!key));
+                head.put(u64::from(*at < time), 1);
+                head.put(1, 1);
+                head.put(at.abs_diff(time), 28);
+            }
+            head.put(piece.len() as u64 - 1, 13);
+            out.extend_from_slice(&head.bytes);
+            out.extend_from_slice(piece);
+        }
+    }
+    end(&mut out, start);
+    out
+}
+
+/// The cut sound archive in [`loose_project`].
+pub const LOOSE_ARCHIVE: &str = "0000/romfs/Sound/cut.bcsar";
+
+/// An unpacked project with [`LOOSE_ARCHIVE`] and its groups ([`loose_archive`]) in a folder below.
+pub fn loose_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let sound = dir.path().join("0000/romfs/Sound");
+    std::fs::create_dir_all(sound.join("extData")).expect("a folder");
+    let put = |at: std::path::PathBuf, b: &[u8]| std::fs::write(at, b).expect("a file");
+    put(
+        dir.path().join("citrus.toml"),
+        b"[[content]]\nfolder = \"0000\"\n",
+    );
+    let (archive, groups) = loose_archive();
+    put(dir.path().join(LOOSE_ARCHIVE), &archive);
+    for (name, b) in groups {
+        put(sound.join("extData").join(name), &b);
+    }
+    dir
+}
+
+/// The ticks a quarter and the events (track, tick, message) of a MIDI file; panics on anything
+/// that is not one.
+pub fn midi_events(b: &[u8]) -> (u16, Vec<(usize, u64, Vec<u8>)>) {
+    let be = |at: usize, n: usize| (b[at..at + n].iter()).fold(0usize, |v, &x| v << 8 | x as usize);
+    assert_eq!((&b[..4], be(4, 4), be(8, 2)), (&b"MThd"[..], 6, 1));
+    let mut out = Vec::new();
+    let mut at = 14;
+    for track in 0..be(10, 2) {
+        assert_eq!(&b[at..at + 4], b"MTrk");
+        let end = at + 8 + be(at + 4, 4);
+        at += 8;
+        let mut tick = 0u64;
+        let mut last = Vec::new();
+        while at < end {
+            let var = |at: &mut usize| {
+                let mut v = 0u64;
+                loop {
+                    v = v << 7 | u64::from(b[*at] & 0x7F);
+                    *at += 1;
+                    if b[*at - 1] & 0x80 == 0 {
+                        return v;
+                    }
+                }
+            };
+            tick += var(&mut at);
+            let from = at;
+            match b[at] {
+                0xFF => {
+                    at += 2;
+                    let n = var(&mut at);
+                    at += n as usize;
+                }
+                0xF0 => {
+                    at += 1;
+                    let n = var(&mut at);
+                    at += n as usize;
+                    assert_eq!(b[at - 1], 0xF7);
+                }
+                s @ 0x80..=0xEF => {
+                    at += if matches!(s >> 4, 0xC | 0xD) { 2 } else { 3 };
+                    assert!(b[from + 1..at].iter().all(|v| *v < 0x80));
+                }
+                s => panic!("no message: {s:#x}"),
+            }
+            last = b[from..at].to_vec();
+            out.push((track, tick, last.clone()));
+        }
+        assert_eq!((at, last), (end, vec![0xFF, 0x2F, 0]));
+    }
+    assert_eq!(at, b.len());
+    (be(12, 2) as u16, out)
+}
+
+/// A sample of a SoundFont: its data up to its end, its loop within.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfSample {
+    pub name: String,
+    pub pcm: Vec<i16>,
+    pub looping: (usize, usize),
+    pub rate: u32,
+}
+
+/// A zone of a SoundFont's instrument, with the preset it plays for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfZone {
+    pub bank: u16,
+    pub program: u16,
+    pub generators: BTreeMap<u16, i16>,
+    pub sample: SfSample,
+}
+
+/// The zones of a SoundFont, preset by preset; panics on anything that is not one.
+pub fn sf2_zones(b: &[u8]) -> Vec<SfZone> {
+    let u16_ = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_ =
+        |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+    fn chunks(b: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < b.len() {
+            let n = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]) as usize;
+            assert_eq!(n % 2, 0);
+            out.push((&b[at..at + 4], &b[at + 8..at + 8 + n]));
+            at += 8 + n;
+        }
+        out
+    }
+    let whole = chunks(b);
+    assert_eq!((whole.len(), whole[0].0), (1, &b"RIFF"[..]));
+    let body = whole[0].1.strip_prefix(b"sfbk").unwrap();
+    let mut tables = BTreeMap::new();
+    for (id, list) in chunks(body) {
+        assert_eq!(id, b"LIST");
+        tables.extend(chunks(&list[4..]));
+    }
+    let table = |id: &[u8; 4], size: usize| -> Vec<&[u8]> {
+        assert_eq!(tables[&id[..]].len() % size, 0);
+        tables[&id[..]].chunks(size).collect()
+    };
+    let name = |r: &[u8]| {
+        let end = r.iter().position(|&c| c == 0).unwrap();
+        String::from_utf8(r[..end].to_vec()).unwrap()
+    };
+    let pcm = tables[&b"smpl"[..]];
+    let samples: Vec<SfSample> = (table(b"shdr", 46).split_last().unwrap().1.iter())
+        .map(|r| {
+            let (start, end) = (u32_(r, 20), u32_(r, 24));
+            let silence = &pcm[2 * end..2 * (end + 46)];
+            assert!(start < end && silence.iter().all(|&v| v == 0));
+            let looping = (u32_(r, 28) - start, u32_(r, 32) - start);
+            assert!(looping.0 < looping.1 && looping.1 <= end - start);
+            assert_eq!((u16_(r, 42), u16_(r, 44)), (0, 1));
+            SfSample {
+                name: name(r),
+                pcm: (pcm[2 * start..2 * end].chunks(2))
+                    .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                    .collect(),
+                looping,
+                rate: u32_(r, 36) as u32,
+            }
+        })
+        .collect();
+    let (presets, instruments) = (table(b"phdr", 38), table(b"inst", 22));
+    let (preset_bags, instrument_bags) = (table(b"pbag", 4), table(b"ibag", 4));
+    let (preset_gens, instrument_gens) = (table(b"pgen", 4), table(b"igen", 4));
+    let mut out = Vec::new();
+    let mut before = None;
+    for p in presets.windows(2) {
+        let (program, bank) = (u16_(p[0], 20), u16_(p[0], 22));
+        assert!(program < 128 && bank < 128 && before < Some((bank, program)));
+        before = Some((bank, program));
+        let bag = usize::from(u16_(p[0], 24));
+        assert_eq!(usize::from(u16_(p[1], 24)), bag + 1, "one zone a preset");
+        let at = usize::from(u16_(preset_bags[bag], 0));
+        assert_eq!(usize::from(u16_(preset_bags[bag + 1], 0)), at + 1);
+        assert_eq!(u16_(preset_gens[at], 0), 41);
+        let i = usize::from(u16_(preset_gens[at], 2));
+        let zones =
+            usize::from(u16_(instruments[i], 20))..usize::from(u16_(instruments[i + 1], 20));
+        assert!(!zones.is_empty());
+        for z in zones {
+            let gens = usize::from(u16_(instrument_bags[z], 0))
+                ..usize::from(u16_(instrument_bags[z + 1], 0));
+            let rows = &instrument_gens[gens];
+            assert_eq!(u16_(rows[rows.len() - 1], 0), 53, "the sample comes last");
+            let keys = rows.iter().position(|r| u16_(r, 0) == 43);
+            assert!(keys.is_none_or(|at| at == 0), "the keys come first");
+            let generators: BTreeMap<u16, i16> = (rows.iter())
+                .map(|r| (u16_(r, 0), u16_(r, 2) as i16))
+                .collect();
+            assert_eq!(generators.len(), rows.len());
+            out.push(SfZone {
+                bank,
+                program,
+                sample: samples[usize::from(generators[&53] as u16)].clone(),
+                generators,
+            });
+        }
+    }
+    out
 }

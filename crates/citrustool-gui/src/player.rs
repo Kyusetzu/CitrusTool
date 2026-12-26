@@ -24,6 +24,13 @@ struct Shared {
     generation: u64,
 }
 
+impl Shared {
+    /// The position in samples of the source.
+    fn at(&self) -> usize {
+        (self.position as f64 / self.ratio.max(1e-9)) as usize
+    }
+}
+
 /// Plays one sound at a time.
 pub struct Player {
     shared: Arc<Mutex<Shared>>,
@@ -33,6 +40,9 @@ pub struct Player {
     device: Option<(u32, usize)>,
     /// Whether to use the system's output at all (tests do not).
     system: bool,
+    /// As on a computer without an output.
+    #[cfg(test)]
+    pub(crate) no_output: bool,
     /// Why nothing can be heard.
     pub error: Option<String>,
 }
@@ -53,6 +63,8 @@ impl Player {
             stream: None,
             device: None,
             system: false,
+            #[cfg(test)]
+            no_output: false,
             error: None,
         }
     }
@@ -148,6 +160,11 @@ impl Player {
         looping: Option<(usize, usize)>,
     ) {
         self.error = None;
+        #[cfg(test)]
+        if self.no_output {
+            self.error = Some("no audio output device found".into());
+            return;
+        }
         let device_rate = if self.system {
             match self.open() {
                 Ok((r, _)) => r,
@@ -216,20 +233,45 @@ impl Player {
         }
     }
 
+    /// Stops, and lets the samples go: a long sound takes a hundred megabytes.
     pub fn stop(&mut self) {
         if let Ok(mut s) = self.shared.lock() {
             s.key = None;
         }
+        self.tidy();
+    }
+
+    /// Lets the samples go once nothing plays any more: not on the output's thread, which has to
+    /// keep time, nor while that one waits.
+    fn tidy(&self) {
+        let old = match self.shared.lock() {
+            Ok(mut s) if s.key.is_none() => {
+                s.ready = false;
+                std::mem::take(&mut s.frames)
+            }
+            _ => return,
+        };
+        drop(old);
+    }
+
+    /// The sound is over, as the output's thread says it.
+    #[cfg(test)]
+    pub(crate) fn end(&mut self) {
+        self.shared.lock().unwrap().key = None;
     }
 
     /// What plays now, and where (in samples of the source), once it has started.
     pub fn playing(&self) -> Option<(String, Option<usize>)> {
+        self.tidy();
         let s = self.shared.lock().ok()?;
         let key = s.key.clone()?;
-        let at = s
-            .ready
-            .then(|| (s.position as f64 / s.ratio.max(1e-9)) as usize);
-        Some((key, at))
+        Some((key, s.ready.then(|| s.at())))
+    }
+
+    /// Where what plays now is or will start, also while its samples are made ready.
+    pub fn place(&self) -> Option<usize> {
+        let s = self.shared.lock().ok()?;
+        s.key.is_some().then(|| s.at())
     }
 }
 
@@ -261,6 +303,43 @@ mod tests {
         assert_eq!(p.playing(), Some(("a".to_string(), Some(600))));
         p.seek(5000);
         assert_eq!(p.playing(), Some(("a".to_string(), Some(1000))));
+    }
+
+    #[test]
+    fn what_stopped_or_ended_takes_no_memory() {
+        let mut p = Player::silent();
+        let ready = |p: &Player| p.playing().is_some_and(|(_, at)| at.is_some());
+        for ends in [false, true] {
+            p.play("a".into(), Arc::new(vec![vec![1; 1000]]), 8000, None);
+            for _ in 0..500 {
+                if ready(&p) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(p.shared.lock().unwrap().frames.len(), 1000);
+            if ends {
+                // the output's thread only says that it is over
+                p.shared.lock().unwrap().key = None;
+                assert!(p.playing().is_none());
+            } else {
+                p.stop();
+            }
+            let s = p.shared.lock().unwrap();
+            assert_eq!((s.frames.capacity(), s.ready), (0, false));
+        }
+    }
+
+    #[test]
+    fn the_place_is_known_before_the_samples_are_ready() {
+        let mut p = Player::silent();
+        assert_eq!(p.place(), None);
+        p.play("a".into(), Arc::new(vec![vec![0; 1000]]), 8000, None);
+        p.shared.lock().unwrap().ready = false;
+        p.seek(600);
+        assert_eq!(p.place(), Some(600));
+        p.stop();
+        assert_eq!(p.place(), None);
     }
 
     #[test]

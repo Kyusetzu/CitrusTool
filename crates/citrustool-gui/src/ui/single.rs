@@ -3,7 +3,7 @@
 
 use eframe::egui::{RichText, Ui};
 
-use super::files::{details, is_module, module_export, node_at};
+use super::files::{details, is_module, is_name_list, module_export, node_at};
 use crate::state::{FilesView, GuiState};
 use crate::text::TextPane;
 use crate::widgets;
@@ -211,13 +211,7 @@ fn simple(
     }
     let shown = match &node {
         Some(node) if wants_text => super::text::archive_pane(ui, p, state, &node.path, &members),
-        Some(node)
-            if !node.dir
-                && node
-                    .kind
-                    .as_ref()
-                    .is_some_and(|k| k.category == Category::Shader) =>
-        {
+        Some(node) if !node.dir && node.kind.as_ref().is_some_and(is_program) => {
             super::model::shader_pane(ui, p, state, &node.path)
         }
         Some(node) if !node.dir && is_texture(&node.path) && is_ptcl(node) => {
@@ -247,7 +241,12 @@ fn simple(
                     .as_ref()
                     .is_some_and(|v| v.plain_files.contains(&node.path)) =>
         {
+            let threads = state.model_threads;
+            let menu = state.menu_open;
             match state.text_pane() {
+                Some(pane) if is_course(node) => {
+                    super::course::pane(ui, p, pane, &node.path, (threads, menu))
+                }
                 Some(pane) => super::flow::plain(ui, p, pane, &node.path),
                 None => false,
             }
@@ -302,6 +301,13 @@ fn simple(
         Some(node) if !node.dir && is_audio(&node.path) => {
             super::audio::pane(ui, p, state, &node.path)
         }
+        Some(node) if !node.dir && is_score(node) => {
+            let tabs = [(false, "Listing"), (true, "Bytes")];
+            widgets::segmented(ui, &t, &tabs, &mut state.score_bytes);
+            ui.add_space(4.0);
+            // its bytes show as any file's that no tool reads
+            !state.score_bytes && super::audio::score_pane(ui, p, state, &node.path)
+        }
         Some(node) if !node.dir => super::text::pane(ui, p, state, &node.path),
         _ => false,
     };
@@ -336,6 +342,10 @@ fn simple(
                 {
                     to_ghidra = true;
                 }
+                if node.as_ref().is_some_and(|n| is_name_list(&n.path)) {
+                    let line = "Names in the game's code: Code for Ghidra puts them into its ELF.";
+                    ui.label(RichText::new(line).color(p.on_surface_variant));
+                }
                 // a module goes as it is; nothing about it needs the project built
                 if node.as_ref().is_some_and(|n| is_module(&n.path))
                     && ui
@@ -358,6 +368,11 @@ fn simple(
     }
 }
 
+/// Whether the file is a shader program the shader view shows; other shaders open in hex.
+fn is_program(kind: &citrustool::front::kinds::FileKind) -> bool {
+    kind.category == Category::Shader && kind.format == "SHBIN"
+}
+
 /// Whether the file is a PTCL (particle effects): by its kind, which its magic gives, whatever
 /// its name; by its name while its kind is not known yet.
 fn is_ptcl(node: &FileNode) -> bool {
@@ -365,6 +380,23 @@ fn is_ptcl(node: &FileNode) -> bool {
         Some(kind) => kind.format == "PTCL",
         None => node.path.to_ascii_lowercase().ends_with(".ptcl"),
     }
+}
+
+/// Whether the file is a sequence or a bank: its listing shows, and its bytes.
+fn is_score(node: &FileNode) -> bool {
+    node.kind
+        .as_ref()
+        .is_some_and(|k| matches!(k.format, "BCSEQ" | "BCBNK"))
+}
+
+/// Whether the file is a course layout: a map shows it.
+fn is_course(node: &FileNode) -> bool {
+    node.kind.as_ref().is_some_and(|k| k.format == "KMP")
+}
+
+/// Whether the file is a video: its simple view is all there is.
+fn is_video(node: &FileNode) -> bool {
+    node.kind.as_ref().is_some_and(|k| k.format == "MOFLEX")
 }
 
 /// The tool whose pane shows `node`: the same decisions, in the same order, as [`simple`]
@@ -383,18 +415,18 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         && (!(layout || texture || model) || text.is_some_and(|t| t.archive_text))
     {
         View::Text
-    } else if node
-        .kind
-        .as_ref()
-        .is_some_and(|k| k.category == Category::Shader)
-    {
+    } else if node.kind.as_ref().is_some_and(is_program) {
         View::Model
     } else if texture && is_ptcl(node) {
         View::Texture
     } else if view.support_files.contains(path) && !texture {
         View::Model
     } else if view.plain_files.contains(path) {
-        View::Plain
+        if is_course(node) {
+            View::Course
+        } else {
+            View::Plain
+        }
     } else if path.ends_with("/exefs/icon.bin") {
         View::Texture
     } else if path.ends_with("/exefs/banner.bin") && audio {
@@ -405,11 +437,15 @@ pub(super) fn view_kind(view: &FilesView, node: &FileNode, text: Option<&TextPan
         View::Model
     } else if texture {
         View::Texture
+    } else if audio && is_video(node) {
+        View::Video
     } else if audio {
         View::Audio
+    } else if is_score(node) {
+        View::Score
     } else if text.is_some_and(|t| t.entry(path).is_some()) {
         View::Text
-    } else if path.ends_with("/exefs/code.bin") || is_module(path) {
+    } else if path.ends_with("/exefs/code.bin") || is_module(path) || is_name_list(path) {
         View::Code
     } else {
         View::Bytes
@@ -464,10 +500,7 @@ pub(super) fn mode_of(
             (!icon && !emitters).then_some(View::Texture)
         }
         View::Model => {
-            let shader = node
-                .kind
-                .as_ref()
-                .is_some_and(|k| k.category == Category::Shader);
+            let shader = node.kind.as_ref().is_some_and(is_program);
             if shader || !view.model_files.contains(path) && !path.ends_with("/exefs/banner.bin") {
                 // a shader, or what models use
                 None
@@ -498,7 +531,8 @@ pub(super) fn mode_of(
             }
         }
         View::Audio => Some(View::Audio),
-        View::Plain | View::Bytes | View::Code => None,
+        View::Course => Some(View::Course),
+        View::Score | View::Video | View::Plain | View::Bytes | View::Code => None,
     };
     // a file its tool cannot read shows why in the simple view
     let tool = tool.filter(|&tool| !unreadable(state, project, tool, path));
@@ -534,7 +568,11 @@ fn unreadable(state: &GuiState, project: &std::path::Path, tool: View, path: &st
             .model_panes
             .iter()
             .any(|t| ours(&t.project) && failed(&t.load_error, path)),
-        View::Plain | View::Bytes | View::Code => true,
+        View::Course => state
+            .texts
+            .iter()
+            .any(|t| ours(&t.project) && failed(&t.plain_error, path)),
+        View::Score | View::Video | View::Plain | View::Bytes | View::Code => true,
     }
 }
 
@@ -555,6 +593,12 @@ pub(super) fn flagged(state: &GuiState, project: &std::path::Path) -> Option<Vie
     let ours = |p: &std::path::Path| p == project;
     if state.texts.iter().any(|t| ours(&t.project) && t.expert) {
         Some(View::Text)
+    } else if state
+        .texts
+        .iter()
+        .any(|t| ours(&t.project) && t.course_tables)
+    {
+        Some(View::Course)
     } else if state
         .layout_panes
         .iter()
@@ -586,7 +630,9 @@ pub(super) fn flagged(state: &GuiState, project: &std::path::Path) -> Option<Vie
 
 /// Clears every tool's expert flag.
 fn clear_flags(state: &mut GuiState) {
-    state.texts.iter_mut().for_each(|t| t.expert = false);
+    for pane in &mut state.texts {
+        (pane.expert, pane.course_tables) = (false, false);
+    }
     state.layout_panes.iter_mut().for_each(|t| t.expert = false);
     state
         .texture_panes
@@ -662,7 +708,12 @@ fn set_flag(state: &mut GuiState, tool: View) {
                 pane.expert = true;
             }
         }
-        View::Plain | View::Bytes | View::Code => {}
+        View::Course => {
+            if let Some(pane) = state.text_pane() {
+                pane.course_tables = true;
+            }
+        }
+        View::Score | View::Video | View::Plain | View::Bytes | View::Code => {}
     }
 }
 
@@ -707,10 +758,11 @@ fn inline(
             super::expert::expert(ui, p, pane);
         }
         View::Layout => {
+            let mut go_to = state.go_to_layout.take();
             let Some(pane) = state.layout_pane() else {
                 return false;
             };
-            pane.choose(path);
+            pane.choose_entry(path, &mut go_to);
             super::layout_expert::expert(ui, p, pane);
         }
         View::Texture => {
@@ -747,7 +799,17 @@ fn inline(
             }
             super::model_expert::expert(ui, p, pane, threads);
         }
-        View::Plain | View::Bytes | View::Code => return false,
+        View::Course => {
+            let Some(pane) = state.text_pane() else {
+                return false;
+            };
+            if !super::flow::plain(ui, p, pane, path) {
+                return false;
+            }
+        }
+        View::Score | View::Video | View::Plain | View::Bytes | View::Code => {
+            return false;
+        }
     }
     true
 }

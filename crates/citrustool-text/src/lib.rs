@@ -4,7 +4,9 @@
 //! this crate.
 
 pub mod bcfnt;
+pub mod byml;
 pub mod checks;
+pub mod course;
 pub mod csv_io;
 pub mod diff;
 pub mod flow;
@@ -19,6 +21,7 @@ pub mod profile;
 pub mod project;
 pub mod search;
 pub mod section;
+pub mod table;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

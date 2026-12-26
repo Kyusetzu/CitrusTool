@@ -185,6 +185,36 @@ fn a_blz_packed_text_file_loads_and_saves_as_blz() {
     );
 }
 
+/// A packed file goes back packed, also when it is no text any more.
+#[test]
+fn a_packed_file_goes_back_as_it_was_stored() {
+    use citrustool_archive::{blz, lz11};
+    let plain = msbt_bytes(&[
+        ("001", "Hello hello hello hello"),
+        ("002", "Hello hello again"),
+    ]);
+    for packed in [lz11::compress(&plain), blz::compress(&plain).unwrap()] {
+        for broken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let toml = "[[content]]\nfolder = \"0000\"\n";
+            std::fs::write(dir.path().join("citrus.toml"), toml).unwrap();
+            std::fs::create_dir_all(dir.path().join("0000/romfs/msg")).unwrap();
+            let file = "0000/romfs/msg/a.dat";
+            std::fs::write(dir.path().join(file), &packed).unwrap();
+            let p = TextProject::open(dir.path(), None).unwrap();
+            let mut text = p.load(file).unwrap();
+            text.parts[0].messages[0].set_tokens(vec![Token::Text("Bye".into())]);
+            p.save(file, &text).unwrap();
+            if broken {
+                std::fs::write(dir.path().join(file), b"broken").unwrap();
+            }
+            assert!(p.restore_file(file).unwrap());
+            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+            assert!(!p.restore_file(file).unwrap(), "nothing is left to restore");
+        }
+    }
+}
+
 #[test]
 fn restore_message_takes_one_message_from_the_original() {
     let (_dir, project) = project();
@@ -698,6 +728,7 @@ fn plain_files_are_found_read_saved_and_restored() {
     );
     assert!(text.contains("\r\n"), "line ends stay");
     assert!(!p.save_plain(txt, &text).unwrap());
+    assert!(p.is_plain(txt) && !p.is_plain("0000/romfs/none.txt") && !p.is_plain("../x.txt"));
     assert!(p.save_plain(txt, &text.replace("A=1", "A=2")).unwrap());
     assert!(p.plain(txt).unwrap().0.contains("A=2"));
     assert!(p.save_plain(txt, "\u{1F600}").is_err());
@@ -733,11 +764,87 @@ fn a_rule_set_inside_a_packed_archive_is_plain_text() {
     let p = TextProject::open(dir.path(), None).unwrap();
     let member = format!("{file}::rules.rst");
     assert_eq!(p.plain_files(), [member.as_str()]);
+    assert!(p.is_plain(&member) && !p.is_plain(&format!("{file}::none.rst")));
     let (text, ..) = p.plain(&member).unwrap();
     assert!(p.save_plain(&member, &text.replace("x=1", "x=2")).unwrap());
     assert!(p.plain(&member).unwrap().0.contains("x=2"));
     assert!(p.restore_file(&member).unwrap());
     assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), packed);
+}
+
+/// Loose, and in a packed archive whose table knows only the hashes of the names.
+#[test]
+fn a_parameter_table_is_changed_as_csv() {
+    use citrustool_archive::{testing::sarc_bytes, yaz0};
+    let cells: Vec<Vec<u8>> = [1i32, 2].iter().map(|v| v.to_le_bytes().to_vec()).collect();
+    let b = crate::testing::table_bytes(0, &["Mario"], &["Speed", "Weight"], &cells);
+    let sarc = sarc_bytes(
+        false,
+        4,
+        &[("#s.bin", &b), ("t.bin", &b), ("x.bin", b"no table")],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("citrus.toml"),
+        "[[content]]\nfolder = \"0000\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("0000/romfs")).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/a.bin"), &b).unwrap();
+    std::fs::write(dir.path().join("0000/romfs/c.szs"), yaz0::compress(&sarc)).unwrap();
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let all = p.plain_files();
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert!(all.iter().any(|p| p.contains("::#")), "{all:?}");
+    // the GUI's tree tells what is inside an archive
+    let gui = TextProject::open(dir.path(), None)
+        .unwrap()
+        .leave_nested_to_tree();
+    assert_eq!(gui.plain_files(), ["0000/romfs/a.bin"]);
+    assert!(!p.is_plain("0000/romfs/c.szs") && !p.is_plain("0000/romfs/c.szs::x.bin"));
+    for path in all {
+        assert!(p.is_plain(&path), "{path}");
+        let top = dir.path().join(path.split("::").next().unwrap());
+        let before = std::fs::read(&top).unwrap();
+        let (csv, encoding, packed) = p.plain(&path).unwrap();
+        assert_eq!(csv, "row,Speed,Weight\nMario,1,2\n");
+        assert_eq!((encoding, packed), (crate::plain::Encoding::Table, false));
+        assert!(!p.check_plain(&path, &csv.replace(',', ";")).unwrap());
+        assert!(!p.save_plain(&path, &csv.replace(',', ";")).unwrap());
+        assert!(p.check_plain(&path, "row,Speed\nMario,1\n").is_err());
+        let new = csv.replace(",2\n", ",9\n");
+        assert!(p.check_plain(&path, &new).unwrap());
+        assert!(p.save_plain(&path, &new).unwrap(), "{path}");
+        assert_eq!(p.plain(&path).unwrap().0, new);
+        assert!(p.restore_file(&path).unwrap());
+        assert_eq!(std::fs::read(&top).unwrap(), before);
+    }
+    assert!(p.plain("0000/romfs/c.szs::x.bin").is_err());
+    // changed, then broken by another tool: the original still goes back
+    let file = "0000/romfs/a.bin";
+    p.save_plain(file, "row,Speed,Weight\nMario,1,9\n").unwrap();
+    std::fs::write(dir.path().join(file), b"broken").unwrap();
+    assert!(!p.is_plain(file) && p.was_text(file));
+    assert!(p.restore_file(file).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b);
+    let member = "0000/romfs/c.szs::t.bin";
+    p.save_plain(member, "row,Speed,Weight\nMario,1,9\n")
+        .unwrap();
+    citrustool_archive::members::write(dir.path(), member, b"broken").unwrap();
+    assert!(p.restore_file(member).unwrap());
+    assert_eq!(p.plain(member).unwrap().0, "row,Speed,Weight\nMario,1,2\n");
+    assert!(!p.was_text("0000/romfs/c.szs::x.bin") && !p.was_text("../a.bin"));
+    // packed XML too
+    let text = "0000/romfs/a_LZ.bin";
+    let packed = citrustool_archive::lz11::compress(b"<?xml version=\"1.0\"?><a>1</a>");
+    std::fs::write(dir.path().join(text), &packed).unwrap();
+    let xml = p.plain(text).unwrap().0;
+    p.save_plain(text, &xml.replace("1</a>", "2</a>")).unwrap();
+    std::fs::write(dir.path().join(text), [0; 9]).unwrap();
+    assert!(!p.is_plain(text) && p.was_text(text));
+    assert!(p.restore_file(text).unwrap());
+    assert_eq!(std::fs::read(dir.path().join(text)).unwrap(), packed);
+    assert!(p.restore_file("0000/romfs/c.szs::x.bin").is_err());
 }
 
 #[test]
@@ -1455,5 +1562,42 @@ fn gf_text_is_measured_with_the_font_of_its_garcs_in_both_index_modes() {
         }
         let font = project.gf_font().expect("the GARC's font");
         assert_eq!(font.advance('a'), 10, "tree mode {tree}");
+    }
+}
+
+/// Loose, and in a packed archive.
+#[test]
+fn a_tree_of_parameters_is_changed_as_yaml() {
+    use citrustool_archive::{testing::narc_bytes, yaz0};
+    let yaml = "Scale: 1.5\nObjs:\n  - Id: 7\n    Name: Goomba\n";
+    let b = crate::testing::byml_bytes(yaml);
+    let narc = narc_bytes(false, true, 4, &[("s.byml", &b), ("x.bin", b"none")]);
+    let dir = crate::testing::project_with(&[
+        ("0000/romfs/a.byaml", b.clone()),
+        ("0000/romfs/c.szs", yaz0::compress(&narc)),
+    ]);
+    let p = TextProject::open(dir.path(), None).unwrap();
+    let all = p.plain_files();
+    assert_eq!(all, ["0000/romfs/a.byaml", "0000/romfs/c.szs::s.byml"]);
+    for path in all {
+        assert!(p.is_plain(&path), "{path}");
+        let top = dir.path().join(path.split("::").next().unwrap());
+        let before = std::fs::read(&top).unwrap();
+        let (text, encoding, packed) = p.plain(&path).unwrap();
+        assert_eq!(
+            (text.as_str(), encoding, packed),
+            (yaml, Encoding::Tree, false)
+        );
+        // another way to write the same changes nothing
+        let same = yaml.replace("Scale: 1.5", "Scale: 1.50 # as before");
+        assert!(!p.save_plain(&path, &same).unwrap());
+        let err = p.check_plain(&path, "Scale: \"").unwrap_err().to_string();
+        assert!(err.contains("line 1"), "{err}");
+        let new = format!("{yaml}  - Id: 8\n    Name: Koopa\n");
+        assert!(p.check_plain(&path, &new).unwrap());
+        assert!(p.save_plain(&path, &new).unwrap(), "{path}");
+        assert_eq!(p.plain(&path).unwrap().0, new);
+        assert!(p.restore_file(&path).unwrap());
+        assert_eq!(std::fs::read(&top).unwrap(), before);
     }
 }

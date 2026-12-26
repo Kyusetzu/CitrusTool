@@ -71,7 +71,7 @@ pub fn curves(bytes: &[u8]) -> Result<Vec<CurveLine>, ModelError> {
             .and_then(|e| match &e.value {
                 H3dValue::Transform(c) => c.get(o.channel),
                 H3dValue::Channels(c) => c.get(o.channel),
-                H3dValue::Baked(_) => None,
+                H3dValue::Baked(_) | H3dValue::Shown(_) => None,
             });
         match curve {
             Some(Channel::Curve(c)) => c.segments.iter().map(|s| s.format).collect(),
@@ -241,6 +241,7 @@ mod tests {
                 [
                     ("wave", "arm", "rotate Z", o(8, 0, 5)),
                     ("glow", "skin", "constant0 R", o(9, 0, 0)),
+                    ("glow", "skin", "map 0 rotate", o(9, 2, 0)),
                 ],
                 "{compat:#x}"
             );

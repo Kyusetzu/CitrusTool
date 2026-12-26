@@ -1,6 +1,7 @@
 //! CBMD (`exefs/banner.bin`): what plays when the title is chosen on the HOME Menu. After a 0x88-byte
 //! head: packed CGFX files, one for all languages and some per language, and at the end a CWAV.
-//! Offsets +8 (14 of them; 0 for none) and +0x84 (the sound). A part that changes may change size:
+//! Offsets +8 (31 of them, up to the sound's; 0 for none; retail banners use the first 17) and
+//! +0x84 (the sound). A part that changes may change size:
 //! the parts after it move, and the offsets with them.
 
 use crate::TextureError;
@@ -9,6 +10,8 @@ const WHAT: &str = "CBMD";
 const HEAD: usize = 0x88;
 const OFFSETS: usize = 8;
 const SOUND: usize = 0x84;
+/// How many parts the head has offsets for.
+const PARTS: usize = (SOUND - OFFSETS) / 4;
 /// The sound starts on this.
 const SOUND_ALIGN: usize = 0x20;
 /// What the system takes; a banner larger than this does not show.
@@ -27,7 +30,7 @@ fn u32_at(b: &[u8], at: usize) -> Result<usize, TextureError> {
 /// A packed CGFX of the banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
-    /// Its place among the fourteen.
+    /// Its place among the offsets.
     pub index: usize,
     /// The packed bytes.
     pub bytes: Vec<u8>,
@@ -63,7 +66,7 @@ pub fn read(b: &[u8]) -> Result<Banner, TextureError> {
         return Err(bad("the sound is outside the file"));
     }
     let mut at = Vec::new();
-    for index in 0..14 {
+    for index in 0..PARTS {
         let offset = u32_at(b, OFFSETS + 4 * index)?;
         if offset != 0 {
             at.push((index, offset));
@@ -153,6 +156,25 @@ mod tests {
         assert_eq!(new.parts[0].bytes, [5; 1000]);
         assert_eq!(new.parts[1].bytes, [2; 7]);
         assert_eq!(new.sound, [9; 32]);
+    }
+
+    /// Retail banners use the slots up to 16 (Taiwan): none may count as the tail of another.
+    #[test]
+    fn the_parts_of_every_language_slot_are_kept() {
+        let slots = [0, 1, 13, 14, 15, 16, 30];
+        let parts: Vec<_> = slots.iter().map(|&i| (i, vec![i as u8 + 1; 12])).collect();
+        let b = cbmd_bytes(&parts, &[9; 32]);
+        let mut banner = read(&b).unwrap();
+        assert_eq!(banner.parts.len(), slots.len());
+        assert_eq!(banner.write().unwrap(), b);
+        banner.parts[2].bytes = vec![77; 500];
+        let new = read(&banner.write().unwrap()).unwrap();
+        for (part, slot) in new.parts.iter().zip(slots) {
+            assert_eq!(part.index, slot);
+            if slot != 13 {
+                assert_eq!(part.bytes, vec![slot as u8 + 1; 12], "slot {slot}");
+            }
+        }
     }
 
     #[test]

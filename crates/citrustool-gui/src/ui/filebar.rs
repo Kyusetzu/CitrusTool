@@ -284,8 +284,11 @@ pub(super) fn tool_name(view: View) -> &'static str {
         View::Texture => "Image",
         View::Layout => "Layout",
         View::Audio => "Audio",
+        View::Score => "Listing",
+        View::Video => "Video",
         View::Model => "Model",
         View::Plain => "Plain text",
+        View::Course => "Map",
         View::Bytes => "Bytes",
         View::Code => "Code",
     }

@@ -209,16 +209,16 @@ fn by_name(e: &Entry, shared: &BTreeMap<&[u8], usize>) -> bool {
         && !matches!(raw, b"." | b"..")
 }
 
-/// The members of `r` as [`container::list`] gives them, each stated zlib: the segment is the
+/// The members of a table's `entries` as [`container::list`] gives them, each stated zlib: the segment is the
 /// entry's name where [`by_name`] allows it, else its table index (`0`, `1`, …), so every member
 /// has an address of its own that stays as long as the table does (a rebuild never renames or
 /// reorders). The name is shown either way (none when empty).
-pub(crate) fn members(r: &Rzpk) -> Vec<Member> {
+pub(crate) fn members(entries: &[Entry]) -> Vec<Member> {
     let mut shared: BTreeMap<&[u8], usize> = BTreeMap::new();
-    for e in &r.entries {
+    for e in entries {
         *shared.entry(&e.raw_name[..]).or_default() += 1;
     }
-    r.entries
+    entries
         .iter()
         .enumerate()
         .map(|(i, e)| Member {
@@ -249,17 +249,41 @@ pub fn index_of(members: &[Member], segment: &str) -> Option<usize> {
 
 /// The plain size of `bytes`, new stored bytes for the member `at`: 0 for none, else the size of
 /// the one whole zlib stream they must be.
-fn new_plain(bytes: &[u8], at: &str) -> Result<u32, ArchiveError> {
+fn new_plain(what: &'static str, bytes: &[u8], at: &str) -> Result<u32, ArchiveError> {
     if bytes.is_empty() {
         return Ok(0);
     }
     let n = zlib::validate(bytes).map_err(|e| {
         ArchiveError::format(
-            WHAT,
+            what,
             format!("{at} is zlib-packed; the new bytes are no whole zlib stream ({e})"),
         )
     })?;
     Ok(n as u32)
+}
+
+/// The new stored bytes of `replace` (keyed by segment) with their plain sizes, by index in
+/// `members`, for a `what` whose members are all zlib. Two keys naming one member are refused.
+pub(crate) fn new_members<'a>(
+    what: &'static str,
+    members: &[Member],
+    replace: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<usize, (&'a [u8], u32)>, ArchiveError> {
+    let mut new: BTreeMap<usize, (&[u8], u32)> = BTreeMap::new();
+    for (segment, bytes) in replace {
+        let i = index_of(members, segment).ok_or_else(|| container::no_member(segment))?;
+        let at = format!("member {segment}");
+        if new
+            .insert(i, (bytes, new_plain(what, bytes, &at)?))
+            .is_some()
+        {
+            return Err(ArchiveError::format(
+                what,
+                format!("{segment} and another key name the same member"),
+            ));
+        }
+    }
+    Ok(new)
 }
 
 /// The RZPK `b` with the members in `replace` (keyed by segment, [`index_of`]; as stored bytes:
@@ -274,18 +298,7 @@ pub fn rebuild(
     max: u64,
 ) -> Result<Vec<u8>, ArchiveError> {
     let r = read_head(b, b.len() as u64)?;
-    let members = members(&r);
-    let mut new: BTreeMap<usize, (&[u8], u32)> = BTreeMap::new();
-    for (segment, bytes) in replace {
-        let i = index_of(&members, segment).ok_or_else(|| container::no_member(segment))?;
-        let at = format!("member {segment}");
-        if new.insert(i, (bytes, new_plain(bytes, &at)?)).is_some() {
-            return Err(ArchiveError::format(
-                WHAT,
-                format!("{segment} and another key name the same member"),
-            ));
-        }
-    }
+    let new = new_members(WHAT, &members(&r.entries), replace)?;
     let start = u64::from(r.data_start);
     let sizes: Vec<u64> = (r.entries.iter().enumerate())
         .map(|(i, e)| {

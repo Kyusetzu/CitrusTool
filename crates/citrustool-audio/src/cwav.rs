@@ -7,6 +7,11 @@ use crate::bin::Reader;
 use crate::dsp::{self, Coefs};
 
 const WHAT: &str = "CWAV";
+/// Every DSP-ADPCM wave of the games looked at starts its loop on a multiple of this many samples
+/// (512 bytes).
+pub const LOOP_ALIGN: usize = 896;
+/// From this version on INFO also keeps the loop start as it was before it was moved.
+const ORIGINAL_LOOP: u32 = 0x0201_0100;
 
 /// A wave's facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +136,9 @@ pub fn decode(b: &[u8]) -> Result<(Wave, Vec<Vec<i16>>), AudioError> {
 }
 
 /// A DSP-ADPCM CWAV of `pcm` (one `Vec` per channel, equal lengths) at `rate`, of `version`,
-/// looping over `looping` (start, end); the samples after a loop end are left out.
+/// looping over `looping` (start, end); the samples after a loop end are left out. A loop start
+/// off [`LOOP_ALIGN`] is moved to the next one by playing the loop's first samples once more at the
+/// end, so the wave sounds the same.
 pub fn write(
     version: u32,
     rate: u32,
@@ -142,9 +149,11 @@ pub fn write(
     if len == 0 || pcm.iter().any(|c| c.len() != len) {
         return Err(AudioError::Audio("channels of no or unequal length".into()));
     }
-    let looping = looping
-        .map(|(s, e)| (s / dsp::FRAME_SAMPLES * dsp::FRAME_SAMPLES, e.min(len)))
-        .filter(|(s, e)| s < e);
+    let asked = looping.map(|(s, e)| (s, e.min(len))).filter(|(s, e)| s < e);
+    let looping = asked.map(|(s, e)| {
+        let aligned = s.div_ceil(LOOP_ALIGN) * LOOP_ALIGN;
+        (aligned, e + aligned - s)
+    });
     let samples = looping.map_or(len, |(_, e)| e);
     let n = pcm.len();
     // INFO payload: fields, channel table, channel infos (0x14 bytes and the DSP info, 0x44)
@@ -156,10 +165,19 @@ pub fn write(
     p[4..8].copy_from_slice(&rate.to_le_bytes());
     p[8..12].copy_from_slice(&(looping.map_or(0, |(s, _)| s) as u32).to_le_bytes());
     p[12..16].copy_from_slice(&(samples as u32).to_le_bytes());
+    if version >= ORIGINAL_LOOP {
+        p[16..20].copy_from_slice(&(asked.map_or(0, |(s, _)| s) as u32).to_le_bytes());
+    }
     p[table..table + 4].copy_from_slice(&(n as u32).to_le_bytes());
     let mut data = Vec::new();
     for (c, channel) in pcm.iter().enumerate() {
-        let channel = &channel[..samples];
+        let channel: Vec<i16> = match asked {
+            Some((s, e)) => (0..samples)
+                .map(|i| channel[if i < e { i } else { s + (i - s) % (e - s) }])
+                .collect(),
+            None => channel[..samples].to_vec(),
+        };
+        let channel = &channel[..];
         let coefs = dsp::coefficients(channel);
         let bytes = dsp::encode(channel, &coefs);
         let decoded = dsp::decode(&bytes, &coefs, samples, 0, 0);
@@ -235,9 +253,9 @@ mod tests {
                 w.loop_start,
                 w.samples
             ),
-            (0x0201_0000, 2, 22_050, 2, true, 994, 4000)
+            (0x0201_0000, 2, 22_050, 2, true, 1792, 4792)
         );
-        assert_eq!(pcm[0].len(), 4000);
+        assert_eq!(pcm[0].len(), 4792);
         let err: f64 = l[..4000]
             .iter()
             .zip(&pcm[0])
@@ -248,16 +266,52 @@ mod tests {
         assert_eq!(b.len() % 0x20, 0);
     }
 
+    /// The games' own waves start every loop on a multiple of 896 samples.
+    #[test]
+    fn a_loop_start_moves_to_896_samples_and_plays_the_same() {
+        let l = tone(5000, 22_050, 440.0, 10_000.0);
+        let wave = |at| write(0x0201_0000, 22_050, std::slice::from_ref(&l), Some(at)).unwrap();
+        let (w, pcm) = decode(&wave((1000, 4000))).unwrap();
+        assert_eq!((w.loop_start, w.samples), (1792, 4792));
+        // the samples added are the loop's first ones
+        let far = |a: &[i16], b: &[i16]| {
+            let d: f64 = (a.iter().zip(b))
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+                .sum();
+            d / a.len() as f64
+        };
+        assert!(far(&l[1000..1792], &pcm[0][4000..]) < 80.0);
+        // a newer wave also says where the loop was before; an older one has no field for it
+        let was = |b: &[u8]| u32::from_le_bytes(b[0x58..0x5C].try_into().unwrap());
+        let newer = write(
+            0x0201_0100,
+            22_050,
+            std::slice::from_ref(&l),
+            Some((1000, 4000)),
+        )
+        .unwrap();
+        assert_eq!((was(&newer), was(&wave((1000, 4000)))), (1000, 0));
+        // one there already stays, as does one at the start
+        for at in [(896, 4000), (0, 4000)] {
+            let (w, _) = decode(&wave(at)).unwrap();
+            assert_eq!((w.loop_start as usize, w.samples as usize), at);
+        }
+        // a loop shorter than the way there is played as often as needed
+        let (w, pcm) = decode(&wave((900, 1000))).unwrap();
+        assert_eq!((w.loop_start, w.samples), (1792, 1892));
+        assert!(far(&pcm[0][1792..], &pcm[0][992..1092]) < 400.0);
+    }
+
     #[test]
     fn the_loop_context_matches_the_decoded_audio() {
         let l = tone(3000, 22_050, 300.0, 12_000.0);
-        let b = write(0x0201_0000, 22_050, &[l], Some((1400, 3000))).unwrap();
+        let b = write(0x0201_0000, 22_050, &[l], Some((1792, 3000))).unwrap();
         let (_, chans) = layout(&b).unwrap();
         let (_, pcm) = decode(&b).unwrap();
         let d = chans[0].dsp.unwrap();
         let h = |o: usize| i16::from_le_bytes([b[d + o], b[d + o + 1]]);
-        assert_eq!((h(40), h(42)), (pcm[0][1399], pcm[0][1398]));
-        assert_eq!(h(38) as u8, b[chans[0].data + 1400 / 14 * 8]);
+        assert_eq!((h(40), h(42)), (pcm[0][1791], pcm[0][1790]));
+        assert_eq!(h(38) as u8, b[chans[0].data + 1792 / 14 * 8]);
     }
 
     #[test]

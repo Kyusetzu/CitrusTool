@@ -1,6 +1,5 @@
-//! One container model over GARC, Game Freak packs, DARC, SARC, NARC, OBT, BG4, RZPK, FARC, LZ
-//! chains and CPK: each lists
-//! its members, reads one and rebuilds itself with some of them replaced, keeping every other
+//! One container model over GARC, Game Freak packs and model packs, DARC, SARC, NARC, OBT, BG4, RZPK,
+//! LCPK, FARC, LZ chains and CPK: each lists its members, reads one and rebuilds itself with some of them replaced, keeping every other
 //! member's bytes, order, gaps and padding. An unchanged container rebuilds byte-identical.
 //!
 //! Containers nest: a member, unpacked if it is packed ([`unwrap_member`]), may be a container
@@ -12,8 +11,8 @@ use std::ops::Range;
 
 use crate::wrap::{self, Wrap};
 use crate::{
-    ArchiveError, address, bg4, cpk, crilayla, darc, farc, garc, lzchain, narc, obt, pack, rzpk,
-    sarc, zlib,
+    ArchiveError, address, bg4, bundle2d, cpk, crilayla, darc, farc, garc, gfmodel, lcpk, lzchain,
+    narc, obt, pack, rzpk, sarc, zlib,
 };
 
 const WHAT: &str = "container";
@@ -29,6 +28,12 @@ pub enum Kind {
     Obt,
     Bg4,
     Rzpk,
+    /// The language members of an RZPK, in a file beside it ([`lcpk`]).
+    Lcpk,
+    /// A model with its textures and shaders, of Pokémon Sun and Moon on ([`gfmodel`]).
+    GfModel,
+    /// 2D figures: animations and images ([`bundle2d`]).
+    Bundle2d,
     Farc,
     /// LZ10 or LZ11 streams one after another ([`lzchain`]): found by its full check on the
     /// whole file, never by [`detect`].
@@ -38,6 +43,24 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind.
+    pub const ALL: [Kind; 14] = [
+        Kind::Garc,
+        Kind::Pack,
+        Kind::Sarc,
+        Kind::Narc,
+        Kind::Darc,
+        Kind::Obt,
+        Kind::Bg4,
+        Kind::Rzpk,
+        Kind::Lcpk,
+        Kind::GfModel,
+        Kind::Bundle2d,
+        Kind::Farc,
+        Kind::LzChain,
+        Kind::Cpk,
+    ];
+
     /// The format's name, as the CLI and the GUI show it.
     pub fn name(self) -> &'static str {
         match self {
@@ -49,6 +72,9 @@ impl Kind {
             Kind::Obt => "OBT",
             Kind::Bg4 => "BG4",
             Kind::Rzpk => "RZPK",
+            Kind::Lcpk => "LCPK",
+            Kind::GfModel => "GF model pack",
+            Kind::Bundle2d => "2D bundle",
             Kind::Farc => "FARC",
             Kind::LzChain => "LZ chain",
             Kind::Cpk => "CPK",
@@ -84,7 +110,7 @@ pub enum Stated {
     Unsaid,
     /// Stored as it is (a BG4 member without bit 31): never seen through, whatever its bytes.
     Plain,
-    /// Packed with this codec (a BG4 member with bit 31: BLZ; every RZPK member: zlib; a CPK
+    /// Packed with this codec (a BG4 member with bit 31: BLZ; every RZPK and LCPK member: zlib; a CPK
     /// member whose ExtractSize differs from its FileSize: CRILAYLA): seen
     /// through when its bytes are a sound stream of it, else shown as stored.
     Packed(Wrap),
@@ -153,6 +179,15 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     if rzpk::is_rzpk(head, len) {
         return Some(Kind::Rzpk);
     }
+    if lcpk::is_lcpk(head, len) {
+        return Some(Kind::Lcpk);
+    }
+    if gfmodel::is_model_pack(head, len) {
+        return Some(Kind::GfModel);
+    }
+    if bundle2d::is_bundle(head, len) {
+        return Some(Kind::Bundle2d);
+    }
     if farc::is_farc(head, len) {
         return Some(Kind::Farc);
     }
@@ -168,6 +203,20 @@ pub fn detect_at(head: &[u8], len: u64, name: Option<&str>, parent: Option<Kind>
     }
     let len = usize::try_from(len).ok()?;
     pack::pack_head(head, len).map(|_| Kind::Pack)
+}
+
+/// How many first bytes tell whether something that starts as `head` is a container, for the
+/// kinds told by a table or a header that may run past [`HEAD`]: a BG4, RZPK, LCPK, GF model
+/// pack, FARC or CPK (whose first answer may only reach the next part: ask again with that much). An OBT has no
+/// magic ([`obt::head_len`]).
+pub fn table_len(head: &[u8]) -> Option<usize> {
+    farc::head_len(head)
+        .or_else(|| cpk::head_len(head))
+        .or_else(|| rzpk::head_len(head))
+        .or_else(|| lcpk::head_len(head))
+        .or_else(|| gfmodel::head_len(head))
+        .or_else(|| bundle2d::head_len(head))
+        .or_else(|| bg4::head_len(head))
 }
 
 /// The container the whole plain bytes `b` of a file or member are (named `name`, inside a
@@ -232,7 +281,7 @@ pub fn detect_file(
 /// What a file or member that holds no container says: `at` names it.
 pub fn none_found(at: &str) -> ArchiveError {
     ArchiveError::Missing(format!(
-        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, FARC, LZ chain or CPK)"
+        "{at}: no container found (GARC, pack, SARC, NARC, DARC, OBT, BG4, RZPK, LCPK, GF model pack, 2D bundle, FARC, LZ chain or CPK)"
     ))
 }
 
@@ -476,7 +525,30 @@ pub fn list(kind: Kind, r: &mut (impl Read + Seek), len: u64) -> Result<Vec<Memb
         Kind::Rzpk => {
             let bad = || ArchiveError::format("RZPK", "no RZPK header");
             let n = rzpk::head_len(&first(r, rzpk::HEADER as u64)?).ok_or_else(bad)?;
-            Ok(rzpk::members(&rzpk::read_head(&first(r, n as u64)?, len)?))
+            Ok(rzpk::members(
+                &rzpk::read_head(&first(r, n as u64)?, len)?.entries,
+            ))
+        }
+        Kind::Lcpk => {
+            let bad = || ArchiveError::format("LCPK", "no LCPK header");
+            let n = lcpk::head_len(&first(r, lcpk::HEADER as u64)?).ok_or_else(bad)?;
+            Ok(rzpk::members(&lcpk::read_head(&first(r, n as u64)?, len)?))
+        }
+        Kind::GfModel => {
+            let bad = || ArchiveError::format("GF model pack", "no GF model pack header");
+            let mut n = gfmodel::HEADER;
+            // the counts, the table of names, the names
+            for _ in 0..3 {
+                n = gfmodel::head_len(&first(r, n as u64)?).ok_or_else(bad)?;
+            }
+            let head = first(r, n as u64)?;
+            Ok(gfmodel::members(&gfmodel::read_head(&head, len)?))
+        }
+        Kind::Bundle2d => {
+            let bad = || ArchiveError::format("2D bundle", "no 2D bundle header");
+            let n = bundle2d::head_len(&first(r, bundle2d::HEADER as u64)?).ok_or_else(bad)?;
+            let head = first(r, n as u64)?;
+            Ok(bundle2d::members(&bundle2d::read_head(&head, len)?))
         }
         Kind::Farc => {
             let bad = || ArchiveError::format("FARC", "no FARC header");
@@ -529,7 +601,9 @@ pub fn find<'a>(kind: Kind, members: &'a [Member], segment: &str) -> Option<&'a 
             }
         }
         Kind::Darc => members.iter().find(|m| m.segment == segment),
-        Kind::Rzpk => rzpk::index_of(members, segment).and_then(|i| members.get(i)),
+        Kind::Rzpk | Kind::Lcpk | Kind::GfModel | Kind::Bundle2d => {
+            rzpk::index_of(members, segment).and_then(|i| members.get(i))
+        }
         Kind::Farc => farc::index_of(members, segment).and_then(|i| members.get(i)),
         Kind::Bg4 => {
             let mut named = members.iter().filter(|m| m.segment == segment);
@@ -698,6 +772,21 @@ pub fn rebuild_stated(
         Kind::Rzpk => {
             let b = read_all(kind, src, max)?;
             out.write_all(&rzpk::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
+        Kind::Lcpk => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&lcpk::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
+        Kind::GfModel => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&gfmodel::rebuild(&b, replace, max)?)?;
+            Ok(())
+        }
+        Kind::Bundle2d => {
+            let b = read_all(kind, src, max)?;
+            out.write_all(&bundle2d::rebuild(&b, replace, max)?)?;
             Ok(())
         }
     }

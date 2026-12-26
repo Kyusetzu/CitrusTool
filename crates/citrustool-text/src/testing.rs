@@ -451,3 +451,207 @@ pub fn gf_text(lines: &[&str]) -> Vec<u8> {
     out.extend(data);
     out
 }
+
+/// A parameter table of `rows` and `columns` (names) whose cells of kind `kind` are `cells`, row by
+/// row; the smallest and largest values are 0 and 9.
+pub fn table_bytes(kind: u32, rows: &[&str], columns: &[&str], cells: &[Vec<u8>]) -> Vec<u8> {
+    assert_eq!(cells.len(), rows.len() * columns.len());
+    let mut b = Vec::new();
+    for v in [kind, rows.len() as u32, columns.len() as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    for name in rows.iter().chain(columns) {
+        let at = b.len();
+        b.extend(name.as_bytes());
+        b.resize(at + 32, 0);
+    }
+    for _ in columns {
+        b.extend(0f32.to_le_bytes());
+        b.extend(9f32.to_le_bytes());
+    }
+    b.extend(cells.concat());
+    b
+}
+
+/// A BYML of the parameters `yaml` says.
+pub fn byml_bytes(yaml: &str) -> Vec<u8> {
+    let mut empty = b"YB\x01\x00".to_vec();
+    empty.resize(16, 0);
+    crate::byml::from_yaml(&empty, yaml).expect("the parameters of a test")
+}
+
+/// The object list of Mario Kart 7 with these objects: id, name, particles.
+pub fn objects_bytes(objects: &[(u16, &str, &str)]) -> Vec<u8> {
+    let mut b = b"FBOC\x08\x00".to_vec();
+    b.extend((objects.len() as u16).to_le_bytes());
+    for (id, name, particles) in objects {
+        let at = b.len();
+        for v in [*id, 1024, 1024, 1500] {
+            b.extend(v.to_le_bytes());
+        }
+        for v in [6000u32, 2000, 4000] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend([0, 2, 20, 0, 40, 0]);
+        b.resize(at + 0x20, 0);
+        b.extend(name.as_bytes());
+        b.resize(at + 0x60, 0);
+        b.extend(particles.as_bytes());
+        b.resize(at + 0xA0, 0);
+    }
+    b
+}
+
+/// A hit table with a row for each of `ids`, whose cells count up.
+pub fn hits_bytes(ids: &[u16], columns: u16) -> Vec<u8> {
+    let mut words = vec![ids.len() as u16, columns];
+    for id in ids {
+        words.push(*id);
+        words.extend(0..columns);
+    }
+    let objects = ids.iter().max().map_or(0, |id| id + 1);
+    for object in 0..objects {
+        let row = ids.iter().position(|id| *id == object);
+        words.push(row.map_or(0xFFFF, |r| r as u16));
+    }
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A small course layout (KMP) of `version`: two driver points, three checkpoints in two groups, two
+/// objects, a route of two points and one of everything else.
+pub fn course_bytes(version: u32) -> Vec<u8> {
+    let place = |more: &[f32]| -> Vec<u8> {
+        let all = [&[1.0, 2.0, 3.0], more].concat();
+        all.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let shorts = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let turned = place(&[0.0, 1.5, 0.0]);
+    let point = place(&[250.0]);
+    let run = |first: u16, count: u16, to: u16, lists: usize| {
+        let mut v = vec![first, count];
+        for _ in 0..2 {
+            v.push(to);
+            v.resize(v.len() + lists - 1, 0xFFFF);
+        }
+        shorts(&v)
+    };
+    let bytes = |first: u8, count: u8, to: u8| {
+        let mut v = vec![first, count];
+        for _ in 0..2 {
+            v.extend([to, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        v
+    };
+    let checkpoint = |key: u8, around: [u8; 2]| {
+        let line: Vec<u8> = [0.0f32, 1.0, 5.0, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        [&line[..], &[0, key, around[0], around[1], 0xFF, 0xFF, 0, 0]].concat()
+    };
+    let object = |id: u16, route: u16| {
+        let mut b = shorts(&[id, 4]);
+        b.extend(place(&[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]));
+        b.extend(shorts(&[route, 1, 2, 3, 4, 5, 6, 7, 8, 7]));
+        if version >= 3100 {
+            b.extend(shorts(&[0xFFFF, 0]));
+        }
+        b
+    };
+    let route_point = |setting: u16| [place(&[]), shorts(&[setting, 0])].concat();
+    let sections: [(&[u8; 4], u16, u16, Vec<u8>); 18] = [
+        (b"TPTK", 1, 0, [&turned[..], &[0xFF; 4]].concat()),
+        (
+            b"TPNE",
+            2,
+            0,
+            [&point[..], &[0, 0, 2, 4, 0xFE, 0xFF, 0, 0]]
+                .concat()
+                .repeat(2),
+        ),
+        (b"HPNE", 1, 0, [run(0, 2, 0, 16), shorts(&[0, 0])].concat()),
+        (b"TPTI", 1, 0, [&point[..], &[1, 0, 2, 0]].concat()),
+        (b"HPTI", 1, 0, run(0, 1, 0, 6)),
+        (
+            b"TPKC",
+            3,
+            0,
+            [
+                checkpoint(0, [0xFF, 1]),
+                checkpoint(0xFF, [0, 0xFF]),
+                checkpoint(1, [0xFF, 0xFF]),
+            ]
+            .concat(),
+        ),
+        (
+            b"HPKC",
+            2,
+            0,
+            [bytes(0, 2, 1), vec![0; 2], bytes(2, 1, 0), vec![0; 2]].concat(),
+        ),
+        (
+            b"JBOG",
+            2,
+            0,
+            [object(101, 0), object(102, 0xFFFF)].concat(),
+        ),
+        (
+            b"ITOP",
+            1,
+            2,
+            [shorts(&[2, 0x100]), route_point(7), route_point(8)].concat(),
+        ),
+        (
+            b"AERA",
+            1,
+            0,
+            [
+                vec![0, 1, 0, 3],
+                place(&[0.0, 0.0, 0.0, 9.0, 9.0, 9.0]),
+                shorts(&[1, 2]),
+                vec![0xFF, 0xFF, 0, 0],
+            ]
+            .concat(),
+        ),
+        (
+            b"EMAC",
+            1,
+            0xFFFF,
+            [
+                vec![1, 0, 0, 0],
+                shorts(&[10, 20, 30, 0]),
+                place(&[0.0, 0.0, 0.0, 45.0, 50.0]),
+                place(&[4.0, 5.0, 6.0, 60.0]),
+            ]
+            .concat(),
+        ),
+        (b"TPGJ", 1, 0, [&turned[..], &[0, 0, 0xFF, 0xFF]].concat()),
+        (b"TPNC", 0, 0, Vec::new()),
+        (b"TPSM", 0, 0, Vec::new()),
+        (b"IGTS", 1, 0, vec![3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 75]),
+        (b"SROC", 0, 0, Vec::new()),
+        (b"TPLG", 1, 0, [&point[..], &[0; 8]].concat()),
+        (
+            b"HPLG",
+            1,
+            0,
+            [bytes(0, 1, 0), 1u32.to_le_bytes().to_vec(), vec![0; 4]].concat(),
+        ),
+    ];
+    let mut body = Vec::new();
+    let mut places = Vec::new();
+    for (tag, count, extra, entries) in &sections {
+        places.extend((body.len() as u32).to_le_bytes());
+        body.extend(*tag);
+        body.extend(shorts(&[*count, *extra]));
+        body.extend(entries);
+    }
+    let size = (0x10 + places.len() + body.len()) as u32;
+    let mut b = b"DMDC".to_vec();
+    b.extend(size.to_le_bytes());
+    b.extend(shorts(&[18, 0x58]));
+    b.extend(version.to_le_bytes());
+    b.extend(places);
+    b.extend(body);
+    b
+}

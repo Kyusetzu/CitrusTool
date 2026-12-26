@@ -29,10 +29,11 @@ pub(super) fn pane(
     // an image of this archive chosen in the explorer shows among its images
     let go_to_image = images && state.go_to_image.as_ref().is_some_and(|(d, _)| d == path);
     let t = crate::look::of(ui);
+    let mut go_to_layout = state.go_to_layout.take();
     let Some(pane) = state.layout_pane() else {
         return false;
     };
-    pane.choose(path);
+    pane.choose_entry(path, &mut go_to_layout);
     if go_to_image && let Some(open) = pane.open.as_mut() {
         open.show_images = true;
     }
@@ -183,13 +184,13 @@ fn screen_frame(
     roles: &Roles,
     label: &str,
     frame: egui::Vec2,
-    texture: &egui::TextureHandle,
+    (texture, size): (&egui::TextureHandle, [usize; 2]),
     background: Background,
 ) -> (egui::Response, egui::Rect, f32) {
     let (rect, response) = ui.allocate_exact_size(frame, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
     fill_background(ui, roles, rect, background);
-    let [w, h] = texture.size().map(|v| v.max(1) as f32);
+    let [w, h] = size.map(|v| v.max(1) as f32);
     let fit = (frame.x / w).min(frame.y / h);
     let image = egui::Rect::from_center_size(rect.center(), egui::vec2(w, h) * fit);
     ui.painter().image(
@@ -244,6 +245,7 @@ fn screens(ui: &mut Ui, (roles, ground): (&Roles, &Roles), pane: &mut LayoutPane
     let Some(texture) = open.texture(&ctx) else {
         return;
     };
+    let size = open.picture_size();
     let here = open.screen();
     let path = open.path.clone();
     let other = open
@@ -294,7 +296,7 @@ fn screens(ui: &mut Ui, (roles, ground): (&Roles, &Roles), pane: &mut LayoutPane
             };
             ui.vertical(|ui| {
                 let (response, image, fit) =
-                    screen_frame(ui, roles, &label, frame, &texture, open.background);
+                    screen_frame(ui, roles, &label, frame, (&texture, size), open.background);
                 if let Some(chosen) = &open.image {
                     // as the click picks: on the posed layout, hidden panes left out
                     let panes = panes_showing(&open.posed(), chosen);
@@ -328,7 +330,7 @@ fn screens(ui: &mut Ui, (roles, ground): (&Roles, &Roles), pane: &mut LayoutPane
                     roles,
                     screen.name(),
                     egui::vec2(w, h) * scale,
-                    texture,
+                    (texture, [o.drawing.image.width, o.drawing.image.height]),
                     open.background,
                 );
                 if let Some(chosen) = &open.image {
@@ -403,17 +405,16 @@ fn screen_images(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (name, on) in &listed {
-                let entry = open.entry_of(name);
                 let stem = stem_of(name);
                 let is = open.image.as_deref() == Some(name.as_str());
                 ui.horizontal(|ui| {
                     let size = egui::vec2(40.0, 40.0);
                     // the thumbnail shows the image as the drawing has it, decoded once
-                    let image = open.assets.images.get(&name.to_ascii_lowercase());
-                    match entry.zip(image) {
-                        Some((i, image)) => {
-                            let key = format!("layout-thumb-{}-{i}", open.path);
-                            let thumb = open.thumbs[i].get_or_insert_with(|| {
+                    let lower = name.to_ascii_lowercase();
+                    match open.assets.images.get(&lower) {
+                        Some(image) => {
+                            let key = format!("layout-thumb-{}-{lower}", open.path);
+                            let thumb = open.thumbs.entry(lower).or_insert_with(|| {
                                 ctx.load_texture(
                                     key,
                                     crate::texture::view(image, crate::texture::Channel::Rgba),
@@ -506,11 +507,19 @@ fn chosen_image(ui: &mut Ui, roles: &Roles, pane: &mut LayoutPane) {
     ui.label(
         RichText::new(format!("Chosen image: {stem}")).family(FontFamily::Name(MEDIUM.into())),
     );
-    let Some(i) = open.entry_of(&name) else {
-        ui.label(RichText::new("This image is not in this file.").color(roles.on_surface_variant));
+    let path = open.path.clone();
+    let Some(entry) = pane.chosen_entry() else {
+        ui.label(RichText::new("This image was not found.").color(roles.on_surface_variant));
         return;
     };
-    ui.label(RichText::new(open.images[i].facts_list()).color(roles.on_surface_variant));
+    ui.label(RichText::new(entry.facts_list()).color(roles.on_surface_variant));
+    if !entry.file.starts_with(&path) {
+        let file = entry.file.rsplit("::").next().unwrap_or(&entry.file);
+        ui.label(
+            RichText::new(format!("In {file}, which other layouts use too"))
+                .color(roles.on_surface_variant),
+        );
+    }
     let mut replace = None;
     let mut save = None;
     ui.vertical(|ui| {
@@ -868,6 +877,172 @@ pub(crate) mod tests {
         h.get_by_label("Layout part");
         let open = pane(&mut h).open.as_ref().unwrap();
         assert_eq!(open.drawing.as_ref().unwrap().image.get(5, 5), [255; 4]);
+    }
+
+    /// An e-manual's page is taller than a graphics card may take: the picture is thinned out for
+    /// it, a click still finds the pane at its place.
+    #[test]
+    fn a_page_taller_than_the_graphics_card_takes_shows() {
+        let f = fixture();
+        with_layouts(&f);
+        let mut root = TestPane::new("root", TestKind::Null, [320.0, 5000.0]);
+        root.children
+            .push(TestPane::picture("back", [320.0, 5000.0]));
+        let mat = [TestMaterial::plain("mat")];
+        let page = layout_bytes([320.0, 5000.0], &[], &[], &mat, &root);
+        let project = f.dir.path().join("project");
+        std::fs::write(
+            project.join(ARCHIVE),
+            darc_bytes(&[("blyt/page.bclyt", page)]),
+        )
+        .unwrap();
+        let mut h = harness(state_at(&f, "project/"));
+        h.get_by_label("Files (F)").click();
+        h.run();
+        h.get_by_label("menu.arc").click();
+        h.run();
+        let ctx = h.ctx.clone();
+        let side = ctx.input(|i| i.max_texture_side);
+        let open = pane(&mut h).open.as_mut().unwrap();
+        let shown = open.texture(&ctx).unwrap().size();
+        assert!(shown[1] <= side && shown[0] <= shown[1], "{shown:?}");
+        assert_eq!(open.drawing.as_ref().unwrap().image.height, 5000);
+        h.get_by_label("Layout part").click();
+        h.run();
+        assert!(pane(&mut h).open.as_ref().unwrap().pane.is_some());
+        h.state_mut().layout_panes[0].expert = true;
+        h.run();
+    }
+
+    /// An image of a SARC is a member of its own: the layout still shows, replaces and saves it.
+    #[test]
+    fn an_image_beside_the_layouts_in_a_sarc_is_replaced_from_the_layout() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let mut root = TestPane::new("root", TestKind::Null, [40.0, 20.0]);
+        root.children.push(TestPane::picture("back", [40.0, 20.0]));
+        let mat = [TestMaterial::with_image("mat", 0)];
+        let layout = layout_bytes([40.0, 20.0], &["Aa.bclim"], &[], &mat, &root);
+        let image = clim_bytes(8, 8, Format::Rgba8);
+        let ui = citrustool_archive::testing::sarc_bytes(
+            false,
+            0x80,
+            &[("#Aa.bclim", &image), ("#one.bclyt", &layout)],
+        );
+        let rel = "0000/romfs/ui.sarc";
+        std::fs::write(project.join(rel), &ui).unwrap();
+        let mut p = crate::layout::LayoutPane::open(&project).unwrap();
+        p.choose(rel);
+        assert!(p.chosen_entry().is_none(), "none chosen yet");
+        p.open.as_mut().unwrap().image = Some("Aa.bclim".into());
+        let entry = p.chosen_entry().unwrap();
+        assert!(entry.file.starts_with(&format!("{rel}::")), "{entry:?}");
+        let hash = citrustool_archive::sarc::hash_segment(citrustool_archive::sarc::hash(
+            b"one.bclyt",
+            citrustool_archive::sarc::MULTIPLIER,
+        ));
+        let uses = p.file_facts().unwrap().uses.clone();
+        assert_eq!(uses, [("Aa.bclim".to_string(), vec![hash])]);
+        let why = p.open.as_ref().unwrap().why_not_listed("Aa.bclim");
+        assert!(why.contains("a member of its own"), "{why}");
+        let red = citrustool_texture::pica::Rgba {
+            width: 8,
+            height: 8,
+            pixels: vec![[255, 0, 0, 255]; 64],
+        };
+        let png = f.dir.path().join("red.png");
+        citrustool_texture::folder::write_png(&png, &red).unwrap();
+        p.replace_image(&png);
+        let open = p.open.as_ref().unwrap();
+        assert!(
+            matches!(&open.status, Some(Status::Info(l)) if l.starts_with("Replaced")
+            && l.ends_with("Restore original brings the file back"))
+        );
+        assert_eq!(open.assets.images["aa.bclim"].pixels, red.pixels);
+        assert!(open.changed, "Restore original is offered");
+        let saved = f.dir.path().join("saved.png");
+        p.save_image(&saved);
+        assert_eq!(
+            citrustool_texture::folder::read_png(&saved).unwrap().pixels,
+            red.pixels
+        );
+        p.restore();
+        let open = p.open.as_ref().unwrap();
+        assert!(!open.changed);
+        assert_ne!(open.assets.images["aa.bclim"].pixels, red.pixels);
+        assert_eq!(std::fs::read(project.join(rel)).unwrap(), ui);
+    }
+
+    /// An e-manual's page takes its images from an archive beside it: the change is there, and
+    /// so is its original.
+    #[test]
+    fn an_image_in_the_archive_beside_says_where_it_was_replaced() {
+        let f = fixture();
+        let project = f.dir.path().join("project");
+        let mut root = TestPane::new("root", TestKind::Null, [40.0, 20.0]);
+        root.children.push(TestPane::picture("back", [40.0, 20.0]));
+        let mat = [TestMaterial::with_image("mat", 0)];
+        let page = layout_bytes([40.0, 20.0], &["a.bclim", "b.bclim"], &[], &mat, &root);
+        let image = clim_bytes(8, 8, Format::Rgba8);
+        let manual = darc_bytes(&[
+            ("EUR_en_large.arc", darc_bytes(&[("blyt/p.bclyt", page)])),
+            ("EUR_en_texture.arc", darc_bytes(&[("timg/a.bclim", image)])),
+        ]);
+        std::fs::write(project.join("0000/romfs/Manual.bcma"), manual).unwrap();
+        let (own, other) = (
+            "0000/romfs/Manual.bcma::EUR_en_large.arc",
+            "0000/romfs/Manual.bcma::EUR_en_texture.arc",
+        );
+        let mut p = crate::layout::LayoutPane::open(&project).unwrap();
+        p.choose(own);
+        let open = p.open.as_mut().unwrap();
+        assert!(open.why_not_listed("a.bclim").contains("beside this one"));
+        assert!(open.why_not_listed("b.bclim").contains("neither"));
+        open.image = Some("a.bclim".into());
+        assert_eq!(p.chosen_entry().unwrap().file, other);
+        let png = f.dir.path().join("red.png");
+        let red = citrustool_texture::pica::Rgba {
+            width: 8,
+            height: 8,
+            pixels: vec![[255, 0, 0, 255]; 64],
+        };
+        citrustool_texture::folder::write_png(&png, &red).unwrap();
+        p.replace_image(&png);
+        let Some(Status::Info(line)) = &p.open.as_ref().unwrap().status else {
+            panic!("not replaced");
+        };
+        assert!(
+            line.ends_with(
+                "in EUR_en_texture.arc, beside this archive; to undo it, restore the original there"
+            ),
+            "{line}"
+        );
+        assert!(!p.textures.changed(own) && p.textures.changed(other));
+        assert!(p.textures.restore(other).unwrap());
+    }
+
+    /// An archive inside another one is read again when the file around it changed.
+    #[test]
+    fn a_change_around_an_inner_archive_is_seen() {
+        let f = fixture();
+        with_layouts(&f);
+        let full = f.dir.path().join("project/0000/romfs/Layout/all.sarc");
+        let inner = |name| darc_bytes(&[("blyt/a.bclyt", screen(name))]);
+        let outer = |name| {
+            citrustool_archive::testing::sarc_bytes(false, 0x80, &[("in.arc", &inner(name))])
+        };
+        std::fs::write(&full, outer("before")).unwrap();
+        let mut p = crate::layout::LayoutPane::open(&f.dir.path().join("project")).unwrap();
+        let at = "0000/romfs/Layout/all.sarc::in.arc";
+        p.choose(at);
+        assert_eq!(p.open.as_ref().unwrap().base.panes[1].name, "before");
+        std::fs::write(&full, outer("after")).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&full).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        p.choose(at);
+        assert_eq!(p.open.as_ref().unwrap().base.panes[1].name, "after");
     }
 
     #[test]

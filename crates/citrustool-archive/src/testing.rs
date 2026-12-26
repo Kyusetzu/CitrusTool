@@ -527,6 +527,16 @@ pub fn obt_lz11(plain: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A GF model pack of the five lists of items (name, bytes) as [`crate::gfmodel::build`] makes it.
+pub fn gf_model_bytes(lists: [&[(&str, &[u8])]; 5]) -> Vec<u8> {
+    crate::gfmodel::build(lists).expect("names that fit")
+}
+
+/// An LCPK of `members` (name, plain bytes) as [`crate::lcpk::build`] makes it.
+pub fn lcpk_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
+    crate::lcpk::build(members).expect("names that fit")
+}
+
 /// An RZPK of `members` (name, plain bytes) as [`crate::rzpk::build`] makes it: the `inline`
 /// layout or a name pool, `fields` at 0x10 and 0x18.
 pub fn rzpk_bytes(inline: bool, fields: (u32, u32), members: &[(&str, &[u8])]) -> Vec<u8> {
@@ -787,5 +797,26 @@ pub fn camelot_bytes(size: u32, tokens: &[CamToken]) -> Vec<u8> {
     if !tokens.is_empty() {
         out[flag_at] = flags.wrapping_neg();
     }
+    out
+}
+
+/// A 2D bundle of `figures`: name, animations, images.
+pub fn bundle2d_bytes(figures: &[(&str, &[u8], &[u8])]) -> Vec<u8> {
+    let start = crate::bundle2d::HEADER + 60 * figures.len();
+    let mut out = Vec::new();
+    out.extend((start as u32).to_le_bytes());
+    out.extend((figures.len() as u16).to_le_bytes());
+    out.extend([16, 0, 0, 0, 1, 0]);
+    let mut at = start;
+    for (name, moves, images) in figures {
+        let mut field = [0; 36];
+        field[..name.len()].copy_from_slice(name.as_bytes());
+        out.extend(field);
+        for v in [at, moves.len(), images.len(), 0, 0, 0] {
+            out.extend((v as u32).to_le_bytes());
+        }
+        at += moves.len() + images.len();
+    }
+    out.extend(figures.iter().flat_map(|f| [f.1, f.2].concat()));
     out
 }

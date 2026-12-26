@@ -981,7 +981,11 @@ mod tests {
         let n = cgfx.len() as u32;
         cgfx[12..16].copy_from_slice(&n.to_le_bytes());
         let bch = [b"BCH\0\x08\x08\x90\x9b".to_vec(), text(4000)].concat();
-        let ctpk = [b"CTPK".to_vec(), text(4000)].concat();
+        // its images start at 0x80 and reach the end
+        let mut ctpk = [b"CTPK\x01\0\x01\0".to_vec(), text(4000)].concat();
+        let images = ctpk.len() as u32 - 0x80;
+        ctpk[8..12].copy_from_slice(&0x80u32.to_le_bytes());
+        ctpk[12..16].copy_from_slice(&images.to_le_bytes());
         for plain in [&cgfx, &bch, &ctpk, &darc] {
             let b = compress(plain).unwrap();
             let len = b.len();
@@ -989,7 +993,7 @@ mod tests {
             let head = &b[..len.min(64)];
             let (w, got) = wrap::head(head, len, 16).unwrap();
             assert_eq!((w, &got[..]), (Wrap::Camelot, &plain[..16]));
-            assert!(wrap::inner_sound(&got, plain.len() as u64));
+            assert!(wrap::inner_sound(w, &got, plain.len() as u64));
             assert_eq!(wrap::unpacked_len(w, head), Some(plain.len() as u64));
             let mut r = wrap::rounds(&b, len);
             assert_eq!(r.head(16), Some((Wrap::Camelot, plain[..16].to_vec())));

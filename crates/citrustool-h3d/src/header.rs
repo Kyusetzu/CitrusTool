@@ -213,6 +213,17 @@ fn laid_out(bytes: &[u8], available: u64) -> Result<Header, H3dError> {
     Ok(h)
 }
 
+/// How many slots the content header at the start of a BCH's first bytes `head` has, 14 or 15: it
+/// ends where slot 0's name tree starts. None where it says neither, or `head` ends before it.
+pub fn head_slots(head: &[u8]) -> Option<u32> {
+    let main = header_len(*head.get(4)?)? as usize;
+    match u32_at(head, main.checked_add(8)?)? {
+        0xA8 => Some(14),
+        0xB4 => Some(15),
+        _ => None,
+    }
+}
+
 /// The item count of `slot` read from the first bytes of a BCH (its header and content
 /// header), None when `head` is no BCH of a known compat or too short to tell.
 pub fn head_count(head: &[u8], slot: crate::Slot) -> Option<u32> {

@@ -3,7 +3,7 @@
 //! table some streams carry. None of these fail: bad input gives fewer facts, never a panic.
 
 use crate::bin::Reader;
-use crate::{cstm, cwav};
+use crate::{cstm, cwav, golf};
 
 /// The peak and RMS level of a channel, in samples and in dB below full scale (32768).
 /// A silent or empty channel is at minus infinity dB.
@@ -42,6 +42,8 @@ pub struct StreamFacts {
     pub seek_entries: u32,
     /// Each channel's DSP-ADPCM info; empty for PCM.
     pub adpcm: Vec<AdpcmChannel>,
+    /// What keeps a new stream like this one from being written, as in "this stream …".
+    pub read_only: Option<String>,
 }
 
 /// A channel's DSP-ADPCM info: its coefficients, and the decoder state at the start and at the
@@ -113,8 +115,16 @@ fn table(b: &[u8]) -> Option<(usize, Vec<Entry>)> {
 
 /// The blocks of a CSTM, CWAV, CSAR or CWAR file in file order, its header first, each named by
 /// its magic (or its kind when it has none); parts past the end are cut off, and blocks that
-/// overlap an earlier one are left out. Any other file is one section, "File".
+/// overlap an earlier one are left out. Any other file is one section, "File". A stream of Mario
+/// Golf has its checksum in front, then its head and what follows INFO; the head of a song
+/// (IMA-ADPCM) names blocks it does not have, and its samples follow INFO.
 pub fn sections(bytes: &[u8]) -> Vec<Section> {
+    if golf::is(bytes) {
+        return sections_behind_info(bytes, 4);
+    }
+    if cstm::layout(bytes).is_ok_and(|l| l.stream.codec == 3) {
+        return sections_behind_info(bytes, 0);
+    }
     let whole = || {
         vec![Section {
             name: "File".into(),
@@ -157,10 +167,38 @@ pub fn sections(bytes: &[u8]) -> Vec<Section> {
     out
 }
 
-fn codec_name(codec: u8) -> String {
+/// The sections of a stream whose head starts at `lead` and tells no more than where INFO lies.
+fn sections_behind_info(bytes: &[u8], lead: usize) -> Vec<Section> {
+    let head = cstm::head(&bytes[lead..]);
+    let (info, end) = head.map_or((bytes.len(), bytes.len()), |h| {
+        (lead + h.info.0, lead + h.info.0 + h.info.1)
+    });
+    let data = if bytes.get(end..end + 4) == Some(b"DATA") {
+        "DATA"
+    } else {
+        "Samples"
+    };
+    [
+        ("Checksum", 0, lead),
+        ("Header", lead, info),
+        ("INFO", info, end),
+        (data, end, bytes.len()),
+    ]
+    .into_iter()
+    .filter(|&(_, from, to)| to > from)
+    .map(|(name, from, to)| Section {
+        name: name.into(),
+        offset: from,
+        size: to - from,
+    })
+    .collect()
+}
+
+pub(crate) fn codec_name(codec: u8) -> String {
     match codec {
         0 => "PCM8",
         1 => "PCM16",
+        3 => "IMA-ADPCM",
         _ => "DSP-ADPCM",
     }
     .into()
@@ -196,6 +234,8 @@ fn adpcm_all(b: &[u8], offsets: impl Iterator<Item = Option<usize>>) -> Vec<Adpc
 /// else or a file that does not read. A stream's seek entries are those its SEEK block holds,
 /// at most one per block.
 pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
+    let stored_seek = !golf::is(bytes);
+    let bytes: &[u8] = &golf::plain(bytes).ok()?;
     match bytes.get(..4)? {
         b"CSTM" => {
             let l = cstm::layout(bytes).ok()?;
@@ -205,7 +245,9 @@ pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
             } else {
                 Vec::new()
             };
+            // a stream in IMA-ADPCM names a SEEK block it does not have, as Mario Golf's do
             let seek = table(bytes)
+                .filter(|_| s.codec != 3 && stored_seek)
                 .and_then(|(_, e)| e.into_iter().find(|&(k, _, _)| k == 0x4001))
                 .map_or(0, |(_, _, size)| size.saturating_sub(8) / (4 * s.channels));
             Some(StreamFacts {
@@ -219,6 +261,7 @@ pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
                 last_block: u32::try_from(l.last_size).ok()?,
                 seek_entries: u32::try_from(seek.min(l.blocks)).ok()?,
                 adpcm,
+                read_only: cstm::read_only(&l),
             })
         }
         b"CWAV" => {
@@ -239,6 +282,7 @@ pub fn stream_facts(bytes: &[u8]) -> Option<StreamFacts> {
                 last_block: 0,
                 seek_entries: 0,
                 adpcm,
+                read_only: None,
             })
         }
         _ => None,
@@ -314,6 +358,44 @@ mod tests {
         for x in s {
             assert!(x.offset >= end && x.offset + x.size <= len, "{s:?}");
             end = x.offset + x.size;
+        }
+    }
+
+    /// The head of a song names blocks the file does not have.
+    #[test]
+    fn a_song_lists_its_samples_and_no_blocks() {
+        let pcm = vec![tone(300_000, 22_050, 440.0, 9000.0); 2];
+        let song = testing::cstm_ima_bytes(&pcm, 22_050, Some(2048));
+        let s = sections(&song);
+        assert_eq!(names(&s), ["Header", "INFO", "Samples"]);
+        well_formed(&s, song.len());
+        assert_eq!(s.iter().map(|s| s.size).sum::<usize>(), song.len());
+        assert_eq!(stream_facts(&song).unwrap().read_only, None);
+        let r = with_regn(&stream(), 1);
+        let why = stream_facts(&r).unwrap().read_only;
+        assert_eq!(why.as_deref(), Some("marks regions"));
+    }
+
+    #[test]
+    fn a_mario_golf_stream_shows_what_its_file_holds() {
+        let pcm = vec![tone(30_000, 22_050, 440.0, 9000.0); 2];
+        let song = golf::wrapped(&testing::cstm_ima_bytes(&pcm, 22_050, None)).unwrap();
+        let short = golf::wrapped(&testing::cstm_bytes(&pcm[..1], 22_050, None, None)).unwrap();
+        for (b, last, codec, blocks) in [
+            (song, "Samples", "IMA-ADPCM", 2),
+            (short, "DATA", "DSP-ADPCM", 3),
+        ] {
+            let s = sections(&b);
+            assert_eq!(names(&s), ["Checksum", "Header", "INFO", last]);
+            well_formed(&s, b.len());
+            assert_eq!(s.iter().map(|s| s.size).sum::<usize>(), b.len());
+            let f = stream_facts(&b).unwrap();
+            assert_eq!(
+                (f.codec.as_str(), f.blocks, f.seek_entries),
+                (codec, blocks, 0)
+            );
+            assert_eq!(f.adpcm.len(), usize::from(codec == "DSP-ADPCM"));
+            assert!(stream_facts(&b[..b.len() - 9]).is_none());
         }
     }
 
@@ -403,7 +485,10 @@ mod tests {
             (0x2000, blocks, blocks)
         );
         let last = st.samples - (blocks - 1) * 14_336;
-        assert_eq!(f.last_block as usize, crate::dsp::bytes_for(last as usize));
+        assert_eq!(
+            f.last_block as usize,
+            crate::dsp::bytes_needed(last as usize + 128)
+        );
         assert_eq!(f.adpcm.len(), 2);
         let l = cstm::layout(&s).unwrap();
         for (c, a) in f.adpcm.iter().enumerate() {
@@ -424,8 +509,8 @@ mod tests {
             (0, 0, 0, 0)
         );
         assert_eq!(f.adpcm.len(), 1);
-        let f = stream_facts(&wave(Some((14, 2000)))).unwrap();
-        assert_eq!(f.loop_range, Some((14, 2000)));
+        let f = stream_facts(&wave(Some((896, 2000)))).unwrap();
+        assert_eq!(f.loop_range, Some((896, 2000)));
 
         assert_eq!(stream_facts(b"CSTM garbage"), None);
         assert_eq!(stream_facts(&testing::cwar_bytes(&[wave(None)])), None);

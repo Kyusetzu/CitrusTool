@@ -70,6 +70,7 @@ pub mod actions;
 pub mod archive_folder;
 pub mod archives;
 pub mod audio;
+pub mod course;
 pub mod farc_names;
 pub mod files;
 pub mod guide;
@@ -80,6 +81,7 @@ pub mod listing;
 pub mod model;
 pub mod path;
 pub mod requests;
+pub mod sarc_names;
 pub mod settings;
 pub mod setup;
 pub mod summary;
@@ -88,6 +90,7 @@ pub mod texture;
 pub mod title;
 pub mod tone;
 pub mod undo;
+pub mod video;
 
 /// A sample folder for the front ends' tests (feature `test-support`).
 #[cfg(any(test, feature = "test-support"))]

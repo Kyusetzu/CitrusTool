@@ -6,6 +6,7 @@ use citrustool_texture::pica::Format;
 use citrustool_texture::testing::{
     TestCurve, TestKind, TestMaterial, TestPane, anim_bytes, clim_bytes, darc_bytes, layout_bytes,
 };
+use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
 const ARCHIVE: &str = "0000/romfs/Layout/menu.arc";
@@ -291,4 +292,73 @@ fn flags_that_do_not_go_together_are_refused() {
         .arg("--all-frames")
         .assert()
         .failure();
+}
+
+/// A layout in a Yaz0-packed NARC, as Super Mario 3D Land keeps them: listed, drawn, edited and
+/// put back like one in a DARC.
+#[test]
+fn layouts_in_a_packed_narc_work_like_those_in_a_darc() {
+    use citrustool_archive::{testing::narc_bytes, yaz0};
+    let p = project();
+    let mut root = TestPane::new("root", TestKind::Null, [20.0, 20.0]);
+    root.children.push(TestPane::picture("pic", [20.0, 20.0]));
+    let mat = [TestMaterial::with_image("mat", 0)];
+    let layout = layout_bytes([20.0, 10.0], &["a.bclim"], &[], &mat, &root);
+    let image = clim_bytes(8, 8, Format::Rgba8);
+    let narc = narc_bytes(
+        false,
+        true,
+        4,
+        &[("blyt/wipe.bclyt", &layout), ("timg/a.bclim", &image)],
+    );
+    let file = "0000/romfs/LayoutData/wipe.szs";
+    let full = p.path().join(file);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(&full, yaz0::compress(&narc)).unwrap();
+    let before = std::fs::read(&full).unwrap();
+    let at = format!("{file}::blyt/wipe.bclyt");
+    citrustool(&["list"])
+        .arg(p.path())
+        .assert()
+        .success()
+        .stdout(contains(file))
+        .stdout(contains("2 archives"));
+    let out = tempfile::tempdir().unwrap();
+    let png = out.path().join("wipe.png");
+    citrustool(&["render"])
+        .arg(p.path())
+        .arg(&at)
+        .arg("-o")
+        .arg(&png)
+        .assert()
+        .success()
+        .stdout(contains("20×10"))
+        .stdout(contains("drawn approximately").not());
+    let edit = |more: &[&str]| {
+        citrustool(&["edit"])
+            .arg(p.path())
+            .arg(&at)
+            .args(["--pane", "pic", "--x", "3"])
+            .args(more)
+            .assert()
+            .success()
+    };
+    edit(&[]).stdout(contains("Nothing written"));
+    assert_eq!(std::fs::read(&full).unwrap(), before);
+    edit(&["--apply"]);
+    assert_ne!(std::fs::read(&full).unwrap(), before);
+    citrustool(&["panes"])
+        .arg(p.path())
+        .arg(&at)
+        .assert()
+        .success()
+        .stdout(contains("at 3,0"));
+    Command::cargo_bin("citrustool")
+        .unwrap()
+        .args(["texture", "restore"])
+        .arg(p.path())
+        .arg(file)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&full).unwrap(), before);
 }

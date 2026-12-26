@@ -183,4 +183,11 @@ fn a_module_goes_out_as_an_elf() {
         .success()
         .stdout(predicate::str::contains("exported the module"));
     assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
+    // the list of names beside the modules is no module
+    let list = setup.dir.path().join("static.crs");
+    fs::write(&list, &bytes).unwrap();
+    export(&setup, &list, &setup.dir.path().join("b.elf"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no code of its own"));
 }

@@ -1,6 +1,6 @@
 //! CitrusTool-Archive: the containers Game Freak's 3DS games keep their files in. GARC archives
 //! (versions 0x0400 and 0x0600) with their sub-files, the small two-letter packs found inside GARC
-//! entries, DARC, SARC, NARC, OBT, BG4, RZPK, FARC, LZ chains, LZ10, LZ11, Yaz0, CX LH and BLZ (Nintendo's LZ77
+//! entries, DARC, SARC, NARC, OBT, BG4, RZPK, LCPK, GF model packs, 2D bundles, FARC, LZ chains, LZ10, LZ11, Yaz0, CX LH and BLZ (Nintendo's LZ77
 //! variants), NDCF, zlib, CPK and CRILAYLA (CRI's, with their `@UTF` tables), one container model over them ([`container`]) and the addresses that
 //! name a file inside them, nested up to eight levels.
 //!
@@ -10,6 +10,7 @@
 pub mod address;
 pub mod bg4;
 pub mod blz;
+pub mod bundle2d;
 pub mod camelot;
 pub mod container;
 pub mod cpk;
@@ -17,6 +18,8 @@ pub mod crilayla;
 pub mod darc;
 pub mod farc;
 pub mod garc;
+pub mod gfmodel;
+pub mod lcpk;
 pub mod lh;
 pub mod lz10;
 pub mod lz11;

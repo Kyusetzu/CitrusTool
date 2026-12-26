@@ -37,6 +37,23 @@ impl<'a> Reader<'a> {
     pub fn usize(&self, at: usize) -> Result<usize, AudioError> {
         Ok(self.u32(at)? as usize)
     }
+    /// The payload of the first block of `kind` a Nintendo sound file's header lists: where it
+    /// starts, after the block's own name and size, and its length.
+    pub fn block(&self, kind: u16) -> Result<Option<(usize, usize)>, AudioError> {
+        for i in 0..usize::from(self.u16(0x10)?).min(4) {
+            let e = 0x14 + 12 * i;
+            if self.u16(e)? == kind {
+                let (at, size) = (self.usize(e + 4)?, self.usize(e + 8)?);
+                return match size.checked_sub(8) {
+                    Some(len) if at.checked_add(size).is_some_and(|end| end <= self.b.len()) => {
+                        Ok(Some((at + 8, len)))
+                    }
+                    _ => Err(self.bad(format!("block {kind:#x} runs past the file"))),
+                };
+            }
+        }
+        Ok(None)
+    }
     /// A reference (type, offset) at `at`, its offset taken from `base`; `None` when it is null.
     pub fn reference(&self, at: usize, base: usize) -> Result<Option<(u16, usize)>, AudioError> {
         let (kind, offset) = (self.u16(at)?, self.u32(at + 4)?);

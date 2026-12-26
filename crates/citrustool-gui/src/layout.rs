@@ -20,6 +20,7 @@ use citrustool_texture::layout_draw::{
 };
 use citrustool_texture::layout_patch::{self, LayoutEdit, MaterialEdit, PaneEdit};
 use citrustool_texture::layout_project::AnimEntry;
+use citrustool_texture::pica::Rgba;
 use citrustool_texture::project::{TextureEntry, TextureProject};
 use eframe::egui;
 
@@ -341,7 +342,7 @@ impl OtherScreen {
             .get_or_insert_with(|| {
                 ctx.load_texture(
                     format!("layout-other-{path}-{}", self.index),
-                    crate::texture::view(&self.drawing.image, crate::texture::Channel::Rgba),
+                    picture_for(ctx, &self.drawing.image),
                     egui::TextureOptions::NEAREST,
                 )
             })
@@ -453,10 +454,12 @@ pub struct OpenLayout {
     pub other: Option<OtherScreen>,
     /// The chosen image, by file name in lower case.
     pub image: Option<String>,
-    /// The archive's images (read from their headers; the pixels are the assets') and their
-    /// thumbnails' GPU textures (made when first drawn).
+    /// The archive's own images (read from their headers; the pixels are the assets').
     pub images: Vec<TextureEntry>,
-    pub thumbs: Vec<Option<egui::TextureHandle>>,
+    /// The thumbnails' GPU textures by the image's name in lower case, made when first drawn.
+    pub thumbs: BTreeMap<String, egui::TextureHandle>,
+    /// The chosen image that is none of `images`, with what its file says, read when chosen.
+    away: Option<(String, Option<TextureEntry>)>,
     /// The images of the layouts shown, made again when they change.
     listed: Option<Vec<(String, Vec<Screen>)>>,
     /// The chosen animation's curves, made when it is chosen, and the one looked at.
@@ -673,6 +676,24 @@ impl OpenLayout {
         Screen::of(self.base.width, self.base.height)
     }
 
+    /// Whether `file` is this archive or a member of it.
+    fn holds(&self, file: &str) -> bool {
+        file.strip_prefix(self.path.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    }
+
+    /// Why the simple view's All images does not list the image file `name`, which is not among
+    /// [`Self::images`].
+    pub fn why_not_listed(&self, name: &str) -> &'static str {
+        match self.assets.places.get(&name.to_ascii_lowercase()) {
+            None => "This image is neither in this archive nor in one beside it",
+            Some(at) if self.holds(at) => {
+                "This image is a member of its own: choose it in the file list"
+            }
+            Some(_) => "This image lies in an archive beside this one",
+        }
+    }
+
     /// Which of `images` is the image file `name`.
     pub fn entry_of(&self, name: &str) -> Option<usize> {
         self.images.iter().position(|e| {
@@ -837,11 +858,18 @@ impl OpenLayout {
         }
     }
 
+    /// The drawn picture's width and height; its texture may be smaller ([`picture_for`]).
+    pub fn picture_size(&self) -> [usize; 2] {
+        self.drawing
+            .as_ref()
+            .map_or([0, 0], |d| [d.image.width, d.image.height])
+    }
+
     /// The picture's GPU texture, made when it changed.
     pub fn texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
         if self.picture_stale || self.picture.is_none() {
             let drawing = self.drawing.as_ref()?;
-            let image = crate::texture::view(&drawing.image, crate::texture::Channel::Rgba);
+            let image = picture_for(ctx, &drawing.image);
             match &mut self.picture {
                 Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
                 None => {
@@ -858,8 +886,29 @@ impl OpenLayout {
     }
 }
 
+/// `image` as the graphics card takes it: one longer than its largest texture (an e-manual's page)
+/// is thinned out. It is shown at its own size all the same.
+fn picture_for(ctx: &egui::Context, image: &Rgba) -> egui::ColorImage {
+    let most = ctx.input(|i| i.max_texture_side).max(1);
+    let step = image.width.max(image.height).div_ceil(most).max(1);
+    if step == 1 {
+        return crate::texture::view(image, crate::texture::Channel::Rgba);
+    }
+    let (width, height) = (image.width.div_ceil(step), image.height.div_ceil(step));
+    let pixels = (0..height)
+        .flat_map(|y| (0..width).map(move |x| image.get(x * step, y * step)))
+        .collect();
+    let thinned = Rgba {
+        width,
+        height,
+        pixels,
+    };
+    crate::texture::view(&thinned, crate::texture::Channel::Rgba)
+}
+
 fn stamp_of(project: &Path, path: &str) -> Option<SystemTime> {
-    std::fs::metadata(project.join(path))
+    // an archive inside another one changes with the file around it
+    std::fs::metadata(project.join(citrustool_archive::address::top(path)))
         .and_then(|m| m.modified())
         .ok()
 }
@@ -1032,7 +1081,8 @@ impl LayoutPane {
             other: None,
             image: None,
             images: self.textures.entries(path).unwrap_or_default(),
-            thumbs: Vec::new(),
+            thumbs: BTreeMap::new(),
+            away: None,
             listed: None,
             tracks: Vec::new(),
             track: None,
@@ -1046,7 +1096,6 @@ impl LayoutPane {
             material_sort: None,
             file: None,
         };
-        open.thumbs = open.images.iter().map(|_| None).collect();
         open.screens = sizes
             .iter()
             .map(|(_, size)| size.and_then(|[w, h]| Screen::of(w, h)))
@@ -1139,6 +1188,24 @@ impl LayoutPane {
         }
     }
 
+    /// Shows the archive at `path` and in it the layout the explorer chose (`go_to`: its archive
+    /// and its path inside it), if it is one of this archive's; that choice is then done.
+    pub fn choose_entry(&mut self, path: &str, go_to: &mut Option<(String, String)>) {
+        self.choose(path);
+        let Some((_, inner)) = go_to.take_if(|(archive, _)| archive == path) else {
+            return;
+        };
+        let Some(open) = self.open.as_mut().filter(|o| o.path == path) else {
+            return;
+        };
+        open.show_images = false;
+        if let Some(at) = open.layouts.iter().position(|l| *l == inner)
+            && at != open.chosen
+        {
+            self.choose_layout(at);
+        }
+    }
+
     /// Shows another layout of the archive. What is not saved of the last one waits for its return.
     pub fn choose_layout(&mut self, chosen: usize) {
         self.stash();
@@ -1185,21 +1252,50 @@ impl LayoutPane {
         self.open = Some(open);
     }
 
+    /// The chosen image in the file that holds it: the archive's own, a member beside the layouts
+    /// (in a SARC or NARC), or one of an archive beside this one (an e-manual's).
+    pub fn chosen_entry(&mut self) -> Option<TextureEntry> {
+        let open = self.open.as_mut()?;
+        let name = open.image.clone()?;
+        if let Some(i) = open.entry_of(&name) {
+            return Some(open.images[i].clone());
+        }
+        if open.away.as_ref().is_none_or(|(n, _)| *n != name) {
+            let file = |e: &TextureEntry| {
+                let inner = e.inner.as_deref()?;
+                Some(inner.rsplit('/').next().unwrap_or(inner).to_string())
+            };
+            let entry = open
+                .assets
+                .places
+                .get(&name.to_ascii_lowercase())
+                .and_then(|place| self.textures.entries(place).ok())
+                .and_then(|all| {
+                    all.into_iter()
+                        .find(|e| file(e).is_none_or(|f| f.eq_ignore_ascii_case(&name)))
+                });
+            open.away = Some((name, entry));
+        }
+        open.away.as_ref()?.1.clone()
+    }
+
     /// Replaces the chosen image with the PNG at `png`, which must have its size: the archive
     /// keeps the image's format and its number of sizes.
     pub fn replace_image(&mut self, png: &Path) {
-        let Some(open) = self.open.as_mut() else {
+        let Some(entry) = self.chosen_entry() else {
             return;
         };
-        let Some(entry) = open
-            .image
-            .as_deref()
-            .and_then(|name| open.entry_of(name))
-            .map(|i| open.images[i].clone())
-        else {
-            return;
-        };
-        let path = open.path.clone();
+        // an e-manual keeps images in archives of their own, which this file's restore leaves
+        let beside = (self.open.as_ref())
+            .filter(|o| !o.holds(&entry.file))
+            .map(|_| {
+                entry
+                    .file
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&entry.file)
+                    .to_string()
+            });
         let result = citrustool_texture::folder::read_png(png)
             .map_err(|e| e.to_string())
             .and_then(|image| {
@@ -1216,18 +1312,20 @@ impl LayoutPane {
                     ));
                 }
                 self.textures
-                    .replace(&path, &[(entry.clone(), image)])
+                    .replace(&entry.file, &[(entry.clone(), image)])
                     .map_err(|e| e.to_string())
             });
         let status = match result {
             Ok(()) => {
                 self.wrote = true;
                 self.read_again();
-                Status::Info(format!(
-                    "Replaced {} as {}; Restore original brings the file back",
-                    entry.name,
-                    entry.format.name()
-                ))
+                let how = format!("Replaced {} as {}", entry.name, entry.format.name());
+                Status::Info(match beside {
+                    None => format!("{how}; Restore original brings the file back"),
+                    Some(other) => format!(
+                        "{how} in {other}, beside this archive; to undo it, restore the original there"
+                    ),
+                })
             }
             Err(err) => Status::Error(format!("Not replaced: {err}")),
         };
@@ -1239,18 +1337,14 @@ impl LayoutPane {
     /// Writes the chosen image, full size, as a PNG, refused inside the project.
     pub fn save_image(&mut self, target: &Path) {
         let refused = self.outside(target);
-        let Some(open) = self.open.as_mut() else {
+        let Some(TextureEntry { file, name, .. }) = self.chosen_entry() else {
             return;
         };
-        let Some(i) = open.image.as_deref().and_then(|n| open.entry_of(n)) else {
-            return;
-        };
-        let (path, name) = (open.path.clone(), open.images[i].name.clone());
         let write = refused.and_then(|()| {
             self.decoded += 1;
             let levels = self
                 .textures
-                .levels(&path, &name)
+                .levels(&file, &name)
                 .map_err(|e| e.to_string())?;
             let image = levels.first().ok_or("it has no pixels")?;
             citrustool_texture::folder::write_png(target, image).map_err(|e| e.to_string())
@@ -1282,12 +1376,27 @@ impl LayoutPane {
                     (l.rsplit('/').next().unwrap_or(l).to_string(), images)
                 })
                 .collect();
-            let uses = open
+            let mut names: Vec<String> = open
                 .images
                 .iter()
                 .filter_map(|e| e.inner.as_deref())
-                .map(|inner| {
-                    let name = inner.rsplit('/').next().unwrap_or(inner).to_string();
+                .map(|inner| inner.rsplit('/').next().unwrap_or(inner).to_string())
+                .collect();
+            // the images of a SARC or NARC are members, no list of the archive's own; the places
+            // are in lower case, the layouts have the name as it is
+            if names.is_empty() {
+                let places = open.assets.places.iter();
+                let own = places.filter(|(_, at)| open.holds(at));
+                let written = |name: &String| {
+                    let mut all = shows.iter().flat_map(|(_, images)| images);
+                    all.find(|i| i.eq_ignore_ascii_case(name)).cloned()
+                };
+                names.extend(own.map(|(name, _)| written(name).unwrap_or_else(|| name.clone())));
+                names.sort();
+            }
+            let uses = names
+                .into_iter()
+                .map(|name| {
                     let by = shows
                         .iter()
                         .filter(|(_, images)| images.iter().any(|i| i.eq_ignore_ascii_case(&name)))
