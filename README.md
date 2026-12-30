@@ -39,7 +39,8 @@ everything again. Details, other systems and building by hand: [docs/install.md]
 
 ## The three steps
 
-1. **Set up the keys once.** CitrusTool ships no keys; they come from your own console. Run
+1. **Set up the keys once, for encrypted titles.** Decrypted titles need no keys: go on with
+   step 2. For the others: CitrusTool ships no keys; they come from your own console. Run
    `tools/gm9/CitrusToolDump.lua` in GodMode9, copy the folder it writes to your computer,
    then open **Keys and seeds** in the CitrusTool menu of the GUI and press **Use console dump…**. An existing
    `aes_keys.txt` from Azahar or Citra works too. Step by step: [docs/keys.md](docs/keys.md).

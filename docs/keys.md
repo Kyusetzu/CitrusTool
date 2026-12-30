@@ -1,5 +1,9 @@
 # Getting the keys
 
+**Your files are decrypted already? Then you need no keys and can skip this page.** Open the folder
+with your files in CitrusTool, select one and press **Unpack**. `citrustool info <file>` says
+`Missing keys  none` for such a file.
+
 CitrusTool ships no keys, no firmware and no game content. To read encrypted titles it needs the
 keys of your own console. There are two ways to give them to it:
 
@@ -114,6 +118,7 @@ only its fresh `seeddb.bin` into the config folder.
 | `This is a developer unit` | Developer consoles have other keys; CitrusTool works with retail consoles only. |
 | `no NATIVE_FIRM .app found` | The system title could not be read; check `citrustool-dump.txt` and run the script again. |
 | `this is an Old 3DS dump` (on the computer) | `keys derive` reads New 3DS dumps only; use way A. |
+| `this folder is not a console dump` (on the computer) | Another folder was picked, for example one with games. Pick the folder the script wrote, `citrustool-<date>-<time>`. If your files are decrypted, you do not need this step at all. |
 | `the dump folder has no …` or `… must be … bytes` (on the computer) | Copy the whole folder again; a file did not arrive complete. |
 | `… files matching …; keep exactly one` (on the computer) | The folder holds files of two dumps; use one dump folder as the script wrote it. |
 | `seeddb.bin not built` in the report | Fine if no seed-encrypted titles are installed. |

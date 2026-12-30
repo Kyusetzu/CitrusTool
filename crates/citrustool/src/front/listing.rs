@@ -8,6 +8,7 @@ use citrus_core::detect::FileKind;
 
 use citrus_core::io::{FileSource, ReadAt};
 use citrus_core::keys::KeySet;
+use citrus_core::project::Manifest;
 use citrus_core::reader::{CciReader, CiaReader, NcchReader};
 
 use crate::front::title::{TitleKind, TitleLine, parse_file_name};
@@ -46,7 +47,9 @@ pub const DETECT_TIME_PER_TICK: std::time::Duration = std::time::Duration::from_
 /// Detects a pending entry: its kind and, for a title, its title line.
 fn detect(entry: &mut Entry) {
     if entry.kind == EntryKind::Project {
-        entry.title = Some(project_title(&entry.path));
+        let manifest = manifest_of(&entry.path);
+        entry.title = Some(title_of_project(&entry.path, manifest.as_ref()));
+        entry.needs_keys = manifest.is_some_and(|m| m.needs_keys());
         return;
     }
     // one open per file: its kind and, for a title, its IDs come from the same source
@@ -65,6 +68,33 @@ fn detect(entry: &mut Entry) {
     };
     if let EntryKind::Title(kind) = entry.kind {
         entry.title = Some(title_line_from(&source, &entry.path, kind));
+        entry.needs_keys = needs_keys(&source, kind);
+    }
+}
+
+/// How many contents of a CIA [`needs_keys`] looks into: a DLC can hold thousands, and they are
+/// encrypted alike.
+const CONTENTS_LOOKED_AT: usize = 16;
+
+/// Whether the title in `source` can be read only with keys. A decrypted one can do without, also
+/// where its flags still say encrypted; one that cannot be read at all would gain nothing by keys.
+pub fn needs_keys<S: ReadAt + ?Sized>(source: &S, kind: FileKind) -> bool {
+    let none = KeySet::default();
+    match kind {
+        FileKind::Cia => CiaReader::open(source).is_ok_and(|cia| {
+            cia.contents().iter().take(CONTENTS_LOOKED_AT).any(|c| {
+                cia.is_stored_encrypted(c)
+                    || (cia.ncch(c, &none)).is_ok_and(|n| !n.missing_keys().is_empty())
+            })
+        }),
+        FileKind::Ncsd => CciReader::open(source).is_ok_and(|cci| {
+            (cci.partitions().iter())
+                .any(|p| (cci.ncch(p, &none)).is_ok_and(|n| !n.missing_keys().is_empty()))
+        }),
+        FileKind::Ncch => {
+            NcchReader::open(source, &none).is_ok_and(|n| !n.missing_keys().is_empty())
+        }
+        _ => false,
     }
 }
 
@@ -255,10 +285,17 @@ pub fn version_from_tag(tag: &str) -> Option<u16> {
 /// The title line of the project folder `dir`: named after the file it was extracted from, with
 /// the title ID and version from the TMD (CIA) or NCSD header (CCI) it keeps.
 pub fn project_title(dir: &Path) -> TitleLine {
-    let manifest = citrus_core::project::read_manifest_text(dir)
-        .ok()
-        .and_then(|text| citrus_core::project::Manifest::from_toml(&text).ok());
-    let name = manifest.as_ref().map_or_else(
+    title_of_project(dir, manifest_of(dir).as_ref())
+}
+
+fn manifest_of(dir: &Path) -> Option<Manifest> {
+    let text = citrus_core::project::read_manifest_text(dir).ok()?;
+    Manifest::from_toml(&text).ok()
+}
+
+/// [`project_title`] with the project's manifest, if it can be read.
+fn title_of_project(dir: &Path, manifest: Option<&Manifest>) -> TitleLine {
+    let name = manifest.map_or_else(
         || {
             dir.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -266,7 +303,7 @@ pub fn project_title(dir: &Path) -> TitleLine {
         },
         |m| m.source.name.clone(),
     );
-    let ids = manifest.as_ref().and_then(|m| project_ids(dir, m));
+    let ids = manifest.and_then(|m| project_ids(dir, m));
     let parts = parse_file_name(&name);
     TitleLine {
         name: parts.name,
@@ -282,7 +319,7 @@ pub fn project_title(dir: &Path) -> TitleLine {
 const PROJECT_HEADER_CAP: u64 = 1 << 20;
 
 /// The title ID and version a project keeps in its TMD (CIA) or NCSD header (CCI).
-fn project_ids(dir: &Path, manifest: &citrus_core::project::Manifest) -> Option<(u64, u16)> {
+fn project_ids(dir: &Path, manifest: &Manifest) -> Option<(u64, u16)> {
     let read = |file: &str| -> Option<Vec<u8>> {
         // the blob path comes from the manifest: stay inside the project, read regular files only
         let path = dir.join(file);
@@ -317,6 +354,8 @@ pub struct Entry {
     pub kind: EntryKind,
     /// The entry named as a title: titles and projects only, once detected.
     pub title: Option<TitleLine>,
+    /// Whether it takes keys to read this title, or to build this project as it was; once detected.
+    pub needs_keys: bool,
 }
 
 /// The entries of `dir` with every kind detected; see [`list_quick`].
@@ -347,12 +386,14 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                     path,
                     kind: EntryKind::Unreadable("broken link".into()),
                     title: None,
+                    needs_keys: false,
                 }),
                 Err(err) => files.push(Entry {
                     name,
                     path,
                     kind: EntryKind::Unreadable(err.to_string()),
                     title: None,
+                    needs_keys: false,
                 }),
                 Ok(meta) if meta.is_dir() => {
                     let kind = match fs::read_dir(&path) {
@@ -368,6 +409,7 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                         kind,
                         // projects are named during detection, which keeps to its time budget
                         title: None,
+                        needs_keys: false,
                     });
                 }
                 // FIFOs and devices are never opened: opening one can block or have side effects
@@ -376,12 +418,14 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
                     path,
                     kind: EntryKind::Unreadable("not a regular file".into()),
                     title: None,
+                    needs_keys: false,
                 }),
                 Ok(_) => files.push(Entry {
                     name,
                     path,
                     kind: EntryKind::Pending,
                     title: None,
+                    needs_keys: false,
                 }),
             }
         }
@@ -395,6 +439,7 @@ pub fn list_quick(dir: &Path) -> Vec<Entry> {
             path: parent.to_path_buf(),
             kind: EntryKind::Parent,
             title: None,
+            needs_keys: false,
         });
     }
     entries.extend(folders);
@@ -572,6 +617,74 @@ mod tests {
             project.title.as_ref().unwrap().detail(),
             "Project · Game · v2.3.0"
         );
+    }
+
+    #[test]
+    fn only_what_is_encrypted_needs_keys() {
+        use citrus_core::test_support::cci::{CciSpec, build_cci};
+        use citrus_core::test_support::cia::{CiaSpec, build_cia};
+        use citrus_core::test_support::dummy_keys;
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec};
+        let f = fixture();
+        let keys = dummy_keys();
+        let dir = f.dir.path();
+        // the same titles with the NCCHs marked as unencrypted, and without the CIA's own layer
+        let plain = |spec: NcchSpec| {
+            let spec = NcchSpec {
+                other_flags: 0x04,
+                ..spec
+            };
+            build_ncch_spec(&spec, &keys)
+        };
+        let app = plain(NcchSpec::sample_cxi_with_romfs(false));
+        let manual = plain(NcchSpec::sample_cfa_with_romfs());
+        std::fs::write(dir.join("plain.cxi"), &app).unwrap();
+        let mut cia = CiaSpec::sample_with_romfs(&keys, false);
+        let locked = cia.contents[0].data.clone();
+        for (content, data) in cia.contents.iter_mut().zip([&app, &manual]) {
+            (content.data, content.encrypted) = (data.clone(), false);
+        }
+        std::fs::write(dir.join("plain.cia"), build_cia(&cia, &keys)).unwrap();
+        // a tool may leave the mark of the CIA's layer behind
+        cia.contents[0].tmd_encrypted_flag = Some(true);
+        std::fs::write(dir.join("marked.cia"), build_cia(&cia, &keys)).unwrap();
+        // without that layer the NCCH can still be encrypted
+        cia.contents[0].data = locked;
+        std::fs::write(dir.join("half.cia"), build_cia(&cia, &keys)).unwrap();
+        let mut cci = CciSpec::sample(&keys);
+        std::fs::write(dir.join("game.3ds"), build_cci(&cci)).unwrap();
+        for (n, partition) in cci.partitions.iter_mut().enumerate() {
+            partition.1 = [&app, &manual, &manual][n].clone();
+        }
+        std::fs::write(dir.join("plain.3ds"), build_cci(&cci)).unwrap();
+        crate::ops::extract(
+            &dir.join("plain.cia"),
+            &dir.join("plain project"),
+            None,
+            false,
+            &citrus_core::output::Cancel::default(),
+        )
+        .unwrap();
+        let entries = list(dir);
+        let needs = |name: &str| {
+            let entry = entries.iter().find(|e| e.name == name);
+            entry.unwrap_or_else(|| panic!("{name}")).needs_keys
+        };
+        for name in ["game.cia", "app.cxi", "game.3ds", "half.cia", "project/"] {
+            assert!(needs(name), "{name}");
+        }
+        let free = [
+            "plain.cia",
+            "marked.cia",
+            "plain.cxi",
+            "plain.3ds",
+            "plain project/",
+            "notes.txt",
+            "sub/",
+        ];
+        for name in free {
+            assert!(!needs(name), "{name}");
+        }
     }
 
     #[test]

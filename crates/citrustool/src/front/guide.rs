@@ -267,8 +267,8 @@ pub fn start_steps() -> [Step; 3] {
         },
         Step {
             title: "What you need",
-            body: "Encrypted games need your console's keys once. Setup shows where to get them \
-                   and puts them in place."
+            body: "Decrypted games need no keys. Encrypted ones need your console's keys once: \
+                   Keys and seeds in the CitrusTool menu shows where to get them."
                 .into(),
         },
     ]
@@ -315,7 +315,9 @@ pub fn setup_sections(
                 None => format!("Missing: no key file at {file}"),
             }),
             lines: vec![
-                "Needed to unpack encrypted games and apps (most dumps from a console).".into(),
+                "Needed to unpack encrypted games and apps (most dumps from a console). Decrypted \
+                 ones need no keys."
+                    .into(),
                 "Get them from your own 3DS: put tools/gm9/CitrusToolDump.lua into \
                  0:/gm9/luascripts/ on the SD card, run it in GodMode9 (HOME menu > Lua scripts…), \
                  then copy 0:/gm9/out/citrustool-… to this computer."

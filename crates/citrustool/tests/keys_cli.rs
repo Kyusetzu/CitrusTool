@@ -369,13 +369,20 @@ fn dump_with_invalid_firm_titles(dir: &std::path::Path) {
 fn derive_reports_missing_dump_files() {
     let config = tempfile::tempdir().unwrap();
     let dump = tempfile::tempdir().unwrap();
-    citrustool(config.path())
-        .args(["keys", "derive"])
-        .arg(dump.path())
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("the dump folder has no"));
-    assert!(!config.path().join("keys.txt").exists());
+    let derive_says = |text: &'static str| {
+        citrustool(config.path())
+            .args(["keys", "derive"])
+            .arg(dump.path())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(text));
+        assert!(!config.path().join("keys.txt").exists());
+    };
+    // the folder of a game rather than a dump
+    std::fs::write(dump.path().join("Some Game.3ds"), b"NCSD").unwrap();
+    derive_says("this folder is not a console dump");
+    std::fs::write(dump.path().join("boot9.bin"), vec![0u8; 0x10000]).unwrap();
+    derive_says("the dump folder has no firm_20000002_*.app");
 }
 
 #[test]

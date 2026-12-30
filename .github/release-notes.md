@@ -20,5 +20,6 @@ Every download holds the GUI (`citrustool-gui`) and the command line tool (`citr
 - **AppImage:** make it executable (`chmod +x`). `./CitrusTool-….AppImage cli <args>` runs the
   command line tool.
 
-CitrusTool needs keys from your own console or emulator: see
+Decrypted titles open without keys. For encrypted ones CitrusTool needs the keys of your own console
+or emulator: see
 [docs/keys.md](https://github.com/Kyusetzu/CitrusTool/blob/main/docs/keys.md).
