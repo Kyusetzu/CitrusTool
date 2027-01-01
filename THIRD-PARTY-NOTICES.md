@@ -44,7 +44,9 @@ CIA carries. It holds public keys only and is used to check signatures.
 
 The GUI embeds Roboto Flex (SIL Open Font License 1.1, `crates/citrustool-gui/assets/fonts/OFL-RobotoFlex.txt`)
 and Material Symbols (Apache License 2.0, `crates/citrustool-gui/assets/fonts/LICENSE-MaterialSymbols.txt`),
-both subset; sources in `crates/citrustool-gui/assets/fonts/SOURCES.md`.
+both subset; sources in `crates/citrustool-gui/assets/fonts/SOURCES.md`. Two crates bring fonts of
+their own: egui (Hack, Noto Emoji, Ubuntu Light, emoji-icon-font) and, on Linux, sctk-adwaita
+(Cantarell, SIL Open Font License 1.1).
 
 ## Rust crates
 

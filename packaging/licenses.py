@@ -16,6 +16,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAMS = ("citrustool", "citrustool-gui")
+# fonts a crate builds in without their licence, by the crate's name: the text in licenses/
+FONTS = {"sctk-adwaita": "OFL-Cantarell"}
+# crates known to ship a text of the GPL family, and why that is so
+COPYLEFT = {
+    "wayland-protocols-plasma": "some of its interface descriptions, such as blur.xml, are "
+    "LGPL-2.1-or-later; their source is in the crate",
+}
+GPL_TITLE = re.compile(r"^\s*GNU (LESSER |AFFERO |LIBRARY )?GENERAL PUBLIC LICENSE", re.MULTILINE)
 LICENCE_FILE = re.compile(r"(un)?licen[sc]e|copying|copyright|notice|ofl|ufl", re.IGNORECASE)
 
 MIT = """MIT License
@@ -82,7 +90,18 @@ def texts_of(crate):
         if LICENCE_FILE.match(path.name) or font_text:
             found.add(path.resolve())
     # an offered GPL is not the one taken
-    return [read(p) for p in sorted(found) if "gpl" not in p.name.lower()]
+    texts = [read(p) for p in sorted(found) if "gpl" not in p.name.lower()]
+    name = crate["name"]
+    if any(GPL_TITLE.search(text) for text in texts) and name not in COPYLEFT:
+        sys.exit(f"{name} ships a licence of the GPL family: see what it is for, and add it to COPYLEFT")
+    for font in [p for kind in ("*.ttf", "*.otf", "*.ttc") for p in folder.rglob(kind)]:
+        if {"tests", "examples", "benches"} & set(font.relative_to(folder).parts):
+            continue
+        if not any(font.parent.glob("*.txt")) and name not in FONTS:
+            sys.exit(f"{name} holds {font.name} without its licence: add that to FONTS")
+    if name in FONTS:
+        texts.append(read(ROOT / f"packaging/licenses/{FONTS[name]}.txt"))
+    return texts
 
 
 def standard(crate):
@@ -116,8 +135,11 @@ def main():
     # one entry for each text, with everything under it
     users = {}
     for crate in crates:
-        label = f"{crate['name']} {crate['version']} ({crate['license'] or 'see below'})"
+        name = f"{crate['name']} {crate['version']} ({crate['license'] or 'see below'})"
         for text in dict.fromkeys(texts_of(crate) or standard(crate)):
+            label = name
+            if GPL_TITLE.search(text):
+                label += f": {COPYLEFT[crate['name']]}"
             key = " ".join(text.split())
             users.setdefault(key, (text, []))[1].append(label)
     fonts = ROOT / "crates/citrustool-gui/assets/fonts"
@@ -142,7 +164,8 @@ def main():
     rule = "=" * 80
     for text, labels in sorted(users.values(), key=lambda u: (-len(u[1]), u[1][0].lower())):
         lines += [rule, *sorted(labels, key=str.lower), rule, "", text]
-    Path(out).write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    with open(out, "w", encoding="utf-8", newline="\n") as file:
+        file.write("\n".join(lines))
     print(f"{len(crates)} crates, {len(users)} texts: {out}")
 
 

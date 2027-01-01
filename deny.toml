@@ -19,7 +19,9 @@ ignore = [
 ]
 
 [licenses]
-# all may go into a program under MIT or Apache-2.0; MPL-2.0 asks for its own files' source only
+# all may go into a program under MIT or Apache-2.0; MPL-2.0 asks for its own files' source only.
+# What a crate holds beyond the licence it names (a font, an LGPL interface description) is in
+# FONTS and COPYLEFT of packaging/licenses.py
 allow = [
     "0BSD",
     "Apache-2.0",
