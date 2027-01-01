@@ -72,9 +72,9 @@ enum Command {
         /// Encrypt a changed project like the original (needs the keys)
         #[arg(long)]
         keep_crypto: bool,
-        /// What to build: the project's own kind, or (for a CCI or NCCH project) an installable CIA
-        #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
-        as_kind: BuildAs,
+        /// What to build. Without it: a CIA when FILE ends in .cia, else the project's own kind
+        #[arg(long = "as", value_enum, value_name = "KIND")]
+        as_kind: Option<BuildAs>,
         /// Write a CCI's data after the last partition (cci-tail.bin) as blank fill instead
         #[arg(long)]
         drop_cci_tail: bool,
@@ -2193,8 +2193,9 @@ fn main() -> ExitCode {
                 no_verify,
                 no_crypto,
                 keep_crypto,
-                as_cia: as_kind == BuildAs::Cia,
-                as_cci: as_kind == BuildAs::Cci,
+                as_cia: as_kind == Some(BuildAs::Cia),
+                as_cci: as_kind == Some(BuildAs::Cci),
+                by_name: as_kind.is_none(),
                 drop_cci_tail,
             },
         ),

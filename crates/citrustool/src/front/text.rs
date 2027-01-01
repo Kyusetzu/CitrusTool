@@ -153,6 +153,7 @@ mod tests {
                 keep_crypto: false,
                 as_cia: false,
                 as_cci: false,
+                by_name: false,
                 drop_cci_tail: false,
             },
             &citrus_core::output::Cancel::default(),
