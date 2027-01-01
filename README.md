@@ -24,8 +24,10 @@ It comes as two programs that share one core:
 Ready-made builds for Linux, Windows and macOS (Apple Silicon and Intel) are on the
 [Releases](https://github.com/Kyusetzu/CitrusTool/releases) page: an installer for each system
 (Windows setup, macOS disk image, Debian package and AppImage for Linux) and a plain archive.
-Each holds the GUI (`citrustool-gui`) and the command line tool (`citrustool`). To build it
-yourself instead:
+Each holds the GUI (`citrustool-gui`) and the command line tool (`citrustool`). What to do on each
+system: [docs/install.md](docs/install.md).
+
+To build it yourself instead:
 
 You need Rust 1.95 or newer ([rustup.rs](https://rustup.rs)). From this folder:
 
@@ -35,7 +37,8 @@ scripts/install.sh
 
 That installs both programs to `~/.cargo/bin` and, on Linux, adds CitrusTool to the
 application menu. `scripts/install.sh gui` installs only the GUI; `scripts/uninstall.sh` removes
-everything again. Details, other systems and building by hand: [docs/install.md](docs/install.md).
+everything again. Other systems and building by hand:
+[docs/install.md](docs/install.md#building-it-yourself).
 
 ## The three steps
 
@@ -62,7 +65,7 @@ On the command line the same steps are:
 citrustool keys derive <dump-folder>
 citrustool extract game.cia -o "Game v1.0.0"
 citrustool build "Game v1.0.0" -o game-modified.cia          # unencrypted, for the emulator
-citrustool build "Game v1.0.0" -o game.cia --keep-crypto      # for a console
+citrustool build "Game v1.0.0" -o game.cia --keep-crypto      # for a console, encrypted as it was
 citrustool layeredfs "Game v1.0.0" --to azahar                # the changes as a mod
 citrustool send game-modified.cia --fbi 192.168.1.30          # install on the 3DS
 ```
@@ -74,8 +77,11 @@ game patching) and `export-elf`.
 
 Double-click a project in the GUI to see its files, each tagged by what it holds. One click shows a
 file, a double-click opens its expert window. `citrustool files <project>` prints the same list.
-Each tool keeps the original of a file it changes, so `restore` always brings it back, and on the
-command line previews what it would do until you add `--apply`.
+Each tool keeps the original of a file before it changes it, and `restore` brings that back. What
+another program changed in the project folder is not kept; `citrustool files <project> --changed`
+lists every file that differs from the title. On the command line, commands that take `--apply` only
+say what they would do until you add it. These write at once: `text set`, `audio replace`,
+`archive replace`, `archive build` (unless you add `--dry-run`) and every `restore`.
 
 | Tool | Reads and changes | On the command line |
 |---|---|---|
@@ -120,7 +126,7 @@ the game, the file and what you want to do with it.
 | `crates/citrus-core` | Formats, crypto, reading, extracting and building |
 | `crates/citrustool` | The CLI and the front-end logic it shares with the GUI |
 | `crates/citrustool-gui` | The desktop front end |
-| `crates/citrustool-text`, `-texture`, `-audio`, `-model` | The tools for what is inside a title |
+| `crates/citrustool-text`, `-texture`, `-audio`, `-video`, `-model` | The tools for what is inside a title |
 | `crates/citrustool-archive`, `-h3d` | Archive containers and codecs; the BCH (H3D) reader and writer |
 | `docs/install.md` | Installation |
 | `docs/formats.md` | File compatibility: what CitrusTool reads, exports and puts back |
@@ -128,7 +134,7 @@ the game, the file and what you want to do with it.
 | `docs/screenshots/` | Screenshots of the GUI, light and dark |
 | `scripts/` | Install and uninstall scripts |
 | `assets/logo/` | The logo: `citrustool.svg` follows the viewer's theme; `-light` (for light themes) and `-dark` are fixed, with 256 px PNGs for the window icon |
-| `packaging/linux/` | Desktop entry for the GUI |
+| `packaging/` | What the release builds its packages from, and the scripts that collect the licences |
 | `tools/gm9/` | The GodMode9 script that dumps the console files for the keys |
 
 ## Tests

@@ -5,8 +5,9 @@ content, not by their name, so a file with an unusual extension still opens if i
 `citrustool files <project>` (or the file view in the GUI) tags every file of an unpacked title
 with what it is.
 
-Every change keeps the original next to the project: `restore` (or **Restore original** in the
-GUI) always brings a file back byte for byte. Unchanged files are written back byte for byte too.
+Every change made with CitrusTool keeps the original in the project: `restore` (or **Restore
+original** in the GUI) brings the file back byte for byte. A file that another program changed in the
+project folder has no such original. Unchanged files are written back byte for byte.
 
 Columns:
 
@@ -39,7 +40,8 @@ A file type you need is missing? [Ask for it](#asking-for-a-file-type).
 ## Archives and compression
 
 Archives open like folders, nested up to 8 levels deep. A changed entry is written back into its
-archive, packed again with the codec it came with.
+archive, packed again with the codec it came with. Unpacked to a folder, an entry whose name Windows
+cannot hold (a closing dot, `?`, `:`, …) has those letters as `%2E` and the like, and goes back by it.
 
 | Format | Typical games | Read | Put back |
 |---|---|---|---|
@@ -124,7 +126,9 @@ CitrusTool itself.
 | GF motions | Pokémon Sun, Moon, Ultra Sun and Ultra Moon, beside the GF models | Skeletal, material (colours, moving textures) and visibility animations played on the models they lie beside | With the model, as CGFX | |
 | Shaders, emitters | `.bcsdr`, effect files | Names and settings | | |
 
-Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders.
+Not yet written back: skinned meshes in BCH 0x08 and 0x04, shaders, and the meshes of many Pokémon
+battle models in X, Y, Omega Ruby and Alpha Sapphire, which hold a value CitrusTool does not read
+yet. Such a model is refused with the reason before anything is written.
 
 ## Everything else
 
