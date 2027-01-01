@@ -189,6 +189,13 @@ fn room(cap: u64, held: u64) -> u64 {
     cap.saturating_sub(held).min(MAX_MEMBER)
 }
 
+/// Whether `name` ends like a members folder, in any letters.
+fn ends_as_members(name: &str) -> bool {
+    let at = name.len().wrapping_sub(MEMBERS.len());
+    name.get(at..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(MEMBERS))
+}
+
 /// Refuses member names that cannot be files of a folder made here and read back the same: a
 /// path that leaves the folder or is not plain (`..`, `.`, an empty part, a backslash, a part
 /// starting with `.`, which a build skips), one that ends like a members folder, one named
@@ -202,7 +209,7 @@ fn check_names(members: &[Member], at: &str) -> Result<()> {
             || name.starts_with('/')
             || name
                 .split('/')
-                .any(|c| c.is_empty() || c.starts_with('.') || c.ends_with(MEMBERS));
+                .any(|c| c.is_empty() || c.starts_with('.') || ends_as_members(c));
         if bad {
             bail!("{at}: the member {name:?} cannot be written to a folder");
         }
@@ -239,6 +246,15 @@ impl Names {
             segments: HashMap::new(),
             alike: HashMap::new(),
         };
+        // a folder that other members need takes its name from a file as well
+        let mut folders = HashSet::new();
+        for m in members {
+            let name = on_disk(&m.segment).to_lowercase();
+            folders.extend(
+                name.match_indices('/')
+                    .map(|(at, _)| name[..at].to_string()),
+            );
+        }
         let mut taken = HashSet::new();
         for m in members {
             let segment = &m.segment;
@@ -248,7 +264,11 @@ impl Names {
             let at = name.rfind('/').map_or(0, |i| i + 1);
             let (folder, own) = (name[..at].to_string(), name[at..].to_string());
             let mut spelled = 0;
-            while !taken.insert(name.to_lowercase()) && spelled < own.chars().count() {
+            let free = |name: &str, taken: &mut HashSet<String>| {
+                let name = name.to_lowercase();
+                !folders.contains(&name) && taken.insert(name)
+            };
+            while !free(&name, &mut taken) && spelled < own.chars().count() {
                 spelled += 1;
                 let start: String = own.chars().take(spelled).map(escaped).collect();
                 let rest: String = own.chars().skip(spelled).collect();
@@ -1121,6 +1141,25 @@ mod tests {
         assert_eq!(members::read(root, "s.sarc::pack.::x.").unwrap(), b"INNER");
         assert_eq!(members::read(root, "s.sarc::Same.bin").unwrap(), b"two");
         assert_eq!(all(false).changes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_and_a_folder_of_one_name_in_other_letters_stay_apart() {
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(
+            false,
+            4,
+            &[("A", b"one"), ("a/b", b"two"), ("a/C/d", b"three")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.sarc"), &sarc).unwrap();
+        let names = Names::new(&Level::open(dir.path(), "s.sarc").unwrap().shown().0);
+        assert_eq!(names.of("A"), "%41");
+        assert_eq!((names.of("a/b"), names.of("a/C/d")), ("a/b", "a/C/d"));
+        assert_eq!(names.segment("%41"), Some("A"));
+        // as 0.0.1 wrote it on Linux
+        assert_eq!(names.segment("A"), Some("A"));
+        assert!(ends_as_members("p.Members") && !ends_as_members("members"));
     }
 
     #[test]
