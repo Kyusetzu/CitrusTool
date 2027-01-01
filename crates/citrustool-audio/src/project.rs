@@ -759,7 +759,13 @@ impl AudioProject {
     fn garc_member(&self, base: &Path, path: &str) -> Result<(Holder, Vec<u8>), AudioError> {
         self.garc_paths(path)?;
         let bytes = members::read(base, path)?;
-        let holder = member_holder(&bytes).ok_or_else(|| AudioError::NotAudio(path.to_string()))?;
+        let holder = member_holder(&bytes).ok_or_else(|| match acb::is_acb(&bytes) {
+            true => AudioError::Audio(format!(
+                "{path} is a cue sheet without sounds of its own: it names those of a wave bank \
+                 beside it"
+            )),
+            false => AudioError::NotAudio(path.to_string()),
+        })?;
         Ok((holder, bytes))
     }
 
@@ -2632,6 +2638,15 @@ mod track_tests {
         let now = p.items(&at).unwrap();
         assert_eq!(now[0].samples, 6000);
         assert!(now[1].looping.is_some() && now[1].samples != 6000);
+    }
+
+    #[test]
+    fn a_sheet_that_only_names_a_bank_says_so() {
+        let dir = cri_project();
+        let p = AudioProject::open(dir.path()).unwrap();
+        // the second member streams the bank after it
+        let err = p.items(&format!("{CPK}::1")).unwrap_err().to_string();
+        assert!(err.contains("names those of a wave bank"), "{err}");
     }
 
     #[test]
