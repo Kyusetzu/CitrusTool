@@ -306,6 +306,29 @@ fn many_romfs_files_build_under_a_low_open_file_limit() {
 }
 
 #[test]
+fn a_project_where_a_title_belongs_is_told_apart() {
+    let keys = dummy_keys();
+    let setup = setup_from(CiaSpec::sample_with_romfs(&keys, false));
+    for command in ["verify", "info"] {
+        citrustool(setup.dir.path())
+            .arg(command)
+            .arg(&setup.project)
+            .assert()
+            .code(1)
+            .stderr(
+                predicate::str::contains("is an unpacked project, not a title")
+                    .and(predicate::str::contains("citrustool files --changed")),
+            );
+    }
+    citrustool(setup.dir.path())
+        .arg("verify")
+        .arg(setup.dir.path())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is a folder, not a title"));
+}
+
+#[test]
 fn dlc_cia_as_cci_is_refused() {
     let keys = dummy_keys();
     let mut spec = CiaSpec::sample(&keys);

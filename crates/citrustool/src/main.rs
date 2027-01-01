@@ -48,7 +48,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Build an unchanged project back into its CIA file, bit for bit
+    /// Build a project into a CIA, a game card image (.3ds) or an NCCH; an unchanged one bit for bit
     Build {
         /// The project folder made by `extract`
         #[arg(value_name = "PROJECT")]
@@ -156,7 +156,7 @@ enum Command {
     },
     /// Export the game code as an ARM ELF for Ghidra
     ExportElf {
-        /// A project folder, a CXI or a CIA
+        /// A project folder, a CXI, a CIA or a code module (.cro)
         #[arg(value_name = "INPUT")]
         input: PathBuf,
         /// The ELF file to write
@@ -206,9 +206,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Check the structure, every hash and every signature of a title or project
+    /// Check the structure, every hash and every signature of a title
     Verify {
-        /// The file or project to check
+        /// The title, or another file `info` knows
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Key file to read instead of the default one in the config directory
@@ -224,8 +224,8 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
-    /// Files inside a container (GARC, pack, SARC, NARC, DARC, OBT, BG4): list, extract, replace,
-    /// build back
+    /// Files inside a container (GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, model and
+    /// 2D packs, LZ chains): list, extract, replace, build back, restore
     #[command(subcommand)]
     Archive(ArchiveCommand),
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
@@ -332,6 +332,15 @@ enum ArchiveCommand {
         /// The project FILE lies in
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+    },
+    /// Put a project's container back as unpacked, or one member of it
+    Restore {
+        /// The container's path inside the project; a member as FILE::0012
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: PathBuf,
     },
 }
 
@@ -1848,6 +1857,7 @@ fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
             output.as_deref(),
             in_place,
         ),
+        ArchiveCommand::Restore { file, project } => a::run_restore(&project, &file),
     }
 }
 
@@ -2127,7 +2137,9 @@ fn saves(command: &Command) -> bool {
         Command::Archive(c) => {
             matches!(
                 c,
-                ArchiveCommand::Replace { .. } | ArchiveCommand::Build { .. }
+                ArchiveCommand::Replace { .. }
+                    | ArchiveCommand::Build { .. }
+                    | ArchiveCommand::Restore { .. }
             )
         }
         Command::Audio(c) => matches!(

@@ -49,6 +49,20 @@ fn restore_archive(project: &Path, file: &str) -> anyhow::Result<bool> {
     Ok(citrustool_archive::members::restore_archive(project, file)?)
 }
 
+/// Puts the container `file` of a project back whole, or the member an address names, and says what
+/// that did.
+pub fn restore_archive_said(project: &Path, file: &str) -> anyhow::Result<String> {
+    if file.contains("::") {
+        let beside = citrustool_model::project::goes_back_with(project, file);
+        let restored = citrustool_archive::members::restore_with(project, file, &beside)?;
+        return Ok(super::restore_line(project, file, restored, None));
+    }
+    if !project.join(file).is_file() {
+        anyhow::bail!("{file} is no file of this project");
+    }
+    restore_through(project, file, GARC_MEMBERS)
+}
+
 /// The tools that keep an original of `file`, the one whose original is the newest first.
 fn owners(project: &Path, file: &str) -> Vec<&'static str> {
     let mut found: Vec<_> = tools()

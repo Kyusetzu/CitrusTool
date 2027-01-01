@@ -24,6 +24,16 @@ fn open_source(path: &Path) -> Result<FileSource> {
 /// The kind of the file at `path` when CitrusTool supports it; otherwise an error naming what
 /// the file is. Called before the keys are loaded, so a wrong file gets no key notes.
 pub(crate) fn supported_kind(path: &Path) -> Result<FileKind> {
+    if path.join(citrus_core::project::MANIFEST).is_file() {
+        bail!(
+            "{} is an unpacked project, not a title: `citrustool files --changed` lists what is \
+             changed in it, and `citrustool build` checks what it builds",
+            path.display()
+        );
+    }
+    if path.is_dir() {
+        bail!("{} is a folder, not a title", path.display());
+    }
     match detect(&open_source(path)?)? {
         Some(kind @ (FileKind::Cro | FileKind::Smdh)) => {
             bail!("{}: {kind} files are not supported yet", path.display())

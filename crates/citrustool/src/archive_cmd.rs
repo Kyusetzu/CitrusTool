@@ -612,6 +612,10 @@ fn replace_inner(
     };
     let text = match (changed, destination) {
         (true, Some(to)) => format!("Replaced {address}, wrote {}\n", to.display()),
+        (true, None) if target.loose.is_none() => format!(
+            "Replaced {address} in {}. `citrustool archive restore` brings it back\n",
+            target.path
+        ),
         (true, None) => format!("Replaced {address} in {}\n", target.path),
         (false, Some(_)) if in_place => {
             format!("{address} holds these bytes already, nothing changed\n")
@@ -682,6 +686,8 @@ fn build_inner(
         target.finish(destination.clone(), report.written > 0)?;
         if let Some(to) = destination {
             out.push_str(&format!("Wrote {}\n", to.display()));
+        } else if target.loose.is_none() && report.written > 0 {
+            out.push_str("`citrustool archive restore` brings the archive back.\n");
         }
     }
     for name in &report.changes {
@@ -732,6 +738,12 @@ pub fn run_build(
 ) -> Result<()> {
     let target = Target::open(file, project, output)?;
     print(build_archive(&target, dir, !dry_run, output, in_place)?)
+}
+
+/// Puts a container of a project, or a member of one, back as unpacked.
+pub fn run_restore(project: &Path, file: &str) -> Result<()> {
+    let file = file.trim_start_matches("./");
+    print(crate::front::undo::restore_archive_said(project, file)?)
 }
 
 #[cfg(test)]
