@@ -1,11 +1,31 @@
 //! Front-end logic without a toolkit, used by the GUI: actions on a worker thread,
 //! the folder listing with title detection, and the extract and build requests.
 
+/// Whether the whole file `file` of the project differs from the one unpacked. (Of an entry in an
+/// archive only the archive could be asked, where other entries may be changed.)
+pub fn still_changed(root: &std::path::Path, file: &str) -> bool {
+    !file.contains("::") && citrus_core::project::is_as_unpacked(root, file) == Some(false)
+}
+
 /// What a restore says, the same for all the tools. `also` names another tool that changed the file
-/// too: each keeps the file as it found it, so this is not the file as unpacked any more.
-pub fn restore_line(file: &str, restored: bool, also: Option<&str>) -> String {
+/// too: each keeps the file as it found it, so this is not the file as unpacked any more. Nor is
+/// it one that another program changed before.
+pub fn restore_line(
+    root: &std::path::Path,
+    file: &str,
+    restored: bool,
+    also: Option<&str>,
+) -> String {
     match (restored, also) {
+        (false, None) if still_changed(root, file) => format!(
+            "{file} was changed by another program, which left no original: unpack the title \
+             again to get it back\n"
+        ),
         (false, _) => format!("{file} is as unpacked already\n"),
+        (true, None) if still_changed(root, file) => format!(
+            "restored {file} as it was before CitrusTool first changed it. Another program had \
+             changed it by then: unpack the title again for the file as unpacked\n"
+        ),
         (true, None) => format!("restored {file} as unpacked\n"),
         (true, Some(tool)) => format!(
             "restored {file} as it was before this tool's first change. {} changed it too and \
@@ -61,7 +81,7 @@ pub fn restore_said_by<E>(
                 "restored {file} as unpacked from the original {} kept: its changes are undone too\n",
                 undo::display_name(tool)
             ),
-            None => restore_line(file, restored, also),
+            None => restore_line(root, file, restored, also),
         },
     )
 }

@@ -537,7 +537,10 @@ pub fn restore_text(
                 save_summary(&report)
             ))
         }
-        None => Ok(restore_line(&path, project.restore_file(&path)?, None)),
+        None => {
+            let restored = project.restore_file(&path)?;
+            Ok(restore_line(dir, &path, restored, None))
+        }
     }
 }
 

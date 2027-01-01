@@ -567,6 +567,33 @@ pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
     Ok(text)
 }
 
+/// Whether the file `rel` of the project at `root` is as it was unpacked, by the hash the project
+/// keeps of it. None for a file the title did not have, or where that cannot be told.
+pub fn is_as_unpacked(root: &Path, rel: &str) -> Option<bool> {
+    let manifest = Manifest::from_toml(&read_manifest_text(root).ok()?).ok()?;
+    let content = (manifest.content.iter()).find(|c| {
+        rel.strip_prefix(&c.folder)
+            .is_some_and(|r| r.starts_with('/'))
+    })?;
+    let ncch = &content.ncch;
+    let romfs = format!("{}/romfs/", content.folder);
+    let sha256 = match rel.strip_prefix(&romfs) {
+        Some(path) => {
+            let index = inside(root, &ncch.romfs.as_ref()?.index.file).ok()?;
+            let index = RomFsIndex::from_toml(&fs::read_to_string(index).ok()?).ok()?;
+            index.files.into_iter().find(|f| f.path == path)?.sha256
+        }
+        None => {
+            let parts = [&ncch.exheader, &ncch.logo, &ncch.plain];
+            let exefs = ncch.exefs.iter().flat_map(|e| &e.files).map(|f| &f.file);
+            let mut all = parts.into_iter().flatten().chain(exefs);
+            all.find(|b| b.file == rel)?.sha256.clone()
+        }
+    };
+    let now = file_hash(&mut Seen::new(), root, rel, &Cancel::default()).ok()?;
+    Some(now == sha256)
+}
+
 /// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
 /// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
 /// `.*.swo`), and what CitrusTool's own writing leaves when it is cut off midway: the rewrite of an
@@ -1309,6 +1336,27 @@ mod tests {
                 "patches/.DS_Store",
             ]
         );
+    }
+
+    #[test]
+    fn a_single_file_tells_whether_it_is_as_unpacked() {
+        let (_dir, root) = extracted();
+        let files = [
+            "0000/romfs/a.txt",
+            "0000/exefs/icon.bin",
+            "0000/exheader.bin",
+        ];
+        for file in files {
+            assert_eq!(is_as_unpacked(&root, file), Some(true), "{file}");
+            let mut bytes = std::fs::read(root.join(file)).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(root.join(file), bytes).unwrap();
+            assert_eq!(is_as_unpacked(&root, file), Some(false), "{file}");
+        }
+        std::fs::write(root.join("0000/romfs/new.bin"), b"new").unwrap();
+        for file in ["0000/romfs/new.bin", "0000/romfs/none.bin", "a.txt", "../x"] {
+            assert_eq!(is_as_unpacked(&root, file), None, "{file}");
+        }
     }
 
     #[test]

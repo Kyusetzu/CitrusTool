@@ -89,7 +89,7 @@ fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<Str
         GARC_MEMBERS => {
             let restored = restore_archive(project, file)?;
             let also = other_original(project, file, tool);
-            Ok(super::restore_line(file, restored, also))
+            Ok(super::restore_line(project, file, restored, also))
         }
         _ => super::hex::restore_said(project, file),
     }
@@ -99,6 +99,11 @@ fn restore_through(project: &Path, file: &str, tool: &str) -> anyhow::Result<Str
 /// last. The line is what the tools' restores print, naming the tools when there were several.
 pub fn undo_change(project: &Path, file: &str) -> Result<String, String> {
     let owners = owners(project, file);
+    if owners.is_empty() && super::still_changed(project, file) {
+        return Err(super::restore_line(project, file, false, None)
+            .trim_end()
+            .to_string());
+    }
     if owners.is_empty() {
         return Err(format!(
             "{file} has no original to put back: it is as unpacked"
@@ -506,7 +511,7 @@ mod tests {
     fn archive_editing_is_named_as_one() {
         assert_eq!(display_name(GARC_MEMBERS), "archive editing");
         assert_eq!(display_name("the hex editor"), "the hex editor");
-        let line = crate::front::restore_line("f", true, Some(GARC_MEMBERS));
+        let line = crate::front::restore_line(Path::new("x"), "f", true, Some(GARC_MEMBERS));
         assert!(
             line.contains("Archive editing changed it too and keeps its own original"),
             "{line}"
