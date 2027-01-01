@@ -187,7 +187,8 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
         let why = format!("the file is larger than {} MiB", MAX_CSV >> 20);
         return Err(TextError::format("CSV", why));
     }
-    let mut records = Records::new(&text, separator(&text));
+    let separator = separator(&text);
+    let mut records = Records::new(&text, separator);
     let (_, header) = records
         .next()
         .ok_or_else(|| TextError::format("CSV", "the file is empty"))??;
@@ -227,6 +228,17 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
             continue;
         }
         let field = |k: usize| fields.get(column[k]).map(String::as_str).unwrap_or("");
+        // a quote nobody closed where it belongs takes the rows after it into its cell
+        let a_row = |line: &str| {
+            let path = line.split(separator).next().unwrap_or("");
+            path.contains('/') && entries.iter().any(|e| e.path == path)
+        };
+        if fields.iter().any(|f| f.lines().skip(1).any(a_row)) {
+            return Err(TextError::format(
+                "CSV",
+                format!("a cell in line {line} holds whole rows of the table: a quote is missing"),
+            ));
+        }
         // the project-relative path as exported, or the RomFS path
         let path = resolve(&entries, &mut found, field(0));
         let mut fail = |what: String, bad: &mut BTreeSet<String>, loaded: bool| {
@@ -417,6 +429,18 @@ impl<'a> Records<'a> {
             line: 1,
         }
     }
+
+    /// Quotes that are text in the row from line `start`, written without the quotes of a CSV
+    /// around them: read on, they would swallow what comes after.
+    fn misquoted(&self, start: usize) -> TextError {
+        TextError::format(
+            "CSV",
+            format!(
+                "the quotes in the row from line {start} are not written as in a CSV: save the \
+                 table as CSV, with its text cells in quotes"
+            ),
+        )
+    }
 }
 
 impl Iterator for Records<'_> {
@@ -435,7 +459,13 @@ impl Iterator for Records<'_> {
                         self.chars.next();
                         field.push('"');
                     }
-                    '"' => quoted = false,
+                    '"' => {
+                        quoted = false;
+                        let next = self.chars.peek();
+                        if next.is_some_and(|&c| c != self.separator && c != '\r' && c != '\n') {
+                            return Some(Err(self.misquoted(start)));
+                        }
+                    }
                     // a line break in a field is \n, whatever the editor saved
                     '\r' => {
                         if self.chars.peek() != Some(&'\n') {
@@ -453,7 +483,13 @@ impl Iterator for Records<'_> {
             }
             match c {
                 '"' if field.is_empty() => quoted = true,
-                c if c == self.separator => fields.push(std::mem::take(&mut field)),
+                c if c == self.separator => {
+                    // a cell of a message holds no tab: these are cells and rows of the file
+                    if self.separator == '\t' && field.contains('\t') && field.contains('\n') {
+                        return Some(Err(self.misquoted(start)));
+                    }
+                    fields.push(std::mem::take(&mut field));
+                }
                 '\r' if self.chars.peek() == Some(&'\n') => {}
                 '\n' => {
                     fields.push(field);
