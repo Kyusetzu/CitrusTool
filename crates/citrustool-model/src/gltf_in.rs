@@ -529,6 +529,23 @@ mod tests {
     use crate::render::Textures;
     use crate::testing;
 
+    #[test]
+    fn a_file_nested_without_end_is_refused() {
+        // far deeper than any stack
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            let json = [open.repeat(2_000_000), close.repeat(2_000_000)].concat();
+            let err = parse(json.as_bytes(), &[]).unwrap_err().to_string();
+            assert!(err.contains("recursion limit"), "{err}");
+            // also where it is only an extra inside a file that is right otherwise
+            let deep = format!(
+                "{{\"asset\":{{\"version\":\"2.0\"}},\"extras\":{}1{}}}",
+                open.repeat(200),
+                close.repeat(200)
+            );
+            assert!(parse(deep.as_bytes(), &[]).is_err());
+        }
+    }
+
     fn exported(format: Format) -> Vec<crate::export::Output> {
         let model = cgfx::models(&testing::cgfx_model()).unwrap().remove(0);
         let options = Options {
