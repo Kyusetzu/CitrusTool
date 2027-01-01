@@ -247,13 +247,19 @@ fn layeredfs_text(
                 return Err(err.into());
             }
             let (mut sink, place) = reach(title_id)?;
-            return match take_back(sink.as_mut(), &who(title_id), cancel) {
-                Ok(0) => Err(err.into()),
-                Ok(files) => Ok(format!(
-                    "removed the mod sent before ({}) from {place}: {err}\n\
-                     Restart the game to play it without the mod.\n",
-                    crate::deliver::files_text(files)
-                )),
+            return match take_back(sink.as_mut(), &who(title_id), replace, cancel) {
+                Ok(None) => Err(err.into()),
+                Ok(Some(done)) => {
+                    let mut text = format!(
+                        "removed the mod sent before ({}) from {place}: {err}\n",
+                        crate::deliver::files_text(done.removed)
+                    );
+                    for path in &done.left {
+                        text += &format!("left in place, as it was changed there since: {path}\n");
+                    }
+                    Ok(text + "Restart the game to play it without the mod.\n")
+                }
+                Err(MirrorError::NeedsConfirmation(text)) => Err(NeedsConfirmation(text).into()),
                 Err(MirrorError::Cancelled) => Err(BuildError::Cancelled.into()),
                 Err(err) => Err(anyhow::anyhow!("{err}")),
             };
