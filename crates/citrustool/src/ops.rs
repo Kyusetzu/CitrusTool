@@ -190,20 +190,79 @@ fn layeredfs_text(
     // a request's progress is reused when the user retries
     progress.clear();
     use crate::deliver::ftp::{Ftp, FtpSink};
-    use crate::deliver::mirror::{LocalSink, MirrorError, ModSink, mirror};
+    use crate::deliver::mirror::{LocalSink, MirrorError, ModSink, mirror, take_back};
     use crate::deliver::record::{ModRecord, RecordState};
     use crate::deliver::size_text;
+    use citrus_core::build::BuildError;
     use citrus_core::layeredfs::{export_layeredfs, plan_layeredfs};
     use citrus_core::project::LoadedProject;
 
     let loaded = LoadedProject::load(project, cancel)?;
     crate::build_cmd::note_ignored(&loaded);
-    let plan = plan_layeredfs(&loaded)?;
+    let manifest = project.join(MANIFEST);
+    let next = mod_next_step(target);
+    // the project by its real path, so "../proj" or a link to it is the same project
+    let absolute = std::fs::canonicalize(project)
+        .or_else(|_| std::path::absolute(project))
+        .unwrap_or_else(|_| project.to_path_buf());
+    let who = |title_id: u64| ModRecord {
+        version: 1,
+        project: absolute.display().to_string(),
+        title: crate::front::requests::project_folder_name(&crate::front::listing::project_title(
+            project,
+        )),
+        title_id: format!("{title_id:016X}"),
+        state: RecordState::Complete,
+        files: Vec::new(),
+    };
+    let reach = |title_id: u64| -> Result<(Box<dyn ModSink>, String)> {
+        Ok(match target {
+            ModTarget::Azahar(user) => (
+                Box::new(LocalSink::new(&user.join("load/mods"), title_id)),
+                format!("AzaharPlus ({})", user.display()),
+            ),
+            ModTarget::SdCard(card) => (
+                Box::new(LocalSink::new(&card.join("luma/titles"), title_id)),
+                format!("the SD card at {}", card.display()),
+            ),
+            ModTarget::Ftp(addr) => {
+                let ftp = Ftp::connect(addr, NET_TIMEOUT)?;
+                (
+                    Box::new(FtpSink::new(ftp, "/luma/titles", title_id)?),
+                    format!("the 3DS at {addr}"),
+                )
+            }
+            ModTarget::Folder(_) => unreachable!("a folder is written as a whole"),
+        })
+    };
+    let plan = match plan_layeredfs(&loaded) {
+        Ok(plan) => plan,
+        // every change is undone: a mod sent before would go on changing the game
+        Err(err @ BuildError::NothingForAMod { title_id, .. }) => {
+            if let ModTarget::Folder(output) = target {
+                let old = output.join(format!("luma/titles/{title_id:016X}"));
+                if old.is_dir() {
+                    anyhow::bail!("{err}; an earlier export is still in {}", old.display());
+                }
+                return Err(err.into());
+            }
+            let (mut sink, place) = reach(title_id)?;
+            return match take_back(sink.as_mut(), &who(title_id), cancel) {
+                Ok(0) => Err(err.into()),
+                Ok(files) => Ok(format!(
+                    "removed the mod sent before ({}) from {place}: {err}\n\
+                     Restart the game to play it without the mod.\n",
+                    crate::deliver::files_text(files)
+                )),
+                Err(MirrorError::Cancelled) => Err(BuildError::Cancelled.into()),
+                Err(err) => Err(anyhow::anyhow!("{err}")),
+            };
+        }
+        Err(err) => return Err(err.into()),
+    };
     for line in &plan.not_exported {
         crate::notes::note(format!("not exported: {line}"));
     }
-    let manifest = project.join(MANIFEST);
-    let next = mod_next_step(target);
     if let ModTarget::Folder(output) = target {
         let summary = export_layeredfs(&loaded, &plan, output, &[&manifest], replace, cancel)?;
         return Ok(format!(
@@ -217,38 +276,8 @@ fn layeredfs_text(
     let out = staging.path().join("out");
     let summary = export_layeredfs(&loaded, &plan, &out, &[&manifest], false, cancel)?;
     let staged = out.join(&summary.title_dir);
-    // the project by its real path, so "../proj" or a link to it is the same project
-    let absolute = std::fs::canonicalize(project)
-        .or_else(|_| std::path::absolute(project))
-        .unwrap_or_else(|_| project.to_path_buf());
-    let who = ModRecord {
-        version: 1,
-        project: absolute.display().to_string(),
-        title: crate::front::requests::project_folder_name(&crate::front::listing::project_title(
-            project,
-        )),
-        title_id: format!("{:016X}", plan.title_id),
-        state: RecordState::Complete,
-        files: Vec::new(),
-    };
-    let (mut sink, place): (Box<dyn ModSink>, String) = match target {
-        ModTarget::Azahar(user) => (
-            Box::new(LocalSink::new(&user.join("load/mods"), plan.title_id)),
-            format!("AzaharPlus ({})", user.display()),
-        ),
-        ModTarget::SdCard(card) => (
-            Box::new(LocalSink::new(&card.join("luma/titles"), plan.title_id)),
-            format!("the SD card at {}", card.display()),
-        ),
-        ModTarget::Ftp(addr) => {
-            let ftp = Ftp::connect(addr, NET_TIMEOUT)?;
-            (
-                Box::new(FtpSink::new(ftp, "/luma/titles", plan.title_id)?),
-                format!("the 3DS at {addr}"),
-            )
-        }
-        ModTarget::Folder(_) => unreachable!("handled above"),
-    };
+    let who = who(plan.title_id);
+    let (mut sink, place) = reach(plan.title_id)?;
     let done = match mirror(&staged, sink.as_mut(), &who, replace, progress, cancel) {
         Ok(done) => done,
         Err(MirrorError::NeedsConfirmation(text)) => return Err(NeedsConfirmation(text).into()),

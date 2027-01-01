@@ -861,10 +861,15 @@ fn mod_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
         );
         match &preview {
             Some(Ok(preview)) => {
-                ui.label(format!(
-                    "{} will be sent",
-                    citrustool::deliver::files_text(preview.files)
-                ));
+                let files = citrustool::deliver::files_text(preview.files);
+                let line = match (preview.files, request.destination) {
+                    (0, ModDestination::Folder) => "Nothing to send: no changes.".to_string(),
+                    (0, _) => "No changes: a mod of this project that was sent there before is \
+                               removed."
+                        .to_string(),
+                    _ => format!("{files} will be sent"),
+                };
+                ui.add(egui::Label::new(line).wrap());
                 for line in &preview.not_exported {
                     ui.add(
                         egui::Label::new(
@@ -932,7 +937,17 @@ fn mod_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
         }
         ui.add_space(8.0);
         let ready = idle && blocked.is_none() && confirm.is_none();
-        if main_action(ui, "Send mod", "Send the changes (Ctrl+Enter)", ready) {
+        let nothing = matches!(&preview, Some(Ok(p)) if p.files == 0);
+        let (label, says) = if nothing && request.destination != ModDestination::Folder {
+            (
+                "Remove the mod",
+                "Take the mod sent before away (Ctrl+Enter)",
+            )
+        } else {
+            ("Send mod", "Send the changes (Ctrl+Enter)")
+        };
+        let ready = ready && !(nothing && request.destination == ModDestination::Folder);
+        if main_action(ui, label, says, ready) {
             run = true;
         }
         if let Some(built) = built.filter(|b| b.project == project && b.kind == BuiltKind::Mod) {

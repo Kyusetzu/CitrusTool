@@ -318,6 +318,41 @@ pub fn mirror(
     Ok(summary)
 }
 
+/// Takes the mod that `who`'s project put into `sink` away again: the files its record names, and
+/// the folder when nothing else is in it. How many files went; none when there is no mod of this
+/// project, whatever else is there.
+pub fn take_back(
+    sink: &mut dyn ModSink,
+    who: &ModRecord,
+    cancel: &Cancel,
+) -> Result<usize, MirrorError> {
+    let io_err = |err: io::Error| MirrorError::Io(format!("{}: {err}", sink_label(who)));
+    let record = sink
+        .read(RECORD)
+        .map_err(io_err)?
+        .and_then(|data| ModRecord::parse(&String::from_utf8_lossy(&data)))
+        .filter(|record| record.project == who.project);
+    let Some(mut record) = record else {
+        return Ok(0);
+    };
+    // cut off in between, the folder must not pass for a finished transfer
+    record.state = RecordState::Incomplete;
+    sink.put(RECORD, record.to_toml().as_bytes())
+        .map_err(io_err)?;
+    for file in &record.files {
+        if cancel.is_cancelled() {
+            return Err(MirrorError::Cancelled);
+        }
+        sink.delete(&file.path).map_err(io_err)?;
+    }
+    sink.delete(RECORD).map_err(io_err)?;
+    sink.remove_empty_dirs().map_err(io_err)?;
+    if sink.entries().map_err(io_err)? == 0 {
+        sink.clear().map_err(io_err)?;
+    }
+    Ok(record.files.len())
+}
+
 /// The title a transfer is for, as messages name it.
 fn sink_label(who: &ModRecord) -> String {
     format!("the mod for {}", who.title_id)
@@ -413,6 +448,37 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(a.size, 3);
+    }
+
+    #[test]
+    fn a_mod_is_taken_back_and_nothing_else() {
+        let case = Case::new();
+        let back = |project: &str| {
+            let mut sink = LocalSink::new(&case.parent(), ID);
+            take_back(&mut sink, &case.who(project), &Cancel::default()).unwrap()
+        };
+        assert_eq!(back("/p"), 0, "nothing there yet");
+        case.run("/p", false).unwrap();
+        assert_eq!(back("/other"), 0, "another project's mod stays");
+        assert!(case.title().join("romfs/a.txt").exists());
+        assert_eq!(back("/p"), 3);
+        assert!(!case.title().exists());
+        // what the user put beside it stays, and no record claims it
+        case.run("/p", false).unwrap();
+        fs::write(case.title().join("romfs/own.bin"), b"mine").unwrap();
+        assert_eq!(back("/p"), 3);
+        assert_eq!(files_below(&case.title()).unwrap(), ["romfs/own.bin"]);
+        // one cut off is no finished transfer, and a second try ends it
+        fs::remove_dir_all(case.title()).unwrap();
+        case.run("/p", false).unwrap();
+        let stop = Cancel::default();
+        stop.cancel();
+        let mut sink = LocalSink::new(&case.parent(), ID);
+        let err = take_back(&mut sink, &case.who("/p"), &stop).unwrap_err();
+        assert!(matches!(err, MirrorError::Cancelled));
+        assert_eq!(case.record().state, RecordState::Incomplete);
+        assert_eq!(back("/p"), 3);
+        assert!(!case.title().exists());
     }
 
     #[test]

@@ -168,7 +168,7 @@ pub fn elf_allowed(project: &Path) -> bool {
 /// What a mod export of a project would hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPreview {
-    /// RomFS files plus code and ExHeader, if changed.
+    /// RomFS files plus code and ExHeader, if changed. None: sending takes an earlier mod away.
     pub files: usize,
     /// Changes LayeredFS cannot carry, each "path (reason)".
     pub not_exported: Vec<String>,
@@ -180,7 +180,16 @@ pub fn mod_preview(project: &Path) -> Result<ModPreview, String> {
     let cancel = citrus_core::output::Cancel::default();
     let loaded = citrus_core::project::LoadedProject::load(project, &cancel)
         .map_err(|err| err.to_string())?;
-    let plan = citrus_core::layeredfs::plan_layeredfs(&loaded).map_err(|err| err.to_string())?;
+    let plan = match citrus_core::layeredfs::plan_layeredfs(&loaded) {
+        Ok(plan) => plan,
+        Err(citrus_core::build::BuildError::NothingForAMod { not_exported, .. }) => {
+            return Ok(ModPreview {
+                files: 0,
+                not_exported,
+            });
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     Ok(ModPreview {
         files: plan.romfs.len() + usize::from(plan.code.is_some()) + usize::from(plan.exheader),
         not_exported: plan.not_exported,
@@ -610,10 +619,10 @@ mod tests {
     fn mod_preview_counts_and_lists() {
         let f = crate::front::testing::fixture();
         let project = f.dir.path().join("project");
+        let preview = mod_preview(&project).unwrap();
         assert!(
-            mod_preview(&project)
-                .unwrap_err()
-                .contains("nothing in the project")
+            preview.files == 0 && preview.not_exported.is_empty(),
+            "{preview:?}"
         );
         std::fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
         std::fs::remove_file(project.join("0000/romfs/Z.bin")).unwrap();

@@ -39,6 +39,14 @@ use crate::reader::cia::decrypt_title_key;
 use crate::reader::ncch::{NcchKeyState, ncch_key_state};
 
 /// Why `build` stopped. Nothing was written when it returns one.
+fn nothing_for_a_mod(not_exported: &[String]) -> String {
+    if not_exported.is_empty() {
+        return "the project has no changes to export as a mod".to_string();
+    }
+    let changes = not_exported.join(", ");
+    format!("none of the project's changes can go into a mod; not exported: {changes}")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error(transparent)]
@@ -50,6 +58,12 @@ pub enum BuildError {
     /// The project holds something `build` cannot turn into a title.
     #[error("{0}")]
     Invalid(String),
+    /// A mod would hold nothing. `not_exported`: what is changed, but no part of a mod.
+    #[error("{}", nothing_for_a_mod(.not_exported))]
+    NothingForAMod {
+        title_id: u64,
+        not_exported: Vec<String>,
+    },
     #[error(
         "code.bin must keep its length of {expected} bytes, but is {actual} bytes after editing and patches"
     )]

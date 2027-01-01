@@ -249,11 +249,10 @@ pub fn plan_layeredfs(project: &LoadedProject) -> Result<LayeredFsPlan, BuildErr
         code_bytes(project, content, changes, &read_patches(project)?)?;
     }
     if plan.romfs.is_empty() && plan.code.is_none() && !plan.exheader {
-        let mut message = "nothing in the project can be exported to LayeredFS".to_string();
-        if !plan.not_exported.is_empty() {
-            message += &format!("; not exported: {}", plan.not_exported.join(", "));
-        }
-        return Err(BuildError::Invalid(message));
+        return Err(BuildError::NothingForAMod {
+            title_id: plan.title_id,
+            not_exported: plan.not_exported,
+        });
     }
     Ok(plan)
 }
@@ -531,10 +530,19 @@ mod tests {
         let (dir, root) = extracted();
         std::fs::write(root.join("0000/exefs/icon.bin"), vec![1u8; 0x36C0]).unwrap();
         let project = load(&root);
+        let err = plan_layeredfs(&project).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not exported: 0000/exefs/icon.bin"),
+            "{err}"
+        );
         assert!(matches!(
-            plan_layeredfs(&project),
-            Err(BuildError::Invalid(ref message)) if message.contains("nothing in the project")
+            err,
+            BuildError::NothingForAMod { title_id, .. } if title_id == ID
         ));
+        let (_dir, root) = extracted();
+        let err = plan_layeredfs(&load(&root)).unwrap_err().to_string();
+        assert_eq!(err, "the project has no changes to export as a mod");
         assert!(!dir.path().join("out").exists());
     }
 

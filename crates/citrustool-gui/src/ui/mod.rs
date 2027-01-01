@@ -4262,6 +4262,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_mod_goes_again_once_every_change_is_undone() {
+        let f = fixture();
+        let file = f.dir.path().join("project/0000/romfs/a.txt");
+        let unpacked = std::fs::read(&file).unwrap();
+        edited(&f);
+        let az = tempfile::tempdir().unwrap();
+        let title = az.path().join("load/mods/0004000000ABC000");
+        let mod_card = || {
+            let mut state = state_at(&f, "project/");
+            state.settings.azahar_dir = Some(az.path().to_path_buf());
+            state.settings.mod_destination =
+                Some(citrustool::front::settings::ModDestination::Azahar);
+            let mut h = harness(state);
+            h.get_by_label("As a mod (M)").click_accesskit();
+            h.run();
+            h
+        };
+        let mut h = mod_card();
+        h.get_by_label("1 file will be sent");
+        button(&h, "Send mod").click_accesskit();
+        h.run();
+        assert!(title.join("romfs/a.txt").exists());
+        std::fs::write(&file, unpacked).unwrap();
+        let mut h = mod_card();
+        h.get_by_label_contains("No changes: a mod of this project");
+        assert!(h.query_by_label("Send mod").is_none());
+        button(&h, "Remove the mod").click_accesskit();
+        h.run();
+        h.state_mut().tick();
+        assert!(!title.exists(), "{:?}", h.state().status);
+        // a folder is not taken back: there is nothing to send to one
+        h.get_by_label("Folder").click();
+        h.run();
+        h.get_by_label("Nothing to send: no changes.");
+        let send = button(&h, "Send mod");
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&send).is_disabled());
+    }
+
+    #[test]
     fn a_ticked_replace_still_asks_before_replacing_a_foreign_mod() {
         let f = fixture();
         edited(&f);
