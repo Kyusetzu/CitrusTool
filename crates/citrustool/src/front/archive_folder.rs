@@ -10,7 +10,7 @@
 //! members are what a change goes through, and the file must still hold the container as it was
 //! (or as the members rebuild it) or it is refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -222,6 +222,103 @@ fn check_names(members: &[Member], at: &str) -> Result<()> {
     Ok(())
 }
 
+/// The names of a level's members in a folder: a member's own, unless Windows cannot hold it.
+struct Names {
+    /// The name in the folder, by segment.
+    of: BTreeMap<String, String>,
+    /// The segment, by the name in the folder.
+    segments: HashMap<String, String>,
+    /// The segment by either name in small letters, none where two have it.
+    alike: HashMap<String, Option<String>>,
+}
+
+impl Names {
+    fn new(members: &[Member]) -> Names {
+        let mut names = Names {
+            of: BTreeMap::new(),
+            segments: HashMap::new(),
+            alike: HashMap::new(),
+        };
+        let mut taken = HashSet::new();
+        for m in members {
+            let segment = &m.segment;
+            let mut name = on_disk(segment);
+            // Windows and macOS take two names that differ in case alone for one file: a later
+            // one has as many letters spelled out as tells it apart
+            let at = name.rfind('/').map_or(0, |i| i + 1);
+            let (folder, own) = (name[..at].to_string(), name[at..].to_string());
+            let mut spelled = 0;
+            while !taken.insert(name.to_lowercase()) && spelled < own.chars().count() {
+                spelled += 1;
+                let start: String = own.chars().take(spelled).map(escaped).collect();
+                let rest: String = own.chars().skip(spelled).collect();
+                name = format!("{folder}{start}{rest}");
+            }
+            for lower in BTreeSet::from([name.to_lowercase(), segment.to_lowercase()]) {
+                let one = names.alike.entry(lower);
+                one.and_modify(|s| *s = None)
+                    .or_insert_with(|| Some(segment.clone()));
+            }
+            names.segments.insert(name.clone(), segment.clone());
+            names.of.insert(segment.clone(), name);
+        }
+        names
+    }
+
+    fn of<'a>(&'a self, segment: &'a str) -> &'a str {
+        self.of.get(segment).map_or(segment, String::as_str)
+    }
+
+    /// Which member a file called `name` is, if it is one: by the name given here, by the
+    /// member's own (a folder of an earlier version), else by either in other letters (where two
+    /// folders differ in case alone, Windows keeps one).
+    fn segment(&self, name: &str) -> Option<&str> {
+        let own = || self.of.get_key_value(name).map(|(segment, _)| segment);
+        let alike = || self.alike.get(&name.to_lowercase())?.as_ref();
+        let found = self.segments.get(name).or_else(own).or_else(alike);
+        found.map(String::as_str)
+    }
+}
+
+/// `c` as `%` and its bytes in hex.
+fn escaped(c: char) -> String {
+    let mut bytes = [0; 4];
+    let bytes = c.encode_utf8(&mut bytes).bytes();
+    bytes.map(|b| format!("%{b:02X}")).collect()
+}
+
+/// The member path `segment` as Windows can hold it, the same on every system so that a folder
+/// can move between them: a character it forbids, a closing dot or space and the first letter of a
+/// device's name are written `%2E`, and a `%` that would read as one of these too.
+fn on_disk(segment: &str) -> String {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let part = |part: &str| -> String {
+        let stem = part.split('.').next().unwrap_or("").trim_end();
+        let stem = stem.to_ascii_lowercase();
+        let port = stem.strip_prefix("com").or(stem.strip_prefix("lpt"));
+        let device = DEVICES.contains(&stem.as_str())
+            || port.is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+        let last = part.chars().count().saturating_sub(1);
+        let hex = |at: usize| {
+            let two = part.as_bytes().get(at + 1..at + 3);
+            two.is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
+        };
+        let mut out = String::new();
+        for (i, (at, c)) in part.char_indices().enumerate() {
+            let bad = matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'..='\x1f')
+                || (i == last && matches!(c, '.' | ' '))
+                || (i == 0 && device)
+                || (c == '%' && hex(at));
+            match bad {
+                true => out.push_str(&escaped(c)),
+                false => out.push(c),
+            }
+        }
+        out
+    };
+    segment.split('/').map(part).collect::<Vec<_>>().join("/")
+}
+
 /// Writes every member of the container `address` (a top file or a member, project-relative)
 /// into `out` (new or empty, outside the project) as its plain bytes; with `nested`, a member
 /// holding a container also gets its members in `<name>.members/`, at every level. On a failure
@@ -353,6 +450,7 @@ impl Writer<'_> {
         held: u64,
     ) -> Result<()> {
         let overlapping = overlapping(shown);
+        let names = Names::new(shown);
         for (i, m) in shown.iter().enumerate() {
             if self.cancel.is_cancelled() {
                 return Err(cancelled());
@@ -364,7 +462,8 @@ impl Writer<'_> {
                 })?;
             }
             let (_, bytes) = level.plain(m, room(self.cap, held), &here)?;
-            let file = dir.join(&m.segment);
+            let name = names.of(&m.segment);
+            let file = dir.join(name);
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent).with_context(|| m.segment.clone())?;
             }
@@ -387,7 +486,7 @@ impl Writer<'_> {
             let (inner_shown, hidden) = below.shown();
             check_names(&inner_shown, &here)?;
             self.done.hidden += hidden;
-            let sub = dir.join(format!("{}{MEMBERS}", m.segment));
+            let sub = dir.join(format!("{name}{MEMBERS}"));
             std::fs::create_dir(&sub).with_context(|| m.segment.clone())?;
             let more = held + bytes.len() as u64;
             self.level(
@@ -456,6 +555,39 @@ pub fn from_folder_with(
 struct Found {
     files: Vec<(String, PathBuf)>,
     folders: BTreeMap<String, PathBuf>,
+}
+
+impl Found {
+    /// Calls every file and folder by the member it stands for. What stands for none keeps its
+    /// name; a second one for the same member says so: both are refused by it.
+    fn by_segment(&mut self, names: &Names) {
+        fn called<T>(list: Vec<(String, T)>, names: &Names) -> Vec<(String, T)> {
+            let mut list = list;
+            // the names given here first, so that one only alike does not take their place
+            list.sort_by_key(|(name, _)| !names.segments.contains_key(name));
+            let mut taken = HashSet::new();
+            for (name, _) in &mut list {
+                let Some(segment) = names.segment(name) else {
+                    continue;
+                };
+                *name = match taken.insert(segment.to_string()) {
+                    true => segment.to_string(),
+                    false => format!("{name} (a second one of {segment})"),
+                };
+            }
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        }
+        self.files = called(std::mem::take(&mut self.files), names);
+        let folders = std::mem::take(&mut self.folders).into_iter().collect();
+        self.folders = called(folders, names).into_iter().collect();
+    }
+
+    /// The file standing for the member `segment`, after [`Self::by_segment`].
+    fn file(&self, segment: &str) -> Option<&PathBuf> {
+        let at = self.files.binary_search_by(|f| f.0.as_str().cmp(segment));
+        at.ok().map(|at| &self.files[at].1)
+    }
 }
 
 fn found(dir: &Path, named: bool) -> Result<Found> {
@@ -697,13 +829,14 @@ fn import(
             | Kind::Bundle2d
             | Kind::Farc
     );
-    let here = found(dir, named)?;
-    let members: BTreeMap<String, Member> = level
-        .shown()
-        .0
+    let mut here = found(dir, named)?;
+    let shown_members = level.shown().0;
+    let names = Names::new(&shown_members);
+    let members: BTreeMap<String, Member> = shown_members
         .into_iter()
         .map(|m| (m.segment.clone(), m))
         .collect();
+    here.by_segment(&names);
     let mut changed_below: BTreeSet<String> = BTreeSet::new();
     let mut grown: Option<i64> = None;
     for (name, folder) in &here.folders {
@@ -787,7 +920,8 @@ fn import(
         }
         // the member file beside the folder must still be the container, or what the members
         // make of it
-        let file = dir.join(name);
+        let file = here.file(name).cloned();
+        let file = file.unwrap_or_else(|| dir.join(names.of(name)));
         let file_name = format!("{shown}{name}");
         // one larger than any container this can be is never read, and differs
         let fits = std::fs::metadata(&file).is_ok_and(|m| m.len() <= MAX_MEMBER);
@@ -920,6 +1054,99 @@ mod tests {
                 plain.len()
             )
         );
+    }
+
+    #[test]
+    fn names_windows_cannot_hold_go_out_and_come_back() {
+        use citrustool_archive::testing::sarc_bytes;
+        for (name, disk) in [
+            ("sound.", "sound%2E"),
+            ("dir/a ", "dir/a%20"),
+            ("dir./b", "dir%2E/b"),
+            ("a:b?.bin", "a%3Ab%3F.bin"),
+            ("con.bin", "%63on.bin"),
+            ("COM1", "%43OM1"),
+            ("com10.bin", "com10.bin"),
+            ("100%25", "100%2525"),
+            ("100% new.bin", "100% new.bin"),
+            ("message/b.msbt", "message/b.msbt"),
+        ] {
+            assert_eq!(on_disk(name), disk);
+        }
+        let inner = sarc_bytes(false, 4, &[("x.", b"inner"), ("y", b"why")]);
+        let members: Vec<(&str, &[u8])> = vec![
+            ("sound.", b"one"),
+            ("Same.bin", b"two"),
+            ("same.bin", b"three"),
+            ("sAme.bin", b"four"),
+            ("Dir/a", b"five"),
+            ("dir/a", b"six"),
+            ("pack.", &inner),
+            ("nul", b"seven"),
+        ];
+        let sarc = sarc_bytes(false, 4, &members);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("s.sarc"), &sarc).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("f");
+        let cancel = Cancel::default();
+        let done = to_folder(root, "s.sarc", &folder, true, &cancel).unwrap();
+        assert_eq!((done.files, done.members), (8, 2));
+        // no two files are one on a system that does not tell capitals apart
+        let found = found(&folder, true).unwrap();
+        let lower: BTreeSet<String> = found.files.iter().map(|f| f.0.to_lowercase()).collect();
+        assert_eq!(lower.len(), 8);
+        assert!(folder.join("sound%2E").is_file());
+        assert!(folder.join("pack%2E.members/x%2E").is_file());
+        let all = |apply| from_folder(root, "s.sarc", &folder, apply, &cancel).unwrap();
+        let same = all(false);
+        assert_eq!(same.changes, Vec::<String>::new(), "{same:?}");
+        assert_eq!(same.refused, [], "{same:?}");
+        assert_eq!((same.unchanged, same.members_unchanged), (8, 2));
+        // changes land on the members they are of
+        std::fs::write(folder.join("sound%2E"), b"ONE!").unwrap();
+        std::fs::write(folder.join("pack%2E.members/x%2E"), b"INNER").unwrap();
+        let third = found
+            .files
+            .iter()
+            .find(|f| f.0.ends_with("ame.bin") && f.0.contains('%'));
+        std::fs::write(&third.unwrap().1, b"CASE").unwrap();
+        let done = all(true);
+        assert_eq!(done.refused, [], "{done:?}");
+        assert_eq!(done.changes.len(), 3, "{done:?}");
+        assert!(done.changes.contains(&"sound.".to_string()));
+        assert!(done.changes.contains(&"pack.::x.".to_string()));
+        assert_eq!(members::read(root, "s.sarc::sound.").unwrap(), b"ONE!");
+        assert_eq!(members::read(root, "s.sarc::pack.::x.").unwrap(), b"INNER");
+        assert_eq!(members::read(root, "s.sarc::Same.bin").unwrap(), b"two");
+        assert_eq!(all(false).changes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_folder_with_a_members_own_name_still_goes_back() {
+        use citrustool_archive::testing::sarc_bytes;
+        let sarc = sarc_bytes(false, 4, &[("a*b", b"one"), ("Dir/c", b"two")]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("s.sarc"), &sarc).unwrap();
+        let members = Level::open(root, "s.sarc").unwrap().shown().0;
+        let names = Names::new(&members);
+        // as an earlier version wrote it, and as Windows merges two folders
+        assert_eq!(names.segment("a*b"), Some("a*b"));
+        assert_eq!(names.segment("a%2Ab"), Some("a*b"));
+        assert_eq!(names.segment("dir/C"), Some("Dir/c"));
+        assert_eq!(names.segment("other"), None);
+        // two files for one member: neither is taken silently
+        let file = |n: &str| (n.to_string(), PathBuf::from(n));
+        let mut two = Found {
+            files: vec![file("a%2Ab"), file("a*b"), file("other")],
+            folders: BTreeMap::new(),
+        };
+        two.by_segment(&names);
+        let called: Vec<&str> = two.files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(called, ["a*b", "a*b (a second one of a*b)", "other"]);
+        assert_eq!(two.file("a*b"), Some(&PathBuf::from("a%2Ab")));
     }
 
     fn one(bytes: Vec<u8>) -> Vec<SubSpec> {
