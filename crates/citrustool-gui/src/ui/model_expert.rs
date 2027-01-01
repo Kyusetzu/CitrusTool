@@ -3054,9 +3054,11 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     }
     let hover = if open.bch {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
-         saved. A BCH takes meshes that fit their buffers; a 0x22 BCH grows for the rest."
+         saved. A BCH takes meshes that fit their buffers; a 0x22 BCH grows for the rest. \
+         From Blender, export with Include > Custom Properties on."
     } else {
-        "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
+        "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
+         saved. From Blender, export with Include > Custom Properties on."
     };
     if ui
         .add(widgets::tonal(&t, "Import mesh…").icon(Icon::Upload))

@@ -3,7 +3,7 @@
 //! of the file when it does not. Bones the palettes do not hold are refused: longer palettes would
 //! rest on something unknown about the game.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ModelError;
 use crate::bin::Reader;
@@ -1024,7 +1024,7 @@ pub fn import(
     let tail = Tail::new(&r).ok();
     let buffers = all_buffers(&r).ok_or_else(broken)?;
     let mut unused = 0;
-    let wanted = wanted_meshes(file, &mesh_names, &mut report);
+    let wanted = wanted_meshes(file, &mesh_names, &model, &mut report);
     check_skeleton(&model, file, back, &bone_names, &mut report);
     let mut done = vec![false; model.meshes.len()];
     let mut touched = Vec::new();
@@ -1198,42 +1198,95 @@ pub fn import(
     Ok(Imported { bytes: out, report })
 }
 
+/// Why a mesh is refused whose name several have.
+const SEVERAL: &str = "several meshes of the model have this name, and the file does not say which \
+                       one it is: in Blender, export with Include > Custom Properties on";
+
+/// `name` without the number an export adds to a name used before.
+fn unnumbered(name: &str) -> Option<&str> {
+    name.rsplit_once('_')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(base, _)| base)
+}
+
+/// Which mesh each name in `file` means by the numbers the export gives meshes of one name, for a
+/// file that no longer says it itself: `None` for a name that may mean two. Certain only where
+/// every mesh of that name came back: with one missing, an export of fewer meshes could have
+/// numbered them otherwise.
+fn numbered_meshes(
+    file: &GltfFile,
+    mesh_names: &[String],
+    model: &Model,
+) -> HashMap<String, Option<usize>> {
+    let export = |hidden: bool| -> Vec<(usize, String)> {
+        let written = |i: &usize| {
+            let mesh = &model.meshes[*i];
+            !mesh.indices.is_empty() && (hidden || mesh.visible)
+        };
+        let chosen: Vec<usize> = (0..mesh_names.len()).filter(written).collect();
+        let names = unique(chosen.iter().map(|&i| mesh_names[i].clone()));
+        chosen.into_iter().zip(names).collect()
+    };
+    let (all, shown) = (export(true), export(false));
+    let given: HashMap<&str, usize> = all.iter().map(|(i, n)| (n.as_str(), *i)).collect();
+    let plain = |name: &str| match given.contains_key(name) {
+        true => name.to_string(),
+        false => without_editor_suffix(name).to_string(),
+    };
+    let there: HashSet<String> = file.meshes.iter().map(|m| plain(&m.name)).collect();
+    // both exports name it alike, and it came back with all others of its name
+    let certain = |i: usize| {
+        let same_name = all.iter().filter(|(k, _)| mesh_names[*k] == mesh_names[i]);
+        let mut same_name = same_name.map(|one| there.contains(&one.1) && shown.contains(one));
+        same_name.all(|ok| ok)
+    };
+    let mut places = HashMap::new();
+    for mesh in &file.meshes {
+        let name = plain(&mesh.name);
+        let Some(&i) = given.get(name.as_str()) else {
+            continue;
+        };
+        if certain(i) {
+            places.insert(mesh.name.clone(), Some(i));
+        } else if find_name(mesh_names, &mesh.name) != [i] {
+            places.insert(mesh.name.clone(), None);
+        }
+    }
+    places
+}
+
 /// The file's meshes by the model's mesh they go to (the names as the export spelled them):
 /// nodes of one mesh, as an editor can split it by material, come together under their target.
 /// A mesh without a single target is refused in the report.
 pub(crate) fn wanted_meshes(
     file: &GltfFile,
     mesh_names: &[String],
+    model: &Model,
     report: &mut ImportReport,
 ) -> Vec<(usize, GltfMesh)> {
     let mut wanted: Vec<(usize, GltfMesh)> = Vec::new();
+    let by_number = numbered_meshes(file, mesh_names, model);
     for mesh in &file.meshes {
         // what the export wrote, if the name still goes with it: an export numbers names alike
         let source = mesh.source.filter(|i| {
             let plain = without_editor_suffix(&mesh.name);
-            let numbered = plain
-                .rsplit_once('_')
-                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .map_or(plain, |(base, _)| base);
+            let numbered = unnumbered(plain).unwrap_or(plain);
             mesh_names
                 .get(*i)
                 .is_some_and(|n| n == plain || n == numbered)
         });
-        let found = source.map_or_else(|| find_name(mesh_names, &mesh.name), |i| vec![i]);
-        let place = match found[..] {
-            [place] => place,
-            [] => {
-                report.refused.push((
-                    mesh.name.clone(),
-                    "the model has no mesh of this name".to_string(),
-                ));
-                continue;
-            }
-            _ => {
-                report.refused.push((
-                    mesh.name.clone(),
-                    "several meshes of the model have this name".to_string(),
-                ));
+        let place = match source.map(Some).or(by_number.get(&mesh.name).copied()) {
+            Some(place) => place.ok_or(SEVERAL),
+            None => match find_name(mesh_names, &mesh.name)[..] {
+                [place] => Ok(place),
+                [] => Err("the model has no mesh of this name"),
+                _ => Err(SEVERAL),
+            },
+        };
+        let place = match place {
+            Ok(place) => place,
+            Err(why) => {
+                report.refused.push((mesh.name.clone(), why.to_string()));
                 continue;
             }
         };

@@ -952,6 +952,10 @@ enum ModelCommand {
         apply: bool,
     },
     /// Brings meshes from glTF or GLB back into a model, on its own skeleton
+    ///
+    /// Meshes are found by their names. Where several have one name, the export numbers them
+    /// (`name`, `name_2`); keep all of them in the file, or export from Blender with
+    /// Include > Custom Properties on.
     Import {
         project: PathBuf,
         /// A model file (project-relative path)

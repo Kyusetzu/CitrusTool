@@ -1492,7 +1492,7 @@ fn import_within(
         "Materials and textures in the file are ignored: textures go through CitrusTool-Texture."
             .to_string(),
     );
-    let wanted = wanted_meshes(file, &mesh_names, &mut report);
+    let wanted = wanted_meshes(file, &mesh_names, &model, &mut report);
     let mut done = vec![false; model.meshes.len()];
     for (place, _) in &wanted {
         done[*place] = true;
