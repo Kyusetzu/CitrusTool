@@ -3495,6 +3495,84 @@ pub(crate) mod tests {
         harness.get_by_label("Unpack (X)");
     }
 
+    /// The shared fixture with an unencrypted title, "plain.cxi".
+    fn with_plain_title() -> Fixture {
+        use citrus_core::test_support::dummy_keys;
+        use citrus_core::test_support::ncch::{NcchSpec, build_ncch_spec};
+        let f = fixture();
+        let spec = NcchSpec {
+            other_flags: 0x04,
+            ..NcchSpec::sample_cxi_with_romfs(false)
+        };
+        let bytes = build_ncch_spec(&spec, &dummy_keys());
+        std::fs::write(f.dir.path().join("plain.cxi"), bytes).unwrap();
+        f
+    }
+
+    /// [`state_at`] before there is a key file.
+    fn state_without_keys(f: &Fixture, name: &str) -> GuiState {
+        let mut state = state_at(f, name);
+        state.keys = Some(f.dir.path().join("none/keys.txt"));
+        state.reread_keys();
+        state
+    }
+
+    /// The window before there are keys, as PNGs into `$CITRUSTOOL_PNG_DIR` (needs a GPU; run by
+    /// hand with `-- --ignored`).
+    #[test]
+    #[ignore = "renders PNGs on the GPU; needs CITRUSTOOL_PNG_DIR"]
+    fn renders_the_first_start() {
+        let f = with_plain_title();
+        let dir = std::path::PathBuf::from(std::env::var("CITRUSTOOL_PNG_DIR").unwrap());
+        for (look, theme, seed, size) in looks() {
+            for name in ["sub/", "plain.cxi", "app.cxi", "project/"] {
+                let mut h = gpu_sized(state_without_keys(&f, name), theme, seed, size);
+                let file = format!("first-start-{look}{}.png", name.replace(['/', '.'], ""));
+                h.render().unwrap().save(dir.join(file)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_decrypted_title_is_not_asked_for_keys() {
+        let f = with_plain_title();
+        let without_keys = |name: &str| harness(state_without_keys(&f, name));
+        let not_encrypted = "It is not encrypted: no keys needed.";
+        let mut h = without_keys("plain.cxi");
+        assert!(h.query_by_label("Set up your keys").is_none());
+        assert!(h.query_by_label("Use console dump…").is_none());
+        h.get_by_label(not_encrypted);
+        // the app gives a job no key file where there is none
+        h.state_mut().keys = None;
+        let Some(crate::state::Form::Unpack(request)) = &h.state().form else {
+            panic!("no form to unpack it");
+        };
+        let project = std::path::PathBuf::from(&request.output);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        h.run();
+        h.state_mut().tick();
+        assert!(
+            project.join("citrus.toml").is_file(),
+            "{:?}",
+            h.state().status
+        );
+        // an encrypted one still is, and so is its project
+        let h = without_keys("app.cxi");
+        h.get_by_label("Set up your keys");
+        h.get_by_label("This title is encrypted.");
+        assert!(h.query_by_label(not_encrypted).is_none());
+        let h = without_keys("project/");
+        h.get_by_label("Set up your keys");
+        h.get_by_label_contains("for the emulator it needs none");
+        // before anything is chosen it says for whom that is
+        let h = without_keys("sub/");
+        h.get_by_label("Set up your keys");
+        h.get_by_label_contains("A decrypted one opens without them");
+        // with keys nothing is said at all
+        let h = harness(state_at(&f, "plain.cxi"));
+        assert!(h.query_by_label(not_encrypted).is_none());
+    }
+
     #[test]
     fn files_view_lists_the_edit() {
         let f = fixture();
@@ -4048,7 +4126,7 @@ pub(crate) mod tests {
         let mut state = state_at(&f, "game.cia");
         state.sheet = Some(Sheet::About);
         let harness = harness(state);
-        harness.get_by_label_contains("Licence");
+        harness.get_by_label("Licence: MIT or Apache-2.0, at your choice");
         let harness = super::tests::harness(state_at(&f, "game.cia"));
         harness.get_by_label_contains("K key details");
     }

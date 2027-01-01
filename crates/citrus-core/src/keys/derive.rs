@@ -88,7 +88,12 @@ pub const DERIVED_KEYS: [KeyName; 12] = [
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeriveError {
-    #[error("the dump folder has no {name}")]
+    /// Nothing in the folder is from a console dump: another folder was meant, or none at all.
+    #[error(
+        "this folder is not a console dump. The one CitrusToolDump.lua writes on the console is named citrustool-<date>-<time> and holds boot9.bin and firm_*.app. Decrypted titles need no keys: open them without this step"
+    )]
+    NotADump,
+    #[error("the dump folder has no {name}; copy the whole folder from the SD card again")]
     MissingFile { name: String },
     #[error("the dump folder has {count} files matching {pattern}; keep exactly one")]
     AmbiguousFile { pattern: String, count: usize },
@@ -170,6 +175,11 @@ impl ConsoleDump {
     /// [`MAX_FIRM_APP_SIZE`] bytes.
     pub fn load(dir: &Path) -> Result<ConsoleDump, DeriveError> {
         let names = list_dir(dir)?;
+        let of_dump =
+            |name: &String| name == BOOT9_FILE || name == SECTOR_FILE || name.starts_with("firm_");
+        if !names.iter().any(of_dump) {
+            return Err(DeriveError::NotADump);
+        }
         let native_name = match single_app(&names, NATIVE_PREFIX) {
             Err(DeriveError::MissingFile { .. })
                 if count_apps(&names, OLD_3DS_NATIVE_PREFIX) > 0 =>
@@ -863,6 +873,25 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "cannot derive slot0x25KeyX with the RSA key from boot9.bin: RSA modulus is zero"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_no_dump_is_told_apart_from_one_with_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Some Game (Europe).3ds"), b"NCSD").unwrap();
+        let load = || ConsoleDump::load(dir.path()).map(|_| ()).unwrap_err();
+        let err = load();
+        assert!(matches!(err, DeriveError::NotADump), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("not a console dump"), "{text}");
+        assert!(text.contains("Decrypted titles need no keys"), "{text}");
+        // one file of a dump, and what is missing is named again
+        fs::write(dir.path().join(BOOT9_FILE), b"").unwrap();
+        let err = load();
+        assert_eq!(
+            err.to_string(),
+            "the dump folder has no firm_20000002_*.app; copy the whole folder from the SD card again"
         );
     }
 

@@ -541,17 +541,25 @@ const SHORTCUT_KEYS: f32 = 150.0;
 fn about(ui: &mut Ui, t: &Tokens) {
     ui.label(RichText::new("CitrusTool").family(FontFamily::Name(MEDIUM.into())));
     ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
-    ui.label("Licence: none yet; CitrusTool is a private project.");
+    ui.label("Licence: MIT or Apache-2.0, at your choice");
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(
             RichText::new(
-                "Unpacks and rebuilds Nintendo 3DS titles. It ships no keys: they come from your own console.",
+                "Unpacks and rebuilds Nintendo 3DS titles. It ships no keys: encrypted titles need those of your own console.",
             )
             .color(t.roles.on_surface_variant),
         )
         .wrap(),
     );
+}
+
+/// Asks for the folder of a console dump.
+pub(super) fn pick_dump(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("The console dump: citrustool-<date>-<time>")
+        .set_directory(start)
+        .pick_folder()
 }
 
 /// Putting the keys in place: from a console dump or an existing key file.
@@ -562,7 +570,7 @@ pub(super) fn key_actions(ui: &mut Ui, t: &Tokens, state: &mut GuiState, idle: b
         ui.spacing_mut().interact_size.y = t.size.button;
         let dump = ui.add(filled(t, "Use console dump…").enabled(idle));
         if dump.clicked()
-            && let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder()
+            && let Some(dir) = pick_dump(&start)
         {
             state.setup_from_dump(dir);
         }

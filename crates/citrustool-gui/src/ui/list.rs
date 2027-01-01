@@ -404,6 +404,7 @@ mod tests {
             path: "x".into(),
             kind,
             title: None,
+            needs_keys: false,
         }
     }
 

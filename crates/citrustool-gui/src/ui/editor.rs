@@ -13,6 +13,7 @@ use crate::theme::MEDIUM;
 use crate::widgets::{filled, outlined, segmented_of};
 use citrustool::front::actions::QuickAction;
 use citrustool::front::guide::{self, SEND_CHOICES, SendChoice, Target};
+use citrustool::front::listing::EntryKind;
 use citrustool::front::path;
 use citrustool::front::requests::{BUILD_MODES, BuildRequest, LOGO_CHOICES, LogoChoice, field};
 use citrustool::front::settings::{MOD_DESTINATIONS, ModDestination};
@@ -81,7 +82,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         state.action = path::first_action(&entry.kind);
     }
     if on_path {
-        if state.first_start() {
+        if state.first_start() && entry.needs_keys {
             first_start_card(ui, &roles, state);
             ui.add_space(super::path::GAP - ui.spacing().item_spacing.y);
         }
@@ -105,7 +106,7 @@ pub(super) fn editor(ui: &mut Ui, state: &mut GuiState) {
         .id_salt(("editor", &entry.path, state.action.map(QuickAction::key)))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            if state.first_start() {
+            if state.first_start() && entry.needs_keys {
                 first_start_card(ui, &raised, state);
                 ui.add_space(12.0);
             }
@@ -263,21 +264,33 @@ fn card_head(ui: &mut Ui, roles: &Roles, title: &str, purpose: &str, in_path: bo
     }
 }
 
-/// Before there are keys: where they come from, and the two ways to put them in place.
+/// Before there are keys, for what needs them or when nothing is chosen yet: where they come from,
+/// and the two ways to put them in place.
 fn first_start_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
     let idle = state.running().is_none();
     let start = state.listing.dir.clone();
     let on_path = shows_path(state);
     let t = crate::look::of(ui);
+    let why = match state.listing.selected().filter(|e| e.needs_keys) {
+        Some(e) if e.kind == EntryKind::Project => {
+            "Building this project with its original encryption needs keys; for the emulator it \
+             needs none."
+        }
+        Some(_) => "This title is encrypted.",
+        None => {
+            "Only encrypted titles need keys. A decrypted one opens without them: select it on the \
+             left and press Unpack."
+        }
+    };
     let ask = |ui: &mut Ui| {
         ui.label(RichText::new("Set up your keys").heading());
-        ui.add(
-            egui::Label::new(
-                RichText::new("CitrusTool ships no keys. They come from your own console, once.")
-                    .color(roles.on_surface_variant),
-            )
-            .wrap(),
-        );
+        for line in [
+            why,
+            "CitrusTool ships no keys. They come from your own console, once.",
+        ] {
+            let line = RichText::new(line).color(roles.on_surface_variant);
+            ui.add(egui::Label::new(line).wrap());
+        }
         ui.add_space(10.0);
         for (n, step, how) in [
             (
@@ -288,7 +301,7 @@ fn first_start_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
             (
                 "2",
                 "Pick the dump folder",
-                "The keys and seeddb.bin go to CitrusTool's config folder.",
+                "The one the script wrote, citrustool-<date>-<time>, not one with games.",
             ),
         ] {
             ui.horizontal_top(|ui| {
@@ -305,7 +318,7 @@ fn first_start_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
         ui.horizontal_wrapped(|ui| {
             let dump = crate::widgets::filled(&t, "Use console dump…").enabled(idle);
             if ui.add(dump).clicked()
-                && let Some(dir) = rfd::FileDialog::new().set_directory(&start).pick_folder()
+                && let Some(dir) = super::menu::pick_dump(&start)
             {
                 state.setup_from_dump(dir);
             }
@@ -316,11 +329,6 @@ fn first_start_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
                 state.setup_import(file);
             }
         });
-        ui.label(
-            RichText::new("Unencrypted files work without keys.")
-                .small()
-                .color(roles.on_surface_variant),
-        );
     };
     if on_path {
         path_card(ui, ask);
@@ -653,6 +661,7 @@ fn unpack_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) 
     let browse_dir = state.listing.dir.clone();
     let idle = state.running().is_none();
     let keys_missing = state.keys_count.is_none();
+    let needs_keys = state.listing.selected().is_some_and(|e| e.needs_keys);
     let mut run = false;
     let mut open_keys = false;
     let Some(Form::Unpack(request)) = &mut state.form else {
@@ -676,7 +685,11 @@ fn unpack_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) 
                 ui.checkbox(&mut request.replace, "Replace if it exists");
                 ui.end_row();
             });
-        if keys_missing {
+        if keys_missing && !needs_keys {
+            ui.add_space(8.0);
+            let line = RichText::new("It is not encrypted: no keys needed.");
+            ui.label(line.color(roles.on_surface_variant));
+        } else if keys_missing {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(

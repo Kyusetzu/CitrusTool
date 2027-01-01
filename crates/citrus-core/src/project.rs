@@ -225,6 +225,20 @@ pub struct RomFsFilePart {
 }
 
 impl Manifest {
+    /// Whether rebuilding the project as it was stored needs keys: a content stored with the CIA's
+    /// encryption, or an NCCH that no tool decrypted and whose crypto is neither NoCrypto nor the
+    /// application fixed key (zero). A crypto text CitrusTool does not know counts as keyed.
+    pub fn needs_keys(&self) -> bool {
+        let keyless = [
+            NcchCrypto::None.to_string(),
+            NcchCrypto::FixedKey { system: false }.to_string(),
+        ];
+        self.content.iter().any(|content| {
+            let ncch = &content.ncch;
+            content.stored_encrypted || (!keyless.contains(&ncch.crypto) && !ncch.stripped)
+        })
+    }
+
     /// The CIA-level parts, or an error for a project that is not a CIA.
     pub fn cia_part(&self) -> Result<&CiaPart, BuildError> {
         self.cia.as_ref().ok_or_else(|| {
@@ -947,18 +961,9 @@ impl LoadedProject {
         })
     }
 
-    /// Whether rebuilding the project as it was stored needs keys: a content stored with the CIA's
-    /// encryption, or an NCCH that no tool decrypted and whose crypto is neither NoCrypto nor the
-    /// application fixed key (zero). A crypto text CitrusTool does not know counts as keyed.
+    /// See [`Manifest::needs_keys`].
     pub fn needs_keys(&self) -> bool {
-        let keyless = [
-            NcchCrypto::None.to_string(),
-            NcchCrypto::FixedKey { system: false }.to_string(),
-        ];
-        self.manifest.content.iter().any(|content| {
-            let ncch = &content.ncch;
-            content.stored_encrypted || (!keyless.contains(&ncch.crypto) && !ncch.stripped)
-        })
+        self.manifest.needs_keys()
     }
 
     /// No file differs from the manifest and `patches/` is empty.
