@@ -1162,28 +1162,54 @@ fn result(ui: &mut Ui, roles: &Roles, built: &crate::state::Built, can_send: boo
 
 /// Opens `dir` in the system's file manager.
 fn open_folder(dir: &std::path::Path) {
-    let opener = if cfg!(target_os = "windows") {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    // best effort: without a file manager nothing happens, the path is on screen anyway
+    let _ = file_manager(dir, false).spawn();
 }
 
-/// Opens the folder holding `file` in the system's file manager.
+/// Opens the folder holding `file` in the system's file manager, with the file marked where the
+/// manager can do that.
 pub(super) fn show_in_folder(file: &std::path::Path) {
-    let dir = file.parent().unwrap_or(file);
-    let opener = if cfg!(target_os = "windows") {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
+    let _ = file_manager(file, true).spawn();
+}
+
+/// What opens the folder `path`, or with `mark` the one holding the file `path`.
+#[cfg(windows)]
+fn file_manager(path: &std::path::Path, mark: bool) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("explorer");
+    command.raw_arg(explorer_argument(path, mark));
+    command
+}
+
+/// What Explorer is told. It reads its own command line: it knows no forward slashes, and the
+/// quotes belong around the path alone (a Windows path holds none).
+#[cfg(any(windows, test))]
+fn explorer_argument(path: &std::path::Path, mark: bool) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    // the long form that the system gives of a full path is unknown to Explorer as well
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
     };
-    // best effort: without a file manager nothing happens, the path is on screen anyway
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    match mark {
+        true => format!("/select,\"{path}\""),
+        // a closing backslash would take the quote with it, and a drive needs its own
+        false if path.ends_with(":\\") => path,
+        false => format!("\"{}\"", path.trim_end_matches('\\')),
+    }
+}
+
+/// What opens the folder `path`, or with `mark` the one holding the file `path`.
+#[cfg(not(windows))]
+fn file_manager(path: &std::path::Path, mark: bool) -> std::process::Command {
+    let mac = cfg!(target_os = "macos");
+    let mut command = std::process::Command::new(if mac { "open" } else { "xdg-open" });
+    match mark {
+        true if mac => command.arg("-R").arg(path),
+        true => command.arg(path.parent().unwrap_or(path)),
+        false => command.arg(path),
+    };
+    command
 }
 
 /// The build targets as a segmented button; the one chosen this frame.
@@ -1277,4 +1303,24 @@ pub(super) fn output_row(
     });
     ui.end_row();
     (changed, entered)
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::explorer_argument;
+
+    #[test]
+    fn explorer_gets_a_path_it_knows() {
+        let told = |path: &str, mark| explorer_argument(std::path::Path::new(path), mark);
+        assert_eq!(
+            told(r"C:\Games\Mario Kart 7\0000/romfs/Course/a.szs", true),
+            r#"/select,"C:\Games\Mario Kart 7\0000\romfs\Course\a.szs""#
+        );
+        assert_eq!(told(r"\\?\C:\Games\my mod\", false), r#""C:\Games\my mod""#);
+        assert_eq!(
+            told(r"\\?\UNC\nas\games\a.cia", true),
+            r#"/select,"\\nas\games\a.cia""#
+        );
+        assert_eq!(told(r"E:\", false), r"E:\");
+    }
 }

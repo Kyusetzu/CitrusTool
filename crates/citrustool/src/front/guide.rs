@@ -209,6 +209,13 @@ pub fn destination_next_step(destination: ModDestination) -> &'static str {
     }
 }
 
+/// Why no mod goes to the SD card yet.
+pub const NO_SD_CARD: &str = if cfg!(windows) {
+    "No SD card found - insert one, enter its drive (for example E:\\) or choose Folder"
+} else {
+    "No SD card found - insert one, enter its folder or choose Folder"
+};
+
 /// Where `request`'s mod goes, or why it cannot go there yet. `azahar` is AzaharPlus's user
 /// folder if found; Folder and SD card take their path from the output field.
 pub fn destination_target(
@@ -225,7 +232,7 @@ pub fn destination_target(
         ModDestination::SdCard => {
             let card = request.output_in(base);
             if request.output.is_empty() || !card.is_dir() {
-                Err("No SD card found - insert one or choose Folder")
+                Err(NO_SD_CARD)
             } else {
                 Ok(ModTarget::SdCard(card))
             }
@@ -587,7 +594,7 @@ mod tests {
         r.set_destination(ModDestination::SdCard, &[]);
         assert_eq!(
             destination_target(&r, &settings, None, base).unwrap_err(),
-            "No SD card found - insert one or choose Folder"
+            NO_SD_CARD
         );
         r.set_destination(ModDestination::SdCard, &[base.join("sub")]);
         assert_eq!(
