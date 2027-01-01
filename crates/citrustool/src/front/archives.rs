@@ -47,8 +47,8 @@ pub use nested::{ContainerKinds, Nested, Slot, is_container_kind};
 /// 17: trees of parameters (BYML). 18: object lists, hit tables and places of map pictures as
 /// tables, course layouts (KMP). 19: collision (KCL). 20: 2D bundles. 21: motions of Pokémon games,
 /// visibility animations read in every version of BCH. 22: models, shaders and motions of Pokémon
-/// Sun to Ultra Moon.
-const RULES: u32 = 22;
+/// Sun to Ultra Moon. 23: particle sets whose records lie far into a CGFX.
+const RULES: u32 = 23;
 /// The version of the nested records: a cache whose nested records were made by other rules (or
 /// that has none) has them read again, its GARC records kept. 2: the BFLIM note. 3: a DARC needs
 /// header size 0x1C. 4: CX LH, OBT, BLZ and BG4. 5: RZPK, FARC, CPK and LZ chains, NARC
@@ -56,7 +56,8 @@ const RULES: u32 = 22;
 /// `RULES` 10. 9: as `RULES` 11. 10: as `RULES` 12. 11: as `RULES` 13. 12: as
 /// `RULES` 14. 13: as `RULES` 15. 14: as `RULES` 16. 15: as `RULES` 17. 16: as `RULES`
 /// 18. 17: as `RULES` 19. 18: as `RULES` 20. 19: as `RULES` 21. 20: as `RULES` 22.
-const NESTED_RULES: u32 = 20;
+/// 21: as `RULES` 23.
+const NESTED_RULES: u32 = 21;
 
 /// [`RULES`] and [`NESTED_RULES`], for the test that pins them to the BCH gate table.
 #[cfg(test)]
