@@ -32,7 +32,8 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.```
+SOFTWARE.
+```
 
 ## Nintendo public certificates
 
@@ -47,4 +48,5 @@ both subset; sources in `crates/citrustool-gui/assets/fonts/SOURCES.md`.
 
 ## Rust crates
 
-Dependencies are fetched by Cargo under their own licences; `cargo tree` lists them.
+The programs hold crates under their own licences. Every package carries them all in
+`THIRD-PARTY-LICENSES.txt`, which `packaging/licenses.py` collects; `cargo tree` lists the crates.

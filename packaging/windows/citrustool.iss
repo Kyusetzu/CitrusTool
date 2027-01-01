@@ -34,6 +34,14 @@ Name: "addtopath"; Description: "Add the command line tool (citrustool) to PATH"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "{#IconFile}"; DestDir: "{app}"; DestName: "citrustool.ico"; Flags: ignoreversion
 
+[InstallDelete]
+; where 0.0.1 had its guides
+Type: files; Name: "{app}\install.md"
+Type: files; Name: "{app}\keys.md"
+Type: files; Name: "{app}\formats.md"
+Type: files; Name: "{app}\gm9\CitrusToolDump.lua"
+Type: dirifempty; Name: "{app}\gm9"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\citrustool-gui.exe"; IconFilename: "{app}\citrustool.ico"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\citrustool-gui.exe"; IconFilename: "{app}\citrustool.ico"; Tasks: desktopicon
@@ -74,9 +82,15 @@ var
 begin
   if IsAdminInstallMode then Root := HKEY_LOCAL_MACHINE else Root := HKEY_CURRENT_USER;
   if not RegQueryStringValue(Root, EnvKey(''), 'Path', Paths) then exit;
-  P := Pos(';' + Uppercase(Dir), Uppercase(Paths));
+  { the whole entry only: another folder may begin with the same name }
+  Paths := ';' + Paths + ';';
+  P := Pos(';' + Uppercase(Dir) + ';', Uppercase(Paths));
   if P = 0 then exit;
   Delete(Paths, P, Length(Dir) + 1);
+  if Length(Paths) > 2 then
+    Paths := Copy(Paths, 2, Length(Paths) - 2)
+  else
+    Paths := '';
   RegWriteExpandStringValue(Root, EnvKey(''), 'Path', Paths);
 end;
 
