@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AudioError;
 use crate::edit::Edit;
-use crate::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
+use crate::project::{AudioItem, AudioProject, Holder, NewWave, Others, Placement, Target};
 use crate::wav;
 
 /// The manifest's file name in an export folder.
@@ -469,6 +469,37 @@ pub fn import(
             Placement { target, others },
         ));
     }
+    // what a CRI cue sheet cannot say of a new wave shows before anything is written
+    for (file, list) in &mut changes {
+        let new: Vec<NewWave> = list
+            .iter()
+            .filter_map(|(_, item, audio, ..)| {
+                let scale = f64::from(item.rate) / f64::from(audio.rate.max(1));
+                let at = |v: usize| (v as f64 * scale).round() as u32;
+                let looping = audio.looping.map(|(s, e)| (s, e.min(audio.len())));
+                let looping = looping.filter(|(s, e)| s < e);
+                let looping = looping.map(|(s, e)| (at(s), at(e)));
+                // what comes after a loop is not kept
+                let samples = looping.map_or(at(audio.len()), |(_, end)| end);
+                Some((item.wave?.1, samples, looping))
+            })
+            .collect();
+        if new.len() != list.len() {
+            continue;
+        }
+        let refusals = project.sheet_refusals(file, &new)?;
+        let mut refusals = refusals.into_iter();
+        list.retain(|(k, ..)| {
+            let Some(why) = refusals.next().flatten() else {
+                return true;
+            };
+            let wav = manifest.items[*k].wav.clone();
+            report.changes.retain(|change| change.0 != wav);
+            report.refused.push((wav, why));
+            false
+        });
+    }
+    changes.retain(|_, list| !list.is_empty());
     if apply {
         for (file, list) in changes {
             if cancel.is_cancelled() {

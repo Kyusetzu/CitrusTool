@@ -650,3 +650,61 @@ fn cri_edit_and_restore() {
             .all(|k| !k.contains("below") && !k.contains("wrong") && !k.contains("unreadable"))
     );
 }
+
+/// What the sheets store in `LoopFlag` (and whether one value serves all rows) against the loop
+/// of the wave each row plays.
+#[test]
+#[ignore]
+fn cri_loop_flags_against_their_waves() {
+    use citrustool_archive::utf;
+    use citrustool_audio::cri;
+    let mut t = Tally::default();
+    each_level(|level| {
+        let banks: Vec<&Vec<u8>> = level.iter().filter(|s| awb::is_awb(s)).collect();
+        for s in level.iter().filter(|s| acb::is_acb(s)) {
+            let (Ok(a), Ok(top)) = (acb::read(s), utf::read(s)) else {
+                continue;
+            };
+            let Some(table) = top.data(s, 0, "WaveformTable").filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let wb = &s[table];
+            let w = utf::read(wb).unwrap();
+            let constant = w.per_row("LoopFlag").is_none();
+            let mut found: BTreeMap<(u32, bool), bool> = BTreeMap::new();
+            let mut bank = |b: &[u8], streaming: bool| {
+                for (i, (id, _)) in cri::waves(b).unwrap_or_default().into_iter().enumerate() {
+                    let facts = cri::wave_at(b, i).and_then(|v| cri::facts(&v));
+                    if let Ok(f) = facts {
+                        found.insert((id, streaming), f.looping.is_some());
+                    }
+                }
+            };
+            if let Some(acb::Memory::Awb(r) | acb::Memory::Cpk(r)) = a.memory.clone() {
+                bank(&s[r], false);
+            }
+            if let [b] = banks.iter().filter(|b| a.pairs(s, b)).collect::<Vec<_>>()[..] {
+                bank(b, true);
+            }
+            t.add(format!("sheets, constant {constant}"), 1);
+            for (row, x) in a.waves.iter().enumerate() {
+                let flag = w.uint(wb, row, "LoopFlag");
+                let looped = found.get(&(x.id, x.streaming));
+                t.add(
+                    format!("flag {flag:?} constant {constant} wave looped {looped:?}"),
+                    1,
+                );
+                // a new wave of another length that loops as the old one did
+                if let Some(&looped) = looped {
+                    let new = looped.then_some((1, 777));
+                    let fits = acb::with_wave_facts(s, x.id, x.streaming, 777, new);
+                    let why = fits.err().map(|e| e.to_string());
+                    t.add(format!("takes a new wave: {why:?}"), 1);
+                }
+            }
+        }
+    });
+    for (k, v) in &t.0 {
+        println!("{k}: {v}");
+    }
+}
