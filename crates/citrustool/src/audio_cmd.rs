@@ -300,6 +300,9 @@ pub struct EditFlags<'a> {
     pub others: Option<Others>,
 }
 
+/// Fewer samples than this are a click at any rate.
+const SHORTEST: usize = 600;
+
 fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
     let range = |text: &str, what: &str| {
         parse_range(text, rate).with_context(|| {
@@ -307,6 +310,17 @@ fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
         })
     };
     let trim = flags.trim.map(|t| range(t, "--trim")).transpose()?;
+    // no sound is that short: seconds were meant
+    if let (Some((a, b)), Some(text)) = (trim, flags.trim)
+        && b - a < SHORTEST
+        && !text.replace("..", "").contains(['.', ':'])
+    {
+        bail!(
+            "--trim {text} would keep {} samples, which nobody hears: whole numbers are samples, \
+             write seconds as {a}.0..{b}.0",
+            b - a
+        );
+    }
     // both are given in the source's time; the edit counts the loop from the trim start
     let (start, end) = trim.unwrap_or((0, usize::MAX));
     Ok(Edit {
@@ -693,6 +707,24 @@ mod tests {
             text.contains("0 items change, 0 refused, 1 unchanged"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn seconds_typed_as_samples_are_noticed() {
+        let trim = |text: &'static str| {
+            let flags = EditFlags {
+                trim: Some(text),
+                ..EditFlags::default()
+            };
+            edit_of(&flags, 32_000)
+        };
+        let err = trim("0..10").unwrap_err().to_string();
+        assert!(err.contains("write seconds as 0.0..10.0"), "{err}");
+        assert_eq!(trim("0.0..10.0").unwrap().trim, Some((0, 320_000)));
+        assert_eq!(trim("0:00..0:10").unwrap().trim, Some((0, 320_000)));
+        // a click cut out by the sample, and a short one in seconds
+        assert_eq!(trim("100..800").unwrap().trim, Some((100, 800)));
+        assert_eq!(trim("0.0..0.01").unwrap().trim, Some((0, 320)));
     }
 
     #[test]

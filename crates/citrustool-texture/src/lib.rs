@@ -61,6 +61,14 @@ pub enum TextureError {
     /// A PNG that cannot be read or written.
     #[error("{0}")]
     Png(String),
+    /// An import that failed after it had changed some files.
+    #[error(
+        "{source}. Files changed before that: {written}; `citrustool files --changed` lists them"
+    )]
+    Partly {
+        written: usize,
+        source: Box<TextureError>,
+    },
     /// The action was cancelled.
     #[error("cancelled")]
     Cancelled,

@@ -555,6 +555,18 @@ pub const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
     use std::io::Read;
     let path = root.join(MANIFEST);
+    if root.is_file() {
+        return Err(BuildError::Invalid(format!(
+            "{} is a file, not an unpacked project: unpack a title first (`citrustool extract`)",
+            root.display()
+        )));
+    }
+    if root.is_dir() && fs::symlink_metadata(&path).is_err() {
+        return Err(BuildError::Invalid(format!(
+            "{} is not an unpacked project: it has no {MANIFEST}",
+            root.display()
+        )));
+    }
     let mut text = String::new();
     crate::io::open_regular(&path)
         .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))

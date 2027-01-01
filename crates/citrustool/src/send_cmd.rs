@@ -24,7 +24,10 @@ pub fn run_send(cia: &Path, ftp: Option<&str>, folder: &str, fbi: Option<&str>) 
         (None, Some(console)) => SendHow::Fbi {
             console: console.to_string(),
         },
-        _ => bail!("say how to send: --ftp <address> or --fbi <address>"),
+        _ => bail!(
+            "say how to send: --fbi <address> installs it with FBI, --ftp <address> copies it onto \
+             the SD card through ftpd"
+        ),
     };
     let progress = Progress::default();
     let watch = crate::deliver::watch_on_terminal(&progress);

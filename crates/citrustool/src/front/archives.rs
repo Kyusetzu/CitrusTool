@@ -183,7 +183,7 @@ impl ArchiveKinds {
         let l = self.limits;
         (self.limited > 0).then(|| {
             format!(
-                "{path}: {} not read in full (limits: {} read, {} pack members)",
+                "{path}: {} not read in full (limits: {} read, {} pack members); listing it again reads on",
                 crate::front::text::count(self.limited, "sub-file", "sub-files"),
                 read_limit(l.read),
                 l.members
@@ -435,7 +435,7 @@ impl KindsRead {
         }
         (!what.is_empty()).then(|| {
             format!(
-                "{path}: {} not read in full (limits: {} read, {} members)",
+                "{path}: {} not read in full (limits: {} read, {} members); listing it again reads on",
                 what.join(", "),
                 read_limit(l.read),
                 l.members
@@ -1935,7 +1935,7 @@ mod tests {
         assert_eq!(
             k.problem(GARC).unwrap(),
             format!(
-                "{GARC}: 40 sub-files not read in full (limits: {} bytes read, 1000 pack members)",
+                "{GARC}: 40 sub-files not read in full (limits: {} bytes read, 1000 pack members); listing it again reads on",
                 u64::MAX
             )
         );

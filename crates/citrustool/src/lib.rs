@@ -74,6 +74,22 @@ pub fn with_causes(err: &anyhow::Error) -> String {
     out
 }
 
+/// What to do about `err` where its own words do not say: for now only missing keys.
+pub fn hint(err: &anyhow::Error) -> Option<&'static str> {
+    use citrus_core::error::ReadError;
+    let keys = |cause: &(dyn std::error::Error + 'static)| {
+        matches!(
+            cause.downcast_ref::<ReadError>(),
+            Some(ReadError::MissingKeys { .. })
+        ) || cause.to_string().contains("missing keys: ")
+    };
+    err.chain().any(keys).then_some(
+        "the title is encrypted. `citrustool keys import <file>` takes the keys of an emulator, \
+         `citrustool keys derive <folder>` those of a console dump; step by step: \
+         https://github.com/Kyusetzu/CitrusTool/blob/main/docs/keys.md",
+    )
+}
+
 /// Whether `err` is [`StdoutClosed`], on its own or inside an I/O error.
 pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {

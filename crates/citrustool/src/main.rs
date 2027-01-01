@@ -111,12 +111,7 @@ enum Command {
         #[arg(value_name = "CIA")]
         cia: PathBuf,
         /// The 3DS's FTP server (ftpd), as address[:port]
-        #[arg(
-            long,
-            value_name = "ADDRESS",
-            required_unless_present = "fbi",
-            conflicts_with = "fbi"
-        )]
+        #[arg(long, value_name = "ADDRESS", conflicts_with = "fbi")]
         ftp: Option<String>,
         /// The SD-card folder for --ftp
         #[arg(long, value_name = "FOLDER", default_value = "/cias")]
@@ -1221,7 +1216,8 @@ enum AudioCommand {
         /// Do not loop
         #[arg(long, conflicts_with = "looping")]
         no_loop: bool,
-        /// Keep only from..to (in the source's time)
+        /// Keep only from..to in the source's time: whole numbers are samples (0..32000), others
+        /// seconds (0.0..12.5) or m:ss.mmm (0:00..0:12)
         #[arg(long, value_name = "FROM..TO")]
         trim: Option<String>,
         /// Change the level in dB (negative is quieter)
@@ -2304,6 +2300,9 @@ fn main() -> ExitCode {
         Err(err) if is_stdout_closed(&err) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {}", citrustool::with_causes(&err));
+            if let Some(hint) = citrustool::hint(&err) {
+                eprintln!("{hint}");
+            }
             if is_cancelled(&err) {
                 // The shell convention: 128 + the signal number.
                 ExitCode::from(signals::exit_code())
