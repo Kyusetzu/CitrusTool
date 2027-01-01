@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in CitrusTool does not work, shows an error or damages a file
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. What you did and the exact message help most.
+
+        **Please do not attach game files, keys, seeds or dumps from your console**, and leave out your 3DS's address. A screenshot or the text of the message is enough.
+  - type: input
+    id: version
+    attributes:
+      label: CitrusTool version
+      description: "*About CitrusTool* in the CitrusTool menu, or `citrustool --version`."
+      placeholder: "Example: 0.0.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (.deb)
+        - Linux (AppImage)
+        - Linux (archive or built myself)
+    validations:
+      required: true
+  - type: dropdown
+    id: program
+    attributes:
+      label: Program
+      options:
+        - The window (citrustool-gui)
+        - The command line (citrustool)
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: Step by step, or the command you ran.
+      placeholder: |
+        1. Opened the folder with …
+        2. Pressed Unpack
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: The exact message, if there is one, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: title
+    attributes:
+      label: Which game or file?
+      description: Name, region and version, whether it is encrypted or decrypted, and the path of the file in the project if it is about one.
+      placeholder: "Example: Some Game (EUR) v1.2 as .3ds, decrypted, romfs/Data/menu.arc"
