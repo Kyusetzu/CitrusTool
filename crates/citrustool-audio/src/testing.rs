@@ -1257,11 +1257,14 @@ pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
         ext_loops: true,
         ..AcbSpec::default()
     });
-    let waves = cpk_bytes(0x20, &[(&hca, hca.len() as u64), (&hca, hca.len() as u64)]);
+    let once = hca_wave(&[cri_tone(6000, 440.0)], None);
+    let waves = cpk_bytes(
+        0x20,
+        &[(&once, once.len() as u64), (&once, once.len() as u64)],
+    );
     let in_cpk = acb_bytes(&AcbSpec {
         waves: vec![(2, false, 0), (2, false, 1)],
         cues: vec![("a", 1, 0), ("b", 1, 1)],
-        loop_flags: vec![2, 2],
         one_loop_flag: true,
         memory: Some(waves),
         ..AcbSpec::default()

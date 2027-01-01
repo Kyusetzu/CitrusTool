@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AudioError;
 use crate::edit::Edit;
-use crate::project::{AudioItem, AudioProject, Holder, NewWave, Others, Placement, Target};
+use crate::project::{AudioItem, AudioProject, Holder, Others, Placement, Target};
 use crate::wav;
 
 /// The manifest's file name in an export folder.
@@ -469,25 +469,10 @@ pub fn import(
             Placement { target, others },
         ));
     }
-    // what a CRI cue sheet cannot say of a new wave shows before anything is written
+    // what a CRI file cannot hold or its cue sheet cannot say shows before anything is written
     for (file, list) in &mut changes {
-        let new: Vec<NewWave> = list
-            .iter()
-            .filter_map(|(_, item, audio, ..)| {
-                let scale = f64::from(item.rate) / f64::from(audio.rate.max(1));
-                let at = |v: usize| (v as f64 * scale).round() as u32;
-                let looping = audio.looping.map(|(s, e)| (s, e.min(audio.len())));
-                let looping = looping.filter(|(s, e)| s < e);
-                let looping = looping.map(|(s, e)| (at(s), at(e)));
-                // what comes after a loop is not kept
-                let samples = looping.map_or(at(audio.len()), |(_, end)| end);
-                Some((item.wave?.1, samples, looping))
-            })
-            .collect();
-        if new.len() != list.len() {
-            continue;
-        }
-        let refusals = project.sheet_refusals(file, &new)?;
+        let new: Vec<(&AudioItem, &wav::Audio)> = list.iter().map(|c| (&c.1, &c.2)).collect();
+        let refusals = project.cri_refusals(file, &new)?;
         let mut refusals = refusals.into_iter();
         list.retain(|(k, ..)| {
             let Some(why) = refusals.next().flatten() else {
@@ -501,9 +486,18 @@ pub fn import(
     }
     changes.retain(|_, list| !list.is_empty());
     if apply {
+        let stopped = |written: usize, err: AudioError, manifest: &Manifest| {
+            // what was written stays recorded, so the next import does not count it again
+            let kept = save_manifest(folder, manifest);
+            partly(written, kept.err().unwrap_or(err))
+        };
         for (file, list) in changes {
             if cancel.is_cancelled() {
-                return Err(AudioError::Cancelled);
+                return Err(stopped(
+                    report.written.len(),
+                    AudioError::Cancelled,
+                    &manifest,
+                ));
             }
             // a whole piece replaces its stream's tracks: a changed track of it is left out
             let whole: Vec<String> = list
@@ -514,44 +508,82 @@ pub fn import(
             let (list, dropped): (Vec<_>, Vec<_>) = list
                 .into_iter()
                 .partition(|c| c.4.target == Target::Whole || !whole.contains(&c.1.key()));
+            let mut refused: Vec<(usize, String)> = Vec::new();
             for c in dropped {
-                let wav = manifest.items[c.0].wav.clone();
-                report.changes.retain(|ch| ch.0 != wav);
-                report.refused.push((
-                    wav,
+                refused.push((
+                    c.0,
                     "its whole stream is imported too; import the track on its own".into(),
                 ));
             }
+            // each sound over what the one before wrote
+            let one = |(_, i, a, _, p): &Change| -> Result<(), AudioError> {
+                let now = project.items(&i.file)?;
+                let now = now.into_iter().find(|n| n.key() == i.key());
+                let now = now.unwrap_or_else(|| i.clone());
+                project.replace_placed(&now, a, &Edit::default(), *p)
+            };
             let streams = list.iter().all(|c| c.1.wave.is_none());
-            let result = if streams {
-                // one at a time: each track goes over what the one before wrote
-                list.iter().try_for_each(|(_, i, a, _, p)| {
-                    let now = project
-                        .items(&i.file)?
-                        .into_iter()
-                        .find(|n| n.key() == i.key())
-                        .unwrap_or_else(|| i.clone());
-                    project.replace_placed(&now, a, &Edit::default(), *p)
-                })
+            let all = if streams {
+                Ok(false)
             } else {
                 let batch: Vec<_> = list
                     .iter()
                     .map(|(_, i, a, _, p)| (i.clone(), a.clone(), Edit::default(), *p))
                     .collect();
-                project.replace_all_placed(&batch)
+                project.replace_all_placed(&batch).map(|()| true)
             };
-            if let Err(err) = result {
-                save_manifest(folder, &manifest)?;
-                return Err(err);
+            let mut done: Vec<&Change> = Vec::new();
+            match all {
+                Ok(true) => done.extend(&list),
+                Err(err) if !err.of_the_sound() => {
+                    return Err(stopped(report.written.len(), err, &manifest));
+                }
+                // one that cannot go in does not hold up the others of its file
+                _ => {
+                    for change in &list {
+                        match one(change) {
+                            Ok(()) => done.push(change),
+                            Err(err) if err.of_the_sound() => {
+                                refused.push((change.0, err.to_string()));
+                            }
+                            Err(err) => {
+                                let written = report.written.len() + usize::from(!done.is_empty());
+                                for (k, _, _, h, _) in done {
+                                    manifest.items[*k].hash = h.clone();
+                                }
+                                return Err(stopped(written, err, &manifest));
+                            }
+                        }
+                    }
+                }
             }
-            for (k, _, _, h, _) in &list {
+            for (k, why) in refused {
+                let wav = manifest.items[k].wav.clone();
+                report.changes.retain(|ch| ch.0 != wav);
+                report.refused.push((wav, why));
+            }
+            if done.is_empty() {
+                continue;
+            }
+            for (k, _, _, h, _) in done {
                 manifest.items[*k].hash = h.clone();
             }
             report.written.push(file);
         }
-        save_manifest(folder, &manifest)?;
+        save_manifest(folder, &manifest).map_err(|err| partly(report.written.len(), err))?;
     }
     Ok(report)
+}
+
+/// `err`, with how many files an import had changed by then.
+fn partly(written: usize, err: AudioError) -> AudioError {
+    match written {
+        0 => err,
+        _ => AudioError::Partly {
+            written,
+            source: Box::new(err),
+        },
+    }
 }
 
 fn save_manifest(folder: &Path, manifest: &Manifest) -> Result<(), AudioError> {
