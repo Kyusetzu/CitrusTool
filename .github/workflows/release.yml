@@ -65,6 +65,16 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p citrustool -p citrustool-gui
 
+      - name: The programs bring their C runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for bin in citrustool citrustool-gui; do
+            if grep -a -i -o -E '(vcruntime|msvcp)[0-9_]+\.dll' "target/${{ matrix.target }}/release/$bin.exe"; then
+              echo "$bin.exe needs the Visual C++ runtime, which not every Windows has"; exit 1
+            fi
+          done
+
       - name: Archive
         shell: bash
         run: |
