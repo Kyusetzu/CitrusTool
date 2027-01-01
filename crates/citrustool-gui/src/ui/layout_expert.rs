@@ -1575,12 +1575,12 @@ mod tests {
         }
         assert_eq!(tab(&mut h), Tab::Layout);
         for want in [Tab::Animations, Tab::Tables, Tab::File, Tab::Layout] {
-            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+            h.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
             h.run();
             assert_eq!(tab(&mut h), want);
         }
         h.key_press_modifiers(
-            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            crate::keys::ALWAYS_CTRL | egui::Modifiers::SHIFT,
             egui::Key::Tab,
         );
         h.run();
@@ -1811,7 +1811,7 @@ mod tests {
         h.key_press(egui::Key::Space);
         h.step();
         assert!(playing(&mut h));
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        h.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         h.step();
         h.step();
         assert!(!playing(&mut h), "the Tables tab pauses it");

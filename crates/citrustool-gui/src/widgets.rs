@@ -2268,7 +2268,13 @@ mod tests {
         for theme in THEMES {
             let draw: Draw = |ui, t, on, p| {
                 ui.add_enabled_ui(on, |ui| {
-                    search_pill(ui, t, &mut p.text, "Search titles", Some("Ctrl K"));
+                    search_pill(
+                        ui,
+                        t,
+                        &mut p.text,
+                        "Search titles",
+                        Some(shortcut!("", " K")),
+                    );
                 });
             };
             // a pointer click focuses the field but shows no ring
@@ -2290,7 +2296,7 @@ mod tests {
             h.get_by_label("Search titles").type_text("acnl");
             h.run();
             assert_eq!(h.state().text, "acnl");
-            assert!(h.query_by_label("Ctrl K").is_some());
+            assert!(h.query_by_label(shortcut!("", " K")).is_some());
             let h = harness(theme, false, draw);
             let colours = crate::ui::tests::painted_colours(&h.output().shapes);
             let on = tokens(theme).roles.on_surface;

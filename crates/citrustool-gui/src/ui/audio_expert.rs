@@ -162,7 +162,10 @@ fn zoom_row(
     ui.horizontal_wrapped(|ui| {
         if ui
             .add(widgets::chip(&t, "Zoom in").icon(Icon::Add))
-            .on_hover_text("Show a quarter as much, around the playhead (or Ctrl and the wheel)")
+            .on_hover_text(shortcut!(
+                "Show a quarter as much, around the playhead (or ",
+                " and the wheel)"
+            ))
             .clicked()
         {
             *view = crate::audio::zoom(*view, len, around, 0.25);
@@ -1018,7 +1021,7 @@ fn expert_detail(
             &label,
         );
         response.on_hover_text(
-            "Click to move the playhead; drag the white lines to trim, the coloured ones to move the loop; Ctrl and the wheel zoom, a drag beside the lines moves along",
+            shortcut!("Click to move the playhead; drag the white lines to trim, the coloured ones to move the loop; ", " and the wheel zoom, a drag beside the lines moves along"),
         );
         clicked = clicked.or(at);
     }
@@ -1869,9 +1872,9 @@ mod tests {
 
     fn ctrl_tab(h: &mut H, shift: bool) {
         let m = if shift {
-            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+            crate::keys::ALWAYS_CTRL | egui::Modifiers::SHIFT
         } else {
-            egui::Modifiers::COMMAND
+            crate::keys::ALWAYS_CTRL
         };
         h.key_press_modifiers(m, egui::Key::Tab);
         h.run();

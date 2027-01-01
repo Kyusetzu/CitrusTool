@@ -702,7 +702,12 @@ fn unpack_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) 
             });
         }
         ui.add_space(8.0);
-        if main_action(ui, "Unpack", "Unpack the title (Ctrl+Enter)", idle) {
+        if main_action(
+            ui,
+            "Unpack",
+            shortcut!("Unpack the title (", "+Enter)"),
+            idle,
+        ) {
             run = true;
         }
     });
@@ -797,7 +802,12 @@ fn build_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
         }
         ui.add_space(8.0);
         let ready = idle && ask.is_none();
-        if main_action(ui, "Build", "Build the project (Ctrl+Enter)", ready) {
+        if main_action(
+            ui,
+            "Build",
+            shortcut!("Build the project (", "+Enter)"),
+            ready,
+        ) {
             run = true;
         }
         // the build's result, or "Created" right after New project made this project
@@ -941,10 +951,10 @@ fn mod_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
         let (label, says) = if nothing && request.destination != ModDestination::Folder {
             (
                 "Remove the mod",
-                "Take the mod sent before away (Ctrl+Enter)",
+                shortcut!("Take the mod sent before away (", "+Enter)"),
             )
         } else {
-            ("Send mod", "Send the changes (Ctrl+Enter)")
+            ("Send mod", shortcut!("Send the changes (", "+Enter)"))
         };
         let ready = ready && !(nothing && request.destination == ModDestination::Folder);
         if main_action(ui, label, says, ready) {
@@ -1023,7 +1033,7 @@ fn send_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
         if main_action(
             ui,
             "Send",
-            "Send the CIA (Ctrl+Enter)",
+            shortcut!("Send the CIA (", "+Enter)"),
             idle && ftp.is_some() && cia.is_some(),
         ) {
             run = true;
@@ -1064,7 +1074,12 @@ fn elf_card(ui: &mut Ui, roles: &Roles, state: &mut GuiState, in_path: bool) {
                 ui.end_row();
             });
         ui.add_space(8.0);
-        if main_action(ui, "Export", "Export the code (Ctrl+Enter)", idle) {
+        if main_action(
+            ui,
+            "Export",
+            shortcut!("Export the code (", "+Enter)"),
+            idle,
+        ) {
             run = true;
         }
         if let Some(built) =

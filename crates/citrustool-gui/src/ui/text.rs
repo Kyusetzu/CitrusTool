@@ -159,13 +159,16 @@ pub(super) fn card(ui: &mut Ui, roles: &Roles, state: &mut GuiState) {
             run = true;
         }
         let (label, hint) = match card.task {
-            TextTask::Search => ("Search", "Search the text (Ctrl+Enter)"),
+            TextTask::Search => ("Search", shortcut!("Search the text (", "+Enter)")),
             TextTask::Check => (
                 "Check",
-                "Find lines too wide and files too large (Ctrl+Enter)",
+                shortcut!("Find lines too wide and files too large (", "+Enter)"),
             ),
-            TextTask::Export => ("Export", "Write the CSV (Ctrl+Enter)"),
-            TextTask::Import => ("Check", "Show what the import changes (Ctrl+Enter)"),
+            TextTask::Export => ("Export", shortcut!("Write the CSV (", "+Enter)")),
+            TextTask::Import => (
+                "Check",
+                shortcut!("Show what the import changes (", "+Enter)"),
+            ),
         };
         if main_action(ui, label, hint, idle) {
             run = true;
@@ -762,7 +765,7 @@ fn editor(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
                 let button = widgets::filled(&t, "Save").icon(Icon::Save);
                 if ui
                     .add_enabled(open.unsaved() > 0, button)
-                    .on_hover_text("Save the file (Ctrl+S)")
+                    .on_hover_text(shortcut!("Save the file (", "+S)"))
                     .clicked()
                 {
                     save = true;

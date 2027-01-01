@@ -1424,14 +1424,14 @@ mod tests {
             h.get_by_label(label);
         }
         assert_eq!(tab(&h), ImageTab::Channels);
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        h.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         h.run();
         assert_eq!(tab(&h), ImageTab::Format);
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        h.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         h.run();
         assert_eq!(tab(&h), ImageTab::Pixels);
         h.key_press_modifiers(
-            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            crate::keys::ALWAYS_CTRL | egui::Modifiers::SHIFT,
             egui::Key::Tab,
         );
         h.run();
@@ -1439,7 +1439,7 @@ mod tests {
         h.get_by_label("File").click();
         h.run();
         assert_eq!(tab(&h), ImageTab::File);
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        h.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         h.run();
         assert_eq!(tab(&h), ImageTab::Channels);
     }
