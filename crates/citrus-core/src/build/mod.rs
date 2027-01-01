@@ -38,7 +38,7 @@ use crate::project::{Container, ContentPart, LoadedProject, RomFsIndex};
 use crate::reader::cia::decrypt_title_key;
 use crate::reader::ncch::{NcchKeyState, ncch_key_state};
 
-/// Why `build` stopped. Nothing was written when it returns one.
+/// What [`BuildError::NothingForAMod`] says.
 fn nothing_for_a_mod(not_exported: &[String]) -> String {
     if not_exported.is_empty() {
         return "the project has no changes to export as a mod".to_string();
@@ -47,6 +47,7 @@ fn nothing_for_a_mod(not_exported: &[String]) -> String {
     format!("none of the project's changes can go into a mod; not exported: {changes}")
 }
 
+/// Why `build` stopped. Nothing was written when it returns one.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error(transparent)]

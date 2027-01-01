@@ -44,7 +44,10 @@ pub fn display_start(owner: &str) -> String {
 /// members (through CitrusTool-Audio when the project opens there).
 fn restore_archive(project: &Path, file: &str) -> anyhow::Result<bool> {
     if let Ok(audio) = citrustool_audio::project::AudioProject::open(project) {
-        return Ok(audio.restore(file)?);
+        match audio.restore(file) {
+            Err(citrustool_audio::AudioError::NotAudio(_)) => {}
+            done => return Ok(done?),
+        }
     }
     Ok(citrustool_archive::members::restore_archive(project, file)?)
 }
@@ -57,8 +60,19 @@ pub fn restore_archive_said(project: &Path, file: &str) -> anyhow::Result<String
         let restored = citrustool_archive::members::restore_with(project, file, &beside)?;
         return Ok(super::restore_line(project, file, restored, None));
     }
-    if !project.join(file).is_file() {
+    let inside = std::path::Path::new(file).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
+    if !inside || !project.join(file).is_file() {
         anyhow::bail!("{file} is no file of this project");
+    }
+    // one that lost its form still goes back: then there is an original of it
+    if citrustool_archive::members::list(project, file).is_err() && owners(project, file).is_empty()
+    {
+        anyhow::bail!("{file} is no archive, and no tool has changed it");
     }
     restore_through(project, file, GARC_MEMBERS)
 }

@@ -456,8 +456,15 @@ fn a_projects_archive_is_put_back() {
     restore(&format!("{path}::0000")).success();
     assert!(now() == garc());
     for bad in ["0000/romfs/none", "../new.bin"] {
-        restore(bad).failure();
+        restore(bad)
+            .failure()
+            .stderr(predicate::str::contains("is no file of this project"));
     }
+    // a file that is no archive
+    std::fs::write(dir.path().join("0000/romfs/plain.txt"), b"text").unwrap();
+    restore("0000/romfs/plain.txt")
+        .failure()
+        .stderr(predicate::str::contains("is no archive"));
 }
 
 #[test]

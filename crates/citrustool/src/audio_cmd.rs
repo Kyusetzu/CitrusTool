@@ -300,19 +300,22 @@ pub struct EditFlags<'a> {
     pub others: Option<Others>,
 }
 
-/// Fewer samples than this are a click at any rate.
+/// Fewer samples than this are a click at any rate: seconds may have been meant.
 const SHORTEST: usize = 600;
 
-fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
+/// `flags` for a source of `len` samples at `rate`.
+fn edit_of(flags: &EditFlags, rate: u32, len: usize) -> Result<Edit> {
     let range = |text: &str, what: &str| {
         parse_range(text, rate).with_context(|| {
             format!("{what} {text:?}: give start..end as samples, seconds or m:ss.mmm")
         })
     };
     let trim = flags.trim.map(|t| range(t, "--trim")).transpose()?;
-    // no sound is that short: seconds were meant
+    // as seconds it would lie in this sound too: say which one is meant. In a sound that short,
+    // samples are
     if let (Some((a, b)), Some(text)) = (trim, flags.trim)
         && b - a < SHORTEST
+        && b.saturating_mul(rate as usize) <= len.saturating_add(rate as usize)
         && !text.replace("..", "").contains(['.', ':'])
     {
         bail!(
@@ -384,7 +387,7 @@ pub fn replace_item(
                 .map(|e| e.to_string_lossy().to_ascii_lowercase());
             let audio = citrustool_audio::decode::read(&bytes, ext.as_deref())?;
             // trim and loop are given in the source's own time, before it is converted
-            let edit = edit_of(flags, audio.rate)?;
+            let edit = edit_of(flags, audio.rate, audio.len())?;
             let scale = f64::from(target.rate) / f64::from(audio.rate);
             let at = |v: usize| (v as f64 * scale).round() as usize;
             let edit = Edit {
@@ -406,7 +409,10 @@ pub fn replace_item(
             project.replace_placed(target, &audio, &edit, placement)?;
         }
         None if flags.track.is_some() => bail!("--track needs a SOURCE file for the track"),
-        None => project.edit(target, &edit_of(flags, target.rate)?)?,
+        None => project.edit(
+            target,
+            &edit_of(flags, target.rate, target.samples as usize)?,
+        )?,
     }
     let now = project
         .items(file)?
@@ -716,7 +722,7 @@ mod tests {
                 trim: Some(text),
                 ..EditFlags::default()
             };
-            edit_of(&flags, 32_000)
+            edit_of(&flags, 32_000, 40 * 32_000)
         };
         let err = trim("0..10").unwrap_err().to_string();
         assert!(err.contains("write seconds as 0.0..10.0"), "{err}");
@@ -725,6 +731,12 @@ mod tests {
         // a click cut out by the sample, and a short one in seconds
         assert_eq!(trim("100..800").unwrap().trim, Some((100, 800)));
         assert_eq!(trim("0.0..0.01").unwrap().trim, Some((0, 320)));
+        // a game's own click: only samples can be meant
+        let short = EditFlags {
+            trim: Some("0..300"),
+            ..EditFlags::default()
+        };
+        assert_eq!(edit_of(&short, 22_050, 404).unwrap().trim, Some((0, 300)));
     }
 
     #[test]
@@ -734,7 +746,7 @@ mod tests {
             looping: Some("2000..6000"),
             ..EditFlags::default()
         };
-        let e = edit_of(&flags, 1000).unwrap();
+        let e = edit_of(&flags, 1000, 10_000).unwrap();
         // the edit counts the loop from the trim start, and it ends with the trim
         assert_eq!(e.looping, LoopChoice::At(1000, 4000));
     }

@@ -579,7 +579,8 @@ struct Found {
 
 impl Found {
     /// Calls every file and folder by the member it stands for. What stands for none keeps its
-    /// name; a second one for the same member says so: both are refused by it.
+    /// name, and a second one for the same member says so: by those names they are refused, and
+    /// with one refusal nothing of the folder goes in.
     fn by_segment(&mut self, names: &Names) {
         fn called<T>(list: Vec<(String, T)>, names: &Names) -> Vec<(String, T)> {
             let mut list = list;
