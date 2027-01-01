@@ -140,6 +140,19 @@ fn sorted_dirs(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// The SD card the user named as `path`. On Windows `E:` is the folder somebody last stood in on
+/// that drive, not the card: the drive itself is meant. A quoted `"E:\"` arrives with its quote.
+pub fn card_named(path: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from(path);
+    }
+    let path = path.trim_end_matches('"');
+    match path.as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => PathBuf::from(format!("{path}\\")),
+        _ => PathBuf::from(path),
+    }
+}
+
 /// Whether the root of a drive holds a folder.
 #[cfg(not(windows))]
 mod drives {
@@ -288,6 +301,20 @@ mod tests {
             find_sd_cards(&[run.clone(), missing]),
             vec![run.join("card"), run.join("user/label")]
         );
+    }
+
+    #[test]
+    fn a_drive_named_alone_is_the_card_itself() {
+        let named = |path: &str| card_named(path).to_str().unwrap().to_string();
+        assert_eq!(named("/media/me/3DS"), "/media/me/3DS");
+        if cfg!(windows) {
+            assert_eq!(named("E:"), "E:\\");
+            assert_eq!(named("E:\\\""), "E:\\");
+            assert_eq!(named("E:\\card"), "E:\\card");
+        } else {
+            // a folder may be called so elsewhere
+            assert_eq!(named("E:"), "E:");
+        }
     }
 
     /// The folder's own drive plays the card: its root has no such folder, and a folder the root

@@ -230,7 +230,7 @@ pub fn destination_target(
         ),
         ModDestination::Folder => Ok(ModTarget::Folder(request.output_in(base))),
         ModDestination::SdCard => {
-            let card = request.output_in(base);
+            let card = base.join(crate::deliver::places::card_named(&request.output));
             if request.output.is_empty() || !card.is_dir() {
                 Err(NO_SD_CARD)
             } else {
@@ -356,8 +356,8 @@ pub fn setup_sections(
                 "Missing (only needed for seed-encrypted titles)".into()
             }),
             lines: vec![
-                "Only for seed-encrypted titles. seeddb.bin comes with the console dump; Setup \
-                 copies it next to the key file."
+                "Only for seed-encrypted titles. seeddb.bin comes with the console dump; Use \
+                 console dump… copies it next to the key file."
                     .into(),
             ],
         },
@@ -469,6 +469,9 @@ mod tests {
             Some("192.168.1.20:5000"),
             None,
         );
+        // the window has no place of that name any more
+        let lines = sections.iter().flat_map(|s| &s.lines);
+        assert!(lines.clone().count() > 0 && lines.clone().all(|l| !l.contains("Setup")));
         assert_eq!(
             sections.iter().map(|s| s.title).collect::<Vec<_>>(),
             ["Keys", "Seeds", "Console", "Emulator", "Playing"]
