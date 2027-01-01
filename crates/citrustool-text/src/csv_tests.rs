@@ -311,6 +311,34 @@ fn a_giant_csv_is_not_read_whole() {
     let dir = crate::testing::project_with(&[]);
     let p = crate::project::TextProject::open(dir.path(), None).unwrap();
     let csv = dir.path().join("big.csv");
-    std::fs::write(&csv, vec![b'a'; (MAX_CSV + 1) as usize]).unwrap();
-    assert!(import(&p, &csv, false).is_err());
+    let file = std::fs::File::create(&csv).unwrap();
+    file.set_len(MAX_CSV + 1).unwrap();
+    let err = import(&p, &csv, false).unwrap_err().to_string();
+    assert!(err.contains("larger than 512 MiB"), "{err}");
+}
+
+#[test]
+fn a_csv_saved_with_semicolons_or_tabs_comes_back() {
+    let file = "0000/romfs/Script/a.msbt";
+    let bytes = crate::testing::msbt_bytes(&[("one", "Hello; you, \"there\"\nand")]);
+    let dir = crate::testing::project_with(&[(file, bytes)]);
+    let p = crate::project::TextProject::open(dir.path(), None).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let csv = out.path().join("t.csv");
+    export(&p, &Scope::default(), &csv, false).unwrap();
+    let rows = read_records(&std::fs::read_to_string(&csv).unwrap()).unwrap();
+    for sep in [";", "\t", ","] {
+        // as a spreadsheet writes it, with one message changed
+        let line = |fields: &[String]| {
+            let quoted = |f: &String| format!("\"{}\"", f.replace('"', "\"\""));
+            fields.iter().map(quoted).collect::<Vec<_>>().join(sep) + "\r\n"
+        };
+        let mut changed = rows.clone();
+        changed[1].1[5] = format!("Bye; you{sep}");
+        let text: String = changed.iter().map(|(_, f)| line(f)).collect();
+        std::fs::write(&csv, text).unwrap();
+        let report = import(&p, &csv, false).unwrap();
+        assert!(report.errors.is_empty(), "{sep:?}: {:?}", report.errors);
+        assert_eq!(report.changed.len(), 1, "{sep:?}");
+    }
 }

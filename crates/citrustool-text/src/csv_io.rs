@@ -22,8 +22,8 @@ pub struct Scope {
     pub file: Option<String>,
 }
 
-/// The largest CSV read: all the text of a game fits many times over.
-pub const MAX_CSV: u64 = 64 << 20;
+/// The largest CSV written or read: all the text of a game in every language fits several times.
+pub const MAX_CSV: u64 = 512 << 20;
 
 /// Refuses a file inside the project: it would end up in a build.
 fn outside_project(project: &TextProject, out: &Path) -> Result<(), TextError> {
@@ -136,6 +136,16 @@ pub fn export(
             }
         }
     }
+    if text.len() as u64 > MAX_CSV {
+        return Err(TextError::format(
+            "CSV",
+            format!(
+                "the text takes more than the {} MiB an import reads: export it in parts, by class \
+                 or file",
+                MAX_CSV >> 20
+            ),
+        ));
+    }
     citrus_core::output::write_file_atomic(
         out,
         &[],
@@ -165,19 +175,22 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
         source,
     };
     let mut text = String::new();
-    {
+    let mut large = std::fs::metadata(csv).is_ok_and(|m| m.len() > MAX_CSV);
+    if !large {
         use std::io::Read;
         std::fs::File::open(csv)
             .and_then(|f| f.take(MAX_CSV + 1).read_to_string(&mut text))
             .map_err(io)?;
+        large = text.len() as u64 > MAX_CSV;
     }
-    if text.len() as u64 > MAX_CSV {
-        return Err(TextError::format("CSV", "the file is larger than 64 MiB"));
+    if large {
+        let why = format!("the file is larger than {} MiB", MAX_CSV >> 20);
+        return Err(TextError::format("CSV", why));
     }
-    let mut records = read_records(&text)?.into_iter();
+    let mut records = Records::new(&text, separator(&text));
     let (_, header) = records
         .next()
-        .ok_or_else(|| TextError::format("CSV", "the file is empty"))?;
+        .ok_or_else(|| TextError::format("CSV", "the file is empty"))??;
     let mut column = [0usize; 6];
     for (k, name) in COLUMNS.iter().enumerate() {
         column[k] = header
@@ -194,7 +207,8 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
     let widest = column.iter().copied().max().unwrap_or(0);
     let mut found = HashMap::new();
     let entries = project.files();
-    for (line, fields) in records {
+    for record in records {
+        let (line, fields) = record?;
         if fields.len() == 1 && fields[0].trim().is_empty() {
             continue;
         }
@@ -368,63 +382,96 @@ pub fn import(project: &TextProject, csv: &Path, apply: bool) -> Result<ImportRe
 
 /// The fields of each record, with the line each starts on.
 pub fn read_records(text: &str) -> Result<Vec<(usize, Vec<String>)>, TextError> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut records = Vec::new();
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = text.chars().peekable();
-    let (mut line, mut start) = (1, 1);
-    let mut quoted = false;
-    let mut any = false;
-    while let Some(c) = chars.next() {
-        any = true;
-        if quoted {
+    Records::new(text, ',').collect()
+}
+
+/// What separates the fields of an exported CSV now: a spreadsheet may save it with semicolons or
+/// tabs. The one under which its first line names the columns, else a comma.
+fn separator(text: &str) -> char {
+    let names = |sep: char| {
+        let first = Records::new(text, sep).next();
+        first.and_then(Result::ok).is_some_and(|(_, fields)| {
+            let has = |name: &&str| fields.iter().any(|f| f.trim() == *name);
+            COLUMNS.iter().all(has)
+        })
+    };
+    [',', ';', '\t']
+        .into_iter()
+        .find(|&sep| names(sep))
+        .unwrap_or(',')
+}
+
+/// The records of a CSV one after the other: its text alone may take hundreds of MiB.
+struct Records<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    separator: char,
+    line: usize,
+}
+
+impl<'a> Records<'a> {
+    fn new(text: &'a str, separator: char) -> Records<'a> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        Records {
+            chars: text.chars().peekable(),
+            separator,
+            line: 1,
+        }
+    }
+}
+
+impl Iterator for Records<'_> {
+    type Item = Result<(usize, Vec<String>), TextError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chars.peek()?;
+        let start = self.line;
+        let mut fields = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        while let Some(c) = self.chars.next() {
+            if quoted {
+                match c {
+                    '"' if self.chars.peek() == Some(&'"') => {
+                        self.chars.next();
+                        field.push('"');
+                    }
+                    '"' => quoted = false,
+                    // a line break in a field is \n, whatever the editor saved
+                    '\r' => {
+                        if self.chars.peek() != Some(&'\n') {
+                            field.push('\n');
+                        }
+                    }
+                    c => {
+                        if c == '\n' {
+                            self.line += 1;
+                        }
+                        field.push(c);
+                    }
+                }
+                continue;
+            }
             match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    field.push('"');
+                '"' if field.is_empty() => quoted = true,
+                c if c == self.separator => fields.push(std::mem::take(&mut field)),
+                '\r' if self.chars.peek() == Some(&'\n') => {}
+                '\n' => {
+                    fields.push(field);
+                    self.line += 1;
+                    return Some(Ok((start, fields)));
                 }
-                '"' => quoted = false,
-                // a line break in a field is \n, whatever the editor saved
-                '\r' => {
-                    if chars.peek() != Some(&'\n') {
-                        field.push('\n');
-                    }
-                }
-                c => {
-                    if c == '\n' {
-                        line += 1;
-                    }
-                    field.push(c);
-                }
+                c => field.push(c),
             }
-            continue;
         }
-        match c {
-            '"' if field.is_empty() => quoted = true,
-            ',' => fields.push(std::mem::take(&mut field)),
-            '\r' if chars.peek() == Some(&'\n') => {}
-            '\n' => {
-                fields.push(std::mem::take(&mut field));
-                records.push((start, std::mem::take(&mut fields)));
-                line += 1;
-                start = line;
-                any = false;
-            }
-            c => field.push(c),
+        if quoted {
+            return Some(Err(TextError::format(
+                "CSV",
+                format!("a quoted field from line {start} is not closed"),
+            )));
         }
-    }
-    if quoted {
-        return Err(TextError::format(
-            "CSV",
-            format!("a quoted field from line {start} is not closed"),
-        ));
-    }
-    if any {
         fields.push(field);
-        records.push((start, fields));
+        Some(Ok((start, fields)))
     }
-    Ok(records)
 }
 
 /// One CSV record, with a CRLF line end.
