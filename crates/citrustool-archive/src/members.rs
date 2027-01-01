@@ -496,17 +496,22 @@ fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveErro
     (&mut *f)
         .take(container::HEAD as u64)
         .read_to_end(&mut head)?;
+    read_table(f, &mut head, len)?;
+    Ok(head)
+}
+
+/// Reads on from the first bytes `head` of `f` (`len` bytes, standing behind them) as far as the
+/// container's table goes that they begin with ([`container::table_len`]).
+fn read_table(f: &mut impl Read, head: &mut Vec<u8>, len: u64) -> std::io::Result<()> {
     // a CPK's header tells where its ITOC ends: two rounds at most
     for _ in 0..2 {
-        let Some(n) = container::table_len(&head).filter(|&n| n > head.len() && n as u64 <= len)
+        let Some(n) = container::table_len(head).filter(|&n| n > head.len() && n as u64 <= len)
         else {
             break;
         };
-        (&mut *f)
-            .take((n - head.len()) as u64)
-            .read_to_end(&mut head)?;
+        (&mut *f).take((n - head.len()) as u64).read_to_end(head)?;
     }
-    Ok(head)
+    Ok(())
 }
 
 /// Whether the file `f` of `len` bytes, starting as `head`, may be packed: its type byte, or a BLZ
@@ -2732,6 +2737,9 @@ fn starts_as_container(path: &Path) -> bool {
         .read_to_end(&mut head)
         .is_err()
     {
+        return false;
+    }
+    if read_table(&mut f, &mut head, len).is_err() {
         return false;
     }
     let name = path.to_str();
