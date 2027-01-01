@@ -38,6 +38,7 @@ pub mod utf;
 pub mod verdicts;
 mod walk_cache;
 pub mod wrap;
+pub mod writing;
 pub mod yaz0;
 pub mod zlib;
 

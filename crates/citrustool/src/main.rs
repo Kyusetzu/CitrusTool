@@ -2131,7 +2131,8 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
     }
 }
 
-/// Whether a command saves into a project, file by file.
+/// Whether a command saves into a project. Importing a folder of textures or sounds does not count
+/// here: it stops by itself between two files, and says so.
 fn saves(command: &Command) -> bool {
     match command {
         Command::Archive(c) => {
@@ -2144,9 +2145,7 @@ fn saves(command: &Command) -> bool {
         }
         Command::Audio(c) => matches!(
             c,
-            AudioCommand::Import { .. }
-                | AudioCommand::Replace { .. }
-                | AudioCommand::Restore { .. }
+            AudioCommand::Replace { .. } | AudioCommand::Restore { .. }
         ),
         Command::Hex(c) => matches!(c, HexCommand::Set { .. } | HexCommand::Restore { .. }),
         Command::Model(c) => matches!(
@@ -2170,7 +2169,6 @@ fn saves(command: &Command) -> bool {
         Command::Texture(c) => matches!(
             c,
             TextureCommand::Icon { .. }
-                | TextureCommand::Import { .. }
                 | TextureCommand::Restore { .. }
                 | TextureCommand::Layout(LayoutCommand::Edit { .. })
                 | TextureCommand::Font(FontCommand::Width { .. } | FontCommand::Add { .. })
@@ -2182,7 +2180,7 @@ fn saves(command: &Command) -> bool {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if saves(&cli.command) {
-        signals::after_writing();
+        signals::between_writes();
     }
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),

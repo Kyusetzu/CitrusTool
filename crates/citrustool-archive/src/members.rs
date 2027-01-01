@@ -1575,6 +1575,7 @@ fn stage(
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
 ) -> Result<PathBuf, ArchiveError> {
     let temp = temp_beside(target, "new");
+    let _writing = crate::writing::Hold::start();
     // a file left there (or a link put there) is never written through
     match std::fs::remove_file(&temp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

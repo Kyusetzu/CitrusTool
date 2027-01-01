@@ -56,6 +56,17 @@ mod imp {
         Ok(())
     }
 
+    /// Ends the process as the signal that came would have without a handler.
+    pub fn end() -> ! {
+        let signal = SIGNAL.load(Ordering::SeqCst);
+        // SAFETY: both calls only concern this process; the default action ends it.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+        std::process::exit(i32::from(exit_code()))
+    }
+
     pub fn exit_code() -> u8 {
         match SIGNAL.load(Ordering::SeqCst) {
             libc::SIGTERM => 128 + libc::SIGTERM as u8,
@@ -72,8 +83,16 @@ mod imp {
 
     pub fn install(cancel: &Cancel) -> Result<()> {
         let handler = cancel.clone();
-        ctrlc::set_handler(move || handler.cancel())
-            .map_err(|err| anyhow!("cannot install the Ctrl+C handler: {err}"))
+        // as on Unix, a second Ctrl+C does not wait for the run to notice the first
+        ctrlc::set_handler(move || match handler.is_cancelled() {
+            false => handler.cancel(),
+            true => end(),
+        })
+        .map_err(|err| anyhow!("cannot install the Ctrl+C handler: {err}"))
+    }
+
+    pub fn end() -> ! {
+        std::process::exit(i32::from(exit_code()))
     }
 
     pub fn exit_code() -> u8 {
@@ -86,8 +105,8 @@ pub fn install(cancel: &Cancel) -> Result<()> {
     imp::install(cancel)
 }
 
-/// For a command that saves into a project: Ctrl+C and the like let it finish the file it writes
-/// (a second one does not). What looks at the flag given back stops between two files.
+/// For an import that looks at the flag given back: Ctrl+C and the like stop it between two files
+/// (a second one at once).
 pub fn after_writing() -> Cancel {
     static SHARED: std::sync::OnceLock<Cancel> = std::sync::OnceLock::new();
     SHARED
@@ -98,6 +117,32 @@ pub fn after_writing() -> Cancel {
             cancel
         })
         .clone()
+}
+
+/// For any other command that saves into a project: Ctrl+C and the like end it at once, but a file
+/// being written is finished first (a second one does not wait for it).
+pub fn between_writes() {
+    use std::time::Duration;
+    let cancel = Cancel::default();
+    if install(&cancel).is_err() {
+        return;
+    }
+    let busy = || citrus_core::writing::busy() || citrustool_archive::writing::busy();
+    std::thread::spawn(move || {
+        let mut waited = 0;
+        loop {
+            if cancel.is_cancelled() {
+                if !busy() {
+                    imp::end();
+                }
+                waited += 1;
+                if waited == 30 {
+                    eprintln!("finishing the file being written; press Ctrl+C again to stop now");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
 }
 
 /// The exit code for a cancelled run: 128 + the signal number (130 for SIGINT, 143 for SIGTERM,

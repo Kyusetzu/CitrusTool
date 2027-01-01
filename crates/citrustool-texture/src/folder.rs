@@ -512,7 +512,7 @@ pub fn import(
         while let Some(mut list) = queue.pop_front() {
             if cancel.is_cancelled() {
                 save_manifest(folder, &manifest)?;
-                return Err(TextureError::Cancelled);
+                return Err(partly(report.written.len(), TextureError::Cancelled));
             }
             let parts: Vec<_> = list
                 .iter()

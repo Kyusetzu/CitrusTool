@@ -32,8 +32,13 @@ fn clear_left_behind(dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let ours = name.to_str().and_then(|n| n.strip_prefix(TEMP_PREFIX));
-        let ours =
-            ours.is_some_and(|n| n.len() == 6 && n.bytes().all(|b| b.is_ascii_alphanumeric()));
+        // six random letters and digits. A word of six letters that somebody chose has no capital
+        // in it; the few random names without one stay
+        let ours = ours.is_some_and(|n| {
+            n.len() == 6
+                && n.bytes().all(|b| b.is_ascii_alphanumeric())
+                && n[1..].bytes().any(|b| b.is_ascii_uppercase())
+        });
         let old = |m: fs::Metadata| {
             let age = m.modified().ok().and_then(|t| t.elapsed().ok());
             m.is_file() && age.is_some_and(|age| age > LEFT_BEHIND)
@@ -206,6 +211,7 @@ where
         let mode = if options.private { 0o600 } else { 0o666 };
         builder.permissions(fs::Permissions::from_mode(mode));
     }
+    let _writing = crate::writing::Hold::start();
     let mut temp = builder.tempfile_in(parent).map_err(io_error)?;
 
     if options.private {
@@ -676,6 +682,8 @@ mod tests {
         let others = [
             file(".citrustool-gaQoIG", false),
             file(".citrustool-notes.txt", true),
+            file(".citrustool-backup", true),
+            file(".citrustool-Notes1", true),
             file("citrustool-gaQoIF", true),
         ];
         let folder = dir.path().join(".citrustool-gaQoIH");
