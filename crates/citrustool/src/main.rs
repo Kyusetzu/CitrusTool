@@ -2121,8 +2121,57 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a command saves into a project, file by file.
+fn saves(command: &Command) -> bool {
+    match command {
+        Command::Archive(c) => {
+            matches!(
+                c,
+                ArchiveCommand::Replace { .. } | ArchiveCommand::Build { .. }
+            )
+        }
+        Command::Audio(c) => matches!(
+            c,
+            AudioCommand::Import { .. }
+                | AudioCommand::Replace { .. }
+                | AudioCommand::Restore { .. }
+        ),
+        Command::Hex(c) => matches!(c, HexCommand::Set { .. } | HexCommand::Restore { .. }),
+        Command::Model(c) => matches!(
+            c,
+            ModelCommand::Edit { .. }
+                | ModelCommand::Import { .. }
+                | ModelCommand::Restore { .. }
+                | ModelCommand::Anim(AnimCommand::Set { .. })
+                | ModelCommand::Shader(ShaderCommand::Import { .. })
+                | ModelCommand::Emitter(EmitterCommand::Set { .. })
+        ),
+        Command::Text(c) => matches!(
+            c,
+            TextCommand::Import { .. }
+                | TextCommand::Set { .. }
+                | TextCommand::Restore { .. }
+                | TextCommand::Title { .. }
+                | TextCommand::Flow(FlowCommand::Edit { .. } | FlowCommand::Add { .. })
+                | TextCommand::Plain(PlainCommand::Set { .. })
+        ),
+        Command::Texture(c) => matches!(
+            c,
+            TextureCommand::Icon { .. }
+                | TextureCommand::Import { .. }
+                | TextureCommand::Restore { .. }
+                | TextureCommand::Layout(LayoutCommand::Edit { .. })
+                | TextureCommand::Font(FontCommand::Width { .. } | FontCommand::Add { .. })
+        ),
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if saves(&cli.command) {
+        signals::after_writing();
+    }
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
         Command::Build {

@@ -106,6 +106,12 @@ pub fn is_cancelled(err: &anyhow::Error) -> bool {
             VideoError::Cancelled | VideoError::Sound(AudioError::Cancelled)
         );
     }
+    if let Some(err) = err.downcast_ref::<citrustool_texture::TextureError>() {
+        return matches!(err, citrustool_texture::TextureError::Cancelled);
+    }
+    if let Some(err) = err.downcast_ref::<citrustool_model::ModelError>() {
+        return matches!(err, citrustool_model::ModelError::Cancelled);
+    }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,
         Some(_) => return false,

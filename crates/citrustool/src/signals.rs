@@ -86,6 +86,20 @@ pub fn install(cancel: &Cancel) -> Result<()> {
     imp::install(cancel)
 }
 
+/// For a command that saves into a project: Ctrl+C and the like let it finish the file it writes
+/// (a second one does not). What looks at the flag given back stops between two files.
+pub fn after_writing() -> Cancel {
+    static SHARED: std::sync::OnceLock<Cancel> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let cancel = Cancel::default();
+            // without a handler a signal ends the process at once
+            let _ = install(&cancel);
+            cancel
+        })
+        .clone()
+}
+
 /// The exit code for a cancelled run: 128 + the signal number (130 for SIGINT, 143 for SIGTERM,
 /// 129 for SIGHUP).
 pub fn exit_code() -> u8 {

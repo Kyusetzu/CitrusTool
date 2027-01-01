@@ -615,11 +615,18 @@ mod tests {
     fn a_rewrite_cut_off_leaves_nothing_in_the_tree() {
         let f = crate::front::testing::fixture();
         let project = f.dir.path().join("project");
-        std::fs::write(project.join("0000/romfs/Dir/.b.bin.citrus-new"), b"half").unwrap();
+        let left = [
+            "0000/romfs/Dir/.b.bin.citrus-new",
+            "0000/romfs/.citrustool-gaQoIF",
+        ];
+        for file in left {
+            std::fs::write(project.join(file), b"half").unwrap();
+        }
         let loaded = LoadedProject::load(&project, &Cancel::default()).unwrap();
         let tree = file_tree(&loaded);
-        assert!(find(&tree, "0000/romfs/Dir/.b.bin.citrus-new").is_none());
+        assert!(left.iter().all(|file| find(&tree, file).is_none()));
         assert_eq!(changed_count(&tree), 0);
+        assert!(loaded.is_unchanged());
     }
 
     #[test]

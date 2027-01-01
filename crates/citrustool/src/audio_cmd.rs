@@ -272,7 +272,8 @@ pub fn import_audio(
     others: Option<Others>,
 ) -> Result<String> {
     let project = open(dir)?;
-    let report = folder::import(&project, folder_path, apply, others, &Cancel::default())?;
+    let stop = crate::signals::after_writing();
+    let report = folder::import(&project, folder_path, apply, others, &stop)?;
     Ok(import_summary(&report, apply))
 }
 
