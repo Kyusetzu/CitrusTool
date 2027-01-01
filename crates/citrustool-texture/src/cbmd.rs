@@ -82,10 +82,13 @@ pub fn read(b: &[u8]) -> Result<Banner, TextureError> {
     for (i, &(index, from)) in at.iter().enumerate() {
         let to = at.get(i + 1).map_or(sound, |n| n.1);
         let all = &b[from..to];
-        // the zeros that bring the sound to its alignment are not the part's: writing makes them
+        // the zeros that bring the sound to its alignment are not the part's: writing makes them.
+        // Those a packed stream ends in are.
         let padding = if i + 1 == at.len() {
             let room = (sound - 1) % SOUND_ALIGN;
-            all.iter().rev().take_while(|&&v| v == 0).count().min(room)
+            let stream = citrustool_archive::lz11::validate(all).unwrap_or(0);
+            let behind = all[stream..].iter().rev();
+            behind.take_while(|&&v| v == 0).count().min(room)
         } else {
             0
         };
@@ -156,6 +159,23 @@ mod tests {
         assert_eq!(new.parts[0].bytes, [5; 1000]);
         assert_eq!(new.parts[1].bytes, [2; 7]);
         assert_eq!(new.sound, [9; 32]);
+    }
+
+    #[test]
+    fn a_packed_part_that_ends_in_zeros_keeps_them() {
+        // nine plain bytes, the last of them 0 behind a flag byte of 0
+        let packed = [0x11, 9, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        let plain = crate::lz11::decompress(&packed).unwrap();
+        assert_eq!(plain, [1, 2, 3, 4, 5, 6, 7, 8, 0]);
+        for parts in [
+            vec![(0, packed.to_vec())],
+            vec![(0, vec![1; 40]), (1, packed.to_vec())],
+        ] {
+            let b = cbmd_bytes(&parts, &[9; 32]);
+            let banner = read(&b).unwrap();
+            assert_eq!(banner.parts.last().unwrap().bytes, packed);
+            assert_eq!(banner.write().unwrap(), b);
+        }
     }
 
     /// Retail banners use the slots up to 16 (Taiwan): none may count as the tail of another.
