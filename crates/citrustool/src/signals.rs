@@ -37,6 +37,16 @@ mod imp {
             return Err(anyhow!("the signal handlers are already installed"));
         }
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // one that was to be ignored stays so: `nohup` lets a command outlive its terminal
+            // SAFETY: `old` is a valid place for the action in force; nothing is changed.
+            let ignored = unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                    && old.sa_sigaction == libc::SIG_IGN
+            };
+            if ignored {
+                continue;
+            }
             // SAFETY: `action` is fully initialised before use; the handler only does atomic
             // stores. SA_RESTART keeps file reads and writes from failing with EINTR.
             let installed = unsafe {
@@ -133,6 +143,7 @@ pub fn between_writes() {
         loop {
             if cancel.is_cancelled() {
                 if !busy() {
+                    citrus_core::writing::clear_scratch();
                     imp::end();
                 }
                 waited += 1;

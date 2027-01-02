@@ -1179,6 +1179,8 @@ impl AudioProject {
     /// Writes prepared audio into the items' files, keeping each file's original first.
     /// Each entry's channels marked in its mask stay as the file encodes them.
     fn write_items(&self, items: &[Write]) -> Result<(), AudioError> {
+        // a cut sound archive and its groups belong together
+        let _writing = citrus_core::writing::Hold::start();
         let mut by_file: BTreeMap<&str, Vec<&Write>> = BTreeMap::new();
         for entry in items {
             by_file
@@ -1361,6 +1363,7 @@ impl AudioProject {
     /// whichever of them is asked for ([`Self::goes_with`]).
     pub fn restore(&self, path: &str) -> Result<bool, AudioError> {
         self.checked_path(path)?;
+        let _writing = citrus_core::writing::Hold::start();
         let with = self.goes_with(path);
         let mut restored = self.restore_file(path)?;
         for file in with {
@@ -2697,6 +2700,19 @@ mod track_tests {
         for item in items {
             let wav = out.join(item["wav"].as_str().unwrap());
             std::fs::write(&wav, wav::write(22_050, &pcm, None)).unwrap();
+        }
+        // one with nothing in it does not stop the others, and is named beforehand
+        let empty = out.join(items[0]["wav"].as_str().unwrap());
+        std::fs::write(&empty, wav::write(22_050, &[Vec::new()], None)).unwrap();
+        for apply in [false, true] {
+            let r = import(&p, &out, apply, None, &Cancel::default()).unwrap();
+            assert_eq!((r.refused.len(), r.changes.len()), (1, items.len() - 1));
+            assert!(r.refused[0].1.contains("empty"), "{r:?}");
+        }
+        std::fs::write(&empty, wav::write(22_050, &pcm, None)).unwrap();
+        for item in items {
+            let wav = out.join(item["wav"].as_str().unwrap());
+            std::fs::write(&wav, wav::write(22_050, &[cri_tone(4100, 500.0)], None)).unwrap();
         }
         let dry = import(&p, &out, false, None, &Cancel::default()).unwrap();
         assert_eq!(dry.refused, [], "{dry:?}");

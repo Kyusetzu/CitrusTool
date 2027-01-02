@@ -1614,6 +1614,7 @@ fn replace_file(
     target: &Path,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
+    let _writing = crate::writing::Hold::start();
     commit(&stage(target, fill)?, target)
 }
 
@@ -1640,6 +1641,7 @@ fn rewrite_kept(
     keep: Keep,
     progress: wrap::Progress,
 ) -> Result<bool, ArchiveError> {
+    let _writing = crate::writing::Hold::start();
     let raw = std::cell::Cell::new(false);
     let temp = stage(full, |w| {
         raw.set(write_top(top, replace, w, progress)?);
