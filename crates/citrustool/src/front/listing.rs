@@ -784,7 +784,9 @@ mod tests {
                 .filter(|e| e.kind == EntryKind::Pending)
                 .count()
         };
-        assert_eq!(pending(&listing), 300);
+        // as many as the time allows are told at once, and never more than that
+        let waiting = pending(&listing);
+        assert!((300..=DETECT_AT_ONCE + 300).contains(&waiting), "{waiting}");
         listing.end();
         listing.resolve_selected();
         assert_eq!(listing.selected().unwrap().kind, EntryKind::Other);
