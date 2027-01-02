@@ -329,13 +329,69 @@ pub fn with_stream(b: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, AudioErr
 }
 
 /// Writes `v` into `name` of `row`, or leaves it when it holds `v` already (a constant shared by
-/// all rows may hold it); refused when it cannot be written and differs.
-fn set(t: &Table, b: &mut [u8], row: usize, name: &str, v: u64) -> Result<(), AudioError> {
+/// all rows may hold it); refused when it cannot be written and differs. `what` names it to the
+/// user.
+fn set(
+    t: &Table,
+    b: &mut [u8],
+    row: usize,
+    (name, what): (&str, &str),
+    v: u64,
+) -> Result<(), AudioError> {
     match t.uint(b, row, name) {
         None => Ok(()),
         Some(now) if now == v => Ok(()),
-        Some(_) => t.set_uint(b, row, name, v).map_err(|e| bad(e.to_string())),
+        Some(now) => t.set_uint(b, row, name, v).map_err(|e| {
+            let shared = t.per_row(name).is_none() && t.rows > 1;
+            match shared {
+                true => AudioError::Audio(format!(
+                    "the cue sheet keeps one {what} for all its sounds, {now} samples: this one \
+                     would need {v}"
+                )),
+                false => bad(e.to_string()),
+            }
+        }),
     }
+}
+
+/// `LoopFlag` of a row whose wave plays once, and of one whose wave loops: all 33,000 rows of the
+/// games seen agree with the loops of their waves.
+const ONCE: u64 = 1;
+const LOOPED: u64 = 2;
+
+/// Says in `LoopFlag` of `row` whether its wave loops. A sheet may keep one value for all its
+/// rows: refused when that says otherwise.
+fn set_loop_flag(t: &Table, b: &mut [u8], row: usize, looped: bool) -> Result<(), AudioError> {
+    let Some(flag) = t.uint(b, row, "LoopFlag") else {
+        return Ok(());
+    };
+    if flag != 0 && (flag == LOOPED) == looped {
+        return Ok(());
+    }
+    let set = t.set_uint(b, row, "LoopFlag", if looped { LOOPED } else { ONCE });
+    match (flag, looped) {
+        // not seen in games; earlier versions of this tool wrote it for "plays once"
+        (0, false) => Ok(()),
+        (_, true) => set.map_err(|_| {
+            AudioError::Audio(
+                "the cue sheet says once for all its sounds that they do not loop: give this one \
+                 no loop"
+                    .into(),
+            )
+        }),
+        (_, false) => set.map_err(|_| {
+            AudioError::Audio(
+                "the cue sheet says once for all its sounds that they loop: give this one a loop"
+                    .into(),
+            )
+        }),
+    }
+}
+
+/// The waveform rows of `acb` that play wave `id`.
+fn rows_of(acb: &Acb, id: u32, streaming: bool) -> impl Iterator<Item = (usize, &WaveRow)> {
+    let plays = move |(_, x): &(usize, &WaveRow)| x.id == id && x.streaming == streaming;
+    acb.waves.iter().enumerate().filter(plays)
 }
 
 /// The sheet `b` with the facts of the waveform rows playing wave `id` of its memory (`streaming`
@@ -355,19 +411,10 @@ pub fn with_wave_facts(
         return Ok(out);
     };
     let ext = nested(&t, b, "WaveformExtensionDataTable");
-    for (row, _) in acb
-        .waves
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| x.id == id && x.streaming == streaming)
-    {
+    for (row, _) in rows_of(&acb, id, streaming) {
         let wb = &mut out[wr.clone()];
-        set(&w, wb, row, "NumSamples", u64::from(samples))?;
-        if let Some(flag) = w.uint(wb, row, "LoopFlag") {
-            if (flag != 0) != looping.is_some() {
-                set(&w, wb, row, "LoopFlag", u64::from(looping.is_some()))?;
-            }
-        }
+        set(&w, wb, row, ("NumSamples", "length"), u64::from(samples))?;
+        set_loop_flag(&w, wb, row, looping.is_some())?;
         let (Some(at), Some((er, e)), Some((s, end))) = (
             w.integer("ExtensionData")
                 .and_then(|_| w.uint(wb, row, "ExtensionData")),
@@ -379,9 +426,9 @@ pub fn with_wave_facts(
         if at as u32 >= e.rows {
             continue;
         }
-        let eb = &mut out[er.clone()];
-        set(e, eb, at as usize, "LoopStart", u64::from(s))?;
-        set(e, eb, at as usize, "LoopEnd", u64::from(end))?;
+        let (eb, at) = (&mut out[er.clone()], at as usize);
+        set(e, eb, at, ("LoopStart", "loop start"), u64::from(s))?;
+        set(e, eb, at, ("LoopEnd", "loop end"), u64::from(end))?;
     }
     Ok(out)
 }
@@ -452,6 +499,49 @@ mod tests {
     }
 
     #[test]
+    fn acb_loop_flag_is_written_as_games_do() {
+        let waves = vec![(2, false, 0), (2, false, 1)];
+        let flag = |b: &[u8], row: usize| {
+            let t = utf::read(b).unwrap();
+            let (r, w) = nested(&t, b, "WaveformTable").unwrap();
+            w.uint(&b[r], row, "LoopFlag").unwrap()
+        };
+        let each = acb_bytes(&AcbSpec {
+            waves: waves.clone(),
+            loop_flags: vec![1, 2],
+            ..AcbSpec::default()
+        });
+        let once = with_wave_facts(&each, 1, false, 5, None).unwrap();
+        assert_eq!((flag(&once, 0), flag(&once, 1)), (1, 1));
+        let looped = with_wave_facts(&each, 0, false, 5, Some((1, 5))).unwrap();
+        assert_eq!((flag(&looped, 0), flag(&looped, 1)), (2, 2));
+        // one value for all: the same loop goes in, another is refused with what to do
+        for (all, looping) in [(1, None), (2, Some((1, 5)))] {
+            let b = acb_bytes(&AcbSpec {
+                waves: waves.clone(),
+                loop_flags: vec![all; 2],
+                one_loop_flag: true,
+                ..AcbSpec::default()
+            });
+            let out = with_wave_facts(&b, 0, false, 5, looping).unwrap();
+            assert_eq!(flag(&out, 0), u64::from(all));
+            let other = looping.is_none().then_some((1, 5));
+            let err = with_wave_facts(&b, 0, false, 5, other).unwrap_err();
+            assert!(err.to_string().contains("for all its sounds"), "{err}");
+        }
+        // a 0 that an earlier version wrote is put right
+        let old = acb_bytes(&AcbSpec {
+            waves,
+            loop_flags: vec![0, 0],
+            ..AcbSpec::default()
+        });
+        assert_eq!(
+            flag(&with_wave_facts(&old, 0, false, 5, None).unwrap(), 0),
+            1
+        );
+    }
+
+    #[test]
     fn acb_wave_facts_follow_a_new_wave() {
         let s = AcbSpec {
             waves: vec![(2, false, 0), (2, true, 0), (2, false, 1)],
@@ -467,7 +557,7 @@ mod tests {
         let wb = &out[wr];
         let eb = &out[er];
         assert_eq!(w.uint(wb, 1, "NumSamples"), Some(4321));
-        assert_eq!(w.uint(wb, 1, "LoopFlag"), Some(1));
+        assert_eq!(w.uint(wb, 1, "LoopFlag"), Some(2));
         assert_eq!(
             (e.uint(eb, 1, "LoopStart"), e.uint(eb, 1, "LoopEnd")),
             (Some(10), Some(4000))

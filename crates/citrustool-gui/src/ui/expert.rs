@@ -5,6 +5,7 @@
 use eframe::egui::{self, FontFamily, RichText, Ui};
 
 use crate::icons::Icon;
+use crate::keys::ALWAYS_CTRL;
 use crate::scheme::Roles;
 use crate::state::Status;
 use crate::text::{ExpertTab, TextPane};
@@ -90,8 +91,11 @@ fn keys(ui: &mut Ui, pane: &mut TextPane) {
     if let Some(step) = super::expert::tab_step(ui) {
         pane.view.tab = pane.view.tab.step(step);
     }
-    for (key, replace) in [(egui::Key::F, false), (egui::Key::H, true)] {
-        if shortcut(ui, egui::Modifiers::COMMAND, key) {
+    for (modifiers, key, replace) in [
+        (egui::Modifiers::COMMAND, egui::Key::F, false),
+        (ALWAYS_CTRL, egui::Key::H, true),
+    ] {
+        if shortcut(ui, modifiers, key) {
             pane.view.tab = ExpertTab::Editor;
             let find = pane.view.find.get_or_insert_with(Default::default);
             find.focus = Some(replace);
@@ -108,9 +112,9 @@ pub(super) fn tab_step(ui: &mut Ui) -> Option<isize> {
         })
     };
     // Shift first: Ctrl Tab would match Ctrl Shift Tab too
-    if shortcut(ui, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
+    if shortcut(ui, ALWAYS_CTRL | egui::Modifiers::SHIFT) {
         Some(-1)
-    } else if shortcut(ui, egui::Modifiers::COMMAND) {
+    } else if shortcut(ui, ALWAYS_CTRL) {
         Some(1)
     } else {
         None
@@ -171,7 +175,7 @@ fn buttons(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
                 open.unsaved() > 0,
                 widgets::filled(&t, "Save").icon(Icon::Save),
             )
-            .on_hover_text("Save the file (Ctrl+S)")
+            .on_hover_text(shortcut!("Save the file (", "+S)"))
             .clicked()
         {
             save = true;

@@ -65,18 +65,27 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p citrustool -p citrustool-gui
 
+      - name: The programs bring their C runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for bin in citrustool citrustool-gui; do
+            if grep -a -i -o -E '(vcruntime|msvcp)[0-9_]+\.dll' "target/${{ matrix.target }}/release/$bin.exe"; then
+              echo "$bin.exe needs the Visual C++ runtime, which not every Windows has"; exit 1
+            fi
+          done
+
       - name: Archive
         shell: bash
         run: |
           name="citrustool-${VERSION}-${{ matrix.target }}"
-          mkdir -p dist "$name/gm9"
+          mkdir -p dist
+          packaging/docs.sh ${{ matrix.target }} "$name"
           ext=""
           [ "$RUNNER_OS" = Windows ] && ext=".exe"
           for bin in citrustool citrustool-gui; do
             cp "target/${{ matrix.target }}/release/$bin$ext" "$name/"
           done
-          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md docs/install.md docs/keys.md docs/formats.md "$name/"
-          cp tools/gm9/CitrusToolDump.lua "$name/gm9/"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -tzip "dist/$name.zip" "$name" > /dev/null
           else
@@ -96,9 +105,15 @@ jobs:
           install -Dm644 assets/logo/citrustool.svg "$root/usr/share/icons/hicolor/scalable/apps/citrustool.svg"
           install -Dm644 assets/logo/citrustool-light-256.png "$root/usr/share/icons/hicolor/256x256/apps/citrustool.png"
           doc="$root/usr/share/doc/citrustool"
-          install -d "$doc/gm9"
-          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md docs/install.md docs/keys.md docs/formats.md "$doc/"
-          cp tools/gm9/CitrusToolDump.lua "$doc/gm9/"
+          packaging/docs.sh ${{ matrix.target }} "$doc"
+          {
+            echo "CitrusTool, https://github.com/Kyusetzu/CitrusTool"
+            echo "Licensed under MIT OR Apache-2.0: LICENSE-MIT and LICENSE-APACHE in this folder."
+            echo "The parts it is made of: THIRD-PARTY-LICENSES.txt and THIRD-PARTY-NOTICES.md."
+            echo
+            cat LICENSE-MIT
+          } > "$doc/copyright"
+          chmod -R u=rwX,go=rX "$doc"
           install -d "$root/DEBIAN"
           cat > "$root/DEBIAN/control" <<EOF
           Package: citrustool
@@ -106,7 +121,8 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= 2.35), libasound2 | libasound2t64
+          Depends: libc6 (>= 2.35), libasound2 | libasound2t64, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0, libegl1
+          Recommends: xdg-desktop-portal | zenity
           Maintainer: Kyusetzu <20934631+Kyusetzu@users.noreply.github.com>
           Homepage: https://github.com/Kyusetzu/CitrusTool
           Description: Unpack, edit and rebuild Nintendo 3DS titles
@@ -125,6 +141,7 @@ jobs:
           install -Dm755 "$bin/citrustool" "$app/usr/bin/citrustool"
           sed "s|@BIN@|citrustool-gui|" packaging/linux/citrustool-gui.desktop.in > "$app/citrustool-gui.desktop"
           cp assets/logo/citrustool-light-256.png "$app/citrustool.png"
+          packaging/docs.sh ${{ matrix.target }} "$app/usr/share/doc/citrustool"
           cat > "$app/AppRun" <<'EOF'
           #!/bin/sh
           here="$(dirname "$(readlink -f "$0")")"
@@ -162,10 +179,11 @@ jobs:
           done
           for s in 16 32 64 128; do cp "$set/icon_$((s*2))x$((s*2)).png" "$set/icon_${s}x${s}@2x.png"; done
           iconutil -c icns "$set" -o "$app/Contents/Resources/citrustool.icns"
+          packaging/docs.sh ${{ matrix.target }} dmg
+          cp dmg/LICENSE-MIT dmg/LICENSE-APACHE dmg/THIRD-PARTY-NOTICES.md dmg/THIRD-PARTY-LICENSES.txt "$app/Contents/Resources/"
           # not notarised: signed ad hoc so Apple Silicon runs it after the first "Open"
           codesign --force --deep --sign - "$app"
           ln -s /Applications dmg/Applications
-          cp README.md docs/install.md docs/keys.md dmg/
           hdiutil create -volname "CitrusTool ${VERSION}" -srcfolder dmg -ov -format UDZO "dist/CitrusTool-${VERSION}-macos-${{ matrix.arch }}.dmg"
 
       - uses: actions/upload-artifact@v4

@@ -306,6 +306,73 @@ fn many_romfs_files_build_under_a_low_open_file_limit() {
 }
 
 #[test]
+fn a_project_where_a_title_belongs_is_told_apart() {
+    let keys = dummy_keys();
+    let setup = setup_from(CiaSpec::sample_with_romfs(&keys, false));
+    for command in ["verify", "info"] {
+        citrustool(setup.dir.path())
+            .arg(command)
+            .arg(&setup.project)
+            .assert()
+            .code(1)
+            .stderr(
+                predicate::str::contains("is an unpacked project, not a title")
+                    .and(predicate::str::contains("citrustool files --changed")),
+            );
+    }
+    citrustool(setup.dir.path())
+        .arg("verify")
+        .arg(setup.dir.path())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is a folder, not a title"));
+    // and the other way round
+    let title = setup.dir.path().join("title.cia");
+    std::fs::write(&title, &setup.cia).unwrap();
+    citrustool(setup.dir.path())
+        .arg("files")
+        .arg(&title)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "not an unpacked project: unpack a title first (`citrustool extract`)",
+        ));
+    citrustool(setup.dir.path())
+        .arg("files")
+        .arg(setup.dir.path())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("it has no citrus.toml"));
+}
+
+#[test]
+fn first_steps_that_fail_say_what_to_do() {
+    let keys = dummy_keys();
+    let setup = setup_from(CiaSpec::sample_with_romfs(&keys, false));
+    let empty = tempfile::tempdir().unwrap();
+    let title = empty.path().join("title.cxi");
+    let cxi = build_ncch_spec(&NcchSpec::sample_cxi_with_romfs(false), &keys);
+    std::fs::write(&title, cxi).unwrap();
+    citrustool(empty.path())
+        .arg("extract")
+        .arg(&title)
+        .arg("-o")
+        .arg(empty.path().join("out"))
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("the title is encrypted. `citrustool keys import")
+                .and(predicate::str::contains("docs/keys.md")),
+        );
+    citrustool(setup.dir.path())
+        .arg("send")
+        .arg(&title)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--fbi").and(predicate::str::contains("--ftp")));
+}
+
+#[test]
 fn dlc_cia_as_cci_is_refused() {
     let keys = dummy_keys();
     let mut spec = CiaSpec::sample(&keys);

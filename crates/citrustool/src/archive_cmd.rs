@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use citrus_core::output::Cancel;
+use citrus_core::writing::Scratch;
 use citrustool_archive::container::{Kind, MAX_DEPTH};
 use citrustool_archive::members::{self, Keep, MAX_MEMBER};
 use citrustool_archive::wrap::{self, Wrap};
@@ -41,7 +42,7 @@ pub struct Target {
     segments: Vec<String>,
     /// The loose file (canonical), as the user named it for messages.
     loose: Option<(PathBuf, String)>,
-    _stage: Option<tempfile::TempDir>,
+    _stage: Option<(Scratch, tempfile::TempDir)>,
 }
 
 /// The file a FILE argument names and the member address in it: `file.garc::0012::3` is the
@@ -112,6 +113,7 @@ impl Target {
                     },
                 )
             })?;
+        let scratch = Scratch::new(stage.path());
         let staged = stage.path().join(STAGED);
         // a link costs nothing; a copy where the folders are on other file systems
         std::fs::hard_link(&real, &staged)
@@ -122,7 +124,7 @@ impl Target {
             path: STAGED.to_string(),
             segments,
             loose: Some((real, shown)),
-            _stage: Some(stage),
+            _stage: Some((scratch, stage)),
         })
     }
 
@@ -232,6 +234,7 @@ impl Target {
         let (Some(to), Some((file, _))) = (destination, &self.loose) else {
             return Ok(());
         };
+        let _writing = citrus_core::writing::Hold::start();
         let from = self.root.join(&self.path);
         if &to == file {
             if !changed {
@@ -612,6 +615,10 @@ fn replace_inner(
     };
     let text = match (changed, destination) {
         (true, Some(to)) => format!("Replaced {address}, wrote {}\n", to.display()),
+        (true, None) if target.loose.is_none() => format!(
+            "Replaced {address} in {}. `citrustool archive restore` brings it back\n",
+            target.path
+        ),
         (true, None) => format!("Replaced {address} in {}\n", target.path),
         (false, Some(_)) if in_place => {
             format!("{address} holds these bytes already, nothing changed\n")
@@ -682,6 +689,8 @@ fn build_inner(
         target.finish(destination.clone(), report.written > 0)?;
         if let Some(to) = destination {
             out.push_str(&format!("Wrote {}\n", to.display()));
+        } else if target.loose.is_none() && report.written > 0 {
+            out.push_str("`citrustool archive restore` brings the archive back.\n");
         }
     }
     for name in &report.changes {
@@ -732,6 +741,12 @@ pub fn run_build(
 ) -> Result<()> {
     let target = Target::open(file, project, output)?;
     print(build_archive(&target, dir, !dry_run, output, in_place)?)
+}
+
+/// Puts a container of a project, or a member of one, back as unpacked.
+pub fn run_restore(project: &Path, file: &str) -> Result<()> {
+    let file = file.trim_start_matches("./");
+    print(crate::front::undo::restore_archive_said(project, file)?)
 }
 
 #[cfg(test)]

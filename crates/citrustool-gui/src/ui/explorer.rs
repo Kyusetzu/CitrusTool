@@ -18,8 +18,8 @@ pub(super) const WIDTH_RANGE: std::ops::RangeInclusive<f32> = 220.0..=420.0;
 pub(super) const RAIL: f32 = 56.0;
 
 /// The name of the button that folds the explorer, and of the one that unfolds it.
-const HIDE: &str = "Hide files (Ctrl B)";
-const SHOW: &str = "Show files (Ctrl B)";
+const HIDE: &str = shortcut!("Hide files (", " B)");
+const SHOW: &str = shortcut!("Show files (", " B)");
 
 /// The explorer of the open project.
 pub(super) fn explorer(ui: &mut Ui, state: &mut GuiState) {
@@ -504,7 +504,7 @@ mod tests {
         h.run();
         assert!(h.state().open.as_ref().unwrap().folded);
         assert!(h.query_by_label("Search files").is_none());
-        button(&h, "Show files (Ctrl B)");
+        button(&h, shortcut!("Show files (", " B)"));
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
         h.run();
         assert!(!h.state().open.as_ref().unwrap().folded);
@@ -516,10 +516,10 @@ mod tests {
         assert!(h.state().open.as_ref().unwrap().folded);
         assert!(h.state().explorer_query.is_empty());
         // and the buttons do the same
-        button(&h, "Show files (Ctrl B)").click();
+        button(&h, shortcut!("Show files (", " B)")).click();
         h.run();
         assert!(!h.state().open.as_ref().unwrap().folded);
-        button(&h, "Hide files (Ctrl B)").click();
+        button(&h, shortcut!("Hide files (", " B)")).click();
         h.run();
         assert!(h.state().open.as_ref().unwrap().folded);
     }
@@ -536,7 +536,7 @@ mod tests {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
         h.run();
         // within the rail: centred under its button, no wider than its inset
-        let show = button(&h, "Show files (Ctrl B)").rect();
+        let show = button(&h, shortcut!("Show files (", " B)")).rect();
         let middle = button(&h, "Back to the path").rect().left();
         let count = h.get_by_label("1 changed").rect();
         assert!(

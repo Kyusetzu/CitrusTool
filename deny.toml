@@ -1,0 +1,40 @@
+# What `cargo deny check advisories licenses` goes by, run by hand before a release.
+
+[advisories]
+# Each of these has no fix to take yet; look again when egui updates.
+ignore = [
+    # Linux only: the connection to the user's own desktop session for screen readers, held back
+    # by accesskit_unix
+    { id = "RUSTSEC-2026-0724", reason = "zbus: held back by accesskit_unix" },
+    { id = "RUSTSEC-2026-0740", reason = "zbus: held back by accesskit_unix" },
+    { id = "RUSTSEC-2026-0752", reason = "zbus: held back by accesskit_unix" },
+    { id = "RUSTSEC-2026-0741", reason = "zvariant: held back by accesskit_unix" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 of zbus_xml, which reads no foreign XML here" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 of zbus_xml, which reads no foreign XML here" },
+    # unmaintained, without a successor to change to
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: window frames on Wayland" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: of zbus" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: of zbus" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: of zbus" },
+]
+
+[licenses]
+# all may go into a program under MIT or Apache-2.0; MPL-2.0 asks for its own files' source only.
+# What a crate holds beyond the licence it names (a font, an LGPL interface description) is in
+# FONTS and COPYLEFT of packaging/licenses.py
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]

@@ -74,6 +74,22 @@ pub fn with_causes(err: &anyhow::Error) -> String {
     out
 }
 
+/// What to do about `err` where its own words do not say: for now only missing keys.
+pub fn hint(err: &anyhow::Error) -> Option<&'static str> {
+    use citrus_core::error::ReadError;
+    let keys = |cause: &(dyn std::error::Error + 'static)| {
+        matches!(
+            cause.downcast_ref::<ReadError>(),
+            Some(ReadError::MissingKeys { .. })
+        ) || cause.to_string().contains("missing keys: ")
+    };
+    err.chain().any(keys).then_some(
+        "the title is encrypted. `citrustool keys import <file>` takes the keys of an emulator, \
+         `citrustool keys derive <folder>` those of a console dump; step by step: \
+         https://github.com/Kyusetzu/CitrusTool/blob/main/docs/keys.md",
+    )
+}
+
 /// Whether `err` is [`StdoutClosed`], on its own or inside an I/O error.
 pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -98,13 +114,19 @@ pub fn is_cancelled(err: &anyhow::Error) -> bool {
     use citrustool_audio::AudioError;
     use citrustool_video::VideoError;
     if let Some(err) = err.downcast_ref::<AudioError>() {
-        return matches!(err, AudioError::Cancelled);
+        return err.is_cancelled();
     }
     if let Some(err) = err.downcast_ref::<VideoError>() {
         return matches!(
             err,
             VideoError::Cancelled | VideoError::Sound(AudioError::Cancelled)
         );
+    }
+    if let Some(err) = err.downcast_ref::<citrustool_texture::TextureError>() {
+        return err.is_cancelled();
+    }
+    if let Some(err) = err.downcast_ref::<citrustool_model::ModelError>() {
+        return matches!(err, citrustool_model::ModelError::Cancelled);
     }
     match err.downcast_ref::<ExtractError>() {
         Some(ExtractError::Cancelled) => return true,

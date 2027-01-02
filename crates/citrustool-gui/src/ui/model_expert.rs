@@ -3054,9 +3054,11 @@ fn mesh_import(ui: &mut Ui, roles: &Roles, open: &mut OpenModel, model: &Model) 
     }
     let hover = if open.bch {
         "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
-         saved. A BCH takes meshes that fit their buffers; a 0x22 BCH grows for the rest."
+         saved. A BCH takes meshes that fit their buffers; a 0x22 BCH grows for the rest. \
+         From Blender, export with Include > Custom Properties on."
     } else {
-        "A glTF or GLB with this model's mesh and bone names: shown here before anything is saved"
+        "A glTF or GLB with this model's mesh and bone names: shown here before anything is \
+         saved. From Blender, export with Include > Custom Properties on."
     };
     if ui
         .add(widgets::tonal(&t, "Import mesh…").icon(Icon::Upload))
@@ -3631,9 +3633,9 @@ mod tests {
 
     fn ctrl_tab(h: &mut H, shift: bool) {
         let m = if shift {
-            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+            crate::keys::ALWAYS_CTRL | egui::Modifiers::SHIFT
         } else {
-            egui::Modifiers::COMMAND
+            crate::keys::ALWAYS_CTRL
         };
         h.key_press_modifiers(m, egui::Key::Tab);
         h.run();
@@ -5723,7 +5725,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| !c.tracks.is_empty())
         );
-        h.get_by_label("Show files (Ctrl B)").click();
+        h.get_by_label(shortcut!("Show files (", " B)")).click();
         h.run_steps(2);
         h.get_by_label("other.bcres").click();
         h.run();

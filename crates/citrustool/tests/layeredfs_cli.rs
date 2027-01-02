@@ -77,7 +77,9 @@ fn layeredfs_of_an_unchanged_project_fails() {
     layeredfs(dir.path(), &project, &dir.path().join("sd"))
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("nothing in the project"));
+        .stderr(predicate::str::contains(
+            "the project has no changes to export as a mod",
+        ));
 }
 
 #[test]
@@ -237,6 +239,46 @@ fn layeredfs_to_ftp_uses_the_fake_console() {
         .path()
         .join("luma/titles/0004000000ABC000/romfs/a.txt");
     assert_eq!(fs::read(file).unwrap(), b"edited");
+}
+
+#[test]
+fn undoing_every_change_takes_the_mod_away() {
+    let (dir, project) = setup();
+    let file = project.join("0000/romfs/a.txt");
+    let unpacked = fs::read(&file).unwrap();
+    let card = dir.path().join("card");
+    fs::create_dir_all(&card).unwrap();
+    let console = citrustool::deliver::testing::FakeFtpd::start();
+    let title = "luma/titles/0004000000ABC000";
+    for (dest, root) in [
+        (format!("sd:{}", card.display()), card.as_path()),
+        (format!("ftp://{}", console.addr), console.root.path()),
+    ] {
+        let send = || layeredfs_to(dir.path(), &project, &dest, &[]).assert();
+        send()
+            .code(1)
+            .stderr(predicate::str::contains("the project has no changes"));
+        fs::write(&file, b"edited").unwrap();
+        send().success();
+        assert!(root.join(title).join("romfs/a.txt").exists(), "{dest}");
+        fs::write(&file, &unpacked).unwrap();
+        send().success().stdout(
+            predicate::str::contains("removed the mod sent before (1 file) from")
+                .and(predicate::str::contains("Restart the game")),
+        );
+        assert!(!root.join(title).exists(), "{dest}");
+        send().code(1);
+    }
+    // a folder that was exported is named rather than touched
+    let out = dir.path().join("out");
+    fs::write(&file, b"edited").unwrap();
+    layeredfs(dir.path(), &project, &out).assert().success();
+    fs::write(&file, &unpacked).unwrap();
+    layeredfs(dir.path(), &project, &out)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("an earlier export is still in"));
+    assert!(out.join(title).join("romfs/a.txt").exists());
 }
 
 #[test]

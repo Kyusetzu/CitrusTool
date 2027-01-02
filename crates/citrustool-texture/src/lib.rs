@@ -61,6 +61,14 @@ pub enum TextureError {
     /// A PNG that cannot be read or written.
     #[error("{0}")]
     Png(String),
+    /// An import that failed after it had changed some files.
+    #[error(
+        "{source}. Files changed before that: {written}; `citrustool files --changed` lists them"
+    )]
+    Partly {
+        written: usize,
+        source: Box<TextureError>,
+    },
     /// The action was cancelled.
     #[error("cancelled")]
     Cancelled,
@@ -103,6 +111,15 @@ impl From<citrustool_archive::lz11::Lz11Error> for TextureError {
 }
 
 impl TextureError {
+    /// Whether the user stopped it, also after some files were changed.
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            TextureError::Cancelled => true,
+            TextureError::Partly { source, .. } => source.is_cancelled(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn format(what: &'static str, why: impl Into<String>) -> TextureError {
         TextureError::Format {
             what,

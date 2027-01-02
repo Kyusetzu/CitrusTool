@@ -48,7 +48,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Build an unchanged project back into its CIA file, bit for bit
+    /// Build a project into a CIA, a game card image (.3ds) or an NCCH; an unchanged one bit for bit
     Build {
         /// The project folder made by `extract`
         #[arg(value_name = "PROJECT")]
@@ -72,9 +72,9 @@ enum Command {
         /// Encrypt a changed project like the original (needs the keys)
         #[arg(long)]
         keep_crypto: bool,
-        /// What to build: the project's own kind, or (for a CCI or NCCH project) an installable CIA
-        #[arg(long = "as", value_enum, default_value = "same", value_name = "KIND")]
-        as_kind: BuildAs,
+        /// What to build. Without it: a CIA when FILE ends in .cia, else the project's own kind
+        #[arg(long = "as", value_enum, value_name = "KIND")]
+        as_kind: Option<BuildAs>,
         /// Write a CCI's data after the last partition (cci-tail.bin) as blank fill instead
         #[arg(long)]
         drop_cci_tail: bool,
@@ -111,12 +111,7 @@ enum Command {
         #[arg(value_name = "CIA")]
         cia: PathBuf,
         /// The 3DS's FTP server (ftpd), as address[:port]
-        #[arg(
-            long,
-            value_name = "ADDRESS",
-            required_unless_present = "fbi",
-            conflicts_with = "fbi"
-        )]
+        #[arg(long, value_name = "ADDRESS", conflicts_with = "fbi")]
         ftp: Option<String>,
         /// The SD-card folder for --ftp
         #[arg(long, value_name = "FOLDER", default_value = "/cias")]
@@ -156,7 +151,7 @@ enum Command {
     },
     /// Export the game code as an ARM ELF for Ghidra
     ExportElf {
-        /// A project folder, a CXI or a CIA
+        /// A project folder, a CXI, a CIA or a code module (.cro)
         #[arg(value_name = "INPUT")]
         input: PathBuf,
         /// The ELF file to write
@@ -206,9 +201,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Check the structure, every hash and every signature of a title or project
+    /// Check the structure, every hash and every signature of a title
     Verify {
-        /// The file or project to check
+        /// The title, or another file `info` knows
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Key file to read instead of the default one in the config directory
@@ -224,8 +219,8 @@ enum Command {
     /// Game textures (CitrusTool-Texture): list, export as PNG, import changed PNGs, restore
     #[command(subcommand)]
     Texture(TextureCommand),
-    /// Files inside a container (GARC, pack, SARC, NARC, DARC, OBT, BG4): list, extract, replace,
-    /// build back
+    /// Files inside a container (GARC, SARC, NARC, DARC, CPK, BG4, OBT, FARC, RZPK, LCPK, model and
+    /// 2D packs, LZ chains): list, extract, replace, build back, restore
     #[command(subcommand)]
     Archive(ArchiveCommand),
     /// Music and sound effects (CitrusTool-Audio): list, export as WAV, import, replace, restore
@@ -332,6 +327,15 @@ enum ArchiveCommand {
         /// The project FILE lies in
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+    },
+    /// Put a project's container back as unpacked, or one member of it
+    Restore {
+        /// The container's path inside the project; a member as FILE::0012
+        #[arg(value_name = "FILE")]
+        file: String,
+        /// The project FILE lies in
+        #[arg(long, value_name = "DIR")]
+        project: PathBuf,
     },
 }
 
@@ -948,6 +952,10 @@ enum ModelCommand {
         apply: bool,
     },
     /// Brings meshes from glTF or GLB back into a model, on its own skeleton
+    ///
+    /// Meshes are found by their names. Where several have one name, the export numbers them
+    /// (`name`, `name_2`); keep all of them in the file, or export from Blender with
+    /// Include > Custom Properties on.
     Import {
         project: PathBuf,
         /// A model file (project-relative path)
@@ -1212,7 +1220,8 @@ enum AudioCommand {
         /// Do not loop
         #[arg(long, conflicts_with = "looping")]
         no_loop: bool,
-        /// Keep only from..to (in the source's time)
+        /// Keep only from..to in the source's time: whole numbers are samples (0..32000), others
+        /// seconds (0.0..12.5) or m:ss.mmm (0:00..0:12)
         #[arg(long, value_name = "FROM..TO")]
         trim: Option<String>,
         /// Change the level in dB (negative is quieter)
@@ -1848,6 +1857,7 @@ fn run_archive(command: ArchiveCommand) -> anyhow::Result<()> {
             output.as_deref(),
             in_place,
         ),
+        ArchiveCommand::Restore { file, project } => a::run_restore(&project, &file),
     }
 }
 
@@ -2121,8 +2131,57 @@ fn run_text(command: TextCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Whether a command saves into a project. Importing a folder of textures or sounds does not count
+/// here: it stops by itself between two files, and says so.
+fn saves(command: &Command) -> bool {
+    match command {
+        Command::Archive(c) => {
+            matches!(
+                c,
+                ArchiveCommand::Replace { .. }
+                    | ArchiveCommand::Build { .. }
+                    | ArchiveCommand::Restore { .. }
+            )
+        }
+        Command::Audio(c) => matches!(
+            c,
+            AudioCommand::Replace { .. } | AudioCommand::Restore { .. }
+        ),
+        Command::Hex(c) => matches!(c, HexCommand::Set { .. } | HexCommand::Restore { .. }),
+        Command::Model(c) => matches!(
+            c,
+            ModelCommand::Edit { .. }
+                | ModelCommand::Import { .. }
+                | ModelCommand::Restore { .. }
+                | ModelCommand::Anim(AnimCommand::Set { .. })
+                | ModelCommand::Shader(ShaderCommand::Import { .. })
+                | ModelCommand::Emitter(EmitterCommand::Set { .. })
+        ),
+        Command::Text(c) => matches!(
+            c,
+            TextCommand::Import { .. }
+                | TextCommand::Set { .. }
+                | TextCommand::Restore { .. }
+                | TextCommand::Title { .. }
+                | TextCommand::Flow(FlowCommand::Edit { .. } | FlowCommand::Add { .. })
+                | TextCommand::Plain(PlainCommand::Set { .. })
+        ),
+        Command::Texture(c) => matches!(
+            c,
+            TextureCommand::Icon { .. }
+                | TextureCommand::Restore { .. }
+                | TextureCommand::Layout(LayoutCommand::Edit { .. })
+                | TextureCommand::Font(FontCommand::Width { .. } | FontCommand::Add { .. })
+        ),
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if saves(&cli.command) {
+        signals::between_writes();
+    }
     let result = match cli.command {
         Command::Info { file, keys } => info_cmd::run_info(&file, keys.as_deref()),
         Command::Build {
@@ -2144,8 +2203,9 @@ fn main() -> ExitCode {
                 no_verify,
                 no_crypto,
                 keep_crypto,
-                as_cia: as_kind == BuildAs::Cia,
-                as_cci: as_kind == BuildAs::Cci,
+                as_cia: as_kind == Some(BuildAs::Cia),
+                as_cci: as_kind == Some(BuildAs::Cci),
+                by_name: as_kind.is_none(),
                 drop_cci_tail,
             },
         ),
@@ -2242,6 +2302,9 @@ fn main() -> ExitCode {
         Err(err) if is_stdout_closed(&err) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {}", citrustool::with_causes(&err));
+            if let Some(hint) = citrustool::hint(&err) {
+                eprintln!("{hint}");
+            }
             if is_cancelled(&err) {
                 // The shell convention: 128 + the signal number.
                 ExitCode::from(signals::exit_code())

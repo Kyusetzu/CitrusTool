@@ -1,13 +1,13 @@
 //! `citrustool layeredfs`: a project's changes as a Luma3DS game-patching folder, straight into
 //! AzaharPlus's mods folder, onto a mounted SD card or onto a 3DS over FTP.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use citrus_core::output::Cancel;
 
 use crate::deliver::Progress;
-use crate::deliver::places::{PlacesEnv, find_azahar};
+use crate::deliver::places::{PlacesEnv, card_named, find_azahar};
 use crate::front::settings::{SETTINGS_FILE, Settings};
 use crate::ops::{ModTarget, NeedsConfirmation};
 
@@ -23,7 +23,7 @@ pub fn parse_destination(to: &str, azahar: Option<&Path>) -> Result<ModTarget> {
             .ok_or_else(|| anyhow!("AzaharPlus data folder not found; pass --azahar <dir>"));
     }
     if let Some(card) = to.strip_prefix("sd:") {
-        let card = PathBuf::from(card);
+        let card = card_named(card);
         if !card.is_dir() {
             bail!("{} is not a folder", card.display());
         }

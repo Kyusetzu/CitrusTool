@@ -1449,6 +1449,12 @@ mod tests {
         let got = crate::members::read(dir.path(), "big.bin::member_11999.bch").unwrap();
         assert_eq!(got, p);
         assert_eq!(crate::members::top_plain("big.bin", b.clone()).unwrap(), b);
+        // what every tool asks before it opens an entry, and putting one back
+        let entry = "big.bin::member_11999.bch";
+        assert!(crate::members::is_member(dir.path(), entry));
+        assert!(crate::members::write(dir.path(), entry, b"NEW").unwrap());
+        assert!(crate::members::restore(dir.path(), entry).unwrap());
+        assert!(std::fs::read(dir.path().join("big.bin")).unwrap() == b);
     }
 
     #[test]

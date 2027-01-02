@@ -12,7 +12,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Prefix of every temporary file or folder CitrusTool creates next to a target.
-const TEMP_PREFIX: &str = ".citrustool-";
+pub(crate) const TEMP_PREFIX: &str = ".citrustool-";
+/// A temporary file this old belongs to no running save any more.
+const LEFT_BEHIND: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Removes the temporary files that saves cut off midway left in `dir`, once per run and folder:
+/// only files named as [`write_file_atomic`] names them, and none that may still be written.
+fn clear_left_behind(dir: &Path) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    if let Ok(mut seen) = SEEN.lock()
+        && !seen
+            .get_or_insert_with(HashSet::new)
+            .insert(dir.to_path_buf())
+    {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_prefix(TEMP_PREFIX));
+        // six random letters and digits. A word of six letters that somebody chose has no capital
+        // in it; the few random names without one stay
+        let ours = ours.is_some_and(|n| {
+            n.len() == 6
+                && n.bytes().all(|b| b.is_ascii_alphanumeric())
+                && n[1..].bytes().any(|b| b.is_ascii_uppercase())
+        });
+        let old = |m: fs::Metadata| {
+            let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+            m.is_file() && age.is_some_and(|age| age > LEFT_BEHIND)
+        };
+        if ours && entry.metadata().is_ok_and(old) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// How [`write_file_atomic`] treats an existing target and the new file's mode.
 #[derive(Debug, Clone, Copy, Default)]
@@ -164,6 +199,7 @@ where
         _ => Path::new("."),
     };
     create_parent_dirs(parent, options.private).map_err(io_error)?;
+    clear_left_behind(parent);
 
     // Dropping `temp` on any error path below deletes the temporary file. The mode is set at
     // creation, so the umask applies (0o666 & !umask, or 0o600 for private files).
@@ -175,6 +211,7 @@ where
         let mode = if options.private { 0o600 } else { 0o666 };
         builder.permissions(fs::Permissions::from_mode(mode));
     }
+    let _writing = crate::writing::Hold::start();
     let mut temp = builder.tempfile_in(parent).map_err(io_error)?;
 
     if options.private {
@@ -626,6 +663,34 @@ mod tests {
         assert!(!inside(&other, "x.csv"));
         assert!(!inside(&romfs, "../../../other/x.csv"));
         assert!(inside(&other, root.join("a.png").to_str().unwrap()));
+    }
+
+    #[test]
+    fn what_a_cut_off_save_left_goes_with_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - 2 * LEFT_BEHIND;
+        let file = |name: &str, aged: bool| {
+            let path = dir.path().join(name);
+            let f = fs::File::create(&path).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+            path
+        };
+        let left = file(".citrustool-gaQoIF", true);
+        // one that may still be written, and what only looks alike
+        let others = [
+            file(".citrustool-gaQoIG", false),
+            file(".citrustool-notes.txt", true),
+            file(".citrustool-backup", true),
+            file(".citrustool-Notes1", true),
+            file("citrustool-gaQoIF", true),
+        ];
+        let folder = dir.path().join(".citrustool-gaQoIH");
+        fs::create_dir(&folder).unwrap();
+        write_text(&dir.path().join("out.txt"), &[], false).unwrap();
+        assert!(!left.exists());
+        assert!(others.iter().all(|p| p.exists()) && folder.is_dir());
     }
 
     fn write_text(target: &Path, inputs: &[&Path], force: bool) -> Result<(), OutputError> {

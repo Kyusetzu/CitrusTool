@@ -32,7 +32,8 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.```
+SOFTWARE.
+```
 
 ## Nintendo public certificates
 
@@ -43,8 +44,11 @@ CIA carries. It holds public keys only and is used to check signatures.
 
 The GUI embeds Roboto Flex (SIL Open Font License 1.1, `crates/citrustool-gui/assets/fonts/OFL-RobotoFlex.txt`)
 and Material Symbols (Apache License 2.0, `crates/citrustool-gui/assets/fonts/LICENSE-MaterialSymbols.txt`),
-both subset; sources in `crates/citrustool-gui/assets/fonts/SOURCES.md`.
+both subset; sources in `crates/citrustool-gui/assets/fonts/SOURCES.md`. Two crates bring fonts of
+their own: egui (Hack, Noto Emoji, Ubuntu Light, emoji-icon-font) and, on Linux, sctk-adwaita
+(Cantarell, SIL Open Font License 1.1).
 
 ## Rust crates
 
-Dependencies are fetched by Cargo under their own licences; `cargo tree` lists them.
+The programs hold crates under their own licences. Every package carries them all in
+`THIRD-PARTY-LICENSES.txt`, which `packaging/licenses.py` collects; `cargo tree` lists the crates.

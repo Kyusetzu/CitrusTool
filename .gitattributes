@@ -1,0 +1,2 @@
+# a shell reads no Windows line ends, which a checkout there may bring
+*.sh text eol=lf

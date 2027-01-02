@@ -416,6 +416,58 @@ fn extract_wants_an_empty_folder() {
 }
 
 #[test]
+fn a_projects_archive_is_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "0000/romfs/a/0/0/1";
+    std::fs::create_dir_all(dir.path().join("0000/romfs/a/0/0")).unwrap();
+    std::fs::write(dir.path().join(path), garc()).unwrap();
+    let new = dir.path().join("new.bin");
+    std::fs::write(&new, b"NEW!!").unwrap();
+    let flag = Path::new("--project");
+    let replace = |member: &str| {
+        let args = [Path::new("replace"), Path::new(path), Path::new(member)];
+        run(&args)
+            .args([new.as_path(), flag, dir.path()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "`citrustool archive restore` brings it back",
+            ));
+    };
+    let restore =
+        |address: &str| run(&[Path::new("restore"), Path::new(address), flag, dir.path()]).assert();
+    let now = || std::fs::read(dir.path().join(path)).unwrap();
+    replace("0000");
+    restore(path)
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "restored {path} as unpacked"
+        )));
+    assert!(now() == garc());
+    restore(path)
+        .success()
+        .stdout(predicate::str::contains("is as unpacked already"));
+    // one of two members changed
+    replace("0000");
+    let one = now();
+    replace("0001");
+    restore(&format!("{path}::0001")).success();
+    assert!(now() == one);
+    restore(&format!("{path}::0000")).success();
+    assert!(now() == garc());
+    for bad in ["0000/romfs/none", "../new.bin"] {
+        restore(bad)
+            .failure()
+            .stderr(predicate::str::contains("is no file of this project"));
+    }
+    // a file that is no archive
+    std::fs::write(dir.path().join("0000/romfs/plain.txt"), b"text").unwrap();
+    restore("0000/romfs/plain.txt")
+        .failure()
+        .stderr(predicate::str::contains("is no archive"));
+}
+
+#[test]
 fn project_paths_stay_inside_the_project() {
     let (d, file) = loose();
     for bad in [file.as_path(), Path::new("../a.garc")] {

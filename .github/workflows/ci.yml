@@ -26,6 +26,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: What the packages carry (licences known, links whole)
+        run: |
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin; do
+            packaging/docs.sh "$target" "$RUNNER_TEMP/$target"
+          done
 
   test:
     name: Test (${{ matrix.name }})

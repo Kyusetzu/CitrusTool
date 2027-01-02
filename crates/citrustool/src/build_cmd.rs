@@ -29,6 +29,8 @@ pub struct BuildOptions {
     pub as_cia: bool,
     /// Build a CIA project of a game as a CCI instead of a CIA.
     pub as_cci: bool,
+    /// Nobody said what to build: the output's name may.
+    pub by_name: bool,
     /// Write a CCI project's kept tail as the fill byte instead.
     pub drop_cci_tail: bool,
 }
@@ -54,6 +56,28 @@ fn inherit(report: &mut VerifyReport) {
             .into_iter()
             .map(|f| format!("the source has this too: {}: {}", f.kind, f.message)),
     );
+}
+
+/// What the name of the output says a `container` project is to become, where that is not its own
+/// kind: a CIA is built, anything else is refused, since a file named for another kind than it is
+/// fails wherever it goes next.
+fn kind_by_name(container: Container, output: &Path) -> Result<bool> {
+    let ending = output
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase());
+    let (own, other) = match (container, ending.as_deref()) {
+        (Container::Cci | Container::Ncch, Some("cia")) => return Ok(true),
+        (Container::Cia, Some("3ds" | "cci")) => (".cia", "--as cci for a game card image"),
+        (Container::Cia, Some("cxi" | "cfa")) => (".cia", "`citrustool info` to look inside"),
+        (Container::Cci, Some("cxi" | "cfa")) => (".3ds", "--as cia for a CIA"),
+        (Container::Ncch, Some("3ds" | "cci")) => (".cxi", "--as cia for a CIA"),
+        _ => return Ok(false),
+    };
+    bail!(
+        "this project builds a {} and {} names another kind: call it {own}, or use {other}",
+        container.name().to_uppercase(),
+        output.display()
+    )
 }
 
 /// Names the OS and editor files `load` skipped, on stderr.
@@ -92,11 +116,14 @@ pub(crate) fn build_outcome(
     project: &Path,
     output: &Path,
     keys: Option<&Path>,
-    options: BuildOptions,
+    mut options: BuildOptions,
     cancel: &Cancel,
 ) -> Result<(String, Option<anyhow::Error>)> {
     let loaded = LoadedProject::load(project, cancel)?;
     note_ignored(&loaded);
+    if options.by_name {
+        options.as_cia = kind_by_name(loaded.manifest.container, output)?;
+    }
     if options.drop_cci_tail && loaded.manifest.container != Container::Cci {
         bail!("--drop-cci-tail needs a CCI project");
     }
@@ -124,13 +151,13 @@ pub(crate) fn build_outcome(
         keys,
         match mode {
             Some(CryptoMode::NoCrypto) => false,
-            Some(CryptoMode::KeepCrypto) => true,
-            None => loaded.needs_keys(),
+            // as the original was: one that is not encrypted takes none
+            Some(CryptoMode::KeepCrypto) | None => loaded.needs_keys(),
         },
-        if mode.is_none() {
-            "the project is not encrypted, so the build needs none"
-        } else {
+        if mode == Some(CryptoMode::NoCrypto) {
             "an unencrypted build needs none"
+        } else {
+            "the project is not encrypted, so the build needs none"
         },
     )?;
     let manifest = project.join(MANIFEST);
@@ -182,6 +209,7 @@ pub(crate) fn build_outcome(
     let mut out = String::new();
     let crypto = |mode: CryptoMode| match mode {
         CryptoMode::NoCrypto => "unencrypted",
+        CryptoMode::KeepCrypto if !loaded.needs_keys() => "unencrypted like the original",
         CryptoMode::KeepCrypto => "encrypted like the original",
     };
     let converted = if options.as_cia && loaded.manifest.container == Container::Ncch {

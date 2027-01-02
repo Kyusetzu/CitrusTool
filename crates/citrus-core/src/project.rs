@@ -555,6 +555,18 @@ pub const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
     use std::io::Read;
     let path = root.join(MANIFEST);
+    if root.is_file() {
+        return Err(BuildError::Invalid(format!(
+            "{} is a file, not an unpacked project: unpack a title first (`citrustool extract`)",
+            root.display()
+        )));
+    }
+    if root.is_dir() && fs::symlink_metadata(&path).is_err() {
+        return Err(BuildError::Invalid(format!(
+            "{} is not an unpacked project: it has no {MANIFEST}",
+            root.display()
+        )));
+    }
     let mut text = String::new();
     crate::io::open_regular(&path)
         .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
@@ -567,16 +579,46 @@ pub fn read_manifest_text(root: &Path) -> Result<String, BuildError> {
     Ok(text)
 }
 
+/// Whether the file `rel` of the project at `root` is as it was unpacked, by the hash the project
+/// keeps of it. None for a file the title did not have, or where that cannot be told.
+pub fn is_as_unpacked(root: &Path, rel: &str) -> Option<bool> {
+    let manifest = Manifest::from_toml(&read_manifest_text(root).ok()?).ok()?;
+    let content = (manifest.content.iter()).find(|c| {
+        rel.strip_prefix(&c.folder)
+            .is_some_and(|r| r.starts_with('/'))
+    })?;
+    let ncch = &content.ncch;
+    let romfs = format!("{}/romfs/", content.folder);
+    let sha256 = match rel.strip_prefix(&romfs) {
+        Some(path) => {
+            let index = inside(root, &ncch.romfs.as_ref()?.index.file).ok()?;
+            let index = RomFsIndex::from_toml(&fs::read_to_string(index).ok()?).ok()?;
+            index.files.into_iter().find(|f| f.path == path)?.sha256
+        }
+        None => {
+            let parts = [&ncch.exheader, &ncch.logo, &ncch.plain];
+            let exefs = ncch.exefs.iter().flat_map(|e| &e.files).map(|f| &f.file);
+            let mut all = parts.into_iter().flatten().chain(exefs);
+            all.find(|b| b.file == rel)?.sha256.clone()
+        }
+    };
+    let now = file_hash(&mut Seen::new(), root, rel, &Cancel::default()).ok()?;
+    Some(now == sha256)
+}
+
 /// Files that operating systems and editors leave in folders: Finder (`.DS_Store`, `._*`),
 /// Explorer (`Thumbs.db`, `desktop.ini`), editor backups (`*~`) and swap files (`.*.swp`,
-/// `.*.swo`), and CitrusTool's own rewrite of an archive cut off midway (`.*.citrus-new`, removed
-/// by the next write of that archive). A project ignores them unless its manifest lists them.
+/// `.*.swo`), and what CitrusTool's own writing leaves when it is cut off midway: the rewrite of an
+/// archive (`.*.citrus-new`, removed by the next write of that archive) and any other file
+/// (`.citrustool-*`, see [`crate::output::write_file_atomic`]). A project ignores them unless its
+/// manifest lists them.
 pub fn is_os_or_editor_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     [".DS_Store", "Thumbs.db", "desktop.ini"]
         .iter()
         .any(|junk| name.eq_ignore_ascii_case(junk))
         || name.starts_with("._")
+        || name.starts_with(crate::output::TEMP_PREFIX)
         || name.ends_with('~')
         || (name.starts_with('.')
             && (name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with(".citrus-new")))
@@ -1309,6 +1351,27 @@ mod tests {
     }
 
     #[test]
+    fn a_single_file_tells_whether_it_is_as_unpacked() {
+        let (_dir, root) = extracted();
+        let files = [
+            "0000/romfs/a.txt",
+            "0000/exefs/icon.bin",
+            "0000/exheader.bin",
+        ];
+        for file in files {
+            assert_eq!(is_as_unpacked(&root, file), Some(true), "{file}");
+            let mut bytes = std::fs::read(root.join(file)).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(root.join(file), bytes).unwrap();
+            assert_eq!(is_as_unpacked(&root, file), Some(false), "{file}");
+        }
+        std::fs::write(root.join("0000/romfs/new.bin"), b"new").unwrap();
+        for file in ["0000/romfs/new.bin", "0000/romfs/none.bin", "a.txt", "../x"] {
+            assert_eq!(is_as_unpacked(&root, file), None, "{file}");
+        }
+    }
+
+    #[test]
     fn os_files_are_recognised_by_name() {
         for name in [
             ".DS_Store",
@@ -1319,10 +1382,20 @@ mod tests {
             ".x.swp",
             "d/.x.swo",
             "a/0/.8.citrus-new",
+            "0000/romfs/Sound/.citrustool-gaQoIF",
         ] {
             assert!(is_os_or_editor_file(name), "{name}");
         }
-        for name in ["DS_Store", "a.swp", "x.bin", "~x", "_x", "x.citrus-new"] {
+        for name in [
+            "DS_Store",
+            "a.swp",
+            "x.bin",
+            "~x",
+            "_x",
+            "x.citrus-new",
+            "citrustool-x",
+            ".citrustool",
+        ] {
             assert!(!is_os_or_editor_file(name), "{name}");
         }
     }

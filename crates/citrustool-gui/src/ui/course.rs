@@ -576,11 +576,11 @@ fn foot(ui: &mut Ui, roles: &Roles, pane: &mut TextPane) {
         if let Some(map) = &mut pane.map {
             back = ui
                 .add_enabled(map.can_undo(), widgets::tonal(&t, "Undo").icon(Icon::Undo))
-                .on_hover_text("Take the last change back (Ctrl Z)")
+                .on_hover_text(shortcut!("Take the last change back (", " Z)"))
                 .clicked();
             again = ui
                 .add_enabled(map.can_redo(), widgets::text(&t, "Redo"))
-                .on_hover_text("Make it again (Ctrl Shift Z)")
+                .on_hover_text(shortcut!("Make it again (", " Shift Z)"))
                 .clicked();
             if ui
                 .add(widgets::text(&t, "Fit").icon(Icon::CenterFocusStrong))

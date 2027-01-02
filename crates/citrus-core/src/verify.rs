@@ -9,6 +9,7 @@ use std::io;
 
 use crate::error::ReadError;
 use crate::formats::FormatError;
+use crate::formats::ncch::NcchCrypto;
 use crate::formats::ncsd::CCI_HEADER_LEN;
 use crate::io::{ReadAt, copy_range, read_bounded};
 use crate::keys::KeySet;
@@ -400,7 +401,28 @@ pub fn verify_cci<S: ReadAt>(
                 );
             }
             let copy = read_bounded(ncch.source(), 0x100, 0x100, 0x100, "NCCH header")?;
-            if raw[0x1100..0x1200] != copy[..] {
+            // flags[3] and three bits of flags[7] say how it is encrypted (a fixed key, not at all,
+            // a seed): a tool that decrypts the image sets them in the partition and leaves the
+            // copy as it was
+            const NOT_AT_ALL: u8 = 0x04;
+            const CRYPTO_BITS: u8 = 0x01 | NOT_AT_ALL | 0x20;
+            let old = &raw[0x1100..0x1200];
+            let but_for_crypto = |b: &[u8]| {
+                let mut b = b.to_vec();
+                b[0x88 + 3] = 0;
+                b[0x88 + 7] &= !CRYPTO_BITS;
+                b
+            };
+            let decrypted =
+                ncch_header.crypto() == NcchCrypto::None && old[0x88 + 7] & NOT_AT_ALL == 0;
+            let same = old == &copy[..];
+            if !same && decrypted && but_for_crypto(old) == but_for_crypto(&copy) {
+                report.notes.push(
+                    "the image was decrypted after it was dumped: the copy of partition 0's \
+                     header at 0x1100 still says encrypted, which is harmless"
+                        .to_string(),
+                );
+            } else if !same {
                 consistency(
                     &mut report,
                     "the copy of partition 0's NCCH header at 0x1100 is stale".to_string(),
@@ -466,6 +488,34 @@ mod tests {
             .map(|c| c.object.as_str())
             .collect();
         assert_eq!(objects, ["NCCH header", "access descriptor"]);
+    }
+
+    #[test]
+    fn a_decrypted_image_is_no_problem() {
+        let keys = dummy_keys();
+        let mut spec = CciSpec::sample(&keys);
+        spec.partitions[0].1 = build_ncch_spec(&plain_cxi(), &keys);
+        let mut image = build_cci(&spec);
+        assert!(cci_report(&image).ok());
+        // as dumped: flags[3] named a KeyX, flags[7] no "not encrypted"
+        image[0x1100 + 0x88 + 3] = 1;
+        image[0x1100 + 0x88 + 7] = 0;
+        let report = cci_report(&image);
+        assert!(report.ok(), "{:?}", report.findings);
+        let note = |r: &VerifyReport| r.notes.iter().any(|n| n.contains("was decrypted after"));
+        assert!(note(&report), "{:?}", report.notes);
+        // any other difference is one: the title, or a bit beside those of the encryption
+        for (at, bit) in [(0x18, 1), (0x88 + 7, 0x02)] {
+            let mut image = image.clone();
+            image[0x1100 + at] ^= bit;
+            let report = cci_report(&image);
+            assert!(!report.ok() && !note(&report), "{at:#x}");
+        }
+        // and a copy that does not say encrypted is not explained by a decryption
+        image[0x1100 + 0x88 + 7] = 0x04;
+        image[0x1100 + 0x88 + 3] = 0x0B;
+        let report = cci_report(&image);
+        assert!(!report.ok() && !note(&report));
     }
 
     #[test]

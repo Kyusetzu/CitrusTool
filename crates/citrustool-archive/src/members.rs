@@ -496,17 +496,22 @@ fn top_head(f: &mut (impl Read + Seek), len: u64) -> Result<Vec<u8>, ArchiveErro
     (&mut *f)
         .take(container::HEAD as u64)
         .read_to_end(&mut head)?;
+    read_table(f, &mut head, len)?;
+    Ok(head)
+}
+
+/// Reads on from the first bytes `head` of `f` (`len` bytes, standing behind them) as far as the
+/// container's table goes that they begin with ([`container::table_len`]).
+fn read_table(f: &mut impl Read, head: &mut Vec<u8>, len: u64) -> std::io::Result<()> {
     // a CPK's header tells where its ITOC ends: two rounds at most
     for _ in 0..2 {
-        let Some(n) = container::table_len(&head).filter(|&n| n > head.len() && n as u64 <= len)
+        let Some(n) = container::table_len(head).filter(|&n| n > head.len() && n as u64 <= len)
         else {
             break;
         };
-        (&mut *f)
-            .take((n - head.len()) as u64)
-            .read_to_end(&mut head)?;
+        (&mut *f).take((n - head.len()) as u64).read_to_end(head)?;
     }
-    Ok(head)
+    Ok(())
 }
 
 /// Whether the file `f` of `len` bytes, starting as `head`, may be packed: its type byte, or a BLZ
@@ -1570,6 +1575,7 @@ fn stage(
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
 ) -> Result<PathBuf, ArchiveError> {
     let temp = temp_beside(target, "new");
+    let _writing = crate::writing::Hold::start();
     // a file left there (or a link put there) is never written through
     match std::fs::remove_file(&temp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -1608,6 +1614,7 @@ fn replace_file(
     target: &Path,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
+    let _writing = crate::writing::Hold::start();
     commit(&stage(target, fill)?, target)
 }
 
@@ -1634,6 +1641,7 @@ fn rewrite_kept(
     keep: Keep,
     progress: wrap::Progress,
 ) -> Result<bool, ArchiveError> {
+    let _writing = crate::writing::Hold::start();
     let raw = std::cell::Cell::new(false);
     let temp = stage(full, |w| {
         raw.set(write_top(top, replace, w, progress)?);
@@ -2732,6 +2740,9 @@ fn starts_as_container(path: &Path) -> bool {
         .read_to_end(&mut head)
         .is_err()
     {
+        return false;
+    }
+    if read_table(&mut f, &mut head, len).is_err() {
         return false;
     }
     let name = path.to_str();

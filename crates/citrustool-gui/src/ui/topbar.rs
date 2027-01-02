@@ -235,7 +235,7 @@ fn search(ui: &mut Ui, t: &Tokens, state: &mut GuiState, width: f32) {
             t,
             &mut state.search.text,
             "Search titles, files and actions",
-            Some("Ctrl K"),
+            Some(shortcut!("", " K")),
             Some(search_id()),
             "Search",
         )
@@ -373,7 +373,7 @@ mod tests {
                 h.get_by_label(super::MENU_NAME).rect(),
                 h.get_by_label("CitrusTool").rect(),
                 h.get_by_label("Search").rect(),
-                h.get_by_label("Ctrl K").rect(),
+                h.get_by_label(shortcut!("", " K")).rect(),
                 h.get_by_label_contains("Keys ready:").rect(),
                 h.get_by_label("Switch theme").rect(),
                 h.get_by_label("Settings").rect(),

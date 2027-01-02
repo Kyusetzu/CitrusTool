@@ -288,6 +288,34 @@ mod tests {
     const FILE: &str = "0000/romfs/Param/a.bin";
 
     #[test]
+    fn a_file_another_program_changed_is_not_called_as_unpacked() {
+        let f = crate::front::testing::fixture();
+        let root = f.dir.path().join("project");
+        let file = "0000/romfs/Dir/b.bin";
+        let said = || restore_said(&root, file).unwrap();
+        assert!(said().contains("is as unpacked already"), "{}", said());
+        let undo = || crate::front::undo::undo_change(&root, file).unwrap_err();
+        assert!(undo().contains("it is as unpacked"), "{}", undo());
+        let mut bytes = std::fs::read(root.join(file)).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(root.join(file), &bytes).unwrap();
+        for line in [said(), undo()] {
+            assert!(line.contains("changed by another program"), "{line}");
+            assert!(line.contains("unpack the title again"), "{line}");
+        }
+        // what it goes back to after a change here is that program's file
+        save(&root, file, 1, &[9, 9]).unwrap();
+        let line = said();
+        assert!(line.contains("as it was before CitrusTool first"), "{line}");
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), bytes);
+        // and a file only CitrusTool changed is as unpacked again
+        let other = "0000/romfs/a.txt";
+        save(&root, other, 0, b"X").unwrap();
+        let line = restore_said(&root, other).unwrap();
+        assert_eq!(line, format!("restored {other} as unpacked\n"));
+    }
+
+    #[test]
     fn bytes_are_written_in_place_and_restored() {
         let dir = project();
         assert!(save(dir.path(), FILE, 1, &[9, 9]).unwrap());

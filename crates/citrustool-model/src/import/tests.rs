@@ -479,6 +479,106 @@ fn two_meshes_of_one_name_are_told_apart_by_what_the_export_wrote_or_refused() {
     }
 }
 
+/// What an editor writes that keeps names and drops all else this tool left in the file.
+fn without_extras(bytes: &[u8]) -> GltfFile {
+    let model = cgfx::models(bytes).unwrap().remove(0);
+    let (out, _) = files(&model, &Textures::default(), &glb(), &[]).unwrap();
+    let (json, bin) = glb_of(&out[0].bytes);
+    let mut file = crate::gltf_in::parse(json, bin).unwrap();
+    file.meshes.iter_mut().for_each(|m| m.source = None);
+    file
+}
+
+#[test]
+fn meshes_of_one_name_come_back_by_the_numbers_the_export_gave_them() {
+    // `bytes_named_same`, with both of them shown
+    let mut bytes = bytes_named_same();
+    let r = Reader::new(&bytes);
+    let at = model_at(&r, "thing").unwrap();
+    let first = r.pointers(at + 0xB4).unwrap()[0];
+    bytes[first + 0x24] = 1;
+    let old = cgfx::models(&bytes).unwrap().remove(0);
+    let twins: Vec<usize> = (0..old.meshes.len())
+        .filter(|&i| old.meshes[i].name == "sam")
+        .collect();
+    assert_eq!(twins.len(), 2);
+    assert!(twins.iter().all(|&i| old.meshes[i].visible));
+
+    let mut file = without_extras(&bytes);
+    file.meshes.reverse();
+    let moved = file.meshes.iter_mut().find(|m| m.name == "sam_2").unwrap();
+    moved.positions.iter_mut().for_each(|p| p[0] += 0.5);
+    let done = import(&bytes, "thing", &file, &ImportOptions::default()).unwrap();
+    assert!(done.report.refused.is_empty(), "{:?}", done.report.refused);
+    let new = cgfx::models(&done.bytes).unwrap().remove(0);
+    let left = |m: &crate::scene::Mesh| {
+        let x = m.positions.iter().map(|p| p[0]);
+        x.fold(f32::INFINITY, f32::min)
+    };
+    let shift = |i: usize| left(&new.meshes[i]) - left(&old.meshes[i]);
+    assert!(shift(twins[0]).abs() < 0.02, "{}", shift(twins[0]));
+    assert!((shift(twins[1]) - 0.5).abs() < 0.02, "{}", shift(twins[1]));
+
+    // with one of them gone, nobody can say which the other was
+    for gone in ["sam", "sam_2"] {
+        let mut less = file.clone();
+        less.meshes.retain(|m| m.name != gone);
+        let done = import(&bytes, "thing", &less, &ImportOptions::default()).unwrap();
+        let [(_, why)] = &done.report.refused[..] else {
+            panic!("{gone}: {:?}", done.report.refused);
+        };
+        assert!(why.contains("Custom Properties"), "{why}");
+    }
+    // a hidden one among them: an export without it numbers the other differently
+    let hidden = bytes_named_same();
+    let done = import(
+        &hidden,
+        "thing",
+        &without_extras(&hidden),
+        &ImportOptions::default(),
+    );
+    let refused = done.unwrap().report.refused;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+}
+
+#[test]
+fn a_number_in_a_mesh_name_is_not_taken_for_one_the_export_gave() {
+    let mut model = original();
+    for (i, name) in ["eye", "eye", "eye_2"].iter().enumerate() {
+        model.meshes[i].name = name.to_string();
+        model.meshes[i].visible = true;
+    }
+    let names: Vec<String> = model.meshes.iter().map(|m| m.name.clone()).collect();
+    let file = |names: &[&str]| GltfFile {
+        meshes: names
+            .iter()
+            .map(|n| GltfMesh {
+                name: n.to_string(),
+                ..GltfMesh::default()
+            })
+            .collect(),
+        ..GltfFile::default()
+    };
+    let places = |list: &[&str]| -> Vec<(usize, usize)> {
+        let mut report = ImportReport::default();
+        let wanted = wanted_meshes(&file(list), &names, &model, &mut report);
+        let mut at: Vec<(usize, usize)> = wanted
+            .iter()
+            .map(|(place, m)| (list.iter().position(|n| *n == m.name).unwrap(), *place))
+            .collect();
+        at.sort();
+        assert_eq!(at.len() + report.refused.len(), list.len());
+        at
+    };
+    // the export calls them eye, eye_2 and eye_2_2
+    assert_eq!(
+        places(&["eye", "eye_2", "eye_2_2"]),
+        [(0, 0), (1, 1), (2, 2)]
+    );
+    // alone, eye_2 may be the second eye or the one of that name
+    assert_eq!(places(&["eye_2"]), []);
+}
+
 #[test]
 fn a_mesh_with_weights_on_part_of_it_is_refused_not_a_panic() {
     let mut file = exported(&glb());

@@ -512,7 +512,7 @@ pub fn import(
         while let Some(mut list) = queue.pop_front() {
             if cancel.is_cancelled() {
                 save_manifest(folder, &manifest)?;
-                return Err(TextureError::Cancelled);
+                return Err(partly(report.written.len(), TextureError::Cancelled));
             }
             let parts: Vec<_> = list
                 .iter()
@@ -529,8 +529,8 @@ pub fn import(
                 Ok(done) => done,
                 Err(err) => {
                     // what was written stays recorded, so the next import does not count it again
-                    save_manifest(folder, &manifest)?;
-                    return Err(err);
+                    let kept = save_manifest(folder, &manifest);
+                    return Err(partly(report.written.len(), kept.err().unwrap_or(err)));
                 }
             };
             let rest = list.split_off(done);
@@ -544,9 +544,20 @@ pub fn import(
                 report.written.push(file);
             }
         }
-        save_manifest(folder, &manifest)?;
+        save_manifest(folder, &manifest).map_err(|err| partly(report.written.len(), err))?;
     }
     Ok(report)
+}
+
+/// `err`, with how many files an import had changed by then.
+fn partly(written: usize, err: TextureError) -> TextureError {
+    match written {
+        0 => err,
+        _ => TextureError::Partly {
+            written,
+            source: Box::new(err),
+        },
+    }
 }
 
 /// The pixels of one batch of an import, at most (a file with more is one of its own).
@@ -1075,7 +1086,8 @@ mod tests {
         let result = import(&project, out.path(), true, &Cancel::default());
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&model_dir, perms).unwrap();
-        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Files changed before that: 1;"), "{err}");
         // the written one is recorded: only the model's PNG is left to import
         let again = import(&project, out.path(), false, &Cancel::default()).unwrap();
         assert_eq!(again.changes.len(), 1, "{again:?}");

@@ -150,6 +150,87 @@ fn build_as_cia_installs_offline() {
         );
 }
 
+/// A project of a decrypted image, with one file changed, in a folder without a key file.
+fn changed_decrypted_project(setup: &Setup) -> (tempfile::TempDir, std::path::PathBuf) {
+    let project = extract(setup);
+    fs::write(project.join("0000/romfs/a.txt"), b"hellO").unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let image = empty.path().join("decrypted.3ds");
+    let run = |args: &[&std::ffi::OsStr]| citrustool(empty.path()).args(args).assert().success();
+    run(&[
+        "build".as_ref(),
+        project.as_os_str(),
+        "-o".as_ref(),
+        image.as_os_str(),
+    ]);
+    let own = empty.path().join("decrypted");
+    run(&[
+        "extract".as_ref(),
+        image.as_os_str(),
+        "-o".as_ref(),
+        own.as_os_str(),
+    ]);
+    fs::write(own.join("0000/romfs/a.txt"), b"HELLO").unwrap();
+    (empty, own)
+}
+
+#[test]
+fn a_file_named_cia_becomes_one() {
+    let setup = setup();
+    let (empty, project) = changed_decrypted_project(&setup);
+    let build = |name: &str, more: &[&str]| {
+        let mut c = citrustool(empty.path());
+        c.arg("build").arg(&project).arg("-o");
+        c.arg(empty.path().join(name)).args(more);
+        c.assert()
+    };
+    build("game.cia", &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "as a CIA from the CCI, unencrypted",
+        ));
+    let bytes = fs::read(empty.path().join("game.cia")).unwrap();
+    assert_eq!(bytes[..4], [0x20, 0x20, 0, 0], "a CIA's header");
+    // who says what it is gets that, whatever it is called
+    build("image.cia", &["--as", "same"]).success();
+    let bytes = fs::read(empty.path().join("image.cia")).unwrap();
+    assert_eq!(&bytes[0x100..0x104], b"NCSD");
+    build("game.cxi", &[])
+        .code(1)
+        .stderr(predicate::str::contains("call it .3ds, or use --as cia"));
+    assert!(!empty.path().join("game.cxi").exists());
+}
+
+#[test]
+fn keeping_the_crypto_of_a_decrypted_title_takes_no_keys() {
+    let setup = setup();
+    let (empty, project) = changed_decrypted_project(&setup);
+    for name in ["same.3ds", "same.cia"] {
+        citrustool(empty.path())
+            .arg("build")
+            .arg(&project)
+            .arg("-o")
+            .arg(empty.path().join(name))
+            .arg("--keep-crypto")
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("unencrypted like the original")
+                    .and(predicate::str::contains("result: ok")),
+            );
+    }
+    // an encrypted one still takes them
+    citrustool(empty.path())
+        .arg("build")
+        .arg(setup.dir.path().join("project"))
+        .arg("-o")
+        .arg(empty.path().join("locked.3ds"))
+        .arg("--keep-crypto")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no key file at"));
+}
+
 #[test]
 fn as_cia_on_a_cia_project_is_refused() {
     let setup = setup();

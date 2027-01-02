@@ -180,6 +180,26 @@ pub fn decode(b: &[u8]) -> Result<(AdxInfo, Vec<Vec<i16>>), AudioError> {
     Ok((i, out))
 }
 
+/// Why an ADX wave with the short header takes no loop.
+const NO_LOOP: &str = "this ADX wave has no room for a loop: give the new one none";
+
+/// Where the loop lies in the header, if it is long enough to hold one.
+fn loop_field(i: &AdxInfo) -> usize {
+    match i.version {
+        3 => 0x18,
+        _ => 0x24,
+    }
+}
+
+/// Refuses a loop that no wave like the ADX file `like` can hold.
+pub fn takes_loop(like: &[u8]) -> Result<(), AudioError> {
+    let i = info(like)?;
+    match loop_field(&i) + 0x14 <= i.data - 6 {
+        true => Ok(()),
+        false => Err(AudioError::Audio(NO_LOOP.into())),
+    }
+}
+
 /// Encodes `pcm` (one vector per channel, all as long) as ADX with the header of the ADX file
 /// `like`: its rate, cutoff, block size and header length; the sample count and the loop are
 /// set anew. A loop needs the long header form.
@@ -200,13 +220,10 @@ pub fn encode(
     if pcm.iter().any(|c| c.len() != n) {
         return Err(AudioError::Audio("the channels differ in length".into()));
     }
-    let loop_at = match i.version {
-        3 => 0x18,
-        _ => 0x24,
-    };
+    let loop_at = loop_field(&i);
     let has_loop_field = loop_at + 0x14 <= i.data - 6;
     if looping.is_some() && !has_loop_field {
-        return Err(AudioError::Audio("this wave has no loop field".into()));
+        return Err(AudioError::Audio(NO_LOOP.into()));
     }
     if let Some((s, e)) = looping
         && (s >= e || e as usize > n)
@@ -427,7 +444,10 @@ mod tests {
         let pcm = vec![vec![0i16; 100]];
         assert!(encode(&like, &pcm, None).is_ok());
         let e = encode(&like, &pcm, Some((0, 50))).unwrap_err();
-        assert_eq!(e.to_string(), "this wave has no loop field");
+        assert_eq!(e.to_string(), NO_LOOP);
+        // what an import asks beforehand
+        assert_eq!(takes_loop(&like).unwrap_err().to_string(), NO_LOOP);
+        assert!(takes_loop(&header(16, Some((0, 16)))).is_ok());
     }
 
     #[test]

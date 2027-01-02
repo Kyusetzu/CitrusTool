@@ -6,8 +6,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use super::mirror::{ModSink, PART};
-use super::record::RECORD;
+use super::mirror::{Found, ModSink, PART};
+use super::record::{RECORD, RecordFile};
 
 /// What went wrong talking to the console. Every text names the address and what to check.
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,15 @@ pub struct Ftp {
 struct Reply {
     code: u16,
     text: String,
+}
+
+/// What a server answers to SIZE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSize {
+    Is(u64),
+    NoFile,
+    /// It knows no SIZE.
+    NotSaid,
 }
 
 impl Ftp {
@@ -300,6 +309,16 @@ impl Ftp {
         Ok(Some(data))
     }
 
+    /// The size of the file `path`, as the server says it.
+    pub fn size(&mut self, path: &str) -> Result<FileSize, FtpError> {
+        let reply = self.command(&format!("SIZE {path}"))?;
+        Ok(match (reply.code, reply.text.trim().parse()) {
+            (213, Ok(size)) => FileSize::Is(size),
+            (550, _) => FileSize::NoFile,
+            _ => FileSize::NotSaid,
+        })
+    }
+
     /// Deletes the file `path`; a missing file is not an error.
     pub fn delete(&mut self, path: &str) -> Result<(), FtpError> {
         self.command_expect(&format!("DELE {path}"), &[250, 550])
@@ -509,6 +528,18 @@ impl ModSink for FtpSink {
     fn delete(&mut self, rel: &str) -> io::Result<()> {
         let path = self.path(rel);
         self.ftp.delete(&path).map_err(to_io)
+    }
+
+    /// By the size alone: reading every file back over the network takes as long as sending it.
+    fn found(&mut self, written: &[&RecordFile]) -> io::Result<Found> {
+        let Some(path) = written.first().map(|file| self.path(&file.path)) else {
+            return Ok(Found::Nothing);
+        };
+        Ok(match self.ftp.size(&path).map_err(to_io)? {
+            FileSize::Is(size) => Found::by_size(size, written),
+            FileSize::NoFile => Found::Nothing,
+            FileSize::NotSaid => Found::Ours,
+        })
     }
 
     fn remove_empty_dirs(&mut self) -> io::Result<()> {

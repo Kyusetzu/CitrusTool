@@ -18,6 +18,7 @@ pub mod project;
 pub mod reader;
 pub mod standalone;
 pub mod verify;
+pub mod writing;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

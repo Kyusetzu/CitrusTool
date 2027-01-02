@@ -259,8 +259,9 @@ pub const VERDICT_TOOL: &str = "kinds";
 /// (MOFLEX). 12: trees of parameters (BYML). 13: object lists, hit tables and places of map
 /// pictures as tables, course layouts (KMP). 14: collision (KCL). 15: 2D
 /// bundles. 16: motions of Pokémon games, visibility animations read in every version of BCH.
-/// 17: models, shaders and motions of Pokémon Sun to Ultra Moon.
-pub const VERDICT_JUDGE: u32 = 17;
+/// 17: models, shaders and motions of Pokémon Sun to Ultra Moon. 18: particle sets whose records lie
+/// far into a CGFX.
+pub const VERDICT_JUDGE: u32 = 18;
 
 /// [`detect`] of the file at the project path `rel` under `root`, from `verdicts` when they hold
 /// one for the file as it is now; a new verdict is kept there.
@@ -1122,7 +1123,13 @@ fn cgfx(head: &[u8]) -> FileKind {
     };
     let animations: u32 = dicts[9..15].iter().sum();
     // a particle set has no meshes: Model lists it as no model, so neither does the tag
-    let (models, particles) = citrustool_model::cgfx::model_counts(head).unwrap_or((dicts[0], 0));
+    let (models, particles) = match citrustool_model::cgfx::model_counts(head) {
+        Some(counts) => counts,
+        // the records lie past the head: in the 50,000 files of games with such a dictionary, those
+        // with emitters hold particle sets alone and those without hold models alone
+        None if dicts[15] > 0 => (0, dicts[0]),
+        None => (dicts[0], 0),
+    };
     kind.category = if models > 0 {
         Category::Model
     } else if dicts[1] > 0 {
@@ -2131,9 +2138,9 @@ mod tests {
         assert_eq!(
             (rules, nested, VERDICT_JUDGE, read.join(" ").as_str()),
             (
-                22,
-                20,
-                17,
+                23,
+                21,
+                18,
                 "04:0 04:1 04:2 04:3 04:4 04:8 04:9 04:10 07:0 07:1 07:2 07:3 07:4 07:8 07:9 \
                  07:10 08:0 08:1 08:2 08:3 08:4 08:5 08:7 08:8 08:9 08:10 20:0 20:1 20:2 20:3 \
                  20:8 20:9 20:10 21:0 21:1 21:2 21:3 21:4 21:5 21:8 21:9 21:10 22:0 22:1 22:2 \
@@ -2293,6 +2300,12 @@ mod tests {
             kind("b.bcres", &cgfx_bytes(c)).unwrap().describe(),
             "CGFX, 2 models"
         );
+        // and with emitters they are particle sets, next to their textures
+        (c[1], c[15]) = (3, 1);
+        let k = kind("c.bcres", &cgfx_bytes(c)).unwrap();
+        assert_eq!(k.category, Category::Texture);
+        assert_eq!(k.describe(), "CGFX, 2 particle sets, 3 textures");
+        assert!(!holds_models(&k));
     }
 
     #[test]

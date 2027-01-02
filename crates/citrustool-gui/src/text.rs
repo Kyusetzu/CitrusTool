@@ -2256,11 +2256,20 @@ impl TextPane {
         self.load(&path);
         if let Some(open) = self.open.as_mut() {
             (open.part, open.index) = (part, index);
-            open.result = Some(Status::Info(if restored {
-                "Restored the file as unpacked".into()
-            } else {
-                "The file is as unpacked already".into()
-            }));
+            let outside = citrustool::front::still_changed(&self.project, &path);
+            let said = match (restored, outside) {
+                (true, false) => "Restored the file as unpacked",
+                (true, true) => {
+                    "Restored the file as it was before CitrusTool first changed it; another \
+                     program had changed it by then"
+                }
+                (false, false) => "The file is as unpacked already",
+                (false, true) => {
+                    "Another program changed the file and left no original: unpack the title \
+                     again to get it back"
+                }
+            };
+            open.result = Some(Status::Info(said.into()));
         }
         self.refresh_entries();
     }

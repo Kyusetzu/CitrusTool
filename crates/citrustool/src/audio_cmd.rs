@@ -272,7 +272,8 @@ pub fn import_audio(
     others: Option<Others>,
 ) -> Result<String> {
     let project = open(dir)?;
-    let report = folder::import(&project, folder_path, apply, others, &Cancel::default())?;
+    let stop = crate::signals::after_writing();
+    let report = folder::import(&project, folder_path, apply, others, &stop)?;
     Ok(import_summary(&report, apply))
 }
 
@@ -299,13 +300,29 @@ pub struct EditFlags<'a> {
     pub others: Option<Others>,
 }
 
-fn edit_of(flags: &EditFlags, rate: u32) -> Result<Edit> {
+/// Fewer samples than this are a click at any rate: seconds may have been meant.
+const SHORTEST: usize = 600;
+
+/// `flags` for a source of `len` samples at `rate`.
+fn edit_of(flags: &EditFlags, rate: u32, len: usize) -> Result<Edit> {
     let range = |text: &str, what: &str| {
         parse_range(text, rate).with_context(|| {
             format!("{what} {text:?}: give start..end as samples, seconds or m:ss.mmm")
         })
     };
     let trim = flags.trim.map(|t| range(t, "--trim")).transpose()?;
+    // in a sound of less than a second only samples can be meant; else say which one is
+    if let (Some((a, b)), Some(text)) = (trim, flags.trim)
+        && b - a < SHORTEST
+        && len >= rate as usize
+        && !text.replace("..", "").contains(['.', ':'])
+    {
+        bail!(
+            "--trim {text} would keep {} samples, which nobody hears: whole numbers are samples, \
+             write seconds as {a}.0..{b}.0",
+            b - a
+        );
+    }
     // both are given in the source's time; the edit counts the loop from the trim start
     let (start, end) = trim.unwrap_or((0, usize::MAX));
     Ok(Edit {
@@ -369,7 +386,7 @@ pub fn replace_item(
                 .map(|e| e.to_string_lossy().to_ascii_lowercase());
             let audio = citrustool_audio::decode::read(&bytes, ext.as_deref())?;
             // trim and loop are given in the source's own time, before it is converted
-            let edit = edit_of(flags, audio.rate)?;
+            let edit = edit_of(flags, audio.rate, audio.len())?;
             let scale = f64::from(target.rate) / f64::from(audio.rate);
             let at = |v: usize| (v as f64 * scale).round() as usize;
             let edit = Edit {
@@ -391,7 +408,10 @@ pub fn replace_item(
             project.replace_placed(target, &audio, &edit, placement)?;
         }
         None if flags.track.is_some() => bail!("--track needs a SOURCE file for the track"),
-        None => project.edit(target, &edit_of(flags, target.rate)?)?,
+        None => project.edit(
+            target,
+            &edit_of(flags, target.rate, target.samples as usize)?,
+        )?,
     }
     let now = project
         .items(file)?
@@ -695,13 +715,39 @@ mod tests {
     }
 
     #[test]
+    fn seconds_typed_as_samples_are_noticed() {
+        let trim = |text: &'static str| {
+            let flags = EditFlags {
+                trim: Some(text),
+                ..EditFlags::default()
+            };
+            edit_of(&flags, 32_000, 40 * 32_000)
+        };
+        let err = trim("0..10").unwrap_err().to_string();
+        assert!(err.contains("write seconds as 0.0..10.0"), "{err}");
+        // also past the end of the sound
+        assert!(trim("5..90").is_err());
+        assert_eq!(trim("0.0..10.0").unwrap().trim, Some((0, 320_000)));
+        assert_eq!(trim("0:00..0:10").unwrap().trim, Some((0, 320_000)));
+        // a click cut out by the sample, and a short one in seconds
+        assert_eq!(trim("100..800").unwrap().trim, Some((100, 800)));
+        assert_eq!(trim("0.0..0.01").unwrap().trim, Some((0, 320)));
+        // a game's own click: only samples can be meant
+        let short = EditFlags {
+            trim: Some("0..300"),
+            ..EditFlags::default()
+        };
+        assert_eq!(edit_of(&short, 22_050, 404).unwrap().trim, Some((0, 300)));
+    }
+
+    #[test]
     fn loop_and_trim_are_both_in_the_source_time() {
         let flags = EditFlags {
             trim: Some("1000..5000"),
             looping: Some("2000..6000"),
             ..EditFlags::default()
         };
-        let e = edit_of(&flags, 1000).unwrap();
+        let e = edit_of(&flags, 1000, 10_000).unwrap();
         // the edit counts the loop from the trim start, and it ends with the trim
         assert_eq!(e.looping, LoopChoice::At(1000, 4000));
     }

@@ -168,7 +168,7 @@ pub fn elf_allowed(project: &Path) -> bool {
 /// What a mod export of a project would hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModPreview {
-    /// RomFS files plus code and ExHeader, if changed.
+    /// RomFS files plus code and ExHeader, if changed. None: sending takes an earlier mod away.
     pub files: usize,
     /// Changes LayeredFS cannot carry, each "path (reason)".
     pub not_exported: Vec<String>,
@@ -180,7 +180,16 @@ pub fn mod_preview(project: &Path) -> Result<ModPreview, String> {
     let cancel = citrus_core::output::Cancel::default();
     let loaded = citrus_core::project::LoadedProject::load(project, &cancel)
         .map_err(|err| err.to_string())?;
-    let plan = citrus_core::layeredfs::plan_layeredfs(&loaded).map_err(|err| err.to_string())?;
+    let plan = match citrus_core::layeredfs::plan_layeredfs(&loaded) {
+        Ok(plan) => plan,
+        Err(citrus_core::build::BuildError::NothingForAMod { not_exported, .. }) => {
+            return Ok(ModPreview {
+                files: 0,
+                not_exported,
+            });
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     Ok(ModPreview {
         files: plan.romfs.len() + usize::from(plan.code.is_some()) + usize::from(plan.exheader),
         not_exported: plan.not_exported,
@@ -200,6 +209,13 @@ pub fn destination_next_step(destination: ModDestination) -> &'static str {
     }
 }
 
+/// Why no mod goes to the SD card yet.
+pub const NO_SD_CARD: &str = if cfg!(windows) {
+    "No SD card found - insert one, enter its drive (for example E:\\) or choose Folder"
+} else {
+    "No SD card found - insert one, enter its folder or choose Folder"
+};
+
 /// Where `request`'s mod goes, or why it cannot go there yet. `azahar` is AzaharPlus's user
 /// folder if found; Folder and SD card take their path from the output field.
 pub fn destination_target(
@@ -214,9 +230,9 @@ pub fn destination_target(
         ),
         ModDestination::Folder => Ok(ModTarget::Folder(request.output_in(base))),
         ModDestination::SdCard => {
-            let card = request.output_in(base);
+            let card = base.join(crate::deliver::places::card_named(&request.output));
             if request.output.is_empty() || !card.is_dir() {
-                Err("No SD card found - insert one or choose Folder")
+                Err(NO_SD_CARD)
             } else {
                 Ok(ModTarget::SdCard(card))
             }
@@ -340,8 +356,8 @@ pub fn setup_sections(
                 "Missing (only needed for seed-encrypted titles)".into()
             }),
             lines: vec![
-                "Only for seed-encrypted titles. seeddb.bin comes with the console dump; Setup \
-                 copies it next to the key file."
+                "Only for seed-encrypted titles. seeddb.bin comes with the console dump; Use \
+                 console dump… copies it next to the key file."
                     .into(),
             ],
         },
@@ -453,6 +469,9 @@ mod tests {
             Some("192.168.1.20:5000"),
             None,
         );
+        // the window has no place of that name any more
+        let lines = sections.iter().flat_map(|s| &s.lines);
+        assert!(lines.clone().count() > 0 && lines.clone().all(|l| !l.contains("Setup")));
         assert_eq!(
             sections.iter().map(|s| s.title).collect::<Vec<_>>(),
             ["Keys", "Seeds", "Console", "Emulator", "Playing"]
@@ -578,7 +597,7 @@ mod tests {
         r.set_destination(ModDestination::SdCard, &[]);
         assert_eq!(
             destination_target(&r, &settings, None, base).unwrap_err(),
-            "No SD card found - insert one or choose Folder"
+            NO_SD_CARD
         );
         r.set_destination(ModDestination::SdCard, &[base.join("sub")]);
         assert_eq!(
@@ -610,10 +629,10 @@ mod tests {
     fn mod_preview_counts_and_lists() {
         let f = crate::front::testing::fixture();
         let project = f.dir.path().join("project");
+        let preview = mod_preview(&project).unwrap();
         assert!(
-            mod_preview(&project)
-                .unwrap_err()
-                .contains("nothing in the project")
+            preview.files == 0 && preview.not_exported.is_empty(),
+            "{preview:?}"
         );
         std::fs::write(project.join("0000/romfs/a.txt"), b"edited").unwrap();
         std::fs::remove_file(project.join("0000/romfs/Z.bin")).unwrap();

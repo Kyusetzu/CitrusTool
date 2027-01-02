@@ -65,12 +65,40 @@ pub enum AudioError {
     /// Audio that cannot be used as it is (channels, length, a file that cannot be decoded).
     #[error("{0}")]
     Audio(String),
+    /// An import that stopped after it had changed some files.
+    #[error(
+        "{source}. Files changed before that: {written}; `citrustool files --changed` lists them"
+    )]
+    Partly {
+        written: usize,
+        source: Box<AudioError>,
+    },
     /// The action was cancelled.
     #[error("cancelled")]
     Cancelled,
 }
 
 impl AudioError {
+    /// Whether the user stopped it, also after some files were changed.
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            AudioError::Cancelled => true,
+            AudioError::Partly { source, .. } => source.is_cancelled(),
+            _ => false,
+        }
+    }
+
+    /// Whether the sound at hand cannot go in, while others may: not so for a full disk.
+    pub(crate) fn of_the_sound(&self) -> bool {
+        !matches!(
+            self,
+            AudioError::Io { .. }
+                | AudioError::Output(_)
+                | AudioError::Partly { .. }
+                | AudioError::Cancelled
+        )
+    }
+
     pub(crate) fn format(what: &'static str, why: impl Into<String>) -> AudioError {
         AudioError::Format {
             what,
@@ -81,6 +109,12 @@ impl AudioError {
 
 impl From<citrustool_archive::ArchiveError> for AudioError {
     fn from(e: citrustool_archive::ArchiveError) -> AudioError {
-        AudioError::Project(e.to_string())
+        match e {
+            citrustool_archive::ArchiveError::Io(source) => AudioError::Io {
+                path: "the archive".into(),
+                source,
+            },
+            e => AudioError::Project(e.to_string()),
+        }
     }
 }

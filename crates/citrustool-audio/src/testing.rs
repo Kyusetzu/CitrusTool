@@ -913,6 +913,10 @@ pub struct AcbSpec {
     pub raw_stream_header: bool,
     /// Give every waveform row an extension row with a loop (0, 0); else none (0xFFFF).
     pub ext_loops: bool,
+    /// `LoopFlag` of each waveform row (1 plays once, 2 loops); a row without one plays once.
+    pub loop_flags: Vec<u8>,
+    /// Keep `LoopFlag` once for all rows.
+    pub one_loop_flag: bool,
     /// A second streamed bank: its MD5 is a second `StreamAwbHash` row.
     pub second_stream: Option<Vec<u8>>,
     /// Sequence rows: their track indices.
@@ -960,7 +964,17 @@ pub fn acb_bytes(spec: &AcbSpec) -> Vec<u8> {
                 Type::U32,
                 w.iter().map(|_| int(1000)).collect(),
             ),
-            per("LoopFlag", Type::U8, w.iter().map(|_| int(0)).collect()),
+            Col::new(
+                "LoopFlag",
+                match spec.one_loop_flag {
+                    true => Storage::Constant,
+                    false => Storage::PerRow,
+                },
+                Type::U8,
+                (0..w.len())
+                    .map(|k| int(u64::from(spec.loop_flags.get(k).copied().unwrap_or(1))))
+                    .collect(),
+            ),
             per(
                 "ExtensionData",
                 Type::U16,
@@ -1231,6 +1245,7 @@ pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
     let memory = acb_bytes(&AcbSpec {
         waves: vec![(2, false, 0), (0, false, 1)],
         cues: vec![("jump", 1, 0), ("voice", 1, 1)],
+        loop_flags: vec![2, 1],
         memory: Some(awb_bytes(&[&hca, &adx], 32, 4)),
         ..AcbSpec::default()
     });
@@ -1242,10 +1257,15 @@ pub fn cri_project_with(packed_twin: bool) -> tempfile::TempDir {
         ext_loops: true,
         ..AcbSpec::default()
     });
-    let waves = cpk_bytes(0x20, &[(&hca, hca.len() as u64), (&hca, hca.len() as u64)]);
+    let once = hca_wave(&[cri_tone(6000, 440.0)], None);
+    let waves = cpk_bytes(
+        0x20,
+        &[(&once, once.len() as u64), (&once, once.len() as u64)],
+    );
     let in_cpk = acb_bytes(&AcbSpec {
         waves: vec![(2, false, 0), (2, false, 1)],
         cues: vec![("a", 1, 0), ("b", 1, 1)],
+        one_loop_flag: true,
         memory: Some(waves),
         ..AcbSpec::default()
     });

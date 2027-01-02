@@ -560,7 +560,7 @@ fn centre(ui: &mut Ui, roles: &Roles, pane: &mut TextPane, scrolls: bool) -> Opt
         let open_find = view.find.is_some();
         if ui
             .add(widgets::filter_chip(&t, "Find and replace", open_find))
-            .on_hover_text("Ctrl F, Ctrl H")
+            .on_hover_text(shortcut!("", " F, Ctrl H"))
             .clicked()
         {
             view.find = if open_find {
@@ -2413,7 +2413,7 @@ mod gui_tests {
         assert_eq!(tab(&harness), ExpertTab::Editor);
         // from the editor too: the key changes the tab and types no tab character
         focus(&mut harness, EXPERT_EDITOR);
-        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        harness.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         harness.run();
         assert_eq!(tab(&harness), ExpertTab::Messages);
         assert_eq!(draft(&harness), None);
@@ -2423,7 +2423,7 @@ mod gui_tests {
         // backwards, round past the first
         for _ in 0..2 {
             harness.key_press_modifiers(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                crate::keys::ALWAYS_CTRL | egui::Modifiers::SHIFT,
                 egui::Key::Tab,
             );
             harness.run();
@@ -2555,7 +2555,7 @@ mod gui_tests {
         open_expert(&mut harness);
         harness.get_by_label("Page break").click();
         harness.run();
-        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::H);
+        harness.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::H);
         harness.run();
         type_into(&mut harness, Some("Find"), "page");
         type_into(&mut harness, Some("Replace with"), "x");
@@ -3238,7 +3238,7 @@ mod gui_tests {
         open_expert(&mut harness);
         harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
         harness.run();
-        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Tab);
+        harness.key_press_modifiers(crate::keys::ALWAYS_CTRL, egui::Key::Tab);
         harness.run();
         assert_eq!(harness.state().texts[0].view.tab, ExpertTab::Messages);
         harness.key_press(egui::Key::Escape);

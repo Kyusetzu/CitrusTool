@@ -10,7 +10,7 @@ use citrus_core::output::Cancel;
 use sha2::{Digest, Sha256};
 
 use super::Progress;
-use super::record::{ModRecord, Ownership, RECORD, RecordFile, RecordState, ownership};
+use super::record::{ModRecord, Ownership, RECORD, RecordFile, RecordState, VERSION, ownership};
 
 /// The suffix of a file being written; renamed to its real name once complete.
 pub const PART: &str = ".citrustool-part";
@@ -24,12 +24,36 @@ pub trait ModSink {
     /// Writes a file under a temporary name and renames it into place.
     fn put(&mut self, rel: &str, data: &[u8]) -> io::Result<()>;
     fn delete(&mut self, rel: &str) -> io::Result<()>;
+    /// What lies at the path of `written` (one file, as an earlier and a later transfer wrote it),
+    /// as far as can be told without much traffic.
+    fn found(&mut self, written: &[&RecordFile]) -> io::Result<Found>;
     /// Removes folders left empty inside the title folder.
     fn remove_empty_dirs(&mut self) -> io::Result<()>;
     /// Removes the whole title folder.
     fn clear(&mut self) -> io::Result<()>;
     /// Where the folder is, for messages.
     fn describe(&self) -> String;
+}
+
+/// What [`ModSink::found`] sees at the path of a file this tool wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Nothing,
+    /// The file as it was written.
+    Ours,
+    /// Another one: somebody put it there since.
+    Other,
+}
+
+impl Found {
+    fn of(ours: bool) -> Found {
+        if ours { Found::Ours } else { Found::Other }
+    }
+
+    /// By the size alone.
+    pub fn by_size(size: u64, written: &[&RecordFile]) -> Found {
+        Found::of(written.iter().any(|file| file.size == size))
+    }
 }
 
 /// A title folder on this machine: AzaharPlus's mods folder or an SD card's `luma/titles`.
@@ -113,7 +137,11 @@ impl ModSink for LocalSink {
             fs::create_dir_all(parent)?;
         }
         let part = PathBuf::from(format!("{}{PART}", target.display()));
-        fs::write(&part, data)?;
+        if let Err(err) = fs::write(&part, data) {
+            // a full card keeps what was written of it
+            let _ = fs::remove_file(&part);
+            return Err(err);
+        }
         if cfg!(windows) && target.exists() {
             fs::remove_file(&target)?;
         }
@@ -125,6 +153,22 @@ impl ModSink for LocalSink {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         }
+    }
+
+    fn found(&mut self, written: &[&RecordFile]) -> io::Result<Found> {
+        let Some(path) = written.first().map(|file| self.path(&file.path)) else {
+            return Ok(Found::Nothing);
+        };
+        let len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
+            Err(err) => return Err(err),
+        };
+        if Found::by_size(len, written) == Found::Other {
+            return Ok(Found::Other);
+        }
+        let hash = sha256_hex(&fs::read(&path)?);
+        Ok(Found::of(written.iter().any(|file| file.sha256 == hash)))
     }
 
     fn remove_empty_dirs(&mut self) -> io::Result<()> {
@@ -267,38 +311,49 @@ pub fn mirror(
                 .collect()
         })
         .unwrap_or_default();
-    let mut record = ModRecord {
-        state: RecordState::Incomplete,
-        files: old_files.values().cloned().collect(),
-        ..who.clone()
-    };
     let names = files_below(staged).map_err(io_err)?;
-    // from the first write on the folder is incomplete until the last record is written
-    progress.set(0, names.len(), 0);
-    sink.put(RECORD, record.to_toml().as_bytes())
-        .map_err(io_err)?;
-
-    let total = names.len();
-    let mut summary = MirrorSummary::default();
-    let mut new_files = Vec::with_capacity(total);
-    for (done, rel) in names.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(MirrorError::Cancelled);
-        }
+    let mut new_files = Vec::with_capacity(names.len());
+    for rel in &names {
         let data = fs::read(staged.join(rel)).map_err(io_err)?;
-        let file = RecordFile {
+        new_files.push(RecordFile {
             path: rel.clone(),
             size: data.len() as u64,
             sha256: sha256_hex(&data),
-        };
-        if old_files.get(rel) == Some(&file) {
+        });
+    }
+    // all that may lie there until the transfer is over: what was there and what comes, a path
+    // twice where its file changes
+    let coming = new_files
+        .iter()
+        .filter(|f| old_files.get(&f.path) != Some(f));
+    let mut record = ModRecord {
+        state: RecordState::Incomplete,
+        files: old_files.values().chain(coming).cloned().collect(),
+        ..who.clone()
+    };
+    // from the first write on the folder is incomplete until the last record is written. Where
+    // there is no room for it, nothing was changed; a connection that broke may have taken it
+    let marked = sink.put(RECORD, record.to_toml().as_bytes());
+    let full = |err: &io::Error| err.kind() == io::ErrorKind::StorageFull;
+    if !marked.as_ref().is_err_and(full) {
+        progress.set(0, names.len(), 0);
+    }
+    marked.map_err(io_err)?;
+
+    let total = names.len();
+    let mut summary = MirrorSummary::default();
+    for (done, file) in new_files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(MirrorError::Cancelled);
+        }
+        if old_files.get(&file.path) == Some(file) {
             summary.kept += 1;
         } else {
-            sink.put(rel, &data).map_err(io_err)?;
+            let data = fs::read(staged.join(&file.path)).map_err(io_err)?;
+            sink.put(&file.path, &data).map_err(io_err)?;
             summary.uploaded += 1;
             summary.bytes += file.size;
         }
-        new_files.push(file);
         progress.set(done + 1, total, summary.bytes);
     }
     for rel in old_files.keys() {
@@ -316,6 +371,97 @@ pub fn mirror(
     sink.put(RECORD, record.to_toml().as_bytes())
         .map_err(io_err)?;
     Ok(summary)
+}
+
+/// What [`take_back`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TakenBack {
+    /// How many files of the mod went.
+    pub removed: usize,
+    /// Files that were changed there since and so stayed.
+    pub left: Vec<String>,
+}
+
+/// Takes the mod that `who`'s project put into `sink` away again: the files its record names, and
+/// the folder when nothing else is in it. None when there is no mod of this project, whatever
+/// else is there. After a transfer of an older version that was cut off, whose record does not name
+/// all it wrote, what is left goes only with `replace`.
+pub fn take_back(
+    sink: &mut dyn ModSink,
+    who: &ModRecord,
+    replace: bool,
+    cancel: &Cancel,
+) -> Result<Option<TakenBack>, MirrorError> {
+    let io_err = |err: io::Error| MirrorError::Io(format!("{}: {err}", sink_label(who)));
+    let record = sink
+        .read(RECORD)
+        .map_err(io_err)?
+        .and_then(|data| ModRecord::parse(&String::from_utf8_lossy(&data)))
+        .filter(|record| record.project == who.project);
+    let Some(mut record) = record else {
+        return Ok(None);
+    };
+    let cut_off = record.state == RecordState::Incomplete;
+    // what such a record of an older version leaves out
+    let unsure = cut_off && record.version < 2;
+    // cut off in between, the folder must not pass for a finished transfer. A full card has no
+    // room to say so before something is gone
+    record.state = RecordState::Incomplete;
+    if !cut_off {
+        // a finished transfer's record names all there is, whatever its version
+        record.version = VERSION;
+    }
+    let marker = record.to_toml();
+    let mark = |sink: &mut dyn ModSink| sink.put(RECORD, marker.as_bytes()).is_ok();
+    let mut marked = cut_off || mark(sink);
+    if !marked {
+        // without a record the folder is somebody else's to the next transfer, which asks: never
+        // a finished one with files missing
+        sink.delete(RECORD).map_err(io_err)?;
+        marked = mark(sink);
+    }
+    let mut files: BTreeMap<&str, Vec<&RecordFile>> = BTreeMap::new();
+    for file in &record.files {
+        files.entry(&file.path).or_default().push(file);
+    }
+    let mut done = TakenBack::default();
+    for (path, written) in &files {
+        if cancel.is_cancelled() {
+            return Err(MirrorError::Cancelled);
+        }
+        sink.delete(&format!("{path}{PART}")).map_err(io_err)?;
+        let found = sink.found(written).map_err(io_err)?;
+        if found == Found::Other {
+            done.left.push(path.to_string());
+            continue;
+        }
+        sink.delete(path).map_err(io_err)?;
+        done.removed += usize::from(found == Found::Ours);
+        marked = marked || mark(sink);
+    }
+    sink.delete(&format!("{RECORD}{PART}")).map_err(io_err)?;
+    let others = sink.entries().map_err(io_err)?;
+    if unsure && others > 0 && !replace {
+        return Err(MirrorError::NeedsConfirmation(format!(
+            "an earlier CitrusTool transfer to the mod folder for {} in {} did not finish, and {} \
+             there may be of it",
+            who.title_id,
+            sink.describe(),
+            super::files_text(others)
+        )));
+    }
+    if unsure && others > 0 {
+        sink.clear().map_err(io_err)?;
+        done.removed += others;
+        done.left.clear();
+        return Ok(Some(done));
+    }
+    sink.delete(RECORD).map_err(io_err)?;
+    sink.remove_empty_dirs().map_err(io_err)?;
+    if others == 0 {
+        sink.clear().map_err(io_err)?;
+    }
+    Ok(Some(done))
 }
 
 /// The title a transfer is for, as messages name it.
@@ -362,7 +508,7 @@ mod tests {
         }
         fn who(&self, project: &str) -> ModRecord {
             ModRecord {
-                version: 1,
+                version: crate::deliver::record::VERSION,
                 project: project.into(),
                 title: "Game v1.0.0".into(),
                 title_id: "0004000000ABC000".into(),
@@ -413,6 +559,182 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(a.size, 3);
+    }
+
+    #[test]
+    fn a_mod_is_taken_back_and_nothing_else() {
+        let case = Case::new();
+        let back = |project: &str| {
+            let mut sink = LocalSink::new(&case.parent(), ID);
+            take_back(&mut sink, &case.who(project), false, &Cancel::default())
+                .unwrap()
+                .map(|done| (done.removed, done.left))
+        };
+        let removed = |n: usize| Some((n, Vec::new()));
+        assert_eq!(back("/p"), None, "nothing there yet");
+        case.run("/p", false).unwrap();
+        assert_eq!(back("/other"), None, "another project's mod stays");
+        assert!(case.title().join("romfs/a.txt").exists());
+        assert_eq!(back("/p"), removed(3));
+        assert!(!case.title().exists());
+        // what the user put beside it or in place of a file stays, and no record claims it
+        case.run("/p", false).unwrap();
+        fs::write(case.title().join("romfs/own.bin"), b"mine").unwrap();
+        fs::write(case.title().join("romfs/a.txt"), b"cba").unwrap();
+        assert_eq!(back("/p"), Some((2, vec!["romfs/a.txt".to_string()])));
+        assert_eq!(
+            files_below(&case.title()).unwrap(),
+            ["romfs/a.txt", "romfs/own.bin"]
+        );
+        // one cut off is no finished transfer, and a second try ends it
+        fs::remove_dir_all(case.title()).unwrap();
+        case.run("/p", false).unwrap();
+        let stop = Cancel::default();
+        stop.cancel();
+        let mut sink = LocalSink::new(&case.parent(), ID);
+        let err = take_back(&mut sink, &case.who("/p"), false, &stop).unwrap_err();
+        assert!(matches!(err, MirrorError::Cancelled));
+        assert_eq!(case.record().state, RecordState::Incomplete);
+        assert_eq!(back("/p"), removed(3));
+        assert!(!case.title().exists());
+    }
+
+    /// A card that fills up: no more than `room` bytes of files go in.
+    struct Full {
+        card: LocalSink,
+        room: usize,
+    }
+
+    impl ModSink for Full {
+        fn read(&mut self, rel: &str) -> io::Result<Option<Vec<u8>>> {
+            self.card.read(rel)
+        }
+        fn entries(&mut self) -> io::Result<usize> {
+            self.card.entries()
+        }
+        fn put(&mut self, rel: &str, data: &[u8]) -> io::Result<()> {
+            if rel != RECORD {
+                if data.len() > self.room {
+                    // as a cut connection leaves it
+                    self.card.put(&format!("{rel}{PART}"), &data[..self.room])?;
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.room -= data.len();
+            } else if self.room == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.card.put(rel, data)
+        }
+        fn delete(&mut self, rel: &str) -> io::Result<()> {
+            self.room += 1;
+            self.card.delete(rel)
+        }
+        fn found(&mut self, written: &[&RecordFile]) -> io::Result<Found> {
+            self.card.found(written)
+        }
+        fn remove_empty_dirs(&mut self) -> io::Result<()> {
+            self.card.remove_empty_dirs()
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            self.card.clear()
+        }
+        fn describe(&self) -> String {
+            self.card.describe()
+        }
+    }
+
+    #[test]
+    fn a_transfer_cut_off_is_taken_back_whole() {
+        let case = Case::new();
+        let full = |room: usize| Full {
+            card: LocalSink::new(&case.parent(), ID),
+            room,
+        };
+        let send = |sink: &mut Full| {
+            let (who, none) = (case.who("/p"), Progress::default());
+            let cancel = Cancel::default();
+            mirror(&case.staged(), sink, &who, false, &none, &cancel).unwrap_err();
+        };
+        let back = |sink: &mut Full, replace: bool| {
+            take_back(sink, &case.who("/p"), replace, &Cancel::default())
+        };
+        // the first transfer: code.bin and half of Dir/b.bin came
+        send(&mut full(6));
+        assert!(case.title().join("code.bin").exists());
+        let done = back(&mut full(6), false).unwrap().unwrap();
+        assert_eq!((done.removed, done.left.len()), (1, 0));
+        assert!(!case.title().exists());
+        // a later one: some files are the old ones, some new
+        case.run("/p", false).unwrap();
+        case.stage("code.bin", b"new code");
+        case.stage("romfs/Dir/b.bin", b"much longer now");
+        send(&mut full(10));
+        assert_eq!(
+            fs::read(case.title().join("code.bin")).unwrap(),
+            b"new code"
+        );
+        let done = back(&mut full(0), false).unwrap().unwrap();
+        assert_eq!((done.removed, done.left.len()), (3, 0));
+        assert!(!case.title().exists());
+        // a file of the user's is not the mod's, and nobody has to agree to anything
+        send(&mut full(10));
+        fs::write(case.title().join("locale.txt"), b"EUR DE").unwrap();
+        let done = back(&mut full(6), false).unwrap().unwrap();
+        assert_eq!((done.removed, done.left.len()), (1, 0));
+        assert_eq!(files_below(&case.title()).unwrap(), ["locale.txt"]);
+        fs::remove_dir_all(case.title()).unwrap();
+        // an update by 0.0.1, whose record names the files of the transfer before: asked first, and
+        // never forgotten
+        case.run("/p", false).unwrap();
+        let mut old = case.record();
+        old.files.retain(|file| file.path != "romfs/a.txt");
+        (old.version, old.state) = (1, RecordState::Incomplete);
+        fs::write(case.title().join("code.bin"), b"newer code").unwrap();
+        fs::write(case.title().join(RECORD), old.to_toml()).unwrap();
+        for _ in 0..2 {
+            let err = back(&mut full(6), false).unwrap_err();
+            assert!(
+                matches!(&err, MirrorError::NeedsConfirmation(text) if text.contains("did not finish")),
+                "{err}"
+            );
+        }
+        assert_eq!(back(&mut full(6), true).unwrap().unwrap().removed, 2);
+        assert!(!case.title().exists());
+    }
+
+    #[test]
+    fn a_full_card_gives_a_mod_back() {
+        let case = Case::new();
+        case.run("/p", false).unwrap();
+        let mut sink = Full {
+            card: LocalSink::new(&case.parent(), ID),
+            room: 0,
+        };
+        // no room for the record: nothing was changed, and no count says otherwise
+        let (who, seen) = (case.who("/p"), Progress::default());
+        case.stage("code.bin", b"other");
+        let sent = mirror(
+            &case.staged(),
+            &mut sink,
+            &who,
+            false,
+            &seen,
+            &Cancel::default(),
+        );
+        assert!(matches!(sent, Err(MirrorError::Io(_))) && seen.files().is_none());
+        assert_eq!(case.record().state, RecordState::Complete);
+        // stopped at the first file, it is no finished transfer
+        let stop = Cancel::default();
+        stop.cancel();
+        take_back(&mut sink, &case.who("/p"), false, &stop).unwrap_err();
+        let err = case.run("/p", false).unwrap_err();
+        assert!(matches!(err, MirrorError::NeedsConfirmation(_)), "{err}");
+        // and from a full card all of it goes
+        case.run("/p", true).unwrap();
+        sink.room = 0;
+        let done = take_back(&mut sink, &case.who("/p"), false, &Cancel::default());
+        assert_eq!(done.unwrap().unwrap().removed, 3);
+        assert!(!case.title().exists());
     }
 
     #[test]

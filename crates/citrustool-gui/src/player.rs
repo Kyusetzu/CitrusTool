@@ -2,6 +2,7 @@
 //! thread, resampled to the device's rate, looping when the item loops. Tests use a player
 //! without a device, which only keeps track of what would play.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -31,6 +32,19 @@ impl Shared {
     }
 }
 
+/// What a stream does on an error: what played is over, and the next sound opens an output anew.
+/// ALSA also reports a moment without samples this way, after which it goes on.
+fn failed(lost: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>) -> impl FnMut(cpal::StreamError) {
+    move |err| {
+        eprintln!("audio output: {err}");
+        lost.store(true, Ordering::SeqCst);
+        let ends = cfg!(windows) || matches!(err, cpal::StreamError::DeviceNotAvailable);
+        if ends && let Ok(mut s) = shared.lock() {
+            s.key = None;
+        }
+    }
+}
+
 /// Plays one sound at a time.
 pub struct Player {
     shared: Arc<Mutex<Shared>>,
@@ -38,6 +52,10 @@ pub struct Player {
     stream: Option<cpal::Stream>,
     /// (rate, channels) of the device, once opened.
     device: Option<(u32, usize)>,
+    /// The name of that device: another default one is opened in its place.
+    name: Option<String>,
+    /// The output failed (an unplugged headset): nothing comes out of it any more.
+    lost: Arc<AtomicBool>,
     /// Whether to use the system's output at all (tests do not).
     system: bool,
     /// As on a computer without an output.
@@ -62,6 +80,8 @@ impl Player {
             shared: Arc::default(),
             stream: None,
             device: None,
+            name: None,
+            lost: Arc::default(),
             system: false,
             #[cfg(test)]
             no_output: false,
@@ -69,14 +89,24 @@ impl Player {
         }
     }
 
+    /// The open output, if sound still comes out of it where the system plays its sound now
+    /// (`name`); else it is closed.
+    fn opened(&mut self, name: Option<&str>) -> Option<(u32, usize)> {
+        if self.lost.load(Ordering::SeqCst) || self.name.as_deref() != name {
+            self.stream = None;
+            self.device = None;
+        }
+        self.device
+    }
+
     fn open(&mut self) -> Result<(u32, usize), String> {
-        if let Some(d) = self.device {
+        let host = cpal::default_host();
+        let device = host.default_output_device();
+        let name = device.as_ref().and_then(|d| d.name().ok());
+        if let Some(d) = self.opened(name.as_deref()) {
             return Ok(d);
         }
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or("no audio output device found")?;
+        let device = device.ok_or("no audio output device found")?;
         let config = device
             .default_output_config()
             .map_err(|e| format!("the audio output cannot be used: {e}"))?;
@@ -116,7 +146,9 @@ impl Player {
                 }
             }
         };
-        let error = |e| eprintln!("audio output: {e}");
+        // one flag for each stream: an old one's end says nothing of the next
+        self.lost = Arc::default();
+        let error = failed(self.lost.clone(), self.shared.clone());
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &config.config(),
@@ -147,6 +179,7 @@ impl Player {
             .map_err(|e| format!("the audio output does not start: {e}"))?;
         self.stream = Some(stream);
         self.device = Some((rate, channels));
+        self.name = name;
         Ok((rate, channels))
     }
 
@@ -287,6 +320,25 @@ mod tests {
         assert_eq!(p.playing().map(|(k, _)| k), Some("a".to_string()));
         p.stop();
         assert!(p.playing().is_none());
+    }
+
+    #[test]
+    fn an_output_that_is_gone_is_opened_anew() {
+        let mut p = Player::silent();
+        let open = |p: &mut Player| {
+            p.device = Some((48_000, 2));
+            p.name = Some("headset".into());
+        };
+        open(&mut p);
+        assert_eq!(p.opened(Some("headset")), Some((48_000, 2)));
+        // the system plays elsewhere now
+        assert_eq!(p.opened(Some("speakers")), None);
+        // unplugged while it plays: that is over, and the output is not used again
+        open(&mut p);
+        p.play("a".into(), Arc::new(vec![vec![0; 100]]), 8000, None);
+        failed(p.lost.clone(), p.shared.clone())(cpal::StreamError::DeviceNotAvailable);
+        assert!(p.playing().is_none());
+        assert_eq!(p.opened(Some("headset")), None);
     }
 
     #[test]

@@ -99,10 +99,17 @@ pub fn azahar_mods_dir(user_dir: &Path, title_id: u64) -> PathBuf {
 /// The folder every 3DS SD card holds.
 const SD_MARK: &str = "Nintendo 3DS";
 
-/// Mounted SD cards: children and grandchildren of `mount_roots` holding a `Nintendo 3DS` folder.
+/// Mounted SD cards: children and grandchildren of `mount_roots` holding a `Nintendo 3DS` folder,
+/// and a drive among the roots (Windows gives a card a letter of its own) that holds one itself.
 pub fn find_sd_cards(mount_roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in mount_roots {
+        if root.has_root() && root.parent().is_none() {
+            if drives::holds(root, SD_MARK) {
+                out.push(root.clone());
+            }
+            continue;
+        }
         for child in sorted_dirs(root) {
             if child.join(SD_MARK).is_dir() {
                 out.push(child);
@@ -133,10 +140,70 @@ fn sorted_dirs(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Where removable media are mounted on this system.
+/// The SD card the user named as `path`. On Windows `E:` is the folder somebody last stood in on
+/// that drive, not the card: the drive itself is meant. A quoted `"E:\"` arrives with its quote.
+pub fn card_named(path: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from(path);
+    }
+    let path = path.trim_end_matches('"');
+    match path.as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => PathBuf::from(format!("{path}\\")),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// Whether the root of a drive holds a folder.
+#[cfg(not(windows))]
+mod drives {
+    pub fn holds(root: &std::path::Path, folder: &str) -> bool {
+        root.join(folder).is_dir()
+    }
+}
+
+/// Whether the root of a drive holds a folder, without waiting for a network drive that is gone
+/// and without Windows asking for a disk in an empty card reader.
+#[cfg(windows)]
+mod drives {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    const FAIL_CRITICAL_ERRORS: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
+    }
+
+    pub fn holds(root: &Path, folder: &str) -> bool {
+        let name: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `name` ends in a zero and outlives the call.
+        let kind = unsafe { GetDriveTypeW(name.as_ptr()) };
+        if !matches!(kind, REMOVABLE | FIXED) {
+            return false;
+        }
+        let mut old = 0;
+        // SAFETY: `old` is a valid place for the mode before; only this thread's mode changes.
+        let set = unsafe { SetThreadErrorMode(FAIL_CRITICAL_ERRORS, &mut old) } != 0;
+        let found = root.join(folder).is_dir();
+        if set {
+            // SAFETY: a null pointer asks for no mode back.
+            unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+        }
+        found
+    }
+}
+
+/// Where removable media are mounted on this system: on Windows every drive letter a card can get,
+/// also those not in use yet.
 pub fn default_mount_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        roots.extend(('D'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\"))));
+    } else if cfg!(target_os = "macos") {
         roots.push(PathBuf::from("/Volumes"));
     } else if cfg!(unix) {
         if let Some(user) = std::env::var_os("USER") {
@@ -234,5 +301,38 @@ mod tests {
             find_sd_cards(&[run.clone(), missing]),
             vec![run.join("card"), run.join("user/label")]
         );
+    }
+
+    #[test]
+    fn a_drive_named_alone_is_the_card_itself() {
+        let named = |path: &str| card_named(path).to_str().unwrap().to_string();
+        assert_eq!(named("/media/me/3DS"), "/media/me/3DS");
+        if cfg!(windows) {
+            assert_eq!(named("E:"), "E:\\");
+            assert_eq!(named("E:\\\""), "E:\\");
+            assert_eq!(named("E:\\card"), "E:\\card");
+        } else {
+            // a folder may be called so elsewhere
+            assert_eq!(named("E:"), "E:");
+        }
+    }
+
+    /// The folder's own drive plays the card: its root has no such folder, and a folder the root
+    /// does have is found.
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_is_looked_at_itself_and_not_below() {
+        let roots = default_mount_roots();
+        assert_eq!(roots.len(), 23);
+        assert_eq!(roots[0], PathBuf::from("D:\\"));
+        assert!(roots.iter().all(|r| r.has_root() && r.parent().is_none()));
+        find_sd_cards(&roots);
+        let system = PathBuf::from("C:\\");
+        assert!(drives::holds(&system, "Windows"));
+        assert!(!drives::holds(&system, "no such folder"));
+        assert!(!drives::holds(
+            Path::new("C:\\Windows\\no such drive\\"),
+            "x"
+        ));
     }
 }
