@@ -311,11 +311,10 @@ fn edit_of(flags: &EditFlags, rate: u32, len: usize) -> Result<Edit> {
         })
     };
     let trim = flags.trim.map(|t| range(t, "--trim")).transpose()?;
-    // as seconds it would lie in this sound too: say which one is meant. In a sound that short,
-    // samples are
+    // in a sound of less than a second only samples can be meant; else say which one is
     if let (Some((a, b)), Some(text)) = (trim, flags.trim)
         && b - a < SHORTEST
-        && b.saturating_mul(rate as usize) <= len.saturating_add(rate as usize)
+        && len >= rate as usize
         && !text.replace("..", "").contains(['.', ':'])
     {
         bail!(
@@ -726,6 +725,8 @@ mod tests {
         };
         let err = trim("0..10").unwrap_err().to_string();
         assert!(err.contains("write seconds as 0.0..10.0"), "{err}");
+        // also past the end of the sound
+        assert!(trim("5..90").is_err());
         assert_eq!(trim("0.0..10.0").unwrap().trim, Some((0, 320_000)));
         assert_eq!(trim("0:00..0:10").unwrap().trim, Some((0, 320_000)));
         // a click cut out by the sample, and a short one in seconds

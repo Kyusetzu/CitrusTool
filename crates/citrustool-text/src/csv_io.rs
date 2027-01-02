@@ -483,13 +483,7 @@ impl Iterator for Records<'_> {
             }
             match c {
                 '"' if field.is_empty() => quoted = true,
-                c if c == self.separator => {
-                    // a cell of a message holds no tab: these are cells and rows of the file
-                    if self.separator == '\t' && field.contains('\t') && field.contains('\n') {
-                        return Some(Err(self.misquoted(start)));
-                    }
-                    fields.push(std::mem::take(&mut field));
-                }
+                c if c == self.separator => fields.push(std::mem::take(&mut field)),
                 '\r' if self.chars.peek() == Some(&'\n') => {}
                 '\n' => {
                     fields.push(field);

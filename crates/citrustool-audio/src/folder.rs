@@ -330,7 +330,15 @@ pub fn import(
     let mut manifest: Manifest =
         toml::from_str(&text).map_err(|e| AudioError::Audio(format!("{MANIFEST}: {e}")))?;
     let mut report = ImportReport::default();
-    type Change = (usize, AudioItem, crate::wav::Audio, String, Placement);
+    // the record, its item, the new audio, the file's hash, where it goes and the file as shown
+    type Change = (
+        usize,
+        AudioItem,
+        crate::wav::Audio,
+        String,
+        Placement,
+        String,
+    );
     let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
     // each file's items, and why no new stream like it can be written, if it is one
     type Read = (Vec<AudioItem>, Option<String>);
@@ -415,6 +423,10 @@ pub fn import(
                 continue;
             }
         };
+        if audio.is_empty() {
+            report.refused.push((shown, "the audio is empty".into()));
+            continue;
+        }
         let several = item.tracks.len() > 1;
         let target = match record.track {
             Some(t) if t < item.tracks.len() => Target::Track(t),
@@ -460,27 +472,46 @@ pub fn import(
                 continue;
             }
         }
-        report.changes.push((shown, what));
+        report.changes.push((shown.clone(), what));
         changes.entry(record.file.clone()).or_default().push((
             k,
             item,
             audio,
             file_hash,
             Placement { target, others },
+            shown,
         ));
+    }
+    let refuse = |report: &mut ImportReport, shown: &str, why: String| {
+        report.changes.retain(|change| change.0 != shown);
+        report.refused.push((shown.to_string(), why));
+    };
+    // a whole piece replaces its stream's tracks: a changed track of it is left out
+    for list in changes.values_mut() {
+        let whole: Vec<String> = list
+            .iter()
+            .filter(|c| c.4.target == Target::Whole)
+            .map(|c| c.1.key())
+            .collect();
+        list.retain(|c| {
+            let goes = c.4.target == Target::Whole || !whole.contains(&c.1.key());
+            if !goes {
+                let why = "its whole stream is imported too; import the track on its own";
+                refuse(&mut report, &c.5, why.into());
+            }
+            goes
+        });
     }
     // what a CRI file cannot hold or its cue sheet cannot say shows before anything is written
     for (file, list) in &mut changes {
         let new: Vec<(&AudioItem, &wav::Audio)> = list.iter().map(|c| (&c.1, &c.2)).collect();
         let refusals = project.cri_refusals(file, &new)?;
         let mut refusals = refusals.into_iter();
-        list.retain(|(k, ..)| {
+        list.retain(|change| {
             let Some(why) = refusals.next().flatten() else {
                 return true;
             };
-            let wav = manifest.items[*k].wav.clone();
-            report.changes.retain(|change| change.0 != wav);
-            report.refused.push((wav, why));
+            refuse(&mut report, &change.5, why);
             false
         });
     }
@@ -499,74 +530,51 @@ pub fn import(
                     &manifest,
                 ));
             }
-            // a whole piece replaces its stream's tracks: a changed track of it is left out
-            let whole: Vec<String> = list
-                .iter()
-                .filter(|c| c.4.target == Target::Whole)
-                .map(|c| c.1.key())
-                .collect();
-            let (list, dropped): (Vec<_>, Vec<_>) = list
-                .into_iter()
-                .partition(|c| c.4.target == Target::Whole || !whole.contains(&c.1.key()));
-            let mut refused: Vec<(usize, String)> = Vec::new();
-            for c in dropped {
-                refused.push((
-                    c.0,
-                    "its whole stream is imported too; import the track on its own".into(),
-                ));
-            }
-            // each sound over what the one before wrote
-            let one = |(_, i, a, _, p): &Change| -> Result<(), AudioError> {
-                let now = project.items(&i.file)?;
-                let now = now.into_iter().find(|n| n.key() == i.key());
-                let now = now.unwrap_or_else(|| i.clone());
-                project.replace_placed(&now, a, &Edit::default(), *p)
+            // the sounds over what was written before; streams one at a time, as each track goes
+            // over the last
+            let write = |part: &[Change]| -> Result<(), AudioError> {
+                let now = project.items(&file)?;
+                let batch: Vec<_> = (part.iter())
+                    .map(|(_, i, a, _, p, _)| {
+                        let item = now.iter().find(|n| n.key() == i.key()).unwrap_or(i);
+                        (item.clone(), a.clone(), Edit::default(), *p)
+                    })
+                    .collect();
+                project.replace_all_placed(&batch)
             };
             let streams = list.iter().all(|c| c.1.wave.is_none());
-            let all = if streams {
-                Ok(false)
-            } else {
-                let batch: Vec<_> = list
-                    .iter()
-                    .map(|(_, i, a, _, p)| (i.clone(), a.clone(), Edit::default(), *p))
-                    .collect();
-                project.replace_all_placed(&batch).map(|()| true)
+            let mut todo: Vec<&[Change]> = match streams {
+                true => list.chunks(1).rev().collect(),
+                false => vec![&list[..]],
             };
             let mut done: Vec<&Change> = Vec::new();
-            match all {
-                Ok(true) => done.extend(&list),
-                Err(err) if !err.of_the_sound() => {
-                    return Err(stopped(report.written.len(), err, &manifest));
-                }
-                // one that cannot go in does not hold up the others of its file
-                _ => {
-                    for change in &list {
-                        match one(change) {
-                            Ok(()) => done.push(change),
-                            Err(err) if err.of_the_sound() => {
-                                refused.push((change.0, err.to_string()));
-                            }
-                            Err(err) => {
-                                let written = report.written.len() + usize::from(!done.is_empty());
-                                for (k, _, _, h, _) in done {
-                                    manifest.items[*k].hash = h.clone();
-                                }
-                                return Err(stopped(written, err, &manifest));
-                            }
+            while let Some(part) = todo.pop() {
+                let result = match cancel.is_cancelled() {
+                    true => Err(AudioError::Cancelled),
+                    false => write(part),
+                };
+                match (result, part) {
+                    (Ok(()), _) => done.extend(part),
+                    (Err(err), _) if !err.of_the_sound() => {
+                        let written = report.written.len() + usize::from(!done.is_empty());
+                        for c in done {
+                            manifest.items[c.0].hash = c.3.clone();
                         }
+                        return Err(stopped(written, err, &manifest));
+                    }
+                    (Err(err), [one]) => refuse(&mut report, &one.5, err.to_string()),
+                    // one that cannot go in does not hold up the others: each half on its own
+                    (Err(_), _) => {
+                        let (first, second) = part.split_at(part.len() / 2);
+                        todo.extend([second, first]);
                     }
                 }
-            }
-            for (k, why) in refused {
-                let wav = manifest.items[k].wav.clone();
-                report.changes.retain(|ch| ch.0 != wav);
-                report.refused.push((wav, why));
             }
             if done.is_empty() {
                 continue;
             }
-            for (k, _, _, h, _) in done {
-                manifest.items[*k].hash = h.clone();
+            for c in done {
+                manifest.items[c.0].hash = c.3.clone();
             }
             report.written.push(file);
         }
