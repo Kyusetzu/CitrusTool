@@ -10,7 +10,7 @@ use citrus_core::output::Cancel;
 use sha2::{Digest, Sha256};
 
 use super::Progress;
-use super::record::{ModRecord, Ownership, RECORD, RecordFile, RecordState, ownership};
+use super::record::{ModRecord, Ownership, RECORD, RecordFile, RecordState, VERSION, ownership};
 
 /// The suffix of a file being written; renamed to its real name once complete.
 pub const PART: &str = ".citrustool-part";
@@ -331,10 +331,14 @@ pub fn mirror(
         files: old_files.values().chain(coming).cloned().collect(),
         ..who.clone()
     };
-    // from the first write on the folder is incomplete until the last record is written
-    progress.set(0, names.len(), 0);
-    sink.put(RECORD, record.to_toml().as_bytes())
-        .map_err(io_err)?;
+    // from the first write on the folder is incomplete until the last record is written. Where
+    // there is no room for it, nothing was changed; a connection that broke may have taken it
+    let marked = sink.put(RECORD, record.to_toml().as_bytes());
+    let full = |err: &io::Error| err.kind() == io::ErrorKind::StorageFull;
+    if !marked.as_ref().is_err_and(full) {
+        progress.set(0, names.len(), 0);
+    }
+    marked.map_err(io_err)?;
 
     let total = names.len();
     let mut summary = MirrorSummary::default();
@@ -380,8 +384,8 @@ pub struct TakenBack {
 
 /// Takes the mod that `who`'s project put into `sink` away again: the files its record names, and
 /// the folder when nothing else is in it. None when there is no mod of this project, whatever
-/// else is there. After a transfer that was cut off, files the record does not name go only with
-/// `replace`.
+/// else is there. After a transfer of an older version that was cut off, whose record does not name
+/// all it wrote, what is left goes only with `replace`.
 pub fn take_back(
     sink: &mut dyn ModSink,
     who: &ModRecord,
@@ -398,11 +402,24 @@ pub fn take_back(
         return Ok(None);
     };
     let cut_off = record.state == RecordState::Incomplete;
+    // what such a record of an older version leaves out
+    let unsure = cut_off && record.version < 2;
     // cut off in between, the folder must not pass for a finished transfer. A full card has no
     // room to say so before something is gone
     record.state = RecordState::Incomplete;
+    if !cut_off {
+        // a finished transfer's record names all there is, whatever its version
+        record.version = VERSION;
+    }
     let marker = record.to_toml();
-    let mut marked = cut_off || sink.put(RECORD, marker.as_bytes()).is_ok();
+    let mark = |sink: &mut dyn ModSink| sink.put(RECORD, marker.as_bytes()).is_ok();
+    let mut marked = cut_off || mark(sink);
+    if !marked {
+        // without a record the folder is somebody else's to the next transfer, which asks: never
+        // a finished one with files missing
+        sink.delete(RECORD).map_err(io_err)?;
+        marked = mark(sink);
+    }
     let mut files: BTreeMap<&str, Vec<&RecordFile>> = BTreeMap::new();
     for file in &record.files {
         files.entry(&file.path).or_default().push(file);
@@ -420,21 +437,20 @@ pub fn take_back(
         }
         sink.delete(path).map_err(io_err)?;
         done.removed += usize::from(found == Found::Ours);
-        marked = marked || sink.put(RECORD, marker.as_bytes()).is_ok();
+        marked = marked || mark(sink);
     }
     sink.delete(&format!("{RECORD}{PART}")).map_err(io_err)?;
     let others = sink.entries().map_err(io_err)?;
-    if cut_off && others > done.left.len() && !replace {
-        // which of them that transfer wrote, its record may not say
+    if unsure && others > 0 && !replace {
         return Err(MirrorError::NeedsConfirmation(format!(
             "an earlier CitrusTool transfer to the mod folder for {} in {} did not finish, and {} \
              there may be of it",
             who.title_id,
             sink.describe(),
-            super::files_text(others - done.left.len())
+            super::files_text(others)
         )));
     }
-    if cut_off && replace && others > 0 {
+    if unsure && others > 0 {
         sink.clear().map_err(io_err)?;
         done.removed += others;
         done.left.clear();
@@ -492,7 +508,7 @@ mod tests {
         }
         fn who(&self, project: &str) -> ModRecord {
             ModRecord {
-                version: 1,
+                version: crate::deliver::record::VERSION,
                 project: project.into(),
                 title: "Game v1.0.0".into(),
                 title_id: "0004000000ABC000".into(),
@@ -660,10 +676,20 @@ mod tests {
         let done = back(&mut full(0), false).unwrap().unwrap();
         assert_eq!((done.removed, done.left.len()), (3, 0));
         assert!(!case.title().exists());
-        // one of 0.0.1, whose record does not name what came: asked first, and never forgotten
+        // a file of the user's is not the mod's, and nobody has to agree to anything
         send(&mut full(10));
+        fs::write(case.title().join("locale.txt"), b"EUR DE").unwrap();
+        let done = back(&mut full(6), false).unwrap().unwrap();
+        assert_eq!((done.removed, done.left.len()), (1, 0));
+        assert_eq!(files_below(&case.title()).unwrap(), ["locale.txt"]);
+        fs::remove_dir_all(case.title()).unwrap();
+        // an update by 0.0.1, whose record names the files of the transfer before: asked first, and
+        // never forgotten
+        case.run("/p", false).unwrap();
         let mut old = case.record();
-        old.files.clear();
+        old.files.retain(|file| file.path != "romfs/a.txt");
+        (old.version, old.state) = (1, RecordState::Incomplete);
+        fs::write(case.title().join("code.bin"), b"newer code").unwrap();
         fs::write(case.title().join(RECORD), old.to_toml()).unwrap();
         for _ in 0..2 {
             let err = back(&mut full(6), false).unwrap_err();
@@ -684,6 +710,28 @@ mod tests {
             card: LocalSink::new(&case.parent(), ID),
             room: 0,
         };
+        // no room for the record: nothing was changed, and no count says otherwise
+        let (who, seen) = (case.who("/p"), Progress::default());
+        case.stage("code.bin", b"other");
+        let sent = mirror(
+            &case.staged(),
+            &mut sink,
+            &who,
+            false,
+            &seen,
+            &Cancel::default(),
+        );
+        assert!(matches!(sent, Err(MirrorError::Io(_))) && seen.files().is_none());
+        assert_eq!(case.record().state, RecordState::Complete);
+        // stopped at the first file, it is no finished transfer
+        let stop = Cancel::default();
+        stop.cancel();
+        take_back(&mut sink, &case.who("/p"), false, &stop).unwrap_err();
+        let err = case.run("/p", false).unwrap_err();
+        assert!(matches!(err, MirrorError::NeedsConfirmation(_)), "{err}");
+        // and from a full card all of it goes
+        case.run("/p", true).unwrap();
+        sink.room = 0;
         let done = take_back(&mut sink, &case.who("/p"), false, &Cancel::default());
         assert_eq!(done.unwrap().unwrap().removed, 3);
         assert!(!case.title().exists());

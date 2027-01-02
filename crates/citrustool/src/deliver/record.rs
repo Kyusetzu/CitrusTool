@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 /// would see it).
 pub const RECORD: &str = "citrustool-mod.toml";
 
+/// The version records are written in. From 2 on, the record of an unfinished transfer names every
+/// file that may be there; one of version 1 names only those of the transfer before it.
+pub const VERSION: u32 = 2;
+
 /// Whether the transfer that wrote the folder finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

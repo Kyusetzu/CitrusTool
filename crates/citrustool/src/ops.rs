@@ -206,7 +206,7 @@ fn layeredfs_text(
         .or_else(|_| std::path::absolute(project))
         .unwrap_or_else(|_| project.to_path_buf());
     let who = |title_id: u64| ModRecord {
-        version: 1,
+        version: crate::deliver::record::VERSION,
         project: absolute.display().to_string(),
         title: crate::front::requests::project_folder_name(&crate::front::listing::project_title(
             project,
