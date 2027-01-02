@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "citrus-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes",
  "ctr",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-archive"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-audio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-gui"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "citrus-core",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-h3d"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrustool-archive",
  "citrustool-h3d",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-model"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-text"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-texture"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-archive",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "citrustool-video"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "citrus-core",
  "citrustool-audio",
