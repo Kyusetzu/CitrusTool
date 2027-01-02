@@ -37,3 +37,6 @@ citrustool-[0-9]*/
 
 # Test material (the owner's CIAs), never commit
 /samples/
+
+# what Python keeps of the scripts in packaging/
+__pycache__/
